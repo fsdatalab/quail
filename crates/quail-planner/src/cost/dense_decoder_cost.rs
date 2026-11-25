@@ -89,8 +89,8 @@ pub fn dense_decoder_components(work: &Work, model: &ModelSpec, passes: f64) -> 
         + model.extra_projection_params
         - separate_gdn;
     let weight_share = model.weight_layer_count() as f64 / model.layers as f64;
-    let fp8_share = model.mlp_fp8_layers as f64 / model.layers as f64;
-    let fp8_weight_share = model.mlp_fp8_layers as f64 / model.weight_layer_count() as f64;
+    let bf16_share = model.mlp_bf16_layers as f64 / model.layers as f64;
+    let bf16_weight_share = model.mlp_bf16_layers as f64 / model.weight_layer_count() as f64;
     let mlp = mlp_params(model) as f64;
     let mlp_weights = mlp_weight_params(model) as f64;
     let (full_flops, sliding_flops) = attention_pair_flops(model);
@@ -104,9 +104,9 @@ pub fn dense_decoder_components(work: &Work, model: &ModelSpec, passes: f64) -> 
         },
         CostComponent {
             name: "mlp",
-            flops: (2.0 * mlp * (1.0 - fp8_share)) * &work.tokens,
+            flops: (2.0 * mlp * (1.0 - bf16_share)) * &work.tokens,
             bytes_moved: Quantity::Scalar(
-                mlp_weights * (1.0 - fp8_weight_share) * model.mlp_weight_bytes() * passes,
+                mlp_weights * (1.0 - bf16_weight_share) * model.mlp_weight_bytes() * passes,
             ),
             precision: model.mlp_precision(),
             gemm: true,
@@ -121,14 +121,14 @@ pub fn dense_decoder_components(work: &Work, model: &ModelSpec, passes: f64) -> 
             gemm: false,
         },
     ];
-    if model.mlp_fp8_layers != 0 {
+    if model.mlp_bf16_layers != 0 {
         components.push(CostComponent {
-            name: "mlp_fp8",
-            flops: (2.0 * mlp * fp8_share) * &work.tokens,
+            name: "mlp_bf16",
+            flops: (2.0 * mlp * bf16_share) * &work.tokens,
             bytes_moved: Quantity::Scalar(
-                mlp_weights * fp8_weight_share * Precision::Fp8.bytes() * passes,
+                mlp_weights * bf16_weight_share * Precision::Bf16.bytes() * passes,
             ),
-            precision: Precision::Fp8,
+            precision: Precision::Bf16,
             gemm: true,
         });
     }
@@ -137,7 +137,7 @@ pub fn dense_decoder_components(work: &Work, model: &ModelSpec, passes: f64) -> 
         components.push(CostComponent {
             name: "router",
             flops: (2.0 * router as f64) * &work.tokens,
-            bytes_moved: Quantity::Scalar((2 * router) as f64 * passes),
+            bytes_moved: Quantity::Scalar((2 * router) as f64 * weight_share * passes),
             precision: Precision::Bf16,
             gemm: true,
         });

@@ -18,11 +18,11 @@ experts = 128
 experts_active = 8
 expert_intermediate = 1152
 # attention projections in bf16; experts in NVFP4, except the last four
-# layers' MXFP8 experts
+# layers' MXFP8 experts, which the loader dequantizes and runs in bf16
 weight_precision = "bf16"
 w_bytes = 2.0
 mlp_weight_precision = "fp4"
-mlp_fp8_layers = 4
+mlp_bf16_layers = 4
 attn_output_gate = true
 # relative-bias and sink projections on every visit, per-token key and
 # value taps on the full-attention visits, and the message gates of

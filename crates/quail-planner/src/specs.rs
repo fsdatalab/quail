@@ -199,7 +199,7 @@ pub struct ModelSpec {
     #[serde(default)]
     pub weight_layers: i64,
     #[serde(default)]
-    pub mlp_fp8_layers: i64,
+    pub mlp_bf16_layers: i64,
     #[serde(default)]
     pub extra_projection_params: i64,
     #[serde(default)]
