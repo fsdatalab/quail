@@ -13,8 +13,9 @@ the answer column: TRUE or FALSE where it asked, NULL elsewhere.
 A row whose document is NULL is preconditioned the same way, whatever the
 plan: the model is not asked about it, a column node answers NULL for
 it, and an AI filter does not pass it. An AI join reads no such row:
-a pair with a NULL document does not match. A column node over pairs
-is asked about the pairs of two documents and answers NULL for the rest.
+a pair with a NULL document does not match. A column node over pairs,
+every pair of two tables or the pairs a join chose, is asked about the
+pairs of two documents and answers NULL for the rest.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from quail.physical import (
     AiMap,
     AiSaeFeatures,
     AiScore,
+    ValueType,
 )
 
 DOCUMENT_NODES = (AiFilter, AiClassify, AiExtract, AiMap, AiSaeFeatures, AiScore)
@@ -245,6 +247,54 @@ def _null_pairs(node, inputs: dict, context) -> NullPairs | None:
     return NullPairs(node, present, pairs)
 
 
+def _null_chosen_pairs(node, inputs: dict, context) -> NullPairs | None:
+    """Return the pairs a join chose that a column node is not asked about, if any.
+
+    A join on other columns, such as l.c1 = r.c1, chooses the pairs; the
+    node reads them beside each table's rows.
+    """
+    if isinstance(node, (AiFilter, AiJoin)) or not isinstance(node, DOCUMENT_NODES):
+        return None
+    ports = [port for port in node.inputs if port.value_type is ValueType.ROWS]
+    chosen = [port for port in node.inputs if port.value_type is ValueType.PAIRS]
+    sides = [inputs.get(port.name) for port in ports]
+    if len(sides) != 2 or len(chosen) != 1 or not all(
+            isinstance(side, Rows) and len(side.aliases) == 1 for side in sides):
+        return None
+    absent = []
+    for side in sides:
+        (alias,) = side.aliases
+        columns = context.sources.get(columns_key(alias))
+        absent.append(
+            np.zeros(side.num_rows, bool)
+            if columns is None or NULL_DOCUMENT not in columns.column_names
+            else pc.take(columns.column(NULL_DOCUMENT), side.ids[alias]).to_numpy(
+                zero_copy_only=False).astype(bool))
+    if not absent[0].any() and not absent[1].any():
+        return None
+    (pairs_port,) = chosen
+    table = inputs[pairs_port.name]
+    positions = []
+    for side in sides:
+        (alias,) = side.aliases
+        ids = side.ids[alias]
+        positions.append(pc.index_in(table.column(alias).cast(ids.type), value_set=ids))
+    read = pc.and_(pc.is_valid(positions[0]), pc.is_valid(positions[1])).to_numpy(
+        zero_copy_only=False)
+    left, right = (position.fill_null(0).to_numpy(zero_copy_only=False)
+                   for position in positions)
+    unasked = read & (absent[0][left] | absent[1][right])
+    first, second = sides[0].take(left[unasked]), sides[1].take(right[unasked])
+    pairs = Rows({**first.ids, **second.ids})
+    for carried in (first, second):
+        for name in carried.column_names:
+            pairs = pairs.with_column(name, carried.column(name))
+    present = {port.name: side.filter(pa.array(~mask))
+               for port, side, mask in zip(ports, sides, absent)}
+    present[pairs_port.name] = table.filter(pa.array(~unasked))
+    return NullPairs(node, present, pairs)
+
+
 def _document_alias(node) -> str | None:
     """Return the alias whose one document the node asks about, if it has one."""
     if isinstance(node, AiFilter):
@@ -325,7 +375,9 @@ def preconditioned(
         The rows and which of them the model is asked about, or None for
         a node without a precondition.
     """
-    if (pairs := _null_pairs(node, inputs, context)) is not None:
+    pairs = (_null_pairs(node, inputs, context)
+             or _null_chosen_pairs(node, inputs, context))
+    if pairs is not None:
         return pairs
     precondition = getattr(node, "precondition", None)
     alternative = getattr(node, "alternative", None)

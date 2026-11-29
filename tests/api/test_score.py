@@ -255,3 +255,28 @@ def test_a_set_attention_score_plans_a_document_longer_than_one_page(tmp_path):
 
     assert sum(isinstance(node, AiScore) for node in physical.nodes) == 1
     session.close()
+
+
+def test_a_join_score_threshold_drops_a_pair_with_a_null_document():
+    score = "AI.SCORE(PROMPT('Same animal? {0} {1}', l.c0, r.c0))"
+    tables = {"l": pa.table({"id": ["l0", "l1"], "c0": ["A cat.", None],
+                             "c1": [1, 1]}),
+              "r": pa.table({"id": ["r0"], "c0": ["A cat."], "c1": [1]})}
+
+    def answer(kind, prompt, rows):
+        return 0.875
+
+    with Transcripts(tables, answer) as runs:
+        assert_transcript(runs.query(
+            "SELECT l.id AS left_id, r.id AS right_id FROM l JOIN r "
+            f"ON ({score} >= 0.5) AND (l.c1 = r.c1)", dialect="bq"), """\
+--- SELECT l.id AS left_id, r.id AS right_id FROM l JOIN r ON (AI.SCORE(PROMPT('Same
+    animal? {0} {1}', l.c0, r.c0)) >= 0.5) AND (l.c1 = r.c1) ---
+plan
+  __quail_answer_1 = ai_score('Same animal? {0} {1}', l.c0, r.c0), inline_predicate:
+      __quail_answer_1 >= Float64(0.5), returns: []
+asked 1 of 1
+  'Same animal? {0} {1}': l0/r0+l0/r0 0.875
+rows 1
+  l0, r0
+""")
