@@ -13,8 +13,9 @@ the answer column: TRUE or FALSE where it asked, NULL elsewhere.
 A row whose document is NULL is preconditioned the same way, whatever the
 plan: the model is not asked about it, a column node answers NULL for
 it, and an AI filter does not pass it. An AI join reads no such row:
-a pair with a NULL document does not match. A column node over pairs
-is asked about the pairs of two documents and answers NULL for the rest.
+a pair with a NULL document does not match. A column node over pairs,
+every pair of two tables or the pairs a join chose, is asked about the
+pairs of two documents and answers NULL for the rest.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from quail.physical import (
     AiMap,
     AiSaeFeatures,
     AiScore,
+    ValueType,
 )
 
 DOCUMENT_NODES = (AiFilter, AiClassify, AiExtract, AiMap, AiSaeFeatures, AiScore)
@@ -217,7 +219,8 @@ def _null_pairs(node, inputs: dict, context) -> NullPairs | None:
     """Return the pairs a two-table column node is not asked about, if it has any."""
     if isinstance(node, (AiFilter, AiJoin)) or not isinstance(node, DOCUMENT_NODES):
         return None
-    sides = [inputs.get(port.name) for port in node.inputs]
+    ports = [port for port in node.inputs if port.value_type is ValueType.ROWS]
+    sides = [inputs.get(port.name) for port in ports]
     if len(sides) != 2 or not all(
             isinstance(side, Rows) and len(side.aliases) == 1 for side in sides):
         return None
@@ -232,8 +235,23 @@ def _null_pairs(node, inputs: dict, context) -> NullPairs | None:
                 zero_copy_only=False).astype(bool))
     if not absent[0].any() and not absent[1].any():
         return None
-    left = np.repeat(np.arange(sides[0].num_rows), sides[1].num_rows)
-    right = np.tile(np.arange(sides[1].num_rows), sides[0].num_rows)
+    pairs_port = next((port for port in node.inputs
+                       if port.value_type is ValueType.PAIRS), None)
+    if pairs_port is None:
+        left = np.repeat(np.arange(sides[0].num_rows), sides[1].num_rows)
+        right = np.tile(np.arange(sides[1].num_rows), sides[0].num_rows)
+    else:
+        table = inputs[pairs_port.name]
+        positions = []
+        for side in sides:
+            (alias,) = side.aliases
+            ids = side.ids[alias]
+            positions.append(pc.index_in(table.column(alias).cast(ids.type),
+                                          value_set=ids))
+        read = pc.and_(pc.is_valid(positions[0]), pc.is_valid(positions[1]))
+        table = table.filter(read)
+        left, right = (position.filter(read).to_numpy(zero_copy_only=False)
+                       for position in positions)
     unasked = absent[0][left] | absent[1][right]
     first, second = sides[0].take(left[unasked]), sides[1].take(right[unasked])
     pairs = Rows({**first.ids, **second.ids})
@@ -241,7 +259,9 @@ def _null_pairs(node, inputs: dict, context) -> NullPairs | None:
         for name in carried.column_names:
             pairs = pairs.with_column(name, carried.column(name))
     present = {port.name: side.filter(pa.array(~mask))
-               for port, side, mask in zip(node.inputs, sides, absent)}
+               for port, side, mask in zip(ports, sides, absent)}
+    if pairs_port is not None:
+        present[pairs_port.name] = table.filter(pa.array(~unasked))
     return NullPairs(node, present, pairs)
 
 

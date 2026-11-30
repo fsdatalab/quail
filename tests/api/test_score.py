@@ -15,8 +15,13 @@ from helpers.transcript import Transcripts, assert_transcript
 
 import quail
 from quail.api.config import EngineConfig
+from quail.backends.quail.executor.operators.score import candidate_rows, scored_result
 from quail.catalog import Catalog, DocumentProvider
-from quail.physical import AiScore, Filter
+from quail.common.pairs import NULL_DOCUMENT, columns_key
+from quail.execution.precondition import preconditioned
+from quail.execution.rows import Rows
+from quail.execution.runner import ExecutionContext
+from quail.physical import AiScore, Filter, PortRef, ScoreSpec, input_ports
 
 PROJECTION_SQL = (
     "SELECT d.id, "
@@ -255,3 +260,58 @@ def test_a_set_attention_score_plans_a_document_longer_than_one_page(tmp_path):
 
     assert sum(isinstance(node, AiScore) for node in physical.nodes) == 1
     session.close()
+
+
+def test_a_join_score_threshold_drops_a_pair_with_a_null_document():
+    score = "AI.SCORE(PROMPT('Same animal? {0} {1}', l.c0, r.c0))"
+    tables = {"l": pa.table({"id": ["l0", "l1"], "c0": ["A cat.", None],
+                             "c1": [1, 1]}),
+              "r": pa.table({"id": ["r0"], "c0": ["A cat."], "c1": [1]})}
+
+    def answer(kind, prompt, rows):
+        return 0.875
+
+    with Transcripts(tables, answer) as runs:
+        assert_transcript(runs.query(
+            "SELECT l.id AS left_id, r.id AS right_id FROM l JOIN r "
+            f"ON ({score} >= 0.5) AND (l.c1 = r.c1)", dialect="bq"), """\
+--- SELECT l.id AS left_id, r.id AS right_id FROM l JOIN r ON (AI.SCORE(PROMPT('Same
+    animal? {0} {1}', l.c0, r.c0)) >= 0.5) AND (l.c1 = r.c1) ---
+plan
+  __quail_answer_1 = ai_score('Same animal? {0} {1}', l.c0, r.c0), inline_predicate:
+      __quail_answer_1 >= Float64(0.5), returns: []
+asked 1 of 1
+  'Same animal? {0} {1}': l0/r0+l0/r0 0.875
+rows 1
+  l0, r0
+""")
+
+
+@pytest.mark.parametrize(("left", "right"), [([], [0]), ([0], [])])
+@pytest.mark.parametrize("chosen", [False, True])
+def test_a_pair_score_returns_no_rows_when_an_input_is_empty(left, right, chosen):
+    sources = [PortRef("input:l", "rows:l"), PortRef("input:r", "rows:r")]
+    values = [Rows({alias: pa.array(ids, pa.int32())})
+              for alias, ids in (("l", left), ("r", right))]
+    if chosen:
+        sources.append(PortRef("join", "pairs:0"))
+        values.append(pa.table({alias: pa.array([0], pa.int32())
+                                for alias in ("l", "r")}))
+    node = AiScore(node_id="score", inputs=input_ports(tuple(sources)),
+                   spec=ScoreSpec(name="score", aliases=("l", "r"),
+                                  query_template="Same animal? {0} {1}",
+                                  arguments=(("l", "body"), ("r", "body")),
+                                  expected_rows=1, estimated_seconds=0.0,
+                                  prompt_token_parts=((), (), ())))
+    inputs = {port.name: value for port, value in zip(node.inputs, values)}
+    context = ExecutionContext(runtimes={}, sources={
+        columns_key(alias): pa.table({NULL_DOCUMENT: [True]})
+        for alias in ("l", "r")})
+
+    condition = preconditioned(node, inputs, context)
+    candidates, priors = candidate_rows(node, condition.inputs(inputs))
+    assert len(candidates) == 0
+    result = condition.expanded(scored_result(
+        node, candidates.array(), [], priors, fresh_tokens=0))
+    assert result.outputs[node.rows_port].to_pydict() == {
+        "l": [], "r": [], "score": []}
