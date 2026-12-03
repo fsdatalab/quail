@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quail-trajectory-audit"
+version = "0.1.0"
+description = "RL trajectory analytics plugin for Quail"
+requires-python = ">=3.12"
+dependencies = [
+  "pyarrow>=18.0",
+  "datafusion>=45.0",
+  "numpy>=2.0",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+iceberg = ["pyiceberg>=0.8"]
+quail = ["quail-engine>=0.2.0"]
+
+[project.scripts]
+quail-audit = "quail_audit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["python"]

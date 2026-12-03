@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuailTrajectoryDashboardBundle",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "snapshot_id",
+    "kv_backend",
+    "meta",
+    "monitoring",
+    "triage",
+    "stages",
+    "loops",
+    "root_cause",
+    "checkpoint_diff",
+    "discovery",
+    "calibration",
+    "query_costs",
+    "layout"
+  ],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "snapshot_id": { "type": "string" },
+    "kv_backend": { "type": "string" },
+    "meta": {
+      "type": "object",
+      "required": ["run_id", "num_trajectories", "num_steps", "checkpoints"]
+    },
+    "monitoring": {
+      "type": "object",
+      "required": ["timeseries", "errors", "plateaus", "grpo"]
+    },
+    "triage": {
+      "type": "object",
+      "required": ["errors", "long_outliers", "inefficient_winners", "flips", "scatter_points"]
+    },
+    "stages": { "type": "object" },
+    "loops": { "type": "object" },
+    "root_cause": { "type": "object" },
+    "checkpoint_diff": { "type": "object" },
+    "discovery": { "type": "object" },
+    "calibration": { "type": "object" },
+    "query_costs": { "type": "array" },
+    "layout": { "type": "object" }
+  }
+}

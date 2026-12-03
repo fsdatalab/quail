@@ -1,0 +1,22 @@
+{
+  "name": "quail-trajectory-audit",
+  "version": "0.1.0",
+  "description": "High-speed RL trajectory analytics plugin for Quail with embedded skill, Iceberg + SlateDB storage/caching, 24 SQL audit queries, MCP server, and 14 hardcoded React/Canvas UI components.",
+  "author": {
+    "name": "Quail"
+  },
+  "skills": [
+    "skills/quail-trajectory-audit"
+  ],
+  "mcpServers": {
+    "quail-trajectory-audit": {
+      "command": "quail-audit",
+      "args": ["mcp"]
+    }
+  },
+  "ui": {
+    "bundleSchema": "schemas/dashboard_bundle.schema.json",
+    "appDir": "ui",
+    "distDir": "ui/dist"
+  }
+}
