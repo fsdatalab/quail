@@ -83,7 +83,13 @@ TOOLS = [
                 "human_label": {"type": "string"},
                 "notes": {"type": "string"},
             },
-            "required": ["warehouse_dir", "query_id", "item_id", "trajectory_id", "human_label"],
+            "required": [
+                "warehouse_dir",
+                "query_id",
+                "item_id",
+                "trajectory_id",
+                "human_label",
+            ],
         },
     },
     {
@@ -152,7 +158,10 @@ def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 arguments["human_label"],
                 arguments.get("notes", ""),
             )
-            return {"saved": rec, "total_labels": len(wh.kv.list_human_labels(arguments["query_id"]))}
+            return {
+                "saved": rec,
+                "total_labels": len(wh.kv.list_human_labels(arguments["query_id"])),
+            }
 
         runner = AuditRunner(wh)
         if name == "explain_query":
@@ -160,23 +169,42 @@ def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             return {"budget": check.to_dict(), "explain": check.explain_text}
 
         if name == "run_audit":
-            qids = arguments.get("query_ids") or ["M1", "M2", "M3", "M4", "T1", "T2", "T3", "L2", "L4", "R1"]
+            qids = arguments.get("query_ids") or [
+                "M1",
+                "M2",
+                "M3",
+                "M4",
+                "T1",
+                "T2",
+                "T3",
+                "L2",
+                "L4",
+                "R1",
+            ]
             params = arguments.get("params") or {}
             fallback = bool(arguments.get("allow_heuristic_fallback", False))
             out = {}
             costs = []
             for qid in qids:
-                res = runner.run_query(qid, params=params, allow_heuristic_fallback=fallback)
+                res = runner.run_query(
+                    qid, params=params, allow_heuristic_fallback=fallback
+                )
                 out[qid] = res.table.slice(0, 200).to_pylist()
                 costs.append(res.cost_summary())
-            return {"results": out, "costs": costs, "cache_stats": wh.kv.stats.to_dict()}
+            return {
+                "results": out,
+                "costs": costs,
+                "cache_stats": wh.kv.stats.to_dict(),
+            }
 
         if name == "export_dashboard":
             bundle_path = build_dashboard_bundle(
                 wh,
                 Path(arguments["output_dir"]),
                 layout=arguments.get("layout"),
-                allow_heuristic_fallback=bool(arguments.get("allow_heuristic_fallback", True)),
+                allow_heuristic_fallback=bool(
+                    arguments.get("allow_heuristic_fallback", True)
+                ),
             )
             return {"bundle_path": str(bundle_path), "snapshot_id": wh.snapshot_id()}
 
@@ -197,14 +225,23 @@ def run_stdio_server() -> None:
                 result: Any = {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "quail-trajectory-audit", "version": "0.1.0"},
+                    "serverInfo": {
+                        "name": "quail-trajectory-audit",
+                        "version": "0.1.0",
+                    },
                 }
             elif method == "tools/list":
                 result = {"tools": TOOLS}
             elif method == "tools/call":
                 params = req.get("params") or {}
-                payload = handle_tool_call(params["name"], params.get("arguments") or {})
-                result = {"content": [{"type": "text", "text": json.dumps(payload, default=str)}]}
+                payload = handle_tool_call(
+                    params["name"], params.get("arguments") or {}
+                )
+                result = {
+                    "content": [
+                        {"type": "text", "text": json.dumps(payload, default=str)}
+                    ]
+                }
             else:
                 result = {}
             resp = {"jsonrpc": "2.0", "id": req_id, "result": result}

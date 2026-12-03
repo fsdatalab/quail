@@ -434,7 +434,9 @@ class IcebergTraceWarehouse:
             )
             counts[table_name] = cast_table.num_rows
             files_written += len(written_entries)
-            bytes_written += sum(entry["file-size-in-bytes"] for entry in written_entries)
+            bytes_written += sum(
+                entry["file-size-in-bytes"] for entry in written_entries
+            )
             for traj_id, info in loc_map.items():
                 traj_locations.setdefault(traj_id, {}).update(info)
 
@@ -492,9 +494,7 @@ class IcebergTraceWarehouse:
                 "file-format": "PARQUET",
                 "record-count": part_table.num_rows,
                 "file-size-in-bytes": file_size,
-                "partition": {
-                    col: val for col, val in zip(part_cols, part_values)
-                },
+                "partition": {col: val for col, val in zip(part_cols, part_values)},
             }
             new_entries.append(entry)
 
@@ -504,7 +504,9 @@ class IcebergTraceWarehouse:
                 "tool_calls",
                 "tool_results",
             ):
-                _index_parquet_file(table_name, file_path, part_table, self.row_group_size, loc_map)
+                _index_parquet_file(
+                    table_name, file_path, part_table, self.row_group_size, loc_map
+                )
 
         seq_num = int(metadata["last-sequence-number"]) + 1
         snap_id = int(time.time() * 1_000_000) + seq_num
@@ -512,16 +514,18 @@ class IcebergTraceWarehouse:
         metadata["last-updated-ms"] = int(time.time() * 1000)
         metadata["current-snapshot-id"] = snap_id
         metadata["data-files"].extend(new_entries)
-        metadata["snapshots"].append({
-            "sequence-number": seq_num,
-            "snapshot-id": snap_id,
-            "timestamp-ms": metadata["last-updated-ms"],
-            "summary": {
-                "operation": "append",
-                "added-data-files": str(len(new_entries)),
-                "added-records": str(table.num_rows),
-            },
-        })
+        metadata["snapshots"].append(
+            {
+                "sequence-number": seq_num,
+                "snapshot-id": snap_id,
+                "timestamp-ms": metadata["last-updated-ms"],
+                "summary": {
+                    "operation": "append",
+                    "added-data-files": str(len(new_entries)),
+                    "added-records": str(table.num_rows),
+                },
+            }
+        )
         next_meta = meta_path.parent / f"v{seq_num + 1}.metadata.json"
         next_meta.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
@@ -532,7 +536,14 @@ class IcebergTraceWarehouse:
                 "UPDATE iceberg_tables SET metadata_location = ?, "
                 "current_snapshot_id = ?, num_files = ?, num_rows = ?, updated_at = ? "
                 "WHERE table_name = ?",
-                (str(next_meta), snap_id, total_files, total_rows, time.time(), table_name),
+                (
+                    str(next_meta),
+                    snap_id,
+                    total_files,
+                    total_rows,
+                    time.time(),
+                    table_name,
+                ),
             )
             conn.commit()
 

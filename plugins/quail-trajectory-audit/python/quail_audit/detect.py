@@ -51,9 +51,7 @@ def _discover_files(path: Path) -> tuple[list[Path], str]:
     parquets = sorted(path.rglob("*.parquet"))
     if parquets:
         return parquets, ".parquet"
-    jsonls = sorted(
-        list(path.rglob("*.jsonl")) + list(path.rglob("*.ndjson"))
-    )
+    jsonls = sorted(list(path.rglob("*.jsonl")) + list(path.rglob("*.ndjson")))
     if jsonls:
         return jsonls, ".jsonl"
     jsons = sorted(path.rglob("*.json"))
@@ -106,9 +104,7 @@ def detect_source(
         raise FileNotFoundError(f"trace source does not exist: {source_uri}")
 
     files, kind = _discover_files(path)
-    total_bytes = sum(
-        item.stat().st_size for item in files if item.is_file()
-    )
+    total_bytes = sum(item.stat().st_size for item in files if item.is_file())
 
     if kind == "iceberg":
         return DetectionResult(
@@ -208,7 +204,9 @@ def detect_source(
             source_format="harbor_atif",
             grouping_columns={
                 "run_id": "job_id" if "job_id" in cols else "agent",
-                "checkpoint_step": "checkpoint_step" if "checkpoint_step" in cols else None,
+                "checkpoint_step": "checkpoint_step"
+                if "checkpoint_step" in cols
+                else None,
                 "task_id": "task_name" if "task_name" in cols else "session_id",
                 "trajectory_id": "trial_name" if "trial_name" in cols else "session_id",
                 "group_id": "task_name" if "task_name" in cols else None,
@@ -227,12 +225,33 @@ def detect_source(
     if (
         ({"rl_step", "prompt_group"} & cols)
         or ({"global_step", "uid"} <= cols)
-        or ({"step", "reward"} <= cols and bool({"responses", "messages", "trajectory", "response"} & cols))
+        or (
+            {"step", "reward"} <= cols
+            and bool({"responses", "messages", "trajectory", "response"} & cols)
+        )
     ):
-        ckpt_col = next((c for c in ("rl_step", "global_step", "checkpoint_step", "step") if c in cols), None)
-        group_col = next((c for c in ("prompt_group", "group_id", "uid") if c in cols), None)
-        task_col = next((c for c in ("task_key", "instance_id", "task_id", "prompt_id", "uid") if c in cols), None)
-        traj_col = next((c for c in ("rollout_uid", "trajectory_id", "id") if c in cols), None)
+        ckpt_col = next(
+            (
+                c
+                for c in ("rl_step", "global_step", "checkpoint_step", "step")
+                if c in cols
+            ),
+            None,
+        )
+        group_col = next(
+            (c for c in ("prompt_group", "group_id", "uid") if c in cols), None
+        )
+        task_col = next(
+            (
+                c
+                for c in ("task_key", "instance_id", "task_id", "prompt_id", "uid")
+                if c in cols
+            ),
+            None,
+        )
+        traj_col = next(
+            (c for c in ("rollout_uid", "trajectory_id", "id") if c in cols), None
+        )
         return DetectionResult(
             source_uri=str(path),
             source_format="verl_grpo",
@@ -262,7 +281,9 @@ def detect_source(
             source_format="openhands",
             grouping_columns={
                 "run_id": "run_id" if "run_id" in cols else "repo",
-                "checkpoint_step": "checkpoint_step" if "checkpoint_step" in cols else None,
+                "checkpoint_step": "checkpoint_step"
+                if "checkpoint_step" in cols
+                else None,
                 "task_id": "instance_id" if "instance_id" in cols else "task_id",
                 "trajectory_id": "trajectory_id" if "trajectory_id" in cols else "id",
                 "group_id": "group_id" if "group_id" in cols else "instance_id",
@@ -284,9 +305,15 @@ def detect_source(
         grouping_columns={
             "run_id": "run_id" if "run_id" in cols else None,
             "checkpoint_step": "checkpoint_step" if "checkpoint_step" in cols else None,
-            "task_id": next((c for c in ("task_id", "instance_id", "prompt_id") if c in cols), None),
-            "trajectory_id": next((c for c in ("trajectory_id", "session_id", "id") if c in cols), None),
-            "group_id": next((c for c in ("group_id", "prompt_group") if c in cols), None),
+            "task_id": next(
+                (c for c in ("task_id", "instance_id", "prompt_id") if c in cols), None
+            ),
+            "trajectory_id": next(
+                (c for c in ("trajectory_id", "session_id", "id") if c in cols), None
+            ),
+            "group_id": next(
+                (c for c in ("group_id", "prompt_group") if c in cols), None
+            ),
             "step_number": "array_index",
         },
         optional_columns={

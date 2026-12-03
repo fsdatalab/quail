@@ -23,17 +23,39 @@ from quail_audit.storage.iceberg import IcebergTraceWarehouse
 def test_catalog_contains_all_27_queries_across_7_families() -> None:
     catalog = load_query_catalog()
     expected = {
-        "M1", "M2", "M3", "M4",
-        "T1", "T2", "T3", "T4", "T5",
-        "S1", "S2", "S3", "S4", "S5",
-        "L1", "L2", "L3", "L4",
-        "R1", "R2", "R3", "R4",
-        "C1", "C2",
-        "D1", "D2", "J1",
+        "M1",
+        "M2",
+        "M3",
+        "M4",
+        "T1",
+        "T2",
+        "T3",
+        "T4",
+        "T5",
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5",
+        "L1",
+        "L2",
+        "L3",
+        "L4",
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "C1",
+        "C2",
+        "D1",
+        "D2",
+        "J1",
     }
     assert set(catalog.keys()) == expected
     for qid, spec in catalog.items():
-        rendered = spec.render({"min_step": 100, "max_step": 500, "ckpt_a": 100, "ckpt_b": 500})
+        rendered = spec.render(
+            {"min_step": 100, "max_step": 500, "ckpt_a": 100, "ckpt_b": 500}
+        )
         assert rendered and "SELECT" in rendered.upper(), qid
 
 
@@ -41,20 +63,38 @@ def test_planted_tier0_detectors_match_ground_truth(tmp_path: Path) -> None:
     with IcebergTraceWarehouse(tmp_path / "wh") as wh:
         truth = generate_planted_warehouse(wh, num_trajectories=1000, seed=42)
         runner = AuditRunner(wh)
-        params = {"min_step": 100, "max_step": 500, "ckpt_a": 100, "ckpt_b": 500, "limit": 500}
+        params = {
+            "min_step": 100,
+            "max_step": 500,
+            "ckpt_a": 100,
+            "ckpt_b": 500,
+            "limit": 500,
+        }
         sweep = runner.run_tier0_sweep(params=params, use_cache=False)
 
         m3_rows = sweep["M3"].table.to_pylist()
-        plateau_steps = [r["checkpoint_step"] for r in m3_rows if r["alert_status"] == "plateau_bloat"]
+        plateau_steps = [
+            r["checkpoint_step"]
+            for r in m3_rows
+            if r["alert_status"] == "plateau_bloat"
+        ]
         assert 400 in plateau_steps
 
-        m4_zero = sum(int(r["zero_advantage_groups"]) for r in sweep["M4"].table.to_pylist())
+        m4_zero = sum(
+            int(r["zero_advantage_groups"]) for r in sweep["M4"].table.to_pylist()
+        )
         assert m4_zero == truth.num_zero_advantage_groups
 
-        r1_bursts = [r for r in sweep["R1"].table.to_pylist() if r["burst_status"] == "infra_burst"]
+        r1_bursts = [
+            r
+            for r in sweep["R1"].table.to_pylist()
+            if r["burst_status"] == "infra_burst"
+        ]
         assert len(r1_bursts) >= 1
         assert r1_bursts[0]["worker_host"] == truth.infra_burst_host
-        assert sum(int(r["num_errors"]) for r in r1_bursts) == truth.num_infra_burst_errors
+        assert (
+            sum(int(r["num_errors"]) for r in r1_bursts) == truth.num_infra_burst_errors
+        )
 
         l2_rows = sweep["L2"].table.to_pylist()
         assert len(l2_rows) >= truth.num_cyclic_tool_loops
@@ -71,7 +111,9 @@ def test_planted_tier0_detectors_match_ground_truth(tmp_path: Path) -> None:
 
 def test_slatedb_row_and_aggregate_cache_on_incremental_append(tmp_path: Path) -> None:
     with IcebergTraceWarehouse(tmp_path / "wh") as wh:
-        generate_planted_warehouse(wh, num_trajectories=1000, seed=42, include_step_600=False)
+        generate_planted_warehouse(
+            wh, num_trajectories=1000, seed=42, include_step_600=False
+        )
         runner = AuditRunner(wh)
 
         m1_cold = runner.run_query("M1", use_cache=True)
@@ -79,7 +121,9 @@ def test_slatedb_row_and_aggregate_cache_on_incremental_append(tmp_path: Path) -
         assert not m1_cold.from_aggregate_cache
         assert m1_warm.from_aggregate_cache
 
-        s5_run1 = runner.run_query("S5", params={"limit": 5000}, allow_heuristic_fallback=True)
+        s5_run1 = runner.run_query(
+            "S5", params={"limit": 5000}, allow_heuristic_fallback=True
+        )
         assert s5_run1.ai_cache_hits == 0
         assert s5_run1.ai_cache_misses == 1000
 
@@ -91,7 +135,12 @@ def test_slatedb_row_and_aggregate_cache_on_incremental_append(tmp_path: Path) -
                     "trajectory_id": f"exp-42-s600-n{i}",
                     "task_id": f"swe-task-{i:04d}",
                     "reward": 1.0,
-                    "messages": [{"role": "assistant", "content": f"Verified fix {i} with pytest."}],
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "content": f"Verified fix {i} with pytest.",
+                        }
+                    ],
                 }
                 for i in range(50)
             ],
@@ -100,7 +149,9 @@ def test_slatedb_row_and_aggregate_cache_on_incremental_append(tmp_path: Path) -
         m1_after_append = runner.run_query("M1", use_cache=True)
         assert not m1_after_append.from_aggregate_cache
 
-        s5_run2 = runner.run_query("S5", params={"limit": 5000}, allow_heuristic_fallback=True)
+        s5_run2 = runner.run_query(
+            "S5", params={"limit": 5000}, allow_heuristic_fallback=True
+        )
         assert s5_run2.ai_cache_hits == 1000
         assert s5_run2.ai_cache_misses == 50
         assert s5_run2.cost_summary()["ai_cache_hit_rate"] >= 0.95
@@ -110,7 +161,9 @@ def test_explain_budget_gate_and_calibration_math() -> None:
     blocked = inspect_explain_budget("BAD", "LogicalPlan:\n  Cross Join: a x b\n")
     assert not blocked.allowed and blocked.has_cross_join
 
-    slow = inspect_explain_budget("SLOW", "AiMap est. time 450.0 s", max_estimated_seconds=120.0)
+    slow = inspect_explain_budget(
+        "SLOW", "AiMap est. time 450.0 s", max_estimated_seconds=120.0
+    )
     assert not slow.allowed
 
     ok = inspect_explain_budget("S5", "AiClassify est. time 12.4 ms")
@@ -127,7 +180,9 @@ def test_bundle_http_api_and_mcp_roundtrip(tmp_path: Path) -> None:
     with IcebergTraceWarehouse(tmp_path / "wh") as wh:
         generate_planted_warehouse(wh, num_trajectories=200, seed=7)
         bundle_dir = tmp_path / "bundle"
-        bundle_path = build_dashboard_bundle(wh, bundle_dir, allow_heuristic_fallback=True)
+        bundle_path = build_dashboard_bundle(
+            wh, bundle_dir, allow_heuristic_fallback=True
+        )
         assert bundle_path.exists()
         assert (bundle_dir / "dashboard_bundle.json.gz").stat().st_size < 500 * 1024
 
@@ -145,19 +200,23 @@ def test_bundle_http_api_and_mcp_roundtrip(tmp_path: Path) -> None:
                 assert loaded["meta"]["num_trajectories"] == 200
 
             sample_id = loaded["triage"]["errors"][0]["trajectory_id"]
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/trajectory/{sample_id}") as resp:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/trajectory/{sample_id}"
+            ) as resp:
                 trace = json.loads(resp.read().decode("utf-8"))
                 assert trace["trajectory_id"] == sample_id
                 assert len(trace["steps"]) >= 1
 
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/labels",
-                data=json.dumps({
-                    "query_id": "S5",
-                    "item_id": f"S5:{sample_id}",
-                    "trajectory_id": sample_id,
-                    "human_label": "positive",
-                }).encode("utf-8"),
+                data=json.dumps(
+                    {
+                        "query_id": "S5",
+                        "item_id": f"S5:{sample_id}",
+                        "trajectory_id": sample_id,
+                        "human_label": "positive",
+                    }
+                ).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )

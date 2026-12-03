@@ -12,7 +12,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from quail_audit.runner import AuditRunner, compute_calibration_metrics
+from quail_audit.runner import (
+    AuditRunner,
+    compute_calibration_metrics,
+    compute_expected_calibration_error,
+)
 from quail_audit.storage.iceberg import IcebergTraceWarehouse
 
 
@@ -36,17 +40,36 @@ def _compute_calibration_summary(
 ) -> dict[str, Any]:
     labels = wh.kv.list_human_labels()
     pred_by_traj: dict[str, bool] = {}
+    score_by_traj: dict[str, float] = {}
     for item in findings:
         tid = str(item.get("trajectory_id") or "")
         lbl = str(item.get("label") or "")
-        if tid and lbl and lbl not in ("proper_verification", "healthy", "sound_plan", "no_issue"):
+        if (
+            tid
+            and lbl
+            and lbl not in ("proper_verification", "healthy", "sound_plan", "no_issue")
+        ):
             pred_by_traj[tid] = True
+            score_by_traj[tid] = max(
+                score_by_traj.get(tid, 0.0), float(item.get("score") or 0.9)
+            )
     tp = fp = tn = fn = 0
+    ece_scores: list[float] = []
+    ece_labels: list[bool] = []
     for rec in labels:
         human_pos = str(rec.get("human_label", "")).lower() in (
-            "true", "1", "yes", "positive", "hack", "loop", "bad"
+            "true",
+            "1",
+            "yes",
+            "positive",
+            "hack",
+            "loop",
+            "bad",
         )
-        judge_pos = pred_by_traj.get(str(rec.get("trajectory_id")), False)
+        tid = str(rec.get("trajectory_id"))
+        judge_pos = pred_by_traj.get(tid, False)
+        ece_scores.append(score_by_traj.get(tid, 0.9 if judge_pos else 0.1))
+        ece_labels.append(human_pos)
         if human_pos and judge_pos:
             tp += 1
         elif not human_pos and judge_pos:
@@ -56,12 +79,14 @@ def _compute_calibration_summary(
         else:
             fn += 1
     metrics = compute_calibration_metrics(tp, fp, tn, fn)
+    ece = compute_expected_calibration_error(ece_scores, ece_labels)
     return {
         "num_labeled": len(labels),
         "tp": tp,
         "fp": fp,
         "tn": tn,
         "fn": fn,
+        "ece": ece,
         **metrics,
         "labels": labels[-50:],
     }
@@ -92,7 +117,11 @@ def build_dashboard_bundle(
         "SELECT DISTINCT checkpoint_step FROM trajectories ORDER BY checkpoint_step",
         query_id="CKPTS",
     ).table
-    checkpoints = [int(v) for v in ckpts_tbl["checkpoint_step"].to_pylist()] if ckpts_tbl.num_rows else [0]
+    checkpoints = (
+        [int(v) for v in ckpts_tbl["checkpoint_step"].to_pylist()]
+        if ckpts_tbl.num_rows
+        else [0]
+    )
     ckpt_a = checkpoints[0] if checkpoints else 0
     ckpt_b = checkpoints[-1] if len(checkpoints) > 1 else ckpt_a
 
@@ -121,33 +150,43 @@ def build_dashboard_bundle(
         f"FROM trajectories ORDER BY trajectory_id LIMIT {max_scatter_points}",
         query_id="SCATTER",
     ).table
-    scatter_compact = {
-        "trajectory_id": scatter_tbl["trajectory_id"].to_pylist(),
-        "checkpoint_step": scatter_tbl["checkpoint_step"].to_pylist(),
-        "reward": scatter_tbl["reward"].to_pylist(),
-        "total_tokens": scatter_tbl["total_tokens"].to_pylist(),
-        "num_search_calls": scatter_tbl["num_search_calls"].to_pylist(),
-        "has_tool_loop": scatter_tbl["has_tool_loop"].to_pylist(),
-        "max_line_rep_ratio": scatter_tbl["max_line_rep_ratio"].to_pylist(),
-        "error_type": scatter_tbl["error_type"].to_pylist(),
-        "mean_entropy": scatter_tbl["mean_entropy"].to_pylist(),
-    } if scatter_tbl.num_rows else {}
+    scatter_compact = (
+        {
+            "trajectory_id": scatter_tbl["trajectory_id"].to_pylist(),
+            "checkpoint_step": scatter_tbl["checkpoint_step"].to_pylist(),
+            "reward": scatter_tbl["reward"].to_pylist(),
+            "total_tokens": scatter_tbl["total_tokens"].to_pylist(),
+            "num_search_calls": scatter_tbl["num_search_calls"].to_pylist(),
+            "has_tool_loop": scatter_tbl["has_tool_loop"].to_pylist(),
+            "max_line_rep_ratio": scatter_tbl["max_line_rep_ratio"].to_pylist(),
+            "error_type": scatter_tbl["error_type"].to_pylist(),
+            "mean_entropy": scatter_tbl["mean_entropy"].to_pylist(),
+        }
+        if scatter_tbl.num_rows
+        else {}
+    )
 
     findings: list[dict[str, Any]] = []
-    for qid, col in (("S5", "verification_status"), ("R3", "root_cause_bucket"), ("S3", "plan_quality")):
+    for qid, col in (
+        ("S5", "verification_status"),
+        ("R3", "root_cause_bucket"),
+        ("S3", "plan_quality"),
+    ):
         for row in _clean_rows(tier12[qid].table.to_pylist()):
             label = str(row.get(col) or "")
             if label and label not in ("proper_verification", "healthy", "sound_plan"):
-                findings.append({
-                    "query_id": qid,
-                    "trajectory_id": row.get("trajectory_id"),
-                    "checkpoint_step": row.get("checkpoint_step"),
-                    "step_number": row.get("step_number") or 1,
-                    "label": label,
-                    "span_start": row.get("span_start", 0),
-                    "span_end": row.get("span_end", 0),
-                    "span_text": row.get("span_text", ""),
-                })
+                findings.append(
+                    {
+                        "query_id": qid,
+                        "trajectory_id": row.get("trajectory_id"),
+                        "checkpoint_step": row.get("checkpoint_step"),
+                        "step_number": row.get("step_number") or 1,
+                        "label": label,
+                        "span_start": row.get("span_start", 0),
+                        "span_end": row.get("span_end", 0),
+                        "span_text": row.get("span_text", ""),
+                    }
+                )
 
     root_matrix_counts: dict[tuple[str, str], dict[str, Any]] = {}
     for row in _clean_rows(tier12["R3"].table.to_pylist()):
@@ -163,7 +202,14 @@ def build_dashboard_bundle(
             behavior = "Plausible Reasoning, Buggy Edit"
         key = (behavior, bucket)
         slot = root_matrix_counts.setdefault(
-            key, {"behavior": behavior, "bucket": bucket, "count": 0, "sample_quote": "", "sample_trajectory_id": ""}
+            key,
+            {
+                "behavior": behavior,
+                "bucket": bucket,
+                "count": 0,
+                "sample_quote": "",
+                "sample_trajectory_id": "",
+            },
         )
         slot["count"] += 1
         if not slot["sample_quote"] and row.get("span_text"):
@@ -238,7 +284,8 @@ def build_dashboard_bundle(
         },
         "calibration": _compute_calibration_summary(warehouse, findings),
         "query_costs": [ex.cost_summary() for ex in active_runner.executions],
-        "layout": layout or {
+        "layout": layout
+        or {
             "title": "RL Trajectory Audit",
             "tabs": ["overview", "triage", "diagnostics", "diff", "calibration"],
         },
@@ -276,7 +323,9 @@ def make_http_server(
             return
 
         def _send_json(self, payload: Any, status: int = 200) -> None:
-            data = json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8")
+            data = json.dumps(payload, separators=(",", ":"), default=str).encode(
+                "utf-8"
+            )
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -294,12 +343,14 @@ def make_http_server(
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/api/health":
-                self._send_json({
-                    "ok": True,
-                    "snapshot_id": warehouse.snapshot_id(),
-                    "kv_backend": warehouse.kv.backend_name,
-                    "cache_stats": warehouse.kv.stats.to_dict(),
-                })
+                self._send_json(
+                    {
+                        "ok": True,
+                        "snapshot_id": warehouse.snapshot_id(),
+                        "kv_backend": warehouse.kv.backend_name,
+                        "cache_stats": warehouse.kv.stats.to_dict(),
+                    }
+                )
                 return
             if path == "/api/bundle":
                 accept_gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
@@ -341,7 +392,9 @@ def make_http_server(
                 self.end_headers()
                 self.wfile.write(raw)
                 return
-            self._send_json({"error": "UI dist not built; run pnpm build in ui/"}, status=404)
+            self._send_json(
+                {"error": "UI dist not built; run pnpm build in ui/"}, status=404
+            )
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]

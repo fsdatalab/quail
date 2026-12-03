@@ -58,6 +58,10 @@ export const JudgeCalibrationWidget: React.FC<Props> = ({
           <div className="kpi-val">{calibration.cohen_kappa.toFixed(2)}</div>
         </div>
         <div className="kpi-box">
+          <div className="kpi-label">ECE</div>
+          <div className="kpi-val">{(calibration.ece ?? 0).toFixed(3)}</div>
+        </div>
+        <div className="kpi-box">
           <div className="kpi-label">TP / FP / TN / FN</div>
           <div className="kpi-val">
             {calibration.tp}/{calibration.fp}/{calibration.tn}/{calibration.fn}

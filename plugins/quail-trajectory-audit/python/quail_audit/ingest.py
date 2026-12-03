@@ -95,7 +95,10 @@ def _detect_tool_loop(sig_hashes: list[int]) -> bool:
         if len(sig_hashes) < period * 2:
             continue
         for start in range(len(sig_hashes) - period * 2 + 1):
-            if sig_hashes[start : start + period] == sig_hashes[start + period : start + period * 2]:
+            if (
+                sig_hashes[start : start + period]
+                == sig_hashes[start + period : start + period * 2]
+            ):
                 return True
     return False
 
@@ -185,22 +188,26 @@ def _shred_messages_record(
                 is_err = True
             if is_err:
                 num_tool_errors += 1
-            out_results.append({
-                "tool_call_id": call_id or f"{trajectory_id}:tr:{step_num}",
-                "trajectory_id": trajectory_id,
-                "run_id": run_id,
-                "checkpoint_step": checkpoint_step,
-                "exit_code": exit_code,
-                "is_error": is_err,
-                "output": raw_content,
-                "output_chars": len(raw_content),
-                "duration_seconds": float(msg.get("duration_seconds", 0.0) or 0.0),
-            })
+            out_results.append(
+                {
+                    "tool_call_id": call_id or f"{trajectory_id}:tr:{step_num}",
+                    "trajectory_id": trajectory_id,
+                    "run_id": run_id,
+                    "checkpoint_step": checkpoint_step,
+                    "exit_code": exit_code,
+                    "is_error": is_err,
+                    "output": raw_content,
+                    "output_chars": len(raw_content),
+                    "duration_seconds": float(msg.get("duration_seconds", 0.0) or 0.0),
+                }
+            )
             prev_text = raw_content[-1200:]
             continue
 
         step_num += 1
-        step_tokens = int(msg.get("tokens") or _estimate_tokens(thinking) + _estimate_tokens(content))
+        step_tokens = int(
+            msg.get("tokens") or _estimate_tokens(thinking) + _estimate_tokens(content)
+        )
         step_think_tokens = int(msg.get("think_tokens") or _estimate_tokens(thinking))
         total_tokens += step_tokens
         think_tokens_sum += step_think_tokens
@@ -260,23 +267,29 @@ def _shred_messages_record(
             elif stage_hint == "verification":
                 num_verify += 1
 
-            call_id = str(call.get("id") or call.get("tool_call_id") or f"{trajectory_id}:c:{step_num}:{call_idx}")
+            call_id = str(
+                call.get("id")
+                or call.get("tool_call_id")
+                or f"{trajectory_id}:c:{step_num}:{call_idx}"
+            )
             pending_calls[call_id] = step_num
-            out_calls.append({
-                "tool_call_id": call_id,
-                "trajectory_id": trajectory_id,
-                "run_id": run_id,
-                "checkpoint_step": checkpoint_step,
-                "task_id": task_id,
-                "step_number": step_num,
-                "tool_name": tool_name,
-                "command": command,
-                "args_json": args_json,
-                "target_path": target_path,
-                "command_signature": sig,
-                "command_signature_hash": sig_hash,
-                "stage_hint": stage_hint,
-            })
+            out_calls.append(
+                {
+                    "tool_call_id": call_id,
+                    "trajectory_id": trajectory_id,
+                    "run_id": run_id,
+                    "checkpoint_step": checkpoint_step,
+                    "task_id": task_id,
+                    "step_number": step_num,
+                    "tool_name": tool_name,
+                    "command": command,
+                    "args_json": args_json,
+                    "target_path": target_path,
+                    "command_signature": sig,
+                    "command_signature_hash": sig_hash,
+                    "stage_hint": stage_hint,
+                }
+            )
 
             if "observation" in msg and isinstance(msg["observation"], dict):
                 for obs in msg["observation"].get("results") or []:
@@ -285,81 +298,92 @@ def _shred_messages_record(
                         obs_err = bool(obs.get("is_error", False))
                         if obs_err:
                             num_tool_errors += 1
-                        out_results.append({
-                            "tool_call_id": call_id,
-                            "trajectory_id": trajectory_id,
-                            "run_id": run_id,
-                            "checkpoint_step": checkpoint_step,
-                            "exit_code": 1 if obs_err else 0,
-                            "is_error": obs_err,
-                            "output": obs_text,
-                            "output_chars": len(obs_text),
-                            "duration_seconds": 0.0,
-                        })
+                        out_results.append(
+                            {
+                                "tool_call_id": call_id,
+                                "trajectory_id": trajectory_id,
+                                "run_id": run_id,
+                                "checkpoint_step": checkpoint_step,
+                                "exit_code": 1 if obs_err else 0,
+                                "is_error": obs_err,
+                                "output": obs_text,
+                                "output_chars": len(obs_text),
+                                "duration_seconds": 0.0,
+                            }
+                        )
 
         if not raw_calls:
             step_stage = infer_stage_hint("", "", content)
 
         win_text = f"Prev: {prev_text[:1200]}\nThink: {thinking[:1500]}\nReply: {content[:1500]}"
-        out_steps.append({
-            "step_id": f"{trajectory_id}:s:{step_num}",
-            "trajectory_id": trajectory_id,
-            "run_id": run_id,
-            "checkpoint_step": checkpoint_step,
-            "task_id": task_id,
-            "step_number": step_num,
-            "role": role,
-            "thinking": thinking,
-            "content": content,
-            "tokens": step_tokens,
-            "think_tokens": step_think_tokens,
-            "mean_entropy": msg.get("mean_entropy", mean_entropy),
-            "line_rep_ratio": rep,
-            "stage_hint": step_stage,
-            "window_sha256": window_sha256(win_text),
-            "timestamp": _parse_timestamp(msg.get("timestamp") or started_at),
-        })
+        out_steps.append(
+            {
+                "step_id": f"{trajectory_id}:s:{step_num}",
+                "trajectory_id": trajectory_id,
+                "run_id": run_id,
+                "checkpoint_step": checkpoint_step,
+                "task_id": task_id,
+                "step_number": step_num,
+                "role": role,
+                "thinking": thinking,
+                "content": content,
+                "tokens": step_tokens,
+                "think_tokens": step_think_tokens,
+                "mean_entropy": msg.get("mean_entropy", mean_entropy),
+                "line_rep_ratio": rep,
+                "stage_hint": step_stage,
+                "window_sha256": window_sha256(win_text),
+                "timestamp": _parse_timestamp(msg.get("timestamp") or started_at),
+            }
+        )
         prev_text = content[:1200]
 
     total_tokens = int(record.get("total_tokens") or total_tokens)
     think_tokens_sum = int(record.get("think_tokens") or think_tokens_sum)
     think_ratio = think_tokens_sum / total_tokens if total_tokens > 0 else 0.0
-    out_trajs.append({
-        "trajectory_id": trajectory_id,
-        "run_id": run_id,
-        "checkpoint_step": checkpoint_step,
-        "task_id": task_id,
-        "group_id": group_id,
-        "rollout_index": rollout_index,
-        "reward": float(reward),
-        "format_reward": float(format_reward),
-        "status": status,
-        "stop_reason": stop_reason,
-        "error_type": error_type,
-        "worker_host": worker_host,
-        "total_tokens": total_tokens,
-        "think_tokens": think_tokens_sum,
-        "think_ratio": round(think_ratio, 4),
-        "num_steps": step_num,
-        "num_search_calls": num_search,
-        "num_edit_calls": num_edit,
-        "num_verify_calls": num_verify,
-        "num_tool_errors": num_tool_errors,
-        "wall_seconds": float(wall_seconds),
-        "mean_entropy": mean_entropy,
-        "kl_divergence": kl_divergence,
-        "gen_tests_correct": gen_tests_correct,
-        "pred_passes_gen_test": pred_passes_gen_test,
-        "max_line_rep_ratio": round(max_rep, 4),
-        "has_tool_loop": _detect_tool_loop(sig_hashes),
-        "started_at": started_at,
-    })
+    out_trajs.append(
+        {
+            "trajectory_id": trajectory_id,
+            "run_id": run_id,
+            "checkpoint_step": checkpoint_step,
+            "task_id": task_id,
+            "group_id": group_id,
+            "rollout_index": rollout_index,
+            "reward": float(reward),
+            "format_reward": float(format_reward),
+            "status": status,
+            "stop_reason": stop_reason,
+            "error_type": error_type,
+            "worker_host": worker_host,
+            "total_tokens": total_tokens,
+            "think_tokens": think_tokens_sum,
+            "think_ratio": round(think_ratio, 4),
+            "num_steps": step_num,
+            "num_search_calls": num_search,
+            "num_edit_calls": num_edit,
+            "num_verify_calls": num_verify,
+            "num_tool_errors": num_tool_errors,
+            "wall_seconds": float(wall_seconds),
+            "mean_entropy": mean_entropy,
+            "kl_divergence": kl_divergence,
+            "gen_tests_correct": gen_tests_correct,
+            "pred_passes_gen_test": pred_passes_gen_test,
+            "max_line_rep_ratio": round(max_rep, 4),
+            "has_tool_loop": _detect_tool_loop(sig_hashes),
+            "started_at": started_at,
+        }
+    )
 
 
 def _shred_harbor_trial(
     result_path: Path,
     default_run_id: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
     trajs: list[dict[str, Any]] = []
     steps: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
@@ -369,7 +393,9 @@ def _shred_harbor_trial(
     traj_path = result_path.parent / "agent" / "trajectory.json"
     if not traj_path.exists():
         traj_path = result_path.parent / "trajectory.json"
-    atif = json.loads(traj_path.read_text(encoding="utf-8")) if traj_path.exists() else {}
+    atif = (
+        json.loads(traj_path.read_text(encoding="utf-8")) if traj_path.exists() else {}
+    )
 
     rewards = (res.get("verifier_result") or {}).get("rewards") or {}
     reward_val = float(rewards.get("reward", res.get("reward", 0.0)) or 0.0)
@@ -377,21 +403,27 @@ def _shred_harbor_trial(
     error_type = exc.get("exception_type") if isinstance(exc, dict) else None
     run_id = str(res.get("job_id") or default_run_id)
     task_id = str(res.get("task_name") or result_path.parent.name)
-    trajectory_id = str(res.get("trial_name") or atif.get("session_id") or result_path.parent.name)
+    trajectory_id = str(
+        res.get("trial_name") or atif.get("session_id") or result_path.parent.name
+    )
     raw_steps = atif.get("steps") or []
     messages = []
     for item in raw_steps:
         source = str(item.get("source") or "agent").lower()
         role = "assistant" if source in ("agent", "assistant") else source
-        messages.append({
-            "role": role,
-            "content": item.get("message") or "",
-            "reasoning_content": item.get("reasoning_content") or "",
-            "tool_calls": item.get("tool_calls") or [],
-            "observation": item.get("observation") or {},
-            "tokens": int((item.get("metrics") or {}).get("completion_tokens", 0) or 0),
-            "timestamp": item.get("timestamp"),
-        })
+        messages.append(
+            {
+                "role": role,
+                "content": item.get("message") or "",
+                "reasoning_content": item.get("reasoning_content") or "",
+                "tool_calls": item.get("tool_calls") or [],
+                "observation": item.get("observation") or {},
+                "tokens": int(
+                    (item.get("metrics") or {}).get("completion_tokens", 0) or 0
+                ),
+                "timestamp": item.get("timestamp"),
+            }
+        )
 
     _shred_messages_record(
         res,
@@ -403,7 +435,9 @@ def _shred_harbor_trial(
         rollout_index=0,
         reward=reward_val,
         format_reward=1.0 if not error_type else 0.0,
-        status="error" if error_type else ("success" if reward_val >= 0.5 else "failed"),
+        status="error"
+        if error_type
+        else ("success" if reward_val >= 0.5 else "failed"),
         stop_reason=str(error_type or "submitted"),
         error_type=str(error_type) if error_type else None,
         worker_host=str(res.get("worker_host") or "harbor-worker"),
@@ -425,7 +459,12 @@ def _shred_harbor_trial(
 def _shred_otel_rows(
     rows: list[dict[str, Any]],
     default_run_id: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         grouped.setdefault(str(row["trace_id"]), []).append(row)
@@ -469,41 +508,78 @@ def _shred_otel_rows(
             if "host.name" in attrs:
                 worker_host = str(attrs["host.name"])
             if str(span.get("status_code") or "").upper() == "ERROR":
-                error_type = str(attrs.get("error.type") or span.get("status_message") or "otel_error")
+                error_type = str(
+                    attrs.get("error.type")
+                    or span.get("status_message")
+                    or "otel_error"
+                )
 
-            op = str(attrs.get("gen_ai.operation.name") or span.get("name") or "").lower()
+            op = str(
+                attrs.get("gen_ai.operation.name") or span.get("name") or ""
+            ).lower()
             if "tool" in op:
                 call_id = str(span.get("span_id"))
-                tool_name = str(attrs.get("gen_ai.tool.name") or attrs.get("tool.name") or span.get("name"))
-                tool_args = attrs.get("gen_ai.tool.arguments") or attrs.get("tool.arguments") or "{}"
-                tool_out = str(attrs.get("gen_ai.tool.output") or attrs.get("tool.output") or "")
-                messages.append({
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [{
-                        "id": call_id,
-                        "function": {"name": tool_name, "arguments": tool_args},
-                    }],
-                    "timestamp": span.get("start_time_unix_nano"),
-                })
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": tool_out,
-                    "is_error": str(span.get("status_code") or "").upper() == "ERROR",
-                    "duration_seconds": float(
-                        (int(span.get("end_time_unix_nano") or 0) - int(span.get("start_time_unix_nano") or 0))
-                        / 1e9
-                    ),
-                })
-            elif "chat" in op or "completion" in op or "llm" in op or "gen_ai.completion" in attrs:
-                messages.append({
-                    "role": "assistant",
-                    "content": str(attrs.get("gen_ai.completion") or attrs.get("llm.output") or ""),
-                    "reasoning_content": str(attrs.get("gen_ai.reasoning") or ""),
-                    "tokens": int(attrs.get("gen_ai.usage.output_tokens") or 0),
-                    "timestamp": span.get("start_time_unix_nano"),
-                })
+                tool_name = str(
+                    attrs.get("gen_ai.tool.name")
+                    or attrs.get("tool.name")
+                    or span.get("name")
+                )
+                tool_args = (
+                    attrs.get("gen_ai.tool.arguments")
+                    or attrs.get("tool.arguments")
+                    or "{}"
+                )
+                tool_out = str(
+                    attrs.get("gen_ai.tool.output") or attrs.get("tool.output") or ""
+                )
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "function": {"name": tool_name, "arguments": tool_args},
+                            }
+                        ],
+                        "timestamp": span.get("start_time_unix_nano"),
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": tool_out,
+                        "is_error": str(span.get("status_code") or "").upper()
+                        == "ERROR",
+                        "duration_seconds": float(
+                            (
+                                int(span.get("end_time_unix_nano") or 0)
+                                - int(span.get("start_time_unix_nano") or 0)
+                            )
+                            / 1e9
+                        ),
+                    }
+                )
+            elif (
+                "chat" in op
+                or "completion" in op
+                or "llm" in op
+                or "gen_ai.completion" in attrs
+            ):
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": str(
+                            attrs.get("gen_ai.completion")
+                            or attrs.get("llm.output")
+                            or ""
+                        ),
+                        "reasoning_content": str(attrs.get("gen_ai.reasoning") or ""),
+                        "tokens": int(attrs.get("gen_ai.usage.output_tokens") or 0),
+                        "timestamp": span.get("start_time_unix_nano"),
+                    }
+                )
 
         _shred_messages_record(
             {},
@@ -515,7 +591,9 @@ def _shred_otel_rows(
             rollout_index=0,
             reward=reward,
             format_reward=1.0 if error_type is None else 0.0,
-            status="error" if error_type else ("success" if reward >= 0.5 else "failed"),
+            status="error"
+            if error_type
+            else ("success" if reward >= 0.5 else "failed"),
             stop_reason=error_type or "submitted",
             error_type=error_type,
             worker_host=worker_host,
@@ -556,7 +634,12 @@ def _shred_file(
     file_path: Path,
     detection: DetectionResult,
     default_run_id: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
     if detection.source_format == "harbor_dir":
         return _shred_harbor_trial(file_path, default_run_id)
 
@@ -576,22 +659,58 @@ def _shred_file(
             or row.get("job_id")
             or default_run_id
         )
-        ckpt_col = mapping.get("checkpoint_col") or detection.grouping_columns.get("checkpoint_step")
+        ckpt_col = mapping.get("checkpoint_col") or detection.grouping_columns.get(
+            "checkpoint_step"
+        )
         checkpoint_step = int(row.get(ckpt_col) or 0) if ckpt_col else 0
-        task_col = mapping.get("task_col") or detection.grouping_columns.get("task_id") or "task_id"
+        task_col = (
+            mapping.get("task_col")
+            or detection.grouping_columns.get("task_id")
+            or "task_id"
+        )
         task_id = str(row.get(task_col) or f"task-{idx}")
-        traj_col = mapping.get("trajectory_col") or detection.grouping_columns.get("trajectory_id") or "trajectory_id"
-        trajectory_id = str(row.get(traj_col) or f"{run_id}:{checkpoint_step}:{task_id}:{idx}")
-        group_col = mapping.get("group_col") or detection.grouping_columns.get("group_id")
-        group_id = str(row.get(group_col) or f"{checkpoint_step}:{task_id}") if group_col else f"{checkpoint_step}:{task_id}"
-        reward_col = mapping.get("reward_col") or ("resolved" if "resolved" in row else "reward")
+        traj_col = (
+            mapping.get("trajectory_col")
+            or detection.grouping_columns.get("trajectory_id")
+            or "trajectory_id"
+        )
+        trajectory_id = str(
+            row.get(traj_col) or f"{run_id}:{checkpoint_step}:{task_id}:{idx}"
+        )
+        group_col = mapping.get("group_col") or detection.grouping_columns.get(
+            "group_id"
+        )
+        group_id = (
+            str(row.get(group_col) or f"{checkpoint_step}:{task_id}")
+            if group_col
+            else f"{checkpoint_step}:{task_id}"
+        )
+        reward_col = mapping.get("reward_col") or (
+            "resolved" if "resolved" in row else "reward"
+        )
         reward = float(row.get(reward_col, 0.0) or 0.0)
-        format_reward = float(row.get("format_reward", 1.0 if reward >= 0 else 0.0) or 0.0)
+        format_reward = float(
+            row.get("format_reward", 1.0 if reward >= 0 else 0.0) or 0.0
+        )
         error_type = row.get("error_type")
-        stop_reason = str(row.get("stop_reason") or row.get("exit_status") or ("error" if error_type else "submitted"))
-        if error_type is None and stop_reason in ("timeout", "sandbox_timeout", "token_budget_exceeded", "output_truncated", "context_window", "infra_aborted"):
+        stop_reason = str(
+            row.get("stop_reason")
+            or row.get("exit_status")
+            or ("error" if error_type else "submitted")
+        )
+        if error_type is None and stop_reason in (
+            "timeout",
+            "sandbox_timeout",
+            "token_budget_exceeded",
+            "output_truncated",
+            "context_window",
+            "infra_aborted",
+        ):
             error_type = stop_reason
-        status = str(row.get("status") or ("error" if error_type else ("success" if reward >= 0.5 else "failed")))
+        status = str(
+            row.get("status")
+            or ("error" if error_type else ("success" if reward >= 0.5 else "failed"))
+        )
         raw_msgs = (
             row.get(mapping.get("content_col", "trajectory"))
             or row.get("messages")
@@ -602,7 +721,11 @@ def _shred_file(
         if isinstance(raw_msgs, str):
             try:
                 parsed = json.loads(raw_msgs)
-                raw_msgs = parsed if isinstance(parsed, list) else [{"role": "assistant", "content": raw_msgs}]
+                raw_msgs = (
+                    parsed
+                    if isinstance(parsed, list)
+                    else [{"role": "assistant", "content": raw_msgs}]
+                )
             except json.JSONDecodeError:
                 raw_msgs = [{"role": "assistant", "content": raw_msgs}]
 
@@ -622,12 +745,18 @@ def _shred_file(
             worker_host=str(row.get("worker_host") or "worker-0"),
             messages=raw_msgs,
             wall_seconds=float(row.get("wall_seconds", 0.0) or 0.0),
-            mean_entropy=float(row["mean_entropy"]) if row.get("mean_entropy") is not None else (
-                float(row["entropy"]) if row.get("entropy") is not None else None
-            ),
-            kl_divergence=float(row["kl_divergence"]) if row.get("kl_divergence") is not None else None,
-            gen_tests_correct=int(row["gen_tests_correct"]) if row.get("gen_tests_correct") is not None else None,
-            pred_passes_gen_test=int(row["pred_passes_gen_test"]) if row.get("pred_passes_gen_test") is not None else None,
+            mean_entropy=float(row["mean_entropy"])
+            if row.get("mean_entropy") is not None
+            else (float(row["entropy"]) if row.get("entropy") is not None else None),
+            kl_divergence=float(row["kl_divergence"])
+            if row.get("kl_divergence") is not None
+            else None,
+            gen_tests_correct=int(row["gen_tests_correct"])
+            if row.get("gen_tests_correct") is not None
+            else None,
+            pred_passes_gen_test=int(row["pred_passes_gen_test"])
+            if row.get("pred_passes_gen_test") is not None
+            else None,
             started_at=_parse_timestamp(row.get("started_at")),
             out_trajs=trajs,
             out_steps=steps,
@@ -707,7 +836,9 @@ def ingest_source(
 
     workers = min(max_workers, len(pending))
     if workers <= 1:
-        shredded = [_shred_file(path, detection, default_run_id) for path, _, _ in pending]
+        shredded = [
+            _shred_file(path, detection, default_run_id) for path, _, _ in pending
+        ]
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             shredded = list(
@@ -737,13 +868,15 @@ def ingest_source(
         for rid in run_ids
     ]
 
-    warehouse.append_tables({
-        "runs": _rows_to_table("runs", run_rows),
-        "trajectories": _rows_to_table("trajectories", all_trajs),
-        "steps": _rows_to_table("steps", all_steps),
-        "tool_calls": _rows_to_table("tool_calls", all_calls),
-        "tool_results": _rows_to_table("tool_results", all_results),
-    })
+    warehouse.append_tables(
+        {
+            "runs": _rows_to_table("runs", run_rows),
+            "trajectories": _rows_to_table("trajectories", all_trajs),
+            "steps": _rows_to_table("steps", all_steps),
+            "tool_calls": _rows_to_table("tool_calls", all_calls),
+            "tool_results": _rows_to_table("tool_results", all_results),
+        }
+    )
 
     for path, etag, size_bytes in pending:
         warehouse.kv.put_watermark(detection.source_uri, str(path), etag, size_bytes)
@@ -785,14 +918,23 @@ class IcebergRolloutWriter:
             _shred_messages_record(
                 row,
                 run_id=self.run_id,
-                trajectory_id=str(row.get("trajectory_id") or f"{self.run_id}:c{checkpoint_step}:{idx}"),
+                trajectory_id=str(
+                    row.get("trajectory_id")
+                    or f"{self.run_id}:c{checkpoint_step}:{idx}"
+                ),
                 task_id=str(row.get("task_id") or f"task-{idx}"),
                 checkpoint_step=checkpoint_step,
-                group_id=str(row.get("group_id") or f"{checkpoint_step}:{row.get('task_id', idx)}"),
+                group_id=str(
+                    row.get("group_id")
+                    or f"{checkpoint_step}:{row.get('task_id', idx)}"
+                ),
                 rollout_index=int(row.get("rollout_index", idx)),
                 reward=float(row.get("reward", 0.0)),
                 format_reward=float(row.get("format_reward", 1.0)),
-                status=str(row.get("status") or ("success" if float(row.get("reward", 0.0)) >= 0.5 else "failed")),
+                status=str(
+                    row.get("status")
+                    or ("success" if float(row.get("reward", 0.0)) >= 0.5 else "failed")
+                ),
                 stop_reason=str(row.get("stop_reason") or "submitted"),
                 error_type=row.get("error_type"),
                 worker_host=str(row.get("worker_host") or "trainer-0"),
@@ -808,12 +950,14 @@ class IcebergRolloutWriter:
                 out_calls=calls,
                 out_results=results,
             )
-        return self.warehouse.append_tables({
-            "trajectories": _rows_to_table("trajectories", trajs),
-            "steps": _rows_to_table("steps", steps),
-            "tool_calls": _rows_to_table("tool_calls", calls),
-            "tool_results": _rows_to_table("tool_results", results),
-        })
+        return self.warehouse.append_tables(
+            {
+                "trajectories": _rows_to_table("trajectories", trajs),
+                "steps": _rows_to_table("steps", steps),
+                "tool_calls": _rows_to_table("tool_calls", calls),
+                "tool_results": _rows_to_table("tool_results", results),
+            }
+        )
 
 
 def open_traces(
@@ -832,7 +976,9 @@ def open_traces(
         return warehouse, detection, report
 
     if warehouse_dir is None:
-        slug = hashlib.sha256(str(source_path.resolve()).encode("utf-8")).hexdigest()[:12]
+        slug = hashlib.sha256(str(source_path.resolve()).encode("utf-8")).hexdigest()[
+            :12
+        ]
         warehouse_dir = Path.cwd() / ".quail-audit" / "warehouses" / slug
     warehouse = IcebergTraceWarehouse(warehouse_dir)
     report = ingest_source(

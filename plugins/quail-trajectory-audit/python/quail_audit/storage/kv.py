@@ -19,6 +19,7 @@ import pyarrow.ipc as ipc
 def _try_import_slatedb():
     try:
         import slatedb_ext  # type: ignore[import-not-found]
+
         return slatedb_ext
     except ImportError:
         return None
@@ -69,9 +70,7 @@ class _SqliteBackend:
         self._conn.commit()
 
     def get(self, key: bytes) -> bytes | None:
-        row = self._conn.execute(
-            "SELECT v FROM kv WHERE k = ?", (key,)
-        ).fetchone()
+        row = self._conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
         return bytes(row[0]) if row is not None else None
 
     def get_many(self, keys: list[bytes]) -> dict[bytes, bytes]:
@@ -98,9 +97,7 @@ class _SqliteBackend:
     def put_many(self, items: list[tuple[bytes, bytes]]) -> None:
         if not items:
             return
-        self._conn.executemany(
-            "INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", items
-        )
+        self._conn.executemany("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", items)
         self._conn.commit()
 
     def scan_prefix(self, prefix: bytes) -> list[tuple[bytes, bytes]]:
@@ -225,13 +222,9 @@ class AuditKVStore:
         with ipc.new_stream(sink, table.schema) as writer:
             writer.write_table(table)
         compressed = zlib.compress(sink.getvalue().to_pybytes(), level=1)
-        self._backend.put(
-            self.agg_key(snapshot_id, sql_hash, params_hash), compressed
-        )
+        self._backend.put(self.agg_key(snapshot_id, sql_hash, params_hash), compressed)
 
-    def put_trajectory_locations(
-        self, locations: dict[str, dict[str, Any]]
-    ) -> None:
+    def put_trajectory_locations(self, locations: dict[str, dict[str, Any]]) -> None:
         items = [
             (
                 f"tidx:{trajectory_id}".encode("utf-8"),

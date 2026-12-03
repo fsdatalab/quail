@@ -23,34 +23,48 @@ from quail_audit.storage.iceberg import IcebergTraceWarehouse
 
 
 def _cmd_open(args: argparse.Namespace) -> int:
-    wh, det, rep = open_traces(
-        args.source,
-        warehouse_dir=args.warehouse,
-        mapping_path=args.mapping,
-        run_id=args.run_id,
-    )
-    bundle_dir = Path(args.output or (wh.root / "bundle"))
-    bundle_path = build_dashboard_bundle(wh, bundle_dir, allow_heuristic_fallback=True)
-    summary = {
-        "source_format": det.source_format,
-        "grouping_columns": det.grouping_columns,
-        "ingest": rep.to_dict(),
-        "snapshot_id": wh.snapshot_id(),
-        "kv_backend": wh.kv.backend_name,
-        "bundle_path": str(bundle_path),
-        "bundle_gz_kb": round((bundle_dir / "dashboard_bundle.json.gz").stat().st_size / 1024.0, 2),
-    }
-    print(json.dumps(summary, indent=2))
-    if args.serve:
-        server = make_http_server(wh, bundle_dir, port=args.port)
-        print(f"Serving dashboard at http://127.0.0.1:{args.port}")
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.server_close()
-    wh.close()
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    warehouse_target = args.warehouse
+    if args.direct and not warehouse_target:
+        tmp_dir = tempfile.TemporaryDirectory(prefix="quail-audit-direct-")
+        warehouse_target = str(Path(tmp_dir.name) / "warehouse")
+    try:
+        wh, det, rep = open_traces(
+            args.source,
+            warehouse_dir=warehouse_target,
+            mapping_path=args.mapping,
+            run_id=args.run_id,
+        )
+        bundle_dir = Path(args.output or (wh.root / "bundle"))
+        bundle_path = build_dashboard_bundle(
+            wh, bundle_dir, allow_heuristic_fallback=True
+        )
+        summary = {
+            "source_format": det.source_format,
+            "direct": bool(args.direct),
+            "grouping_columns": det.grouping_columns,
+            "ingest": rep.to_dict(),
+            "snapshot_id": wh.snapshot_id(),
+            "kv_backend": wh.kv.backend_name,
+            "bundle_path": str(bundle_path),
+            "bundle_gz_kb": round(
+                (bundle_dir / "dashboard_bundle.json.gz").stat().st_size / 1024.0, 2
+            ),
+        }
+        print(json.dumps(summary, indent=2))
+        if args.serve:
+            server = make_http_server(wh, bundle_dir, port=args.port)
+            print(f"Serving dashboard at http://127.0.0.1:{args.port}")
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.server_close()
+        wh.close()
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
     return 0
 
 
@@ -63,7 +77,9 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     receipt = {
         "warehouse_dir": str(wh.root),
         "bundle_path": str(bundle_path),
-        "bundle_gz_kb": round((bundle_dir / "dashboard_bundle.json.gz").stat().st_size / 1024.0, 2),
+        "bundle_gz_kb": round(
+            (bundle_dir / "dashboard_bundle.json.gz").stat().st_size / 1024.0, 2
+        ),
         "kv_backend": wh.kv.backend_name,
         "ground_truth": truth.to_dict(),
     }
@@ -84,9 +100,13 @@ def _cmd_demo(args: argparse.Namespace) -> int:
 def _cmd_verify_cache(args: argparse.Namespace) -> int:
     work_dir = Path(args.dataset or tempfile.mkdtemp(prefix="quail-audit-cache-"))
     with IcebergTraceWarehouse(work_dir / "warehouse") as wh:
-        generate_planted_warehouse(wh, num_trajectories=args.count, seed=42, include_step_600=False)
+        generate_planted_warehouse(
+            wh, num_trajectories=args.count, seed=42, include_step_600=False
+        )
         runner = AuditRunner(wh)
-        run1 = runner.run_query("S5", params={"limit": 5000}, allow_heuristic_fallback=True)
+        run1 = runner.run_query(
+            "S5", params={"limit": 5000}, allow_heuristic_fallback=True
+        )
         run1_agg = runner.run_query("M1", params={"min_step": 0, "max_step": 1000})
         run1_agg_warm = runner.run_query("M1", params={"min_step": 0, "max_step": 1000})
 
@@ -99,7 +119,10 @@ def _cmd_verify_cache(args: argparse.Namespace) -> int:
                 "group_id": f"grp-600-{i:04d}",
                 "reward": 1.0 if i % 2 == 0 else 0.0,
                 "messages": [
-                    {"role": "assistant", "content": f"Fixed parser edge case {i} and verified with pytest."}
+                    {
+                        "role": "assistant",
+                        "content": f"Fixed parser edge case {i} and verified with pytest.",
+                    }
                 ],
             }
             for i in range(max(10, args.count // 20))
@@ -107,7 +130,9 @@ def _cmd_verify_cache(args: argparse.Namespace) -> int:
         append_rep = writer.append_checkpoint(600, extra)
         append_s = time.perf_counter() - t_append
 
-        run2 = runner.run_query("S5", params={"limit": 5000}, allow_heuristic_fallback=True)
+        run2 = runner.run_query(
+            "S5", params={"limit": 5000}, allow_heuristic_fallback=True
+        )
         receipt = {
             "kv_backend": wh.kv.backend_name,
             "run1_s5": run1.cost_summary(),
@@ -125,7 +150,9 @@ def _cmd_verify_cache(args: argparse.Namespace) -> int:
 def _cmd_bench(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="quail-audit-bench-") as tmp:
         root = Path(tmp)
-        pq_path = generate_scale_trajectories_parquet(root / "raw", num_trajectories=args.scale)
+        pq_path = generate_scale_trajectories_parquet(
+            root / "raw", num_trajectories=args.scale
+        )
         raw_mb = pq_path.stat().st_size / (1024 * 1024)
         table = pq.read_table(pq_path)
 
@@ -154,7 +181,9 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 assert found is not None
             latencies_ms.sort()
             p50_ms = statistics.median(latencies_ms)
-            p99_ms = latencies_ms[min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.99))]
+            p99_ms = latencies_ms[
+                min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.99))
+            ]
 
             naive_n = args.compare_naive
             naive_tokens_per_trace = 16_000
@@ -180,7 +209,9 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                     "sample_trajectories": naive_n,
                     "naive_full_trace_tokens": naive_total_tokens,
                     "quail_pruned_kv_shared_fresh_tokens": quail_fresh_tokens,
-                    "token_reduction_factor": round(naive_total_tokens / max(quail_fresh_tokens, 1), 1),
+                    "token_reduction_factor": round(
+                        naive_total_tokens / max(quail_fresh_tokens, 1), 1
+                    ),
                     "estimated_wall_speedup_x": round(speedup, 1),
                 },
             }
@@ -189,16 +220,28 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="quail-audit", description="Quail RL trajectory analytics CLI")
+    parser = argparse.ArgumentParser(
+        prog="quail-audit", description="Quail RL trajectory analytics CLI"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_open = sub.add_parser("open", help="Auto-detect and open raw or Iceberg traces")
-    p_open.add_argument("source", help="Path to Harbor dir, OTEL/OpenHands/veRL Parquet/JSONL, or Iceberg dir")
+    p_open.add_argument(
+        "source",
+        help="Path to Harbor dir, OTEL/OpenHands/veRL Parquet/JSONL, or Iceberg dir",
+    )
     p_open.add_argument("--warehouse", help="Target Iceberg warehouse directory")
     p_open.add_argument("--mapping", help="Optional custom mapping.yaml")
     p_open.add_argument("--run-id", help="Override run_id")
+    p_open.add_argument(
+        "--direct",
+        action="store_true",
+        help="Query directly in an ephemeral warehouse without persisting",
+    )
     p_open.add_argument("--output", help="Output bundle directory")
-    p_open.add_argument("--serve", action="store_true", help="Launch local dashboard HTTP server")
+    p_open.add_argument(
+        "--serve", action="store_true", help="Launch local dashboard HTTP server"
+    )
     p_open.add_argument("--port", type=int, default=8765)
     p_open.set_defaults(func=_cmd_open)
 
@@ -211,12 +254,17 @@ def main(argv: list[str] | None = None) -> int:
     p_demo.add_argument("--port", type=int, default=8765)
     p_demo.set_defaults(func=_cmd_demo)
 
-    p_cache = sub.add_parser("verify-cache", help="Verify incremental append and SlateDB AI/agg cache hit rate")
+    p_cache = sub.add_parser(
+        "verify-cache",
+        help="Verify incremental append and SlateDB AI/agg cache hit rate",
+    )
     p_cache.add_argument("--dataset", help="Optional directory")
     p_cache.add_argument("--count", type=int, default=1000)
     p_cache.set_defaults(func=_cmd_verify_cache)
 
-    p_bench = sub.add_parser("bench", help="Run 100k-trajectory Tier 0 + point-fetch + speedup benchmark")
+    p_bench = sub.add_parser(
+        "bench", help="Run 100k-trajectory Tier 0 + point-fetch + speedup benchmark"
+    )
     p_bench.add_argument("--scale", type=int, default=100_000)
     p_bench.add_argument("--compare-naive", type=int, default=500)
     p_bench.set_defaults(func=_cmd_bench)

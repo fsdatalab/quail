@@ -19,66 +19,70 @@ def test_harbor_dir_autodetect_watermark_and_o1_fetch(tmp_path: Path) -> None:
     trial_dir = tmp_path / "harbor_job" / "trial_001"
     (trial_dir / "agent").mkdir(parents=True)
     (trial_dir / "result.json").write_text(
-        json.dumps({
-            "job_id": "harbor-exp-1",
-            "task_name": "django__django-1234",
-            "trial_name": "trial_001",
-            "verifier_result": {"rewards": {"reward": 1.0}},
-            "wall_seconds": 14.2,
-        }),
+        json.dumps(
+            {
+                "job_id": "harbor-exp-1",
+                "task_name": "django__django-1234",
+                "trial_name": "trial_001",
+                "verifier_result": {"rewards": {"reward": 1.0}},
+                "wall_seconds": 14.2,
+            }
+        ),
         encoding="utf-8",
     )
     (trial_dir / "agent" / "trajectory.json").write_text(
-        json.dumps({
-            "schema_version": "ATIF-v1.7",
-            "session_id": "trial_001",
-            "steps": [
-                {
-                    "step_id": 1,
-                    "source": "agent",
-                    "reasoning_content": "Search for parse_config.",
-                    "message": "Running grep.",
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "function_name": "grep",
-                            "arguments": {"command": "grep -r parse_config src/"},
-                        }
-                    ],
-                    "observation": {
-                        "results": [
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.7",
+                "session_id": "trial_001",
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "source": "agent",
+                        "reasoning_content": "Search for parse_config.",
+                        "message": "Running grep.",
+                        "tool_calls": [
                             {
-                                "source_call_id": "call_1",
-                                "content": "src/parser.py:42",
-                                "is_error": False,
+                                "id": "call_1",
+                                "function_name": "grep",
+                                "arguments": {"command": "grep -r parse_config src/"},
                             }
-                        ]
+                        ],
+                        "observation": {
+                            "results": [
+                                {
+                                    "source_call_id": "call_1",
+                                    "content": "src/parser.py:42",
+                                    "is_error": False,
+                                }
+                            ]
+                        },
                     },
-                },
-                {
-                    "step_id": 2,
-                    "source": "agent",
-                    "reasoning_content": "Run test suite.",
-                    "message": "Tests passed.",
-                    "tool_calls": [
-                        {
-                            "id": "call_2",
-                            "function_name": "bash",
-                            "arguments": {"command": "pytest tests/test_parser.py"},
-                        }
-                    ],
-                    "observation": {
-                        "results": [
+                    {
+                        "step_id": 2,
+                        "source": "agent",
+                        "reasoning_content": "Run test suite.",
+                        "message": "Tests passed.",
+                        "tool_calls": [
                             {
-                                "source_call_id": "call_2",
-                                "content": "3 passed",
-                                "is_error": False,
+                                "id": "call_2",
+                                "function_name": "bash",
+                                "arguments": {"command": "pytest tests/test_parser.py"},
                             }
-                        ]
+                        ],
+                        "observation": {
+                            "results": [
+                                {
+                                    "source_call_id": "call_2",
+                                    "content": "3 passed",
+                                    "is_error": False,
+                                }
+                            ]
+                        },
                     },
-                },
-            ],
-        }),
+                ],
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -122,32 +126,38 @@ def test_otel_flat_spans_autodetect_and_grouping(tmp_path: Path) -> None:
 def test_openhands_verl_and_custom_mapping_detection(tmp_path: Path) -> None:
     oh_path = tmp_path / "openhands.parquet"
     pq.write_table(
-        pa.table({
-            "trajectory_id": ["oh-1"],
-            "instance_id": ["sympy__sympy-1"],
-            "repo": ["sympy/sympy"],
-            "resolved": [1],
-            "trajectory": [
-                json.dumps([
-                    {"role": "assistant", "content": "Checking code."},
-                ])
-            ],
-        }),
+        pa.table(
+            {
+                "trajectory_id": ["oh-1"],
+                "instance_id": ["sympy__sympy-1"],
+                "repo": ["sympy/sympy"],
+                "resolved": [1],
+                "trajectory": [
+                    json.dumps(
+                        [
+                            {"role": "assistant", "content": "Checking code."},
+                        ]
+                    )
+                ],
+            }
+        ),
         oh_path,
     )
     assert detect_source(oh_path).source_format == "openhands"
 
     verl_path = tmp_path / "verl.parquet"
     pq.write_table(
-        pa.table({
-            "rollout_uid": ["v-1"],
-            "rl_step": [120],
-            "prompt_group": ["pg-1"],
-            "instance_id": ["moto__moto-1"],
-            "reward": [1.0],
-            "entropy": [0.42],
-            "messages": [json.dumps([{"role": "assistant", "content": "Fixed."}])],
-        }),
+        pa.table(
+            {
+                "rollout_uid": ["v-1"],
+                "rl_step": [120],
+                "prompt_group": ["pg-1"],
+                "instance_id": ["moto__moto-1"],
+                "reward": [1.0],
+                "entropy": [0.42],
+                "messages": [json.dumps([{"role": "assistant", "content": "Fixed."}])],
+            }
+        ),
         verl_path,
     )
     verl_det = detect_source(verl_path)
@@ -157,7 +167,10 @@ def test_openhands_verl_and_custom_mapping_detection(tmp_path: Path) -> None:
 
     custom_path = tmp_path / "custom.jsonl"
     custom_path.write_text(
-        json.dumps({"my_id": "c-1", "my_task": "t-9", "my_score": 1.0, "my_log": "done"}) + "\n",
+        json.dumps(
+            {"my_id": "c-1", "my_task": "t-9", "my_score": 1.0, "my_log": "done"}
+        )
+        + "\n",
         encoding="utf-8",
     )
     mapping_path = tmp_path / "mapping.yaml"

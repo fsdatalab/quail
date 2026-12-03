@@ -140,6 +140,7 @@ export interface CalibrationSummary {
   precision: number;
   f1: number;
   cohen_kappa: number;
+  ece?: number;
   labels: Array<{
     item_id: string;
     query_id: string;

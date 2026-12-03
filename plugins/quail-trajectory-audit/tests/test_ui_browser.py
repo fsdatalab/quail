@@ -57,10 +57,14 @@ async def _run_browser_checks(url: str, debug_port: int) -> dict:
     ws_url = None
     while time.perf_counter() < deadline:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{debug_port}/json", timeout=1.0) as resp:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{debug_port}/json", timeout=1.0
+            ) as resp:
                 targets = json.loads(resp.read().decode("utf-8"))
                 for target in targets:
-                    if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
+                    if target.get("type") == "page" and target.get(
+                        "webSocketDebuggerUrl"
+                    ):
                         ws_url = target["webSocketDebuggerUrl"]
                         break
             if ws_url:
@@ -87,7 +91,9 @@ async def _run_browser_checks(url: str, debug_port: int) -> dict:
         ready = False
         for _ in range(80):
             seq += 1
-            text = await _eval_js(ws, seq, "document.body ? document.body.innerText : ''")
+            text = await _eval_js(
+                ws, seq, "document.body ? document.body.innerText : ''"
+            )
             if "RL Trajectory Audit" in str(text) and "Mean Reward" in str(text):
                 ready = True
                 break
@@ -202,7 +208,9 @@ def test_dashboard_ui_renders_and_interacts_in_headless_chrome(tmp_path: Path) -
             stderr=subprocess.DEVNULL,
         )
         try:
-            result = asyncio.run(_run_browser_checks(f"http://127.0.0.1:{port}/", debug_port))
+            result = asyncio.run(
+                _run_browser_checks(f"http://127.0.0.1:{port}/", debug_port)
+            )
             assert result["summary"]["hasPlateauBanner"]
             assert result["summary"]["hasInterventionCard"]
             assert result["summary"]["hasCostBar"]

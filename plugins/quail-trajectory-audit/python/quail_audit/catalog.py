@@ -49,6 +49,7 @@ class QuerySpec:
                 if not _SAFE_SQL_STR_RE.match(text):
                     text = re.sub(r"[^A-Za-z0-9_.:/\- ?]", " ", text)
                 safe[key] = text
+
         def _replace(match: re.Match[str]) -> str:
             key = match.group(1)
             return str(safe[key]) if key in safe else match.group(0)

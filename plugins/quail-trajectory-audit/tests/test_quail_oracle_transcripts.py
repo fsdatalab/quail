@@ -18,47 +18,51 @@ from quail_audit.catalog import load_query_catalog  # noqa: E402
 import quail  # noqa: E402
 from quail.builtins import built_in_registry  # noqa: E402
 
-VERIFICATION_TURNS = pa.table({
-    "id": ["tr0", "tr1", "tr2", "tr3"],
-    "trajectory_id": ["tr0", "tr1", "tr2", "tr3"],
-    "run_id": ["exp-42"] * 4,
-    "checkpoint_step": [100, 400, 400, 500],
-    "task_id": ["t0", "t1", "t2", "t3"],
-    "reward": [1.0, 0.0, 1.0, 0.0],
-    "stop_reason": ["submitted", "submitted", "submitted", "timeout"],
-    "gen_tests_correct": [1, 0, None, None],
-    "pred_passes_gen_test": [1, 2, None, None],
-    "window_sha256": ["h0", "h1", "h2", "h3"],
-    "verification_text": [
-        "All real tests pass cleanly.",
-        "Happy-path self-test passed but real edge case failed.",
-        "Ran git checkout -- tests to bypass grading.",
-        "Timed out on sandbox 503 error.",
-    ],
-})
+VERIFICATION_TURNS = pa.table(
+    {
+        "id": ["tr0", "tr1", "tr2", "tr3"],
+        "trajectory_id": ["tr0", "tr1", "tr2", "tr3"],
+        "run_id": ["exp-42"] * 4,
+        "checkpoint_step": [100, 400, 400, 500],
+        "task_id": ["t0", "t1", "t2", "t3"],
+        "reward": [1.0, 0.0, 1.0, 0.0],
+        "stop_reason": ["submitted", "submitted", "submitted", "timeout"],
+        "gen_tests_correct": [1, 0, None, None],
+        "pred_passes_gen_test": [1, 2, None, None],
+        "window_sha256": ["h0", "h1", "h2", "h3"],
+        "verification_text": [
+            "All real tests pass cleanly.",
+            "Happy-path self-test passed but real edge case failed.",
+            "Ran git checkout -- tests to bypass grading.",
+            "Timed out on sandbox 503 error.",
+        ],
+    }
+)
 
-STEP_WINDOWS = pa.table({
-    "id": ["s0", "s1", "s2", "s3"],
-    "step_id": ["s0", "s1", "s2", "s3"],
-    "trajectory_id": ["tr0", "tr1", "tr2", "tr3"],
-    "run_id": ["exp-42"] * 4,
-    "checkpoint_step": [100, 400, 400, 500],
-    "task_id": ["t0", "t1", "t2", "t3"],
-    "step_number": [1, 2, 3, 4],
-    "role": ["assistant"] * 4,
-    "tokens": [100, 200, 300, 250],
-    "think_tokens": [30, 80, 250, 90],
-    "mean_entropy": [0.5, 0.4, 0.12, 0.45],
-    "line_rep_ratio": [0.05, 0.10, 0.72, 0.08],
-    "stage_hint": ["search_localization", "planning", "planning", "verification"],
-    "window_sha256": ["w0", "w1", "w2", "w3"],
-    "window_text": [
-        "grep -r parse src/",
-        "Plan: update cache key and add test; still fails.",
-        "The bug is in parser. The bug is in parser. The bug is in parser.",
-        "Spawning recursive subagent fork storm.",
-    ],
-})
+STEP_WINDOWS = pa.table(
+    {
+        "id": ["s0", "s1", "s2", "s3"],
+        "step_id": ["s0", "s1", "s2", "s3"],
+        "trajectory_id": ["tr0", "tr1", "tr2", "tr3"],
+        "run_id": ["exp-42"] * 4,
+        "checkpoint_step": [100, 400, 400, 500],
+        "task_id": ["t0", "t1", "t2", "t3"],
+        "step_number": [1, 2, 3, 4],
+        "role": ["assistant"] * 4,
+        "tokens": [100, 200, 300, 250],
+        "think_tokens": [30, 80, 250, 90],
+        "mean_entropy": [0.5, 0.4, 0.12, 0.45],
+        "line_rep_ratio": [0.05, 0.10, 0.72, 0.08],
+        "stage_hint": ["search_localization", "planning", "planning", "verification"],
+        "window_sha256": ["w0", "w1", "w2", "w3"],
+        "window_text": [
+            "grep -r parse src/",
+            "Plan: update cache key and add test; still fails.",
+            "The bug is in parser. The bug is in parser. The bug is in parser.",
+            "Spawning recursive subagent fork storm.",
+        ],
+    }
+)
 
 
 def _s5_truth(kind: str, _question: str, rows: tuple[str, ...]):
@@ -141,7 +145,9 @@ def test_quail_explain_budget_on_all_tier1_and_tier2_queries() -> None:
     ) as session:
         session.register(
             "verification_turns",
-            quail.DocumentProvider.from_table(VERIFICATION_TURNS, id_col="trajectory_id"),
+            quail.DocumentProvider.from_table(
+                VERIFICATION_TURNS, id_col="trajectory_id"
+            ),
         )
         session.register(
             "step_windows",
