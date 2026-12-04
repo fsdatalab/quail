@@ -1,7 +1,7 @@
 blank_issues_enabled: true
 contact_links:
   - name: Documentation
-    url: https://fsdatalab.github.io/quail
+    url: https://fsdatalab.github.io/quail/docs
     about: Quickstart, SQL reference, and supported models and GPUs.
   - name: QUAIL-B
     url: https://github.com/fsdatalab/quail-bench
