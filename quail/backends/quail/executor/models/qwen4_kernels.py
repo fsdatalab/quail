@@ -8,8 +8,8 @@ from quail.backends.quail.executor.attention import launch_triton
 
 _KERNELS = {}
 MIX_ROWS = 64
-MIX_COLUMNS = 128
-MIX_DEPTH = 64
+MIX_COLUMNS = 64
+MIX_WARPS = 4
 CONV_CHANNELS = 1024
 
 
@@ -46,39 +46,39 @@ def _kernels() -> dict:
         p_ptr, xn_ptr, up_ptr, out_ptr, inject_ptr, rows, stride_p, stride_xn,
         stride_up, stride_out, stride_inject, STREAMS: tl.constexpr,
         H: tl.constexpr, RANK: tl.constexpr, INJECT: tl.constexpr,
-        BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+        BM: tl.constexpr, BN: tl.constexpr,
     ):
         row_block = tl.program_id(0)
         column_block = tl.program_id(1)
         row_offs = (row_block * BM + tl.arange(0, BM)).to(tl.int64)
         column_offs = column_block * BN + tl.arange(0, BN)
+        rank_offs = tl.arange(0, RANK)
         row_mask = row_offs < rows
+        low = tl.load(p_ptr + row_offs[:, None] * stride_p + rank_offs[None, :],
+                      mask=row_mask[:, None], other=0.0).to(tl.float32) / STREAMS
+        low = (low * tl.sigmoid(low)).to(tl.bfloat16)
         total = tl.zeros((BM, BN), dtype=tl.float32)
         for s in tl.static_range(STREAMS):
-            acc = tl.zeros((BM, BN), dtype=tl.float32)
-            for k0 in tl.static_range(0, RANK, BK):
-                offs_k = k0 + tl.arange(0, BK)
-                a = tl.load(p_ptr + row_offs[:, None] * stride_p + offs_k[None, :],
-                            mask=row_mask[:, None], other=0.0).to(tl.float32)
-                a = a / STREAMS
-                a = (a * tl.sigmoid(a)).to(tl.bfloat16)
-                b = tl.load(up_ptr + (s * H + column_offs)[:, None] * stride_up
-                            + offs_k[None, :])
-                acc += tl.dot(a, tl.trans(b))
-            mix = tl.sigmoid(acc.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+            up = tl.load(up_ptr + (s * H + column_offs)[:, None] * stride_up
+                         + rank_offs[None, :])
+            logits = tl.dot(low, tl.trans(up))
+            mix = tl.sigmoid(logits.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
             xn = tl.load(xn_ptr + row_offs[:, None] * stride_xn
                          + (s * H + column_offs)[None, :], mask=row_mask[:, None],
                          other=0.0)
             total += (mix.to(tl.float32) * xn.to(tl.float32)).to(
                 tl.bfloat16).to(tl.float32)
-            if INJECT:
-                if column_block == 0:
-                    gate = tl.load(p_ptr + row_offs * stride_p + RANK + s,
-                                   mask=row_mask, other=0.0).to(tl.float32)
-                    tl.store(inject_ptr + row_offs * stride_inject + s,
-                             2.0 * tl.sigmoid(gate / STREAMS), mask=row_mask)
         tl.store(out_ptr + row_offs[:, None] * stride_out + column_offs[None, :],
                  (total / STREAMS).to(tl.bfloat16), mask=row_mask[:, None])
+        if INJECT:
+            if column_block == 0:
+                streams = tl.arange(0, STREAMS)
+                gate = tl.load(p_ptr + row_offs[:, None] * stride_p + RANK
+                               + streams[None, :], mask=row_mask[:, None],
+                               other=0.0).to(tl.float32)
+                tl.store(inject_ptr + row_offs[:, None] * stride_inject
+                         + streams[None, :], 2.0 * tl.sigmoid(gate / STREAMS),
+                         mask=row_mask[:, None])
 
     @triton.jit
     def ngram_embed(
@@ -261,10 +261,9 @@ def hc_mix(normed, projected, up, streams, rank, inject=True):
         (projected, normed, up, mixed, weights if inject else mixed, rows,
          projected.stride(0), normed.stride(0), up.stride(0), mixed.stride(0),
          weights.stride(0) if inject else 0),
-        key=(streams, hidden, rank, inject),
+        key=(streams, hidden, rank, inject, MIX_ROWS, MIX_COLUMNS, MIX_WARPS),
         kwargs=dict(STREAMS=streams, H=hidden, RANK=rank, INJECT=inject,
-                    BM=MIX_ROWS, BN=MIX_COLUMNS, BK=MIX_DEPTH, num_warps=4,
-                    num_stages=2))
+                    BM=MIX_ROWS, BN=MIX_COLUMNS, num_warps=MIX_WARPS))
     return mixed, weights
 
 

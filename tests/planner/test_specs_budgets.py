@@ -10,6 +10,7 @@ from quail.specs import (
     DIFFUSION_GEMMA_26B_FP8,
     H100_SXM,
     L40S,
+    MODELS,
     QWEN3_4B_FP8,
     QWEN3_5_4B_BF16,
     QWEN3_32B_FP8,
@@ -111,6 +112,13 @@ def test_hybrid_budget_reserves_checkpoints_and_two_execution_chunks(
     }
     with pytest.raises(ValueError, match="holds no checkpoint"):
         budgets.hybrid_arena_pages(model, H100_SXM, chunk, 1e7)
+
+
+def test_qwen4_keeps_checkpoint_slots_for_a_chunk_of_documents():
+    model = MODELS["qwen4-35b-a3b-fp8"]
+    chunk = budgets.chunk_budget(model, H100_SXM)
+    kv_pages, _ = budgets.arena_pages(model, H100_SXM, chunk)
+    assert budgets.checkpoint_slots(model, H100_SXM, chunk, kv_pages) >= 64
 
 
 def test_a_vision_tower_takes_its_bytes_out_of_the_kv_pool():

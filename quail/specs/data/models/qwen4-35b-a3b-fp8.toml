@@ -42,7 +42,7 @@ layer_kinds = [
     "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
 ]
 max_num_seqs = 512
-chunk_cap_tokens = 32_768
+chunk_cap_tokens = 12_288
 moe_backend = "triton"
 attn_output_gate = true
 gdn_key_heads = 16
