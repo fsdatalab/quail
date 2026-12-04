@@ -7,30 +7,78 @@ interface Props {
   findings: FindingItem[];
   loading: boolean;
   onClose: () => void;
+  onSubmitLabel?: (
+    queryId: string,
+    trajectoryId: string,
+    humanLabel: "positive" | "negative"
+  ) => Promise<void>;
 }
 
+const LABEL_TEXT: Record<string, string> = {
+  passed_own_tests_failed_eval: "Passed self-written tests, failed ground-truth eval",
+  stuck_in_loop: "Stuck in repeated tool loop",
+  max_iterations_exhausted: "Hit 100-iteration limit without finishing",
+  infra_timeout: "LLM API timeout / service unavailable",
+};
+
 function highlightEvidence(text: string, snippet: string): React.ReactNode {
-  if (!snippet || snippet.length < 4) return text;
-  const idx = text.toLowerCase().indexOf(snippet.toLowerCase());
+  if (!snippet || snippet.length < 6) return text;
+  const probe = snippet.slice(0, 60).toLowerCase();
+  const idx = text.toLowerCase().indexOf(probe);
   if (idx === -1) return text;
   return (
     <>
       {text.slice(0, idx)}
-      <mark className="evidence-span">{text.slice(idx, idx + snippet.length)}</mark>
-      {text.slice(idx + snippet.length)}
+      <mark className="evidence-span">{text.slice(idx, idx + Math.min(snippet.length, 160))}</mark>
+      {text.slice(idx + Math.min(snippet.length, 160))}
     </>
   );
 }
+
+export const UnifiedDiffView: React.FC<{ patch?: string }> = ({ patch }) => {
+  if (!patch || !patch.trim()) {
+    return (
+      <div style={{ color: "var(--muted)", padding: 14, fontStyle: "italic" }}>
+        No git diff patch was produced by this rollout.
+      </div>
+    );
+  }
+  const lines = patch.split("\n");
+  return (
+    <div className="diff-box">
+      {lines.map((line, i) => {
+        let cls = "diff-line";
+        if (line.startsWith("diff --git") || line.startsWith("+++ ") || line.startsWith("--- ")) {
+          cls += " file";
+        } else if (line.startsWith("@@")) {
+          cls += " hunk";
+        } else if (line.startsWith("+")) {
+          cls += " add";
+        } else if (line.startsWith("-")) {
+          cls += " del";
+        }
+        return (
+          <div key={i} className={cls}>
+            {line || " "}
+          </div>
+        );
+      })}
+    </div>
+  );
+};
 
 export const TrajectoryViewer: React.FC<Props> = ({
   trajectory,
   findings,
   loading,
   onClose,
+  onSubmitLabel,
 }) => {
   const [activeStep, setActiveStep] = useState<number | null>(null);
+  const [drawerTab, setDrawerTab] = useState<"transcript" | "patch">("transcript");
+  const [showProblem, setShowProblem] = useState<boolean>(false);
   const [findingIdx, setFindingIdx] = useState(0);
-  const [windowStart, setWindowStart] = useState(0);
+  const [feedbackNote, setFeedbackNote] = useState<string>("");
   const listRef = useRef<HTMLDivElement | null>(null);
 
   const traceFindings = useMemo(() => {
@@ -41,11 +89,8 @@ export const TrajectoryViewer: React.FC<Props> = ({
   const currentFinding = traceFindings[findingIdx] ?? null;
 
   const jumpToStep = (stepNumber: number) => {
+    setDrawerTab("transcript");
     setActiveStep(stepNumber);
-    if (trajectory && trajectory.steps.length > 80) {
-      const pos = trajectory.steps.findIndex((s) => s.step_number === stepNumber);
-      if (pos >= 0) setWindowStart(Math.max(0, pos - 5));
-    }
     requestAnimationFrame(() => {
       const el = listRef.current?.querySelector(`[data-step="${stepNumber}"]`);
       el?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -55,131 +100,212 @@ export const TrajectoryViewer: React.FC<Props> = ({
   if (!trajectory && !loading) return null;
 
   const steps = trajectory?.steps ?? [];
-  const PAGE = 80;
-  const visibleSteps = steps.length > PAGE ? steps.slice(windowStart, windowStart + PAGE) : steps;
 
   return (
     <div className="drawer-backdrop" onClick={onClose} data-testid="trajectory-viewer">
       <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
-        <div className="card-header" style={{ borderBottom: "1px solid var(--border)", paddingBottom: 8 }}>
-          <div>
-            <strong style={{ fontFamily: "var(--mono)", fontSize: 14 }}>
-              {trajectory?.trajectory_id ?? "Loading…"}
-            </strong>
-            {trajectory && (
-              <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
-                <span className="meta-pill">ckpt {trajectory.checkpoint_step}</span>
-                <span className="meta-pill">{trajectory.task_id}</span>
+        <div
+          className="card-header"
+          style={{ borderBottom: "1px solid var(--border)", paddingBottom: 12, marginBottom: 12 }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <strong style={{ fontSize: 16 }}>
+                {trajectory?.task_id ?? "Loading trajectory…"}
+              </strong>
+              {trajectory && (
                 <span className={`badge ${trajectory.reward >= 0.5 ? "ok" : "danger"}`}>
-                  reward {trajectory.reward}
+                  {trajectory.reward >= 0.5 ? "RESOLVED (PASS)" : "FAILED EVAL (0.0)"}
                 </span>
-                <span className="meta-pill">{trajectory.total_tokens} tok</span>
-                <span className="meta-pill">{trajectory.num_steps} steps</span>
-                {trajectory.fetch_ms !== undefined && (
-                  <span className="meta-pill">O(1) {trajectory.fetch_ms}ms</span>
+              )}
+              {trajectory?.error_type && (
+                <span className="badge warn">{trajectory.error_type}</span>
+              )}
+            </div>
+            {trajectory && (
+              <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                {trajectory.repo && <span className="meta-pill accent">{trajectory.repo}</span>}
+                <span className="meta-pill">step {trajectory.checkpoint_step}</span>
+                <span className="meta-pill">{trajectory.total_tokens.toLocaleString()} tokens</span>
+                <span className="meta-pill">{trajectory.num_steps} turns</span>
+                {trajectory.pred_passes_gen_tests === 1 && trajectory.reward < 0.5 && (
+                  <span className="badge warn">Passed own tests, failed repo eval</span>
                 )}
               </div>
             )}
           </div>
           <button className="btn-sm" onClick={onClose}>
-            Close
+            Close ✕
           </button>
         </div>
 
-        {loading && <div style={{ padding: 20, color: "var(--muted)" }}>Fetching trajectory…</div>}
+        {loading && (
+          <div style={{ padding: 24, color: "var(--muted)" }}>
+            Loading real trajectory transcript and git diff…
+          </div>
+        )}
 
         {trajectory && (
           <>
-            <StageTimelineRibbon
-              steps={steps}
-              activeStep={activeStep}
-              onJumpStep={jumpToStep}
-            />
+            {trajectory.problem_statement && (
+              <div
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: 7,
+                  padding: "8px 12px",
+                  marginBottom: 10,
+                  background: "#f8fafc",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    cursor: "pointer",
+                  }}
+                  onClick={() => setShowProblem((v) => !v)}
+                >
+                  <strong style={{ fontSize: 12.5 }}>
+                    GitHub Issue / Problem Statement
+                  </strong>
+                  <span style={{ fontSize: 12, color: "var(--accent)" }}>
+                    {showProblem ? "Hide ▲" : "Read issue ▼"}
+                  </span>
+                </div>
+                {showProblem && (
+                  <pre className="mono-pre light" style={{ maxHeight: 200, marginTop: 8 }}>
+                    {trajectory.problem_statement}
+                  </pre>
+                )}
+              </div>
+            )}
 
-            {traceFindings.length > 0 && (
+            {currentFinding && (
               <div
                 style={{
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  gap: 8,
-                  padding: "6px 8px",
+                  gap: 10,
+                  flexWrap: "wrap",
+                  padding: "9px 12px",
                   background: "#fef2f2",
                   border: "1px solid #fecaca",
-                  borderRadius: 4,
-                  marginBottom: 8,
+                  borderRadius: 7,
+                  marginBottom: 10,
                 }}
               >
-                <span style={{ fontSize: 12 }}>
-                  <span className="badge danger">{currentFinding?.query_id}</span>{" "}
-                  <strong>{currentFinding?.label}</strong>
-                  {currentFinding?.span_text && (
-                    <span style={{ fontFamily: "var(--mono)", marginLeft: 6 }}>
-                      “{currentFinding.span_text.slice(0, 80)}”
-                    </span>
+                <div style={{ fontSize: 12.5, flex: 1, minWidth: 240 }}>
+                  <span className="badge danger" style={{ marginRight: 6 }}>
+                    Flagged at step #{currentFinding.step_number}
+                  </span>
+                  <strong>{LABEL_TEXT[currentFinding.label] ?? currentFinding.label}</strong>
+                  {currentFinding.span_text && (
+                    <div
+                      style={{
+                        fontFamily: "var(--mono)",
+                        fontSize: 11.5,
+                        color: "#7f1d1d",
+                        marginTop: 4,
+                      }}
+                    >
+                      Evidence: “{currentFinding.span_text.slice(0, 120)}”
+                    </div>
                   )}
-                </span>
-                <div style={{ display: "flex", gap: 4 }}>
-                  <button
-                    className="btn-sm"
-                    onClick={() => {
-                      const next = (findingIdx - 1 + traceFindings.length) % traceFindings.length;
-                      setFindingIdx(next);
-                      jumpToStep(traceFindings[next].step_number);
-                    }}
-                  >
-                    Prev
-                  </button>
-                  <button
-                    className="btn-sm"
-                    onClick={() => {
-                      const next = (findingIdx + 1) % traceFindings.length;
-                      setFindingIdx(next);
-                      jumpToStep(traceFindings[next].step_number);
-                    }}
-                  >
-                    Next ({findingIdx + 1}/{traceFindings.length})
-                  </button>
                 </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <button
+                    className="btn-sm"
+                    onClick={() => jumpToStep(currentFinding.step_number)}
+                  >
+                    Jump to step #{currentFinding.step_number}
+                  </button>
+                  {onSubmitLabel && (
+                    <>
+                      <button
+                        className="btn-sm"
+                        style={{ borderColor: "#16a34a", color: "#15803d" }}
+                        onClick={async () => {
+                          await onSubmitLabel(currentFinding.query_id, trajectory.trajectory_id, "positive");
+                          setFeedbackNote("Saved: Agreed (True Positive)");
+                        }}
+                      >
+                        ✓ Agree
+                      </button>
+                      <button
+                        className="btn-sm"
+                        style={{ borderColor: "#dc2626", color: "#dc2626" }}
+                        onClick={async () => {
+                          await onSubmitLabel(currentFinding.query_id, trajectory.trajectory_id, "negative");
+                          setFeedbackNote("Saved: Disagreed (False Positive)");
+                        }}
+                      >
+                        ✗ False Alarm
+                      </button>
+                    </>
+                  )}
+                  {traceFindings.length > 1 && (
+                    <button
+                      className="btn-sm"
+                      onClick={() => {
+                        const next = (findingIdx + 1) % traceFindings.length;
+                        setFindingIdx(next);
+                        jumpToStep(traceFindings[next].step_number);
+                      }}
+                    >
+                      Next ({findingIdx + 1}/{traceFindings.length})
+                    </button>
+                  )}
+                </div>
+                {feedbackNote && (
+                  <div style={{ width: "100%", fontSize: 12, color: "#15803d", fontWeight: 600 }}>
+                    {feedbackNote}
+                  </div>
+                )}
               </div>
             )}
 
-            {steps.length > PAGE && (
-              <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
-                <span className="meta-pill">
-                  Showing steps {windowStart + 1}–{Math.min(steps.length, windowStart + PAGE)} of {steps.length}
-                </span>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <div className="tab-strip">
                 <button
-                  className="btn-sm"
-                  disabled={windowStart === 0}
-                  onClick={() => setWindowStart(Math.max(0, windowStart - PAGE))}
+                  className={`tab-btn ${drawerTab === "transcript" ? "active" : ""}`}
+                  onClick={() => setDrawerTab("transcript")}
                 >
-                  Prev {PAGE}
+                  Step-by-Step Transcript ({steps.length} shown of {trajectory.num_steps})
                 </button>
                 <button
-                  className="btn-sm"
-                  disabled={windowStart + PAGE >= steps.length}
-                  onClick={() => setWindowStart(windowStart + PAGE)}
+                  className={`tab-btn ${drawerTab === "patch" ? "active" : ""}`}
+                  onClick={() => setDrawerTab("patch")}
                 >
-                  Next {PAGE}
+                  Final Git Patch ({trajectory.model_patch ? `${trajectory.model_patch.split("\n").length} lines` : "empty"})
                 </button>
               </div>
-            )}
-
-            <div ref={listRef} style={{ flex: 1, overflowY: "auto", paddingRight: 4 }}>
-              {visibleSteps.map((step) => (
-                <StepCard
-                  key={step.step_id}
-                  step={step}
-                  highlighted={activeStep === step.step_number}
-                  evidenceSnippet={
-                    currentFinding && currentFinding.step_number === step.step_number
-                      ? currentFinding.span_text
-                      : currentFinding?.span_text ?? ""
-                  }
-                />
-              ))}
             </div>
+
+            {drawerTab === "transcript" ? (
+              <>
+                <StageTimelineRibbon
+                  steps={steps}
+                  activeStep={activeStep}
+                  onJumpStep={jumpToStep}
+                />
+                <div ref={listRef} style={{ flex: 1, overflowY: "auto", paddingRight: 4 }}>
+                  {steps.map((step) => (
+                    <StepCard
+                      key={step.step_id}
+                      step={step}
+                      highlighted={activeStep === step.step_number}
+                      evidenceSnippet={currentFinding?.span_text ?? ""}
+                    />
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div style={{ flex: 1, overflowY: "auto" }}>
+                <UnifiedDiffView patch={trajectory.model_patch} />
+              </div>
+            )}
           </>
         )}
       </div>
@@ -187,70 +313,73 @@ export const TrajectoryViewer: React.FC<Props> = ({
   );
 };
 
-const StepCard: React.FC<{
+export const StepCard: React.FC<{
   step: StepItem;
   highlighted: boolean;
   evidenceSnippet: string;
 }> = ({ step, highlighted, evidenceSnippet }) => {
+  const hasError = step.tool_calls.some((c) => c.is_error || (c.exit_code ?? 0) !== 0);
   return (
     <div
       data-step={step.step_number}
-      className={`step-card ${highlighted ? "highlighted" : ""}`}
+      className={`step-card ${highlighted ? "highlighted" : ""} ${hasError ? "has-error" : ""}`}
     >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-          <span className="badge">#{step.step_number}</span>
-          <span className="badge">{step.stage_hint}</span>
-          <span className="meta-pill">{step.tokens} tok</span>
-          {step.mean_entropy !== null && (
-            <span className="meta-pill">H={Number(step.mean_entropy).toFixed(2)}</span>
-          )}
-          {step.line_rep_ratio >= 0.35 && (
-            <span className="badge warn">rep {(step.line_rep_ratio * 100).toFixed(0)}%</span>
-          )}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+          <span className="badge">Turn #{step.step_number}</span>
+          <span className="badge info">{step.stage_hint}</span>
+          {step.tool_calls.map((c) => (
+            <span key={c.tool_call_id} className={`badge ${c.is_error ? "danger" : ""}`}>
+              {c.tool_name}
+              {c.is_error ? " · error" : ""}
+            </span>
+          ))}
         </div>
+        <span className="meta-pill">{step.tokens} tok</span>
       </div>
 
       {step.thinking && (
-        <details style={{ marginTop: 6 }}>
-          <summary style={{ cursor: "pointer", fontSize: 11, color: "var(--muted)" }}>
-            &lt;think&gt; ({step.think_tokens} tok)
+        <details style={{ marginTop: 8 }}>
+          <summary style={{ cursor: "pointer", color: "#6d28d9", fontSize: 12, fontWeight: 500 }}>
+            Agent internal thought ({step.thinking.length} chars)
           </summary>
-          <pre className="mono-pre">{highlightEvidence(step.thinking, evidenceSnippet)}</pre>
+          <pre className="mono-pre light" style={{ marginTop: 6 }}>
+            {highlightEvidence(step.thinking, evidenceSnippet)}
+          </pre>
         </details>
       )}
 
       {step.content && (
-        <div style={{ marginTop: 6, whiteSpace: "pre-wrap" }}>
+        <div style={{ marginTop: 8, fontSize: 13, whiteSpace: "pre-wrap", color: "var(--text)" }}>
           {highlightEvidence(step.content, evidenceSnippet)}
         </div>
       )}
 
       {step.tool_calls.map((call) => (
-        <div
-          key={call.tool_call_id}
-          style={{
-            marginTop: 6,
-            padding: "5px 8px",
-            borderRadius: 4,
-            border: "1px solid var(--border)",
-            background: "#f8fafc",
-          }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span style={{ fontFamily: "var(--mono)", fontSize: 11, fontWeight: 600 }}>
-              {call.tool_name} {call.command || call.target_path}
-            </span>
-            <span className={`badge ${call.is_error ? "danger" : "ok"}`}>
-              exit {call.exit_code ?? 0}
-            </span>
+        <div key={call.tool_call_id} style={{ marginTop: 8 }}>
+          <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted)", marginBottom: 3 }}>
+            Tool Call: <code>{call.tool_name}</code>
+            {call.target_path ? ` · ${call.target_path}` : ""}
           </div>
+          {call.command && (
+            <pre className="mono-pre">{highlightEvidence(call.command, evidenceSnippet)}</pre>
+          )}
           {call.output && (
-            <details style={{ marginTop: 4 }}>
-              <summary style={{ cursor: "pointer", fontSize: 11, color: "var(--muted)" }}>
-                output ({call.output_chars ?? call.output.length} chars)
+            <details open={Boolean(call.is_error)}>
+              <summary
+                style={{
+                  cursor: "pointer",
+                  fontSize: 11.5,
+                  color: call.is_error ? "#dc2626" : "var(--muted)",
+                  marginTop: 5,
+                  fontWeight: call.is_error ? 600 : 500,
+                }}
+              >
+                {call.is_error ? "Tool error output" : "Tool stdout"} ({call.output_chars ?? call.output.length} chars)
               </summary>
-              <pre className="mono-pre">{highlightEvidence(call.output, evidenceSnippet)}</pre>
+              <pre className="mono-pre light" style={{ marginTop: 4 }}>
+                {highlightEvidence(call.output, evidenceSnippet)}
+              </pre>
             </details>
           )}
         </div>

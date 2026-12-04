@@ -94,7 +94,7 @@ async def _run_browser_checks(url: str, debug_port: int) -> dict:
             text = await _eval_js(
                 ws, seq, "document.body ? document.body.innerText : ''"
             )
-            if "RL Trajectory Audit" in str(text) and "Mean Reward" in str(text):
+            if "RL Trajectory Audit" in str(text) and "Resolve Rate" in str(text):
                 ready = True
                 break
             await asyncio.sleep(0.05)
@@ -124,8 +124,8 @@ async def _run_browser_checks(url: str, debug_port: int) -> dict:
             ws,
             seq,
             """(() => {
-                const btn = Array.from(document.querySelectorAll('.tab-btn'))
-                    .find(b => b.textContent.trim().toLowerCase() === 'triage');
+                const btn = Array.from(document.querySelectorAll('header .tab-btn'))
+                    .find(b => b.textContent.trim().toLowerCase().includes('triage'));
                 if (btn) btn.click();
             })()""",
         )
@@ -156,12 +156,16 @@ async def _run_browser_checks(url: str, debug_port: int) -> dict:
             ws,
             seq,
             """(async () => {
-                const btn = Array.from(document.querySelectorAll('.tab-btn'))
-                    .find(b => b.textContent.trim().toLowerCase() === 'calibration');
+                const closeBtn = Array.from(document.querySelectorAll('button'))
+                    .find(b => b.textContent.trim().startsWith('Close'));
+                if (closeBtn) closeBtn.click();
+                await new Promise(r => setTimeout(r, 80));
+                const btn = Array.from(document.querySelectorAll('header .tab-btn'))
+                    .find(b => b.textContent.trim().toLowerCase().includes('evaluate'));
                 if (btn) btn.click();
-                await new Promise(r => setTimeout(r, 120));
+                await new Promise(r => setTimeout(r, 150));
                 const confirmBtn = Array.from(document.querySelectorAll('button'))
-                    .find(b => b.textContent.trim() === 'True Pos');
+                    .find(b => b.textContent.trim().toLowerCase().includes('agree (true positive)'));
                 if (confirmBtn) confirmBtn.click();
                 await new Promise(r => setTimeout(r, 200));
             })()""",

@@ -17,7 +17,15 @@ import {
 } from "./components";
 import type { CalibrationSummary, DashboardBundle, FindingItem, TrajectoryRecord } from "./types";
 
-const LOCAL_LABELS_KEY = "quail_audit_sample_labels_v1";
+const LOCAL_LABELS_KEY = "quail_audit_swe_rebench_labels_v1";
+
+const TAB_LABELS: Record<string, string> = {
+  overview: "1. Overview & Actions",
+  triage: "2. Trace Triage",
+  diagnostics: "3. Why It Fails",
+  diff: "4. Side-by-Side Diff",
+  calibration: "5. Evaluate & Label",
+};
 
 function computeLocalCalibration(
   findings: FindingItem[],
@@ -71,7 +79,7 @@ function computeLocalCalibration(
     f1,
     cohen_kappa: kappa,
     ece,
-    labels: labels.slice(-50),
+    labels: labels.slice(-100),
   };
 }
 
@@ -84,7 +92,7 @@ export const App: React.FC = () => {
   const [openTrace, setOpenTrace] = useState<TrajectoryRecord | null>(null);
   const [traceLoading, setTraceLoading] = useState<boolean>(false);
   const [selectedPair, setSelectedPair] = useState<[string, string] | null>(null);
-  const sampleTracesRef = useRef<Record<string, TrajectoryRecord> | null>(null);
+  const traceCacheRef = useRef<Map<string, TrajectoryRecord>>(new Map());
 
   useEffect(() => {
     let cancelled = false;
@@ -101,7 +109,7 @@ export const App: React.FC = () => {
           return;
         }
       } catch {
-        // Fall through to bundled planted sample data when hosted statically
+        // Static hosting falls back to bundled real SWE-rebench trajectories
       }
       try {
         const sampleRes = await fetch("/sample-bundle.json");
@@ -132,23 +140,30 @@ export const App: React.FC = () => {
 
   const fetchTrajectory = useCallback(
     async (trajectoryId: string): Promise<TrajectoryRecord | null> => {
+      const cached = traceCacheRef.current.get(trajectoryId);
+      if (cached) return cached;
       if (!sampleMode) {
         try {
           const res = await fetch(`/api/trajectory/${encodeURIComponent(trajectoryId)}`);
           const contentType = res.headers.get("content-type") ?? "";
           if (res.ok && contentType.includes("application/json")) {
-            return (await res.json()) as TrajectoryRecord;
+            const rec = (await res.json()) as TrajectoryRecord;
+            traceCacheRef.current.set(trajectoryId, rec);
+            return rec;
           }
         } catch {
-          // Fall back to sample traces below
+          // Fall back to static trace file below
         }
       }
-      if (!sampleTracesRef.current) {
-        const res = await fetch("/sample-traces.json");
+      try {
+        const res = await fetch(`/traces/${encodeURIComponent(trajectoryId)}.json`);
         if (!res.ok) return null;
-        sampleTracesRef.current = (await res.json()) as Record<string, TrajectoryRecord>;
+        const rec = (await res.json()) as TrajectoryRecord;
+        traceCacheRef.current.set(trajectoryId, rec);
+        return rec;
+      } catch {
+        return null;
       }
-      return sampleTracesRef.current[trajectoryId] ?? null;
     },
     [sampleMode]
   );
@@ -214,7 +229,7 @@ export const App: React.FC = () => {
     return <div className="app-shell">Failed to load dashboard bundle: {error}</div>;
   }
   if (!bundle) {
-    return <div className="app-shell">Loading trajectory audit bundle…</div>;
+    return <div className="app-shell">Loading real RL trajectory audit bundle…</div>;
   }
 
   const tabs = bundle.layout?.tabs ?? ["overview", "triage", "diagnostics", "diff", "calibration"];
@@ -223,13 +238,18 @@ export const App: React.FC = () => {
     <div className="app-shell">
       <header className="top-bar">
         <div className="title-row">
-          <h1>{bundle.layout?.title ?? "RL Trajectory Audit"}</h1>
-          <span className="meta-pill">{bundle.meta.run_id}</span>
-          <span className="meta-pill">
-            {bundle.meta.num_trajectories.toLocaleString()} rollouts · {bundle.meta.num_steps.toLocaleString()} steps
-          </span>
-          <span className="meta-pill">snap {bundle.snapshot_id}</span>
-          {sampleMode && <span className="meta-pill">sample data</span>}
+          <div className="title-main">
+            <h1>{bundle.layout?.title ?? "RL Trajectory Audit"}</h1>
+            <span className="meta-pill accent">{bundle.meta.run_id}</span>
+            {sampleMode && <span className="meta-pill">Real SWE-rebench OpenHands traces</span>}
+          </div>
+          <div className="subtitle-row">
+            <span>
+              {bundle.meta.num_trajectories.toLocaleString()} real GitHub issue rollouts ·{" "}
+              {bundle.meta.num_steps.toLocaleString()} agent turns ·{" "}
+              {bundle.checkpoint_diff.pairs.length} paired FAIL/PASS issues
+            </span>
+          </div>
         </div>
         <nav className="tab-strip">
           {tabs.map((tab) => (
@@ -238,20 +258,22 @@ export const App: React.FC = () => {
               className={`tab-btn ${activeTab === tab ? "active" : ""}`}
               onClick={() => setActiveTab(tab)}
             >
-              {tab}
+              {TAB_LABELS[tab] ?? tab}
             </button>
           ))}
         </nav>
       </header>
 
-      <PlateauAlertBanner
-        plateaus={bundle.monitoring.plateaus}
-        grpo={bundle.monitoring.grpo}
-        onJumpRange={(range) => setStepRange(range)}
-      />
-
       {activeTab === "overview" && (
         <>
+          <PlateauAlertBanner
+            bundle={bundle}
+            plateaus={bundle.monitoring.plateaus}
+            grpo={bundle.monitoring.grpo}
+            onJumpRange={(range) => setStepRange(range)}
+            onNavigateTab={setActiveTab}
+            onSelectTrajectory={handleOpenTrajectory}
+          />
           <SyncedMetricStrip
             timeseries={bundle.monitoring.timeseries}
             grpo={bundle.monitoring.grpo}
@@ -308,6 +330,10 @@ export const App: React.FC = () => {
 
       {activeTab === "diagnostics" && (
         <>
+          <RootCauseMatrix
+            matrix={bundle.root_cause.matrix}
+            onSelectTrajectory={handleOpenTrajectory}
+          />
           <div className="grid-2">
             <StageBudgetChart budget={bundle.stages.budget} />
             <InfraBurstTimeline bursts={bundle.root_cause.infra_bursts} />
@@ -315,10 +341,6 @@ export const App: React.FC = () => {
           <LoopDiagnosticsPanel
             toolLoops={bundle.loops.tool_loops}
             trends={bundle.loops.trends}
-            onSelectTrajectory={handleOpenTrajectory}
-          />
-          <RootCauseMatrix
-            matrix={bundle.root_cause.matrix}
             onSelectTrajectory={handleOpenTrajectory}
           />
           <OpenDiscoveryClusterView
@@ -346,6 +368,7 @@ export const App: React.FC = () => {
           candidates={bundle.root_cause.findings}
           onSubmitLabel={handleSubmitLabel}
           onSelectTrajectory={handleOpenTrajectory}
+          fetchTrajectory={fetchTrajectory}
         />
       )}
 
@@ -356,6 +379,7 @@ export const App: React.FC = () => {
         findings={bundle.root_cause.findings}
         loading={traceLoading}
         onClose={() => setOpenTrace(null)}
+        onSubmitLabel={handleSubmitLabel}
       />
     </div>
   );

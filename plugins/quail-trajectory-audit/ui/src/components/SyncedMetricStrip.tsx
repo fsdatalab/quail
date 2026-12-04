@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { GrpoRow, TimeseriesRow } from "../types";
 
 interface Props {
@@ -11,6 +11,7 @@ interface Props {
 interface TrackSpec {
   id: string;
   label: string;
+  meaning: string;
   color: string;
   fmt: (v: number) => string;
   values: (rows: TimeseriesRow[], grpoByStep: Map<number, GrpoRow>) => number[];
@@ -20,43 +21,49 @@ interface TrackSpec {
 const TRACKS: TrackSpec[] = [
   {
     id: "reward",
-    label: "Mean Reward",
+    label: "Resolve Rate (Pass@1)",
+    meaning: "Higher is better — fraction of issues passing ground-truth repo tests",
     color: "#16a34a",
-    fmt: (v) => v.toFixed(2),
+    fmt: (v) => `${(v * 100).toFixed(0)}%`,
     values: (rows) => rows.map((r) => r.mean_reward ?? 0),
   },
   {
     id: "tokens",
-    label: "Tokens (p50 / p95)",
+    label: "Tokens per Rollout (p50 & p95)",
+    meaning: "Solid = median, shaded = 95th percentile. Rising p95 without reward means bloat",
     color: "#2563eb",
-    fmt: (v) => `${Math.round(v)}`,
+    fmt: (v) => `${(v / 1000).toFixed(1)}k`,
     values: (rows) => rows.map((r) => r.p50_tokens ?? r.mean_tokens ?? 0),
     bandValues: (rows) => rows.map((r) => r.p95_tokens ?? r.mean_tokens ?? 0),
   },
   {
     id: "error",
-    label: "Error Rate",
+    label: "Abort / Error Rate",
+    meaning: "Share of rollouts ending in max-iterations, loop abort, or API timeout",
     color: "#dc2626",
-    fmt: (v) => `${(v * 100).toFixed(1)}%`,
+    fmt: (v) => `${(v * 100).toFixed(0)}%`,
     values: (rows) => rows.map((r) => r.error_rate ?? 0),
   },
   {
     id: "loops",
-    label: "Loop Rate",
-    color: "#ea580c",
-    fmt: (v) => `${(v * 100).toFixed(1)}%`,
+    label: "Consecutive Tool Loop Rate",
+    meaning: "Share of rollouts repeating the exact same command ≥3 times in a row",
+    color: "#d97706",
+    fmt: (v) => `${(v * 100).toFixed(0)}%`,
     values: (rows) => rows.map((r) => r.loop_rate ?? 0),
   },
   {
-    id: "entropy",
-    label: "Mean Entropy",
+    id: "steps",
+    label: "Mean Turns per Rollout",
+    meaning: "Average assistant steps taken before submit or cutoff (max 100)",
     color: "#7c3aed",
-    fmt: (v) => v.toFixed(2),
-    values: (rows) => rows.map((r) => r.mean_entropy ?? 0),
+    fmt: (v) => `${v.toFixed(0)}`,
+    values: (rows) => rows.map((r) => r.mean_steps ?? 0),
   },
   {
     id: "grpo",
-    label: "GRPO Zero-Adv",
+    label: "Zero-Advantage Groups (GRPO)",
+    meaning: "Rollout groups where all samples got identical reward (0 gradient signal)",
     color: "#0284c7",
     fmt: (v) => `${(v * 100).toFixed(0)}%`,
     values: (rows, map) =>
@@ -70,26 +77,36 @@ export const SyncedMetricStrip: React.FC<Props> = ({
   stepRange,
   onSelectRange,
 }) => {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const grpoByStep = new Map(grpo.map((g) => [g.checkpoint_step, g]));
   const steps = timeseries.map((r) => r.checkpoint_step);
 
   return (
     <div className="card" data-testid="synced-metric-strip">
       <div className="card-header">
-        <h2 className="card-title">Level 1 · Training Metrics</h2>
+        <div className="card-title-block">
+          <h2 className="card-title">Training Progression Across Checkpoints</h2>
+          <p className="card-subtitle">
+            Hover any chart to compare all 6 signals at the same checkpoint. Click and drag horizontally to filter the scatter plot and tables below to a specific step window.
+          </p>
+        </div>
         <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          {hoverIdx !== null && steps[hoverIdx] !== undefined && (
+            <span className="meta-pill accent">Hovering step {steps[hoverIdx]}</span>
+          )}
           {stepRange && (
             <>
-              <span className="badge">
-                steps {stepRange[0]}–{stepRange[1]}
+              <span className="badge info">
+                Filtered: steps {stepRange[0]}–{stepRange[1]}
               </span>
               <button className="btn-sm" onClick={() => onSelectRange(null)}>
-                Reset
+                Clear filter
               </button>
             </>
           )}
         </div>
       </div>
+
       <div className="grid-3">
         {TRACKS.map((track) => (
           <TrackCanvas
@@ -99,6 +116,8 @@ export const SyncedMetricStrip: React.FC<Props> = ({
             series={track.values(timeseries, grpoByStep)}
             upper={track.bandValues ? track.bandValues(timeseries) : undefined}
             stepRange={stepRange}
+            hoverIdx={hoverIdx}
+            onHoverIdx={setHoverIdx}
             onSelectRange={onSelectRange}
           />
         ))}
@@ -113,6 +132,8 @@ interface TrackCanvasProps {
   series: number[];
   upper?: number[];
   stepRange: [number, number] | null;
+  hoverIdx: number | null;
+  onHoverIdx: (idx: number | null) => void;
   onSelectRange: (range: [number, number] | null) => void;
 }
 
@@ -122,6 +143,8 @@ const TrackCanvas: React.FC<TrackCanvasProps> = ({
   series,
   upper,
   stepRange,
+  hoverIdx,
+  onHoverIdx,
   onSelectRange,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -132,7 +155,7 @@ const TrackCanvas: React.FC<TrackCanvasProps> = ({
     if (!canvas || steps.length === 0) return;
     const dpr = window.devicePixelRatio || 1;
     const width = canvas.clientWidth || 360;
-    const height = 84;
+    const height = 108;
     canvas.width = Math.floor(width * dpr);
     canvas.height = Math.floor(height * dpr);
     const ctx = canvas.getContext("2d");
@@ -140,22 +163,38 @@ const TrackCanvas: React.FC<TrackCanvasProps> = ({
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, width, height);
 
-    const padL = 8;
-    const padR = 8;
+    const padL = 42;
+    const padR = 14;
     const padT = 10;
-    const padB = 18;
+    const padB = 22;
     const plotW = Math.max(1, width - padL - padR);
     const plotH = Math.max(1, height - padT - padB);
 
     const allVals = upper ? [...series, ...upper] : series;
-    const minVal = Math.min(...allVals, 0);
-    const maxVal = Math.max(...allVals, 1e-6);
+    const minVal = 0;
+    const maxVal = Math.max(...allVals, 1e-6) * 1.12;
     const span = maxVal - minVal || 1;
 
     const xFor = (i: number) =>
       padL + (steps.length === 1 ? plotW / 2 : (i / (steps.length - 1)) * plotW);
     const yFor = (v: number) => padT + plotH - ((v - minVal) / span) * plotH;
 
+    // Horizontal gridlines & Y ticks
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 1;
+    ctx.fillStyle = "#64748b";
+    ctx.font = "10.5px ui-monospace, monospace";
+    for (const frac of [0, 0.5, 1]) {
+      const val = minVal + span * frac;
+      const y = yFor(val);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(width - padR, y);
+      ctx.stroke();
+      ctx.fillText(spec.fmt(val), 2, y + 3);
+    }
+
+    // Active brushed range
     if (stepRange) {
       const i0 = steps.findIndex((s) => s >= stepRange[0]);
       let i1 = steps.length - 1;
@@ -167,21 +206,15 @@ const TrackCanvas: React.FC<TrackCanvasProps> = ({
       }
       if (i0 >= 0 && i1 >= i0) {
         ctx.fillStyle = "rgba(37, 99, 235, 0.12)";
-        const x0 = xFor(i0) - 4;
-        const x1 = xFor(i1) + 4;
-        ctx.fillRect(x0, padT, Math.max(8, x1 - x0), plotH);
+        const x0 = xFor(i0) - 6;
+        const x1 = xFor(i1) + 6;
+        ctx.fillRect(x0, padT, Math.max(12, x1 - x0), plotH);
       }
     }
 
-    ctx.strokeStyle = "#e4e4e7";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(padL, padT + plotH);
-    ctx.lineTo(width - padR, padT + plotH);
-    ctx.stroke();
-
+    // Upper percentile band
     if (upper && upper.length === series.length) {
-      ctx.fillStyle = "rgba(37, 99, 235, 0.12)";
+      ctx.fillStyle = "rgba(37, 99, 235, 0.13)";
       ctx.beginPath();
       upper.forEach((v, i) => {
         const x = xFor(i);
@@ -196,8 +229,9 @@ const TrackCanvas: React.FC<TrackCanvasProps> = ({
       ctx.fill();
     }
 
+    // Main line
     ctx.strokeStyle = spec.color;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2.2;
     ctx.beginPath();
     series.forEach((v, i) => {
       const x = xFor(i);
@@ -207,53 +241,91 @@ const TrackCanvas: React.FC<TrackCanvasProps> = ({
     });
     ctx.stroke();
 
-    ctx.fillStyle = spec.color;
+    // Points & X-axis labels
     series.forEach((v, i) => {
+      const x = xFor(i);
+      const y = yFor(v);
+      ctx.fillStyle = "#ffffff";
       ctx.beginPath();
-      ctx.arc(xFor(i), yFor(v), 2.5, 0, Math.PI * 2);
+      ctx.arc(x, y, hoverIdx === i ? 5 : 3.5, 0, Math.PI * 2);
       ctx.fill();
+      ctx.strokeStyle = spec.color;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = "#64748b";
+      ctx.font = "10.5px ui-monospace, monospace";
+      const lbl = `${steps[i]}`;
+      ctx.fillText(lbl, Math.min(width - padR - 24, Math.max(padL, x - 12)), height - 5);
     });
 
-    ctx.fillStyle = "#71717a";
-    ctx.font = "10px ui-monospace, monospace";
-    if (steps.length > 0) {
-      ctx.fillText(String(steps[0]), padL, height - 4);
-      const lastLabel = String(steps[steps.length - 1]);
-      ctx.fillText(lastLabel, width - padR - lastLabel.length * 6, height - 4);
+    // Synced hover crosshair
+    if (hoverIdx !== null && hoverIdx < steps.length) {
+      const hx = xFor(hoverIdx);
+      ctx.strokeStyle = "rgba(15, 23, 42, 0.25)";
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(hx, padT);
+      ctx.lineTo(hx, padT + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
-  }, [spec, steps, series, upper, stepRange]);
+  }, [spec, steps, series, upper, stepRange, hoverIdx]);
 
-  const stepFromPointer = (clientX: number) => {
+  const idxFromClientX = (clientX: number): number => {
     const rect = canvasRef.current?.getBoundingClientRect();
-    if (!rect || steps.length === 0) return steps[0] ?? 0;
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const idx = Math.round(ratio * (steps.length - 1));
-    return steps[idx];
+    if (!rect || steps.length <= 1) return 0;
+    const rel = Math.max(0, Math.min(1, (clientX - rect.left - 42) / Math.max(1, rect.width - 56)));
+    return Math.round(rel * (steps.length - 1));
   };
 
-  const latest = series.length > 0 ? series[series.length - 1] : 0;
+  const displayIdx = hoverIdx !== null && hoverIdx < series.length ? hoverIdx : series.length - 1;
+  const activeVal = series[displayIdx] ?? 0;
+  const firstVal = series[0] ?? 0;
+  const delta = activeVal - firstVal;
 
   return (
-    <div style={{ border: "1px solid var(--border)", borderRadius: 5, padding: "6px 8px" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 2 }}>
-        <span style={{ fontSize: 11, color: "var(--muted)" }}>{spec.label}</span>
-        <span style={{ fontFamily: "var(--mono)", fontSize: 12, fontWeight: 600 }}>
-          {spec.fmt(latest)}
+    <div
+      style={{
+        border: "1px solid var(--border)",
+        borderRadius: 8,
+        padding: "10px 12px",
+        background: "#fbfcfd",
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+        <span style={{ fontSize: 12.5, fontWeight: 650, color: "var(--text)" }}>{spec.label}</span>
+        <span style={{ fontFamily: "var(--mono)", fontSize: 13.5, fontWeight: 700, color: spec.color }}>
+          {spec.fmt(activeVal)}
         </span>
+      </div>
+      <div style={{ fontSize: 11.5, color: "var(--muted)", margin: "2px 0 6px" }}>
+        {spec.meaning}
       </div>
       <canvas
         ref={canvasRef}
-        style={{ width: "100%", height: 84, display: "block", cursor: "crosshair" }}
+        style={{ width: "100%", height: 108, display: "block", cursor: "crosshair" }}
+        onMouseMove={(e) => onHoverIdx(idxFromClientX(e.clientX))}
+        onMouseLeave={() => onHoverIdx(null)}
         onMouseDown={(e) => {
-          dragStartRef.current = stepFromPointer(e.clientX);
+          dragStartRef.current = steps[idxFromClientX(e.clientX)] ?? null;
         }}
         onMouseUp={(e) => {
-          const end = stepFromPointer(e.clientX);
-          const start = dragStartRef.current ?? end;
+          const start = dragStartRef.current;
           dragStartRef.current = null;
-          onSelectRange([Math.min(start, end), Math.max(start, end)]);
+          if (start === null) return;
+          const end = steps[idxFromClientX(e.clientX)] ?? start;
+          onSelectRange(start <= end ? [start, end] : [end, start]);
         }}
       />
+      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
+        <span>Step {steps[displayIdx] ?? "—"}</span>
+        <span>
+          vs step {steps[0] ?? "—"}: {delta >= 0 ? "+" : ""}
+          {spec.fmt(delta)}
+        </span>
+      </div>
     </div>
   );
 };

@@ -5,51 +5,43 @@ interface Props {
 }
 
 export const InterventionDeltaCard: React.FC<Props> = ({ scoreboard }) => {
-  const row = scoreboard[0];
-  if (!row) {
-    return null;
-  }
-  const num = (k: string) => Number(row[k] ?? 0);
-  const deltaR = num("delta_reward");
-  const earlyStop = num("early_stop_guardrail_rate");
-
   return (
     <div className="card" data-testid="intervention-delta-card">
       <div className="card-header">
-        <h2 className="card-title">
-          C1 · Matched-Task Delta (ckpt {String(row.ckpt_a)} → {String(row.ckpt_b)} ·{" "}
-          {String(row.matched_tasks)} tasks)
-        </h2>
-        <span className={`badge ${earlyStop > 0.1 ? "warn" : "ok"}`}>
-          early-stop guardrail {(earlyStop * 100).toFixed(1)}%
-        </span>
+        <div className="card-title-block">
+          <h2 className="card-title">Checkpoint-to-Checkpoint Scoreboard (Step 1,000 → Step 4,000)</h2>
+          <p className="card-subtitle">
+            Net change between the earliest and latest checkpoints on resolve rate, response length, loop frequency, and matched issue flips.
+          </p>
+        </div>
       </div>
       <div className="kpi-strip">
-        <div className="kpi-box">
-          <div className="kpi-label">Δ Reward</div>
-          <div className="kpi-val" style={{ color: deltaR >= 0 ? "var(--verify)" : "var(--danger)" }}>
-            {deltaR >= 0 ? "+" : ""}
-            {(deltaR * 100).toFixed(1)}%
-          </div>
-        </div>
-        <div className="kpi-box">
-          <div className="kpi-label">0→1 Gain</div>
-          <div className="kpi-val">{(num("gain_0_to_1_rate") * 100).toFixed(1)}%</div>
-        </div>
-        <div className="kpi-box">
-          <div className="kpi-label">1→0 Regr</div>
-          <div className="kpi-val">{(num("regression_1_to_0_rate") * 100).toFixed(1)}%</div>
-        </div>
-        <div className="kpi-box">
-          <div className="kpi-label">Δ Tokens</div>
-          <div className="kpi-val">{Math.round(num("mean_delta_tokens"))}</div>
-        </div>
-        <div className="kpi-box">
-          <div className="kpi-label">Loop Rate</div>
-          <div className="kpi-val">
-            {(num("loop_rate_before") * 100).toFixed(0)}%→{(num("loop_rate_after") * 100).toFixed(0)}%
-          </div>
-        </div>
+        {scoreboard.map((row) => {
+          const metric = String(row.metric ?? "");
+          const a = Number(row.ckpt_a ?? 0);
+          const b = Number(row.ckpt_b ?? 0);
+          const delta = Number(row.delta ?? b - a);
+          const lowerIsBetter =
+            metric.toLowerCase().includes("token") || metric.toLowerCase().includes("loop");
+          const isGood = lowerIsBetter ? delta <= 0 : delta >= 0;
+          const isPct =
+            metric.toLowerCase().includes("rate") || metric.toLowerCase().includes("pass");
+          const fmt = (v: number) =>
+            isPct ? `${(v * 100).toFixed(1)}%` : Math.abs(v) >= 100 ? Math.round(v).toLocaleString() : `${v}`;
+          return (
+            <div key={metric} className="kpi-box">
+              <div className="kpi-label">{metric}</div>
+              <div className="kpi-val" style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+                <span>{fmt(b)}</span>
+                <span className={`badge ${isGood ? "ok" : "danger"}`}>
+                  {delta >= 0 ? "+" : ""}
+                  {fmt(delta)}
+                </span>
+              </div>
+              <div className="kpi-sub">from {fmt(a)} at earliest ckpt</div>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

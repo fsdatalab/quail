@@ -45,6 +45,8 @@ export interface GrpoRow {
 
 export interface ScatterColumns {
   trajectory_id: string[];
+  task_id?: string[];
+  repo?: string[];
   checkpoint_step: number[];
   reward: number[];
   total_tokens: number[];
@@ -58,6 +60,9 @@ export interface ScatterColumns {
 export interface FindingItem {
   query_id: string;
   trajectory_id: string;
+  task_id?: string;
+  repo?: string;
+  reward?: number;
   checkpoint_step: number;
   step_number: number;
   label: string;
@@ -98,16 +103,23 @@ export interface TrajectoryRecord {
   run_id: string;
   checkpoint_step: number;
   task_id: string;
+  repo?: string;
   reward: number;
   stop_reason: string;
+  exit_status_raw?: string;
   error_type: string | null;
+  pred_passes_gen_tests?: number | null;
   worker_host: string;
   total_tokens: number;
   think_ratio: number;
   num_steps: number;
   mean_entropy: number | null;
   has_tool_loop: boolean;
+  top_repeated_sig?: string;
+  top_repeated_count?: number;
   max_line_rep_ratio: number;
+  problem_statement?: string;
+  model_patch?: string;
   fetch_ms?: number;
   steps: StepItem[];
 }
@@ -157,6 +169,7 @@ export interface DashboardBundle {
   kv_backend: string;
   meta: {
     run_id: string;
+    dataset_source?: string;
     num_trajectories: number;
     num_steps: number;
     checkpoints: number[];

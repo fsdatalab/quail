@@ -5,48 +5,71 @@ interface Props {
 }
 
 export const InfraBurstTimeline: React.FC<Props> = ({ bursts }) => {
-  const maxErr = Math.max(1, ...bursts.map((b) => Number(b.num_errors ?? 0)));
-  const flagged = bursts.filter((b) => String(b.burst_status) === "infra_burst");
+  const maxRate = Math.max(
+    0.05,
+    ...bursts.map((b) => Number(b.infra_error_rate ?? 0))
+  );
+  const totalInfra = bursts.reduce((acc, b) => acc + Number(b.infra_errors ?? 0), 0);
 
   return (
     <div className="card" data-testid="infra-burst-timeline">
       <div className="card-header">
-        <h2 className="card-title">R1 · Wall-Clock Infrastructure Burst Timeline</h2>
-        <span className={`badge ${flagged.length > 0 ? "danger" : "ok"}`}>
-          {flagged.length} burst bucket{flagged.length === 1 ? "" : "s"}
+        <div className="card-title-block">
+          <h2 className="card-title">Infrastructure &amp; API Timeout Spikes</h2>
+          <p className="card-subtitle">
+            Checks whether failures clustered on specific checkpoints due to API timeouts or sandbox crashes rather than model regressions.
+          </p>
+        </div>
+        <span className={`badge ${totalInfra > 0 ? "warn" : "ok"}`}>
+          {totalInfra} infra failure{totalInfra === 1 ? "" : "s"}
         </span>
       </div>
-      <div style={{ display: "flex", alignItems: "flex-end", gap: 3, height: 96, padding: "4px 0" }}>
-        {bursts.slice(0, 60).map((b, i) => {
-          const errs = Number(b.num_errors ?? 0);
-          const h = Math.max(4, Math.round((errs / maxErr) * 84));
-          const isBurst = String(b.burst_status) === "infra_burst";
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+        {bursts.map((b, i) => {
+          const rate = Number(b.infra_error_rate ?? 0);
+          const count = Number(b.infra_errors ?? 0);
+          const total = Number(b.total_trajectories ?? 0);
+          const pct = Math.min(100, (rate / maxRate) * 100);
           return (
             <div
-              key={`${String(b.bucket_5m)}-${String(b.worker_host)}-${i}`}
-              title={`${String(b.bucket_5m)} · ${String(b.worker_host)} · ${errs} errors (${(
-                Number(b.error_rate ?? 0) * 100
-              ).toFixed(0)}%)`}
-              style={{
-                flex: 1,
-                minWidth: 4,
-                height: h,
-                borderRadius: "2px 2px 0 0",
-                background: isBurst ? "var(--danger)" : "#cbd5e1",
-              }}
-            />
+              key={`${b.checkpoint_step}-${i}`}
+              style={{ display: "flex", alignItems: "center", gap: 10 }}
+            >
+              <span style={{ fontFamily: "var(--mono)", fontSize: 12, width: 78, color: "var(--text-secondary)" }}>
+                step {String(b.checkpoint_step)}
+              </span>
+              <div
+                style={{
+                  flex: 1,
+                  height: 16,
+                  background: "#f1f5f9",
+                  borderRadius: 4,
+                  overflow: "hidden",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <div
+                  style={{
+                    width: `${count > 0 ? Math.max(6, pct) : 0}%`,
+                    height: "100%",
+                    background: count > 0 ? "#dc2626" : "#16a34a",
+                  }}
+                />
+              </div>
+              <span style={{ fontFamily: "var(--mono)", fontSize: 12, width: 96, textAlign: "right" }}>
+                {count}/{total} ({(rate * 100).toFixed(1)}%)
+              </span>
+            </div>
           );
         })}
       </div>
-      {flagged.length > 0 && (
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
-          {flagged.slice(0, 4).map((b, i) => (
-            <span key={i} className="badge danger">
-              {String(b.worker_host)} · {String(b.num_errors)} err · {String(b.distinct_tasks)} tasks
-            </span>
-          ))}
-        </div>
-      )}
+
+      <div className="action-callout">
+        <span>
+          <strong>How to act:</strong> Always mask <code>APITimeoutError</code> and <code>ServiceUnavailableError</code> rollouts out of RL advantage estimation so infra blips do not penalize valid agent trajectories.
+        </span>
+      </div>
     </div>
   );
 };
