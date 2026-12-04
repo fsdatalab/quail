@@ -1,0 +1,67 @@
+name = "qwen4-35b-a3b-fp8"
+# Active parameters per token from the checkpoint's tensor shapes:
+# mixers, eight routed and the shared expert, routers, hyper-connections,
+# and the n-gram layer's projections; the embedding, output head, and
+# n-gram table excluded.
+params = 2_814_866_560
+layers = 40
+hidden = 2048
+num_q_heads = 16
+num_kv_heads = 2
+d_head = 256
+ffn_width = 1024
+experts = 256
+experts_active = 8
+expert_intermediate = 512
+# Only the routed experts are fp8; the mixers, shared expert, and
+# hyper-connections stay bf16. 1.64 is the byte average over the
+# active parameters.
+w_bytes = 1.64
+hf_name = "Qwen/Qwen4-35B-A3B-FP8"
+revision = "4d35041fcd017a5608bd83bb65388757919d029c"
+kv_bytes = 2.0
+# The text model's tensors and the fp8 n-gram table, from the
+# safetensors headers; the vision tower and MTP head are not loaded.
+# An estimate until a load is measured.
+w_mem_bytes = 58_351_282_714
+vocab = 248_320
+tied_head = false
+weight_precision = "fp8"
+gdn_weight_precision = "bf16"
+arch = "qwen4"
+layer_kinds = [
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+]
+max_num_seqs = 512
+chunk_cap_tokens = 32_768
+moe_backend = "triton"
+attn_output_gate = true
+gdn_key_heads = 16
+gdn_value_heads = 32
+gdn_key_dim = 128
+gdn_value_dim = 128
+conv_width = 4
+# Four hyper-connection streams; the n-gram embedding enters before
+# layer 1 (ple_layer_ids [2] counts from one), hashing bigrams and
+# trigrams, then a width-4 convolution dilated by the n-gram size.
+residual_streams = 4
+ngram_layers = [1]
+ngram_size = 3
+ngram_conv_width = 4
+# The chat template with reasoning effort off: its system line, then
+# the analysis system turn, then the user turn.
+turn_prefix = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are an expert at text analysis<|im_end|>\n<|im_start|>user\n"
+turn_suffix = "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+prompt_format = "qwen4-chat-text-analysis-v1"
+# Qwen4 keeps its Hugging Face tokenizer.json beside a tiktoken encoder,
+# in tokenizer-compat/; the vocabulary is Qwen3.5's.
+tokenizer_folder = "tokenizer-compat"

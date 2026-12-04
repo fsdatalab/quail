@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 pub const GDN_STATE_ELEMENT_BYTES: i64 = 4;
 pub const CONV_STATE_ELEMENT_BYTES: i64 = 2;
 pub const ACT_BYTES_PER_HIDDEN: i64 = 32;
+pub const ACT_ELEMENT_BYTES: i64 = 2;
+pub const RESIDUAL_STREAM_BUFFERS: i64 = 3;
+pub const NGRAM_TOKEN_BYTES: i64 = 4;
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +81,9 @@ fn one() -> f64 {
 }
 fn sixteen() -> i64 {
     16
+}
+fn one_stream() -> i64 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -198,6 +204,16 @@ pub struct ModelSpec {
     pub checkpoint_layers: i64,
     #[serde(default)]
     pub sae: Option<SaeSpec>,
+    #[serde(default = "one_stream")]
+    pub residual_streams: i64,
+    #[serde(default)]
+    pub ngram_layers: Vec<i64>,
+    #[serde(default)]
+    pub ngram_size: i64,
+    #[serde(default)]
+    pub ngram_conv_width: i64,
+    #[serde(default)]
+    pub tokenizer_folder: String,
 }
 
 impl ModelSpec {
@@ -310,6 +326,20 @@ impl ModelSpec {
                 * self.hidden
                 * (self.conv_width - 1)
                 * CONV_STATE_ELEMENT_BYTES
+            + self.ngram_layers.len() as i64 * self.ngram_state_bytes()
+    }
+
+    pub fn residual_width(&self) -> i64 {
+        self.residual_streams * self.hidden
+    }
+
+    pub fn ngram_state_columns(&self) -> i64 {
+        (self.ngram_conv_width - 1) * self.ngram_size
+    }
+
+    pub fn ngram_state_bytes(&self) -> i64 {
+        self.ngram_state_columns() * self.residual_width() * CONV_STATE_ELEMENT_BYTES
+            + (self.ngram_size - 1) * NGRAM_TOKEN_BYTES
     }
 
     pub fn is_full_layer(&self, layer: i64) -> bool {
@@ -418,7 +448,17 @@ impl ModelSpec {
                 + self.hidden.max(2 * self.expert_intermediate)
                 + self.expert_intermediate);
         let routing = 4 * self.experts + 16 * self.experts_active;
-        (dense + expert + routing) as f64
+        let streams = if self.residual_streams > 1 {
+            RESIDUAL_STREAM_BUFFERS * ACT_ELEMENT_BYTES * self.residual_width()
+        } else {
+            0
+        };
+        let ngram = if self.ngram_layers.is_empty() {
+            0
+        } else {
+            ACT_ELEMENT_BYTES * (2 * self.hidden + 4 * self.residual_width())
+        };
+        (dense + expert + routing + streams + ngram) as f64
     }
 
     pub fn intermediate(&self) -> i64 {

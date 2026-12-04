@@ -20,6 +20,11 @@ import json
 from pathlib import Path
 
 from quail.backends.quail.executor.models.lfm3 import is_lfm3, load_lfm3
+from quail.backends.quail.executor.models.qwen4 import (
+    is_qwen4,
+    register_model,
+    vllm_checkpoint,
+)
 from quail.backends.quail.executor.moe_configs import write_configs
 from quail.specs.files import resolve_model_path
 
@@ -306,6 +311,9 @@ def load_model(model_name: str, revision: str | None = None, *,
             Path(tempfile.gettempdir()) / "quail-moe-configs", base)
         os.environ["VLLM_TUNED_CONFIG_FOLDER"] = str(folder)
     model_path = resolve_model_path(model_name, revision)
+    if is_qwen4(model_path):
+        register_model()
+        model_path, text_only, images = vllm_checkpoint(model_path), True, False
     if is_lfm3(model_path):
         model = load_lfm3(model_path, quantize_fp8=quantize_fp8)
     else:

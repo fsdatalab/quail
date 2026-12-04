@@ -130,7 +130,12 @@ pub fn checkpoint_pages(model: &ModelSpec, page_tokens: i64) -> f64 {
 
 pub fn checkpoint_pass_bytes(model: &ModelSpec, questions: i64, chunk_tokens: i64) -> i64 {
     let buffers = questions + -floor_divide_int(-chunk_tokens, INTERMEDIATE_BLOCK_TOKENS);
-    questions * (model.gdn_state_bytes() + model.conv_state_bytes()) + buffers * MIB
+    let ngram = if model.ngram_layers.is_empty() {
+        0
+    } else {
+        model.ngram_state_bytes()
+    };
+    questions * (model.gdn_state_bytes() + model.conv_state_bytes() + ngram) + buffers * MIB
 }
 
 pub fn execution_pages(chunk_tokens: i64, page_tokens: i64) -> i64 {

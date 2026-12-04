@@ -148,6 +148,11 @@ class ModelSpec:
     conv_width: int = 0
     checkpoint_layers: int = 0
     sae: SaeSpec | None = None
+    residual_streams: int = 1
+    ngram_layers: tuple[int, ...] = ()
+    ngram_size: int = 0
+    ngram_conv_width: int = 0
+    tokenizer_folder: str = ""
 
     def __post_init__(self):
         if self.checkpoint_layers and self.checkpoint_layers < self.layers:
@@ -236,6 +241,16 @@ class ModelSpec:
     def conv_state_bytes(self) -> int:
         """Bytes of one layer's convolution input columns kept between tokens."""
         return self._properties()["conv_state_bytes"]
+
+    @property
+    def residual_width(self) -> int:
+        """Width of the residual stream: every hyper-connection stream joined."""
+        return self._properties()["residual_width"]
+
+    @property
+    def ngram_state_columns(self) -> int:
+        """Columns of the n-gram layer's dilated convolution kept between tokens."""
+        return self._properties()["ngram_state_columns"]
 
     @property
     def checkpoint_bytes(self) -> int:

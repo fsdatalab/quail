@@ -10,14 +10,19 @@ import modal
 from quail.deploy.images import gpu_image
 from quail.specs import modal_gpu_type
 
-# Liquid's d1 code needs a newer transformers than the project pins; the
-# d1 test's reference process reads it from this folder alone
+# Liquid's d1 code and Qwen4's need newer transformers than the project
+# pins; each reference process reads its version from its folder alone
 D1_REFERENCE_PACKAGES = "/opt/d1-reference"
+QWEN4_REFERENCE_PACKAGES = "/opt/qwen4-reference"
 image = gpu_image(
     ("tests/gpu", "/root/tests/gpu"),
     commands=(f"/usr/local/bin/python3 -m pip install --quiet --target "
               f"{D1_REFERENCE_PACKAGES} "
-              f"transformers==5.19.0",)).add_local_python_source("experiments")
+              f"transformers==5.19.0",
+              f"/usr/local/bin/python3 -m pip install --quiet --target "
+              f"{QWEN4_REFERENCE_PACKAGES} "
+              f"transformers==5.26.0 accelerate==1.16.0",
+              )).add_local_python_source("experiments")
 
 app = modal.App("quail-milestone1")
 volumes = {

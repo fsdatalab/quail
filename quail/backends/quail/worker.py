@@ -244,6 +244,9 @@ def checkpoint_arena_args(spec, device, chunk_tokens, kv_pages,
                             spec.gdn_value_dim, spec.gdn_key_dim),
         "conv_state_shape": (layers, spec.conv_width - 1,
                              spec.conv_state_channels),
+        "ngram_state_shape": ((spec.ngram_state_columns, spec.residual_width,
+                               spec.ngram_size - 1)
+                              if spec.ngram_layers else None),
     }
 
 
@@ -256,12 +259,9 @@ def model_tokenizer(spec, model_path: str = ""):
             Face repository at its pinned revision.
     """
     from quail.common.tokens import Tokenizer
-    from quail.specs.files import resolve_model_path
+    from quail.specs.files import tokenizer_directory
 
-    path = resolve_model_path(model_path or spec.hf_name,
-                              None if model_path else spec.revision,
-                              include_weights=False)
-    return Tokenizer(path, spec.turn_suffix)
+    return Tokenizer(tokenizer_directory(spec, model_path), spec.turn_suffix)
 
 
 def decision_offsets(spec, path) -> tuple[int, ...]:
@@ -282,7 +282,7 @@ def pool_bytes(arena) -> dict:
 
     Args:
         arena: A KVArena, or any object with the k, v, gdn_state and
-            conv_state tensors.
+            conv_state tensors, and optionally ngram_state and ngram_tokens.
 
     Returns:
         {"kv": ..., "state": ...} in bytes. State is the Gated DeltaNet
@@ -296,7 +296,9 @@ def pool_bytes(arena) -> dict:
     return {
         "kv": sum(size(t) for t in list(arena.k) + list(arena.v)),
         "state": (size(arena.gdn_state if rows is None else rows)
-                  + size(arena.conv_state)),
+                  + size(arena.conv_state)
+                  + size(getattr(arena, "ngram_state", None))
+                  + size(getattr(arena, "ngram_tokens", None))),
     }
 
 

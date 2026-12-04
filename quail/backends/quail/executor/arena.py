@@ -58,7 +58,7 @@ class KVArena:
                  num_kv_heads: int, d_head: int, dtype=None, device="cuda",
                  layer_kv=None, sliding_layers=(), sliding_window=0,
                  num_sliding_pages=0, num_state_slots=0, gdn_state_shape=None,
-                 conv_state_shape=None):
+                 conv_state_shape=None, ngram_state_shape=None):
         import torch
         self.torch = torch
         self.dtype = dtype or torch.bfloat16
@@ -80,6 +80,7 @@ class KVArena:
             raise ValueError("checkpoint slots need the state shapes")
         self.gdn_state_shape = gdn_state_shape
         self.conv_state_shape = conv_state_shape
+        self.ngram_state_shape = ngram_state_shape
         self._build(num_pages, page_tokens, num_sliding_pages, num_state_slots)
         self.reset_stats()
         self.trace_files = []
@@ -117,6 +118,15 @@ class KVArena:
         self.k = [part.view(shape) for part, shape in zip(parts[::2], shapes)]
         self.v = [part.view(shape) for part, shape in zip(parts[1::2], shapes)]
         self.gdn_state = self.gdn_state_rows = self.conv_state = None
+        self.ngram_state = self.ngram_tokens = None
+        if num_state_slots and self.ngram_state_shape:
+            columns, channels, context = self.ngram_state_shape
+            self.ngram_state = torch.zeros(
+                (num_state_slots, columns, channels),
+                dtype=self.dtype, device=self.device)
+            self.ngram_tokens = torch.zeros(
+                (num_state_slots, context), dtype=torch.int32,
+                device=self.device)
         if num_state_slots:
             self.gdn_state_rows = torch.zeros(
                 (num_state_slots + 1, *self.gdn_state_shape),
@@ -154,6 +164,7 @@ class KVArena:
         page_tokens = self.page_tokens
         self.k = self.v = None
         self.gdn_state = self.gdn_state_rows = self.conv_state = None
+        self.ngram_state = self.ngram_tokens = None
         self._build(num_pages, page_tokens, num_sliding_pages, num_state_slots)
 
 
