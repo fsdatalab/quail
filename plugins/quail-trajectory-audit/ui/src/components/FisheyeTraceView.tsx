@@ -1,13 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
-import type { StepItem, ToolCallItem, TrajectoryRecord } from "../types";
+import type { StepItem, TrajectoryRecord } from "../types";
 import { StageTimelineRibbon } from "./StageTimelineRibbon";
 
 export type ZoomPreset = "overview" | "balanced" | "full";
 
-interface BehavioralStep {
+interface AnalyzedTurn {
   step: StepItem;
   index: number;
-  api: number;
+  structScore: number;
+  queryRel: number;
   roleTag: string;
   headline: string;
   behaviorSnippet: string;
@@ -15,18 +16,24 @@ interface BehavioralStep {
   isEdit: boolean;
   isTest: boolean;
   isFinish: boolean;
-  isLoopTrigger: boolean;
-  repeatCount: number;
   hasCodeOrRaw: boolean;
   touchedFiles: string[];
-  codeChangeSummary: string;
+  signatures: string[];
+  redundancyKey: string;
+  errorType: string;
+}
+
+interface CausalEdge {
+  to: number;
+  weight: number;
+  reason: string;
 }
 
 interface Props {
   trace: TrajectoryRecord;
   flaggedStep?: number | null;
   evidenceSnippet?: string;
-  queryHint?: string;
+  activeQueryId?: string;
   jumpTargetStep?: number | null;
   onJumpHandled?: () => void;
 }
@@ -39,23 +46,57 @@ function shortPath(p: string): string {
   return `…/${parts.slice(-2).join("/")}`;
 }
 
-function stripCodeFences(text: string): string {
+function stripCodeAndNoise(text: string): string {
   return text
-    .replace(/```[\s\S]*?```/g, " [code omitted] ")
-    .replace(/`([^`]{40,})`/g, " [snippet] ")
+    .replace(/<uploaded_files>[\s\S]*?<\/uploaded_files>/gi, "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]{45,})`/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function makeQueryBiasedSnippet(
-  rawText: string,
-  keywords: string[],
-  maxChars = 155
-): string {
-  const clean = stripCodeFences(rawText);
+function extractUserSummary(problemStatement?: string): { headline: string; preview: string; full: string } {
+  const full = (problemStatement || "").trim();
+  if (!full) {
+    return {
+      headline: "Solve repository issue",
+      preview: "No user prompt text was recorded for this trajectory.",
+      full: "",
+    };
+  }
+  const issueMatch = full.match(/<issue_description>([\s\S]*?)<\/issue_description>/i);
+  const core = issueMatch
+    ? issueMatch[1].trim()
+    : full
+        .replace(/^I've uploaded a python code repository[^.]*\.\s*/i, "")
+        .replace(/^Consider the following (?:issue|PR) description:\s*/i, "")
+        .trim();
+  const lines = core
+    .split("\n")
+    .map((l) => l.replace(/^#+\s*/, "").replace(/^[-*]\s*/, "").trim())
+    .filter((l) => l.length > 8 && !l.startsWith("<") && !l.startsWith("```") && !l.startsWith("/workspace"));
+  const cleaned = stripCodeAndNoise(core);
+  const headline = (lines[0] || cleaned.slice(0, 96)).slice(0, 100);
+  const rest = lines.length > 1 ? stripCodeAndNoise(lines.slice(1).join(" ")) : cleaned;
+  const previewSrc = rest.length > 20 ? rest : cleaned;
+  const preview = previewSrc.length > 220 ? previewSrc.slice(0, 219).trimEnd() + "…" : previewSrc;
+  return { headline, preview, full };
+}
+
+function extractFilesFromText(text: string): string[] {
+  const matches = text.match(/[A-Za-z0-9_/-]+\.(?:py|ts|tsx|js|rs|toml|yaml|yml|json|md)\b/g) || [];
+  return Array.from(new Set(matches.map(shortPath))).slice(0, 5);
+}
+
+function extractErrorType(output: string): string {
+  const m = output.match(/\b([A-Z][A-Za-z]+Error|Exception|FAILED|Timeout)\b/);
+  return m ? m[1] : "";
+}
+
+function makeQueryBiasedSnippet(rawText: string, keywords: string[], maxChars = 165): string {
+  const clean = stripCodeAndNoise(rawText);
   if (!clean) return "";
   if (clean.length <= maxChars) return clean;
-
   const sentences = clean.split(/(?<=[.!?])\s+/).filter(Boolean);
   let best = sentences[0] ?? clean.slice(0, maxChars);
   let bestScore = -1;
@@ -65,7 +106,7 @@ function makeQueryBiasedSnippet(
     for (const kw of keywords) {
       if (kw && low.includes(kw.toLowerCase())) score += 3;
     }
-    if (/fail|error|bug|fix|test|pass|loop|stuck|issue|verify|submit|because|instead/.test(low)) {
+    if (/fail|error|bug|fix|test|pass|loop|stuck|verify|submit|instead|because/.test(low)) {
       score += 1;
     }
     if (score > bestScore) {
@@ -73,8 +114,7 @@ function makeQueryBiasedSnippet(
       best = s;
     }
   }
-  if (best.length <= maxChars) return best;
-  return best.slice(0, maxChars - 1).trimEnd() + "…";
+  return best.length <= maxChars ? best : best.slice(0, maxChars - 1).trimEnd() + "…";
 }
 
 function summarizeCodeDiff(cmd: string): string {
@@ -94,86 +134,107 @@ function summarizeTestResult(output: string, isError: boolean): string {
     .split("\n")
     .find((l) => /AssertionError|SyntaxError|TypeError|AttributeError|ImportError|FAILED|Error:/.test(l));
   if (errLine) return errLine.trim().slice(0, 95);
-  return isError ? "Command exited with error" : "Completed cleanly";
+  return isError ? "Exited with error" : "Completed cleanly";
 }
 
-function analyzeTrajectory(
+function queryRelevanceScore(
+  queryId: string,
+  turn: { isEdit: boolean; isTest: boolean; isFinish: boolean; hasError: boolean; content: string }
+): number {
+  const low = turn.content.toLowerCase();
+  if (queryId === "passed_own_tests_failed_eval") {
+    if (turn.isTest || turn.isFinish) return 0.9;
+    if (/pass|verif|test|all tests|finish|submit/.test(low)) return 0.7;
+    return 0.1;
+  }
+  if (queryId === "stuck_in_loop") {
+    if (turn.hasError) return 0.85;
+    if (/retry|again|same|stuck|repeat/.test(low)) return 0.65;
+    return 0.1;
+  }
+  if (queryId === "max_iterations_exhausted") {
+    if (turn.isEdit || turn.isTest) return 0.7;
+    return 0.2;
+  }
+  if (queryId === "infra_timeout") {
+    if (turn.hasError || /timeout|unavailable|connection/.test(low)) return 0.9;
+    return 0.05;
+  }
+  return turn.isEdit || turn.isTest || turn.hasError ? 0.5 : 0.15;
+}
+
+function analyzeTurns(
   steps: StepItem[],
   flaggedStep?: number | null,
-  evidenceSnippet = ""
-): BehavioralStep[] {
+  evidenceSnippet = "",
+  activeQueryId = "all"
+): AnalyzedTurn[] {
   const keywords = evidenceSnippet
     .split(/\W+/)
     .filter((w) => w.length >= 4)
     .slice(0, 6);
-
-  // Track exact repeated tool signatures to surface repetitive loops
-  const sigCount = new Map<string, number>();
 
   const raw = steps.map((step, index) => {
     const hasError = step.tool_calls.some((c) => c.is_error || (c.exit_code ?? 0) !== 0);
     let isEdit = false;
     let isTest = false;
     let isFinish = false;
-    let isLoopTrigger = false;
-    let maxRep = 1;
-    let codeChangeSummary = "";
-    const touchedFiles: string[] = [];
     let primaryHeadline = "";
     let outcomeNote = "";
+    let errorType = "";
+    const fileSet = new Set<string>();
+    const sigs: string[] = [];
 
     for (const call of step.tool_calls) {
       const f = shortPath(call.target_path);
-      if (f) touchedFiles.push(f);
-      const n = (sigCount.get(call.command_signature) ?? 0) + 1;
-      sigCount.set(call.command_signature, n);
-      if (n > maxRep) maxRep = n;
-      if (n >= 3) isLoopTrigger = true;
+      if (f) fileSet.add(f);
+      for (const extraF of extractFilesFromText(call.command || "")) fileSet.add(extraF);
+      if (call.command_signature) sigs.push(call.command_signature);
+      if (call.is_error && call.output && !errorType) {
+        errorType = extractErrorType(call.output);
+      }
 
       const cmd = (call.command || "").trim();
       if (call.tool_name === "finish") {
         isFinish = true;
-        primaryHeadline = "Submitted final answer & finished";
+        primaryHeadline = "Submitted final patch";
         outcomeNote = cmd.replace(/^finish:\s*/i, "");
       } else if (call.tool_name === "str_replace_editor") {
         if (cmd.startsWith("str_replace")) {
           isEdit = true;
-          codeChangeSummary = summarizeCodeDiff(cmd);
-          primaryHeadline = `Edited ${f || "source file"}${codeChangeSummary ? ` (${codeChangeSummary})` : ""}`;
+          const delta = summarizeCodeDiff(cmd);
+          primaryHeadline = `Edited ${f || "file"}${delta ? ` (${delta})` : ""}`;
         } else if (cmd.startsWith("create")) {
           isEdit = true;
-          primaryHeadline = `Created new file ${f || "file"}`;
+          primaryHeadline = `Created ${f || "file"}`;
         } else {
-          primaryHeadline = primaryHeadline || `Inspected ${f || "workspace"}`;
+          primaryHeadline = primaryHeadline || `Read ${f || "directory"}`;
         }
       } else if (call.tool_name === "execute_bash") {
         const firstLine = cmd.split("\n")[0];
         const low = firstLine.toLowerCase();
         if (/pytest|unittest|nosetests|python -m test|tox|cargo test/.test(low)) {
           isTest = true;
-          const res = summarizeTestResult(call.output || "", Boolean(call.is_error));
-          primaryHeadline = `Ran test suite — ${call.is_error ? "FAILED" : "PASSED"}`;
-          outcomeNote = res;
+          outcomeNote = summarizeTestResult(call.output || "", Boolean(call.is_error));
+          primaryHeadline = `Ran tests — ${call.is_error ? "FAILED" : "PASSED"}`;
         } else {
           const shortCmd = firstLine.slice(0, 56) + (firstLine.length > 56 ? "…" : "");
-          primaryHeadline = primaryHeadline || `Ran shell command: ${shortCmd}`;
-          if (call.is_error && call.output) {
-            outcomeNote = summarizeTestResult(call.output, true);
-          }
+          primaryHeadline = primaryHeadline || `Ran shell: ${shortCmd}`;
+          if (call.is_error && call.output) outcomeNote = summarizeTestResult(call.output, true);
         }
       }
     }
 
-    if (isLoopTrigger) {
-      primaryHeadline = `Repeated identical action (${maxRep}×) — ${primaryHeadline || "stuck in loop"}`;
-    }
     if (!primaryHeadline) {
       primaryHeadline = makeQueryBiasedSnippet(step.content || step.thinking, keywords, 80) || "Planned next step";
     }
-
     const proseSource = [step.content, outcomeNote, step.thinking].filter(Boolean).join(" ");
-    const behaviorSnippet = makeQueryBiasedSnippet(proseSource, keywords, 165);
+    const behaviorSnippet = makeQueryBiasedSnippet(proseSource, keywords, 160);
     const hasCodeOrRaw = step.tool_calls.some((c) => Boolean(c.command || c.output));
+    const touchedFiles = Array.from(fileSet);
+
+    const primarySig = sigs[0] || `${step.stage_hint}:${touchedFiles[0] || ""}`;
+    const redundancyKey = `${primarySig}|${hasError ? `err:${errorType}` : "ok"}`;
 
     return {
       step,
@@ -182,11 +243,11 @@ function analyzeTrajectory(
       isEdit,
       isTest,
       isFinish,
-      isLoopTrigger,
-      repeatCount: maxRep,
       hasCodeOrRaw,
-      touchedFiles: Array.from(new Set(touchedFiles)),
-      codeChangeSummary,
+      touchedFiles,
+      signatures: sigs,
+      redundancyKey,
+      errorType,
       headline: primaryHeadline,
       behaviorSnippet,
     };
@@ -205,103 +266,152 @@ function analyzeTrajectory(
 
   return raw.map((r, idx) => {
     const isFlagged = flaggedStep != null && r.step.step_number === flaggedStep;
-    let api = 0.2;
+    let structScore = 0.15;
     let roleTag = "Explore";
 
     if (isFlagged) {
-      api = 1.0;
-      roleTag = "Flagged evidence";
-    } else if (r.isLoopTrigger && r.repeatCount === 3) {
-      api = 0.98;
-      roleTag = "Loop starts";
+      structScore = 1.0;
+      roleTag = "Flagged";
     } else if (idx === raw.length - 1 || r.isFinish) {
-      api = 0.96;
-      roleTag = r.isFinish ? "Submission" : "Final turn";
+      structScore = 0.95;
+      roleTag = r.isFinish ? "Submit" : "Final";
     } else if (idx === 0) {
-      api = 0.92;
-      roleTag = "Opening plan";
+      structScore = 0.9;
+      roleTag = "Start";
     } else if (idx === lastTestIdx) {
-      api = 0.9;
-      roleTag = r.hasError ? "Failing test" : "Final test";
+      structScore = 0.88;
+      roleTag = r.hasError ? "Test fail" : "Final test";
     } else if (idx === firstEditIdx) {
-      api = 0.88;
+      structScore = 0.84;
       roleTag = "First edit";
     } else if (idx === lastEditIdx && lastEditIdx !== firstEditIdx) {
-      api = 0.85;
-      roleTag = "Final edit";
+      structScore = 0.8;
+      roleTag = "Last edit";
     } else if (idx === firstErrIdx) {
-      api = 0.84;
+      structScore = 0.78;
       roleTag = "First error";
-    } else if (r.isLoopTrigger) {
-      api = 0.62;
-      roleTag = `Repeat ${r.repeatCount}×`;
     } else if (r.isEdit) {
-      api = 0.6;
+      structScore = 0.56;
       roleTag = "Edit";
     } else if (r.isTest) {
-      api = 0.58;
-      roleTag = r.hasError ? "Failed test" : "Test run";
+      structScore = 0.54;
+      roleTag = r.hasError ? "Test fail" : "Test";
     } else if (r.hasError) {
-      api = 0.56;
+      structScore = 0.52;
       roleTag = "Error";
     } else if (r.step.stage_hint === "plan" && r.step.content.length > 80) {
-      api = 0.48;
-      roleTag = "Reasoning";
+      structScore = 0.42;
+      roleTag = "Plan";
     }
 
-    return { ...r, api, roleTag };
+    const queryRel = queryRelevanceScore(activeQueryId, {
+      isEdit: r.isEdit,
+      isTest: r.isTest,
+      isFinish: r.isFinish,
+      hasError: r.hasError,
+      content: r.step.content,
+    });
+
+    return { ...r, structScore, queryRel, roleTag };
   });
 }
 
-function buildBridgeInfo(hidden: BehavioralStep[]) {
+// Build causal graph: temporal edges (w=1.0), shared file artifact edges (w=0.35), shared error/signature edges (w=0.35)
+function buildCausalGraph(turns: AnalyzedTurn[]): CausalEdge[][] {
+  const n = turns.length;
+  const adj: CausalEdge[][] = Array.from({ length: n }, () => []);
+  const addBidirectional = (a: number, b: number, weight: number, reason: string) => {
+    if (a === b) return;
+    adj[a].push({ to: b, weight, reason });
+    adj[b].push({ to: a, weight, reason });
+  };
+
+  for (let i = 0; i < n - 1; i++) {
+    addBidirectional(i, i + 1, 1.0, "adjacent");
+  }
+
+  // Artifact edges: link edits, tests, errors, and final submission touching the same file F
+  const lastByFile = new Map<string, number>();
+  for (let i = 0; i < n; i++) {
+    const t = turns[i];
+    if (!t.isEdit && !t.isTest && !t.hasError && !t.isFinish) continue;
+    for (const f of t.touchedFiles) {
+      const prev = lastByFile.get(f);
+      if (prev !== undefined && Math.abs(i - prev) > 1) {
+        addBidirectional(prev, i, 0.35, `shared file ${f}`);
+      }
+      lastByFile.set(f, i);
+    }
+  }
+
+  // Error/signature edges: link identical failing signatures
+  const lastByErr = new Map<string, number>();
+  for (let i = 0; i < n; i++) {
+    const t = turns[i];
+    if (!t.hasError || !t.errorType) continue;
+    const prev = lastByErr.get(t.errorType);
+    if (prev !== undefined && Math.abs(i - prev) > 1) {
+      addBidirectional(prev, i, 0.4, `same ${t.errorType}`);
+    }
+    lastByErr.set(t.errorType, i);
+  }
+
+  return adj;
+}
+
+// Dijkstra multi-source shortest path from focal anchor set F
+function computeGraphDistances(
+  n: number,
+  adj: CausalEdge[][],
+  foci: number[]
+): { dist: number[]; linkReason: (string | null)[] } {
+  const dist = Array(n).fill(Infinity);
+  const linkReason: (string | null)[] = Array(n).fill(null);
+  const visited = Array(n).fill(false);
+
+  for (const f of foci) {
+    if (f >= 0 && f < n) dist[f] = 0;
+  }
+
+  for (let iter = 0; iter < n; iter++) {
+    let u = -1;
+    let best = Infinity;
+    for (let i = 0; i < n; i++) {
+      if (!visited[i] && dist[i] < best) {
+        best = dist[i];
+        u = i;
+      }
+    }
+    if (u === -1 || best === Infinity) break;
+    visited[u] = true;
+    for (const edge of adj[u]) {
+      const cand = dist[u] + edge.weight;
+      if (cand < dist[edge.to]) {
+        dist[edge.to] = cand;
+        linkReason[edge.to] = edge.reason !== "adjacent" ? edge.reason : linkReason[u];
+      }
+    }
+  }
+  return { dist, linkReason };
+}
+
+function buildBridgeInfo(hidden: AnalyzedTurn[]) {
   const edits = hidden.filter((h) => h.isEdit).length;
   const tests = hidden.filter((h) => h.isTest).length;
   const errors = hidden.filter((h) => h.hasError).length;
-  const loops = hidden.filter((h) => h.isLoopTrigger).length;
   const views = Math.max(0, hidden.length - edits - tests);
   const files = Array.from(new Set(hidden.flatMap((h) => h.touchedFiles))).slice(0, 3);
-
   const parts: string[] = [];
-  if (views > 0) parts.push(`${views} file/repo read${views === 1 ? "" : "s"}`);
+  if (views > 0) parts.push(`${views} read${views === 1 ? "" : "s"}`);
   if (edits > 0) parts.push(`${edits} edit${edits === 1 ? "" : "s"}`);
-  if (tests > 0) parts.push(`${tests} test run${tests === 1 ? "" : "s"}`);
+  if (tests > 0) parts.push(`${tests} test${tests === 1 ? "" : "s"}`);
   const summary = parts.join(" · ") + (files.length ? ` (${files.join(", ")})` : "");
-  return { summary, errors, loops, edits, tests };
-}
-
-function highlightKeywords(text: string, snippet: string): React.ReactNode {
-  if (!text) return null;
-  const tokens = Array.from(
-    new Set(
-      [
-        ...snippet.split(/\W+/).filter((w) => w.length >= 5),
-        "AssertionError",
-        "FAILED",
-        "PASSED",
-        "Timeout",
-        "StuckInLoop",
-      ].slice(0, 8)
-    )
-  );
-  if (tokens.length === 0) return text;
-  const escaped = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const re = new RegExp(`(${escaped.join("|")})`, "gi");
-  const parts = text.split(re);
-  return parts.map((part, i) =>
-    re.test(part) ? (
-      <mark key={i} className="evidence-span">
-        {part}
-      </mark>
-    ) : (
-      <React.Fragment key={i}>{part}</React.Fragment>
-    )
-  );
+  return { summary, errors };
 }
 
 const ContextFoldedOutput: React.FC<{ text: string; isError?: boolean }> = ({ text, isError }) => {
   const [showAll, setShowAll] = useState(false);
   const lines = useMemo(() => text.split("\n"), [text]);
-
   const anchorIdx = useMemo(() => {
     const idx = lines.findIndex((l) =>
       /FAILED|Error:|AssertionError|Traceback|SyntaxError|passed|failed/.test(l)
@@ -311,30 +421,26 @@ const ContextFoldedOutput: React.FC<{ text: string; isError?: boolean }> = ({ te
 
   if (showAll || lines.length <= 10) {
     return (
-      <pre className={`mono-pre ${isError ? "" : "light"}`} style={{ maxHeight: 280 }}>
+      <pre className={`mono-pre ${isError ? "" : "light"}`} style={{ maxHeight: 260 }}>
         {text}
       </pre>
     );
   }
-
   const start = Math.max(0, anchorIdx - 2);
   const end = Math.min(lines.length, anchorIdx + 5);
-  const above = start;
-  const below = lines.length - end;
-
   return (
     <div className="folded-log-box">
-      {above > 0 && (
+      {start > 0 && (
         <button className="folded-log-btn" onClick={() => setShowAll(true)}>
-          ··· {above} lines above hidden — click to show full output
+          ··· {start} lines above hidden — show full output
         </button>
       )}
       <pre className={`mono-pre ${isError ? "" : "light"}`} style={{ margin: 0, borderRadius: 0 }}>
         {lines.slice(start, end).join("\n")}
       </pre>
-      {below > 0 && (
+      {lines.length - end > 0 && (
         <button className="folded-log-btn" onClick={() => setShowAll(true)}>
-          ··· {below} lines below hidden — click to show full output
+          ··· {lines.length - end} lines below hidden — show full output
         </button>
       )}
     </div>
@@ -345,35 +451,40 @@ export const FisheyeTraceView: React.FC<Props> = ({
   trace,
   flaggedStep,
   evidenceSnippet = "",
+  activeQueryId = "all",
   jumpTargetStep,
   onJumpHandled,
 }) => {
   const [zoom, setZoom] = useState<ZoomPreset>("overview");
   const [focusIdx, setFocusIdx] = useState<number>(0);
   const [manualReveals, setManualReveals] = useState<Set<number>>(new Set());
-  const [showProblem, setShowProblem] = useState<boolean>(false);
+  const [expandedUserMsg, setExpandedUserMsg] = useState<boolean>(false);
 
-  const items = useMemo(
-    () => analyzeTrajectory(trace.steps, flaggedStep, evidenceSnippet),
-    [trace.steps, flaggedStep, evidenceSnippet]
+  const turns = useMemo(
+    () => analyzeTurns(trace.steps, flaggedStep, evidenceSnippet, activeQueryId),
+    [trace.steps, flaggedStep, evidenceSnippet, activeQueryId]
   );
 
-  // Default focus = flagged turn (or final turn) so the fisheye opens right on the key moment
+  const causalAdj = useMemo(() => buildCausalGraph(turns), [turns]);
+  const userSummary = useMemo(
+    () => extractUserSummary(trace.problem_statement),
+    [trace.problem_statement]
+  );
+
+  const flaggedIdx = useMemo(() => {
+    if (flaggedStep == null) return -1;
+    return turns.findIndex((t) => t.step.step_number === flaggedStep);
+  }, [turns, flaggedStep]);
+
   useEffect(() => {
     setManualReveals(new Set());
-    setShowProblem(false);
-    if (flaggedStep != null) {
-      const idx = items.findIndex((it) => it.step.step_number === flaggedStep);
-      if (idx >= 0) {
-        setFocusIdx(idx);
-        return;
-      }
-    }
-    setFocusIdx(Math.max(0, items.length - 1));
-  }, [trace.trajectory_id, flaggedStep, items.length]);
+    setExpandedUserMsg(false);
+    if (flaggedIdx >= 0) setFocusIdx(flaggedIdx);
+    else setFocusIdx(Math.max(0, turns.length - 1));
+  }, [trace.trajectory_id, flaggedIdx, turns.length]);
 
   const jumpToStepNumber = (stepNumber: number) => {
-    const idx = items.findIndex((it) => it.step.step_number === stepNumber);
+    const idx = turns.findIndex((it) => it.step.step_number === stepNumber);
     if (idx >= 0) {
       setFocusIdx(idx);
       setManualReveals((prev) => new Set(prev).add(stepNumber));
@@ -391,132 +502,154 @@ export const FisheyeTraceView: React.FC<Props> = ({
     }
   }, [jumpTargetStep]);
 
-  // Furnas DOI(x) = API(x) - lambda * distance(x, focus)
-  // Plus a local neighborhood boost so neighbors around the focused turn stay legible!
-  const doiConfig =
-    zoom === "overview"
-      ? { threshold: 0.82, neighborRadius: 1 }
-      : zoom === "balanced"
-      ? { threshold: 0.52, neighborRadius: 2 }
-      : { threshold: 0.0, neighborRadius: 999 };
+  // Multi-focal set F = { clicked focus, flagged anchor }
+  const { dist, linkReason } = useMemo(() => {
+    const foci = [focusIdx];
+    if (flaggedIdx >= 0 && flaggedIdx !== focusIdx) foci.push(flaggedIdx);
+    return computeGraphDistances(turns.length, causalAdj, foci);
+  }, [turns.length, causalAdj, focusIdx, flaggedIdx]);
 
-  const blocks = useMemo(() => {
-    const result: Array<
-      | { kind: "step"; item: BehavioralStep; isFocus: boolean; isNeighbor: boolean }
-      | { kind: "gap"; id: string; hidden: BehavioralStep[] }
-    > = [];
-    let hiddenBuf: BehavioralStep[] = [];
+  // Compute revisited 4-term DOI with submodular MMR redundancy folding + causal closure
+  const { blocks, linkedStepNums, visibleTurnCount } = useMemo(() => {
+    const threshold = zoom === "overview" ? 0.52 : zoom === "balanced" ? 0.24 : -99;
+    const alpha = 0.65;
+    const beta = 0.25;
+    const gamma = 0.22;
+    const delta = 0.55;
 
-    const flush = () => {
-      if (hiddenBuf.length === 0) return;
-      result.push({
-        kind: "gap",
-        id: `${hiddenBuf[0].step.step_number}-${hiddenBuf[hiddenBuf.length - 1].step.step_number}`,
-        hidden: hiddenBuf,
-      });
-      hiddenBuf = [];
-    };
+    const selected = new Set<number>();
+    const seenRedundancy = new Map<string, number>();
 
-    for (const item of items) {
-      const dist = Math.abs(item.index - focusIdx);
-      const isFocus = dist === 0;
-      const isNeighbor = dist > 0 && dist <= doiConfig.neighborRadius;
-      const doiScore = item.api + (isFocus ? 1.0 : isNeighbor ? 0.65 : 0);
-      const visible =
-        doiScore >= doiConfig.threshold || manualReveals.has(item.step.step_number);
+    // Greedy selection in descending baseline DOI order so MMR redundancy folds repeated identical retries
+    const baseScores = turns.map((t, i) => ({
+      i,
+      base: alpha * t.structScore + beta * t.queryRel - gamma * Math.min(dist[i], 6),
+    }));
+    baseScores.sort((a, b) => b.base - a.base);
 
-      if (visible) {
-        flush();
-        result.push({ kind: "step", item, isFocus, isNeighbor });
-      } else {
-        hiddenBuf.push(item);
+    for (const entry of baseScores) {
+      const t = turns[entry.i];
+      const isFocus = entry.i === focusIdx;
+      const isManual = manualReveals.has(t.step.step_number);
+      const repCount = seenRedundancy.get(t.redundancyKey) ?? 0;
+      const redundPenalty = repCount > 0 ? delta : 0;
+      const finalDoi = entry.base - redundPenalty;
+
+      if (isFocus || isManual || zoom === "full" || finalDoi >= threshold) {
+        selected.add(entry.i);
+        seenRedundancy.set(t.redundancyKey, repCount + 1);
       }
     }
-    flush();
-    return result;
-  }, [items, focusIdx, doiConfig.threshold, doiConfig.neighborRadius, manualReveals]);
 
-  const storySteps = useMemo(() => {
-    const viewed = new Set(items.filter((i) => !i.isEdit && !i.isTest).flatMap((i) => i.touchedFiles)).size;
-    const edited = new Set(items.filter((i) => i.isEdit).flatMap((i) => i.touchedFiles)).size;
-    const tests = items.filter((i) => i.isTest);
-    const loops = items.filter((i) => i.isLoopTrigger).length;
-    const outcome =
-      trace.reward >= 0.5
-        ? "Passed repo eval"
-        : trace.stop_reason === "stuck_in_loop"
-        ? "Aborted: stuck in loop"
-        : trace.stop_reason === "max_iterations"
-        ? "Aborted: hit 100-turn limit"
-        : trace.stop_reason === "infra_error"
-        ? "Aborted: API timeout"
-        : "Submitted, failed repo eval";
-    const pills = [
-      `Read ${viewed || "repo"} file${viewed === 1 ? "" : "s"}`,
-      edited > 0 ? `Edited ${edited} file${edited === 1 ? "" : "s"}` : "No edits",
-      tests.length > 0
-        ? `Ran tests ${tests.length}× (${tests.filter((t) => !t.hasError).length} pass, ${tests.filter((t) => t.hasError).length} fail)`
-        : "No test runs",
-    ];
-    if (loops > 0) pills.push(`Repeated action loop`);
-    pills.push(outcome);
-    return pills;
-  }, [items, trace.reward, trace.stop_reason]);
+    // Causal closure: if a test failure or submission is visible, include the most recent edit to any shared file
+    for (const idx of Array.from(selected)) {
+      const t = turns[idx];
+      if ((t.isTest && t.hasError) || t.isFinish) {
+        for (const f of t.touchedFiles) {
+          for (let j = idx - 1; j >= 0; j--) {
+            if (turns[j].isEdit && turns[j].touchedFiles.includes(f)) {
+              selected.add(j);
+              break;
+            }
+          }
+        }
+      }
+    }
 
-  const visibleStepCount = blocks.filter((b) => b.kind === "step").length;
-  const focusedStepNum = items[focusIdx]?.step.step_number ?? 1;
+    // Highlight turns causally linked to the user's clicked focus via artifact/error edges
+    const linked = new Set<number>();
+    for (const edge of causalAdj[focusIdx] ?? []) {
+      if (edge.reason !== "adjacent") {
+        linked.add(turns[edge.to].step.step_number);
+      }
+    }
 
-  const revealInGap = (hidden: BehavioralStep[], onlyDecisions: boolean) => {
-    const picks = onlyDecisions ? hidden.filter((h) => h.api >= 0.5) : hidden;
-    const target = picks.length > 0 ? picks : hidden;
+    // Build ordered stream of visible turns, folded repetition motifs, and collapsed gap bridges
+    type Block =
+      | {
+          kind: "step";
+          item: AnalyzedTurn;
+          isFocus: boolean;
+          causalLabel: string | null;
+          foldedRepeats: AnalyzedTurn[];
+        }
+      | { kind: "gap"; id: string; hidden: AnalyzedTurn[] };
+
+    const out: Block[] = [];
+    let gapBuf: AnalyzedTurn[] = [];
+
+    const flushGap = () => {
+      if (gapBuf.length === 0) return;
+      out.push({
+        kind: "gap",
+        id: `${gapBuf[0].step.step_number}-${gapBuf[gapBuf.length - 1].step.step_number}`,
+        hidden: gapBuf,
+      });
+      gapBuf = [];
+    };
+
+    let i = 0;
+    while (i < turns.length) {
+      if (selected.has(i)) {
+        flushGap();
+        const cur = turns[i];
+        // Fold consecutive hidden duplicates with the same redundancyKey right into a loop motif badge on this turn
+        const foldedRepeats: AnalyzedTurn[] = [];
+        let j = i + 1;
+        while (
+          j < turns.length &&
+          !selected.has(j) &&
+          turns[j].redundancyKey === cur.redundancyKey
+        ) {
+          foldedRepeats.push(turns[j]);
+          j++;
+        }
+        const directEdge = (causalAdj[focusIdx] ?? []).find(
+          (e) => e.to === i && e.reason !== "adjacent"
+        );
+        const causalLabel =
+          i !== focusIdx
+            ? directEdge?.reason ?? (dist[i] < 1.0 && Math.abs(i - focusIdx) > 1 ? linkReason[i] : null)
+            : null;
+        out.push({
+          kind: "step",
+          item: cur,
+          isFocus: i === focusIdx,
+          causalLabel,
+          foldedRepeats,
+        });
+        i = j;
+      } else {
+        gapBuf.push(turns[i]);
+        i++;
+      }
+    }
+    flushGap();
+
+    return {
+      blocks: out,
+      linkedStepNums: linked,
+      visibleTurnCount: out.filter((b) => b.kind === "step").length,
+    };
+  }, [turns, causalAdj, dist, linkReason, focusIdx, zoom, manualReveals]);
+
+  const focusedStepNum = turns[focusIdx]?.step.step_number ?? 1;
+
+  const revealTurns = (list: AnalyzedTurn[]) => {
     setManualReveals((prev) => {
       const next = new Set(prev);
-      for (const h of target) next.add(h.step.step_number);
+      for (const t of list) next.add(t.step.step_number);
       return next;
     });
   };
 
   return (
     <div data-testid="fisheye-trace-view">
-      {/* Coherent 1-line Behavioral Arc */}
-      <div className="story-arc-bar">
-        {storySteps.map((s, i) => (
-          <React.Fragment key={i}>
-            <span className={`story-arc-pill ${i === storySteps.length - 1 ? "outcome" : ""}`}>
-              {s}
-            </span>
-            {i < storySteps.length - 1 && <span className="story-arc-arrow">→</span>}
-          </React.Fragment>
-        ))}
-      </div>
-
-      {/* Optional collapsible GitHub Issue */}
-      {trace.problem_statement && (
-        <div className="issue-prompt-box">
-          <div
-            style={{ display: "flex", justifyContent: "space-between", cursor: "pointer", alignItems: "center" }}
-            onClick={() => setShowProblem((v) => !v)}
-          >
-            <strong style={{ fontSize: 12.5 }}>
-              GitHub Issue Prompt ({trace.repo ?? trace.task_id})
-            </strong>
-            <span style={{ fontSize: 12, color: "var(--accent)", fontWeight: 500 }}>
-              {showProblem ? "Hide ▲" : "Read issue ▼"}
-            </span>
-          </div>
-          {showProblem && (
-            <pre className="mono-pre light" style={{ maxHeight: 220, marginTop: 8 }}>
-              {trace.problem_statement}
-            </pre>
-          )}
-        </div>
-      )}
-
-      {/* DOI Fisheye Controls */}
+      {/* Calm Fisheye Detail Controls */}
       <div className="zoom-control-bar" data-testid="fisheye-zoom-bar">
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>
-            Fisheye detail:
+          <span style={{ fontSize: 12, fontWeight: 500, color: "var(--muted)" }}>
+            Detail:
           </span>
           <div className="tab-strip">
             <button
@@ -535,7 +668,7 @@ export const FisheyeTraceView: React.FC<Props> = ({
                 setManualReveals(new Set());
               }}
             >
-              Decisions &amp; edits
+              Decisions
             </button>
             <button
               className={`tab-btn ${zoom === "full" ? "active" : ""}`}
@@ -544,39 +677,62 @@ export const FisheyeTraceView: React.FC<Props> = ({
                 setManualReveals(new Set());
               }}
             >
-              All turns ({items.length})
+              All ({turns.length})
             </button>
           </div>
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <span className="meta-pill">
-            Focus: Turn #{focusedStepNum} · Showing {visibleStepCount} of {items.length}
-          </span>
-          <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-            Code hidden by default
+            Focus #{focusedStepNum} · {visibleTurnCount}/{turns.length} turns
           </span>
           {manualReveals.size > 0 && (
             <button className="btn-sm" onClick={() => setManualReveals(new Set())}>
-              Re-fold gaps
+              Re-fold
             </button>
           )}
         </div>
       </div>
 
-      {/* Execution Timeline Ribbon */}
+      {/* Calm 3-Color Timeline */}
       <StageTimelineRibbon
         steps={trace.steps}
         activeStep={focusedStepNum}
+        linkedSteps={linkedStepNums}
         onJumpStep={jumpToStepNumber}
       />
 
-      {/* Fisheye Behavioral Stream */}
+      {/* Unified Conversation Stream: USER Message #0 -> AGENT Fisheye Turns */}
       <div className="trace-stream">
+        {/* Prominent User Task Message */}
+        <div className="user-message-card" data-testid="user-message-card">
+          <div className="fisheye-card-head">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+              <span className="speaker-pill user-pill">USER</span>
+              <span className="turn-headline">{userSummary.headline}</span>
+            </div>
+            {userSummary.full.length > 220 && (
+              <button
+                className="btn-sm"
+                onClick={() => setExpandedUserMsg((v) => !v)}
+              >
+                {expandedUserMsg ? "Collapse prompt" : "Read full prompt"}
+              </button>
+            )}
+          </div>
+          {!expandedUserMsg ? (
+            <div className="fisheye-snippet">{userSummary.preview}</div>
+          ) : (
+            <pre className="mono-pre light" style={{ maxHeight: 280, marginTop: 8 }}>
+              {userSummary.full}
+            </pre>
+          )}
+        </div>
+
         {blocks.map((block) => {
           if (block.kind === "gap") {
             const info = buildBridgeInfo(block.hidden);
-            const decisionCount = block.hidden.filter((h) => h.api >= 0.5).length;
             const midItem = block.hidden[Math.floor(block.hidden.length / 2)];
+            const keyItems = block.hidden.filter((h) => h.structScore >= 0.5);
             return (
               <div
                 key={`gap-${block.id}`}
@@ -586,35 +742,23 @@ export const FisheyeTraceView: React.FC<Props> = ({
                 <div className="trace-gap-info">
                   <span className="trace-gap-dots">···</span>
                   <strong>
-                    {block.hidden.length} turn{block.hidden.length === 1 ? "" : "s"}
+                    {block.hidden.length} agent turn{block.hidden.length === 1 ? "" : "s"}
                   </strong>
                   <span className="trace-gap-summary">{info.summary}</span>
                   {info.errors > 0 && (
                     <span className="badge danger">{info.errors} error{info.errors === 1 ? "" : "s"}</span>
                   )}
-                  {info.loops > 0 && (
-                    <span className="badge warn">↻ repeated</span>
-                  )}
                 </div>
                 <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
-                  {decisionCount > 0 && decisionCount < block.hidden.length && (
-                    <button
-                      className="btn-sm"
-                      onClick={() => revealInGap(block.hidden, true)}
-                    >
-                      + {decisionCount} key step{decisionCount === 1 ? "" : "s"}
+                  {keyItems.length > 0 && keyItems.length < block.hidden.length && (
+                    <button className="btn-sm" onClick={() => revealTurns(keyItems)}>
+                      +{keyItems.length} key
                     </button>
                   )}
-                  <button
-                    className="btn-sm"
-                    onClick={() => setFocusIdx(midItem.index)}
-                  >
+                  <button className="btn-sm" onClick={() => setFocusIdx(midItem.index)}>
                     Focus middle
                   </button>
-                  <button
-                    className="btn-sm"
-                    onClick={() => revealInGap(block.hidden, false)}
-                  >
+                  <button className="btn-sm" onClick={() => revealTurns(block.hidden)}>
                     Show all {block.hidden.length}
                   </button>
                 </div>
@@ -622,15 +766,16 @@ export const FisheyeTraceView: React.FC<Props> = ({
             );
           }
 
-          const { item, isFocus, isNeighbor } = block;
+          const { item, isFocus, causalLabel, foldedRepeats } = block;
           return (
-            <BehavioralTurnCard
+            <AgentTurnCard
               key={item.step.step_id}
               item={item}
               isFocus={isFocus}
-              isNeighbor={isNeighbor}
-              evidenceSnippet={evidenceSnippet}
+              causalLabel={causalLabel}
+              foldedRepeats={foldedRepeats}
               onFocus={() => setFocusIdx(item.index)}
+              onExpandRepeats={() => revealTurns(foldedRepeats)}
             />
           );
         })}
@@ -639,16 +784,17 @@ export const FisheyeTraceView: React.FC<Props> = ({
   );
 };
 
-const BehavioralTurnCard: React.FC<{
-  item: BehavioralStep;
+const AgentTurnCard: React.FC<{
+  item: AnalyzedTurn;
   isFocus: boolean;
-  isNeighbor: boolean;
-  evidenceSnippet: string;
+  causalLabel: string | null;
+  foldedRepeats: AnalyzedTurn[];
   onFocus: () => void;
-}> = ({ item, isFocus, isNeighbor, evidenceSnippet, onFocus }) => {
+  onExpandRepeats: () => void;
+}> = ({ item, isFocus, causalLabel, foldedRepeats, onFocus, onExpandRepeats }) => {
   const [showRawCode, setShowRawCode] = useState(false);
   const [showFullProse, setShowFullProse] = useState(false);
-  const { step, roleTag, headline, behaviorSnippet, hasError, isLoopTrigger, hasCodeOrRaw } = item;
+  const { step, roleTag, headline, behaviorSnippet, hasError, hasCodeOrRaw } = item;
 
   useEffect(() => {
     if (!isFocus) {
@@ -657,62 +803,61 @@ const BehavioralTurnCard: React.FC<{
     }
   }, [isFocus]);
 
-  const badgeTone =
-    roleTag === "Flagged evidence" || isLoopTrigger || hasError
-      ? "danger"
-      : roleTag === "Submission" || roleTag === "Final test"
-      ? "ok"
-      : item.api >= 0.85
-      ? "info"
-      : "";
+  const roleTone = hasError || roleTag === "Flagged" ? "danger" : roleTag === "Submit" ? "ok" : "";
 
   return (
     <div
+      data-testid="fisheye-card"
       data-step={step.step_number}
       data-focused={isFocus ? "true" : "false"}
-      className={`fisheye-card ${isFocus ? "is-focus" : isNeighbor ? "is-neighbor" : "is-landmark"} ${
+      className={`fisheye-card ${isFocus ? "is-focus" : causalLabel ? "is-linked" : ""} ${
         hasError ? "has-error" : ""
       }`}
       onClick={() => {
         if (!isFocus) onFocus();
       }}
     >
-      {/* Line 1: Crisp Behavioral Action Headline (always visible, zero code) */}
       <div className="fisheye-card-head">
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-          <span className={`turn-num-pill ${isFocus ? "focus-pill" : ""}`}>
-            #{step.step_number}
+          <span className={`speaker-pill ${isFocus ? "focus-pill" : ""}`}>
+            AGENT #{step.step_number}
           </span>
-          <span className={`badge ${badgeTone}`}>{roleTag}</span>
+          <span className={`badge ${roleTone}`}>{roleTag}</span>
+          {causalLabel && (
+            <span className="badge info" data-testid="causal-link-badge">
+              Linked: {causalLabel}
+            </span>
+          )}
           <span className="turn-headline">{headline}</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          {isFocus && <span className="badge info">Focused</span>}
-          {!isFocus && (
-            <span style={{ fontSize: 11, color: "var(--muted)" }}>Click to focus</span>
+          {foldedRepeats.length > 0 && (
+            <button
+              className="btn-sm"
+              data-testid="folded-repeat-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onExpandRepeats();
+              }}
+            >
+              ↻ +{foldedRepeats.length} identical
+            </button>
           )}
+          {!isFocus && <span style={{ fontSize: 11, color: "var(--muted)" }}>Focus</span>}
         </div>
       </div>
 
-      {/* Line 2: Google-Style 2-Line Behavioral Snippet (query-biased scent, no code dump) */}
       {behaviorSnippet && (
         <div className="fisheye-snippet">
-          {highlightKeywords(
-            showFullProse ? stripCodeFences(step.content || step.thinking) : behaviorSnippet,
-            evidenceSnippet
-          )}
+          {showFullProse ? stripCodeAndNoise(step.content || step.thinking) : behaviorSnippet}
         </div>
       )}
 
-      {/* Focused Turn Extras: Full reasoning + ON-DEMAND Code / Raw Output */}
       {isFocus && (
         <div className="fisheye-focus-footer" onClick={(e) => e.stopPropagation()}>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             {(step.content.length > 170 || step.thinking.length > 100) && (
-              <button
-                className="btn-sm"
-                onClick={() => setShowFullProse((v) => !v)}
-              >
+              <button className="btn-sm" onClick={() => setShowFullProse((v) => !v)}>
                 {showFullProse ? "Show 2-line preview" : "Read full reasoning"}
               </button>
             )}
@@ -736,9 +881,7 @@ const BehavioralTurnCard: React.FC<{
                     {call.tool_name}
                     {call.target_path ? ` · ${shortPath(call.target_path)}` : ""}
                   </div>
-                  {call.command && (
-                    <ContextFoldedOutput text={call.command} isError={false} />
-                  )}
+                  {call.command && <ContextFoldedOutput text={call.command} isError={false} />}
                   {call.output && (
                     <div style={{ marginTop: 6 }}>
                       <ContextFoldedOutput text={call.output} isError={Boolean(call.is_error)} />

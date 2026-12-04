@@ -4,19 +4,14 @@ import type { StepItem } from "../types";
 interface Props {
   steps: StepItem[];
   activeStep: number | null;
+  linkedSteps?: Set<number>;
   onJumpStep: (stepNumber: number) => void;
 }
-
-const STAGE_META: Record<string, { color: string; label: string }> = {
-  search: { color: "#0284c7", label: "Explore / View" },
-  plan: { color: "#7c3aed", label: "Think / Plan" },
-  execute: { color: "#d97706", label: "Edit / Bash" },
-  verify: { color: "#16a34a", label: "Test / Finish" },
-};
 
 export const StageTimelineRibbon: React.FC<Props> = ({
   steps,
   activeStep,
+  linkedSteps,
   onJumpStep,
 }) => {
   if (steps.length === 0) return null;
@@ -34,19 +29,25 @@ export const StageTimelineRibbon: React.FC<Props> = ({
           gap: 6,
         }}
       >
-        <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted)" }}>
-          Execution Timeline (click any block to jump to that step)
+        <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--muted)" }}>
+          Timeline (click any turn to move focus)
         </span>
         <div className="legend-row" style={{ fontSize: 11 }}>
-          {Object.entries(STAGE_META).map(([key, meta]) => (
-            <span key={key}>
-              <span className="legend-dot" style={{ background: meta.color }} />
-              {meta.label}
-            </span>
-          ))}
+          <span>
+            <span className="legend-dot" style={{ background: "#2563eb" }} />
+            Focus
+          </span>
+          <span>
+            <span className="legend-dot" style={{ background: "#93c5fd" }} />
+            Causally linked
+          </span>
+          <span>
+            <span className="legend-dot" style={{ background: "#475569" }} />
+            Edit / Test
+          </span>
           <span>
             <span className="legend-dot" style={{ background: "#dc2626" }} />
-            Tool Error
+            Error
           </span>
         </div>
       </div>
@@ -55,8 +56,8 @@ export const StageTimelineRibbon: React.FC<Props> = ({
         style={{
           display: "flex",
           width: "100%",
-          height: 18,
-          borderRadius: 5,
+          height: 14,
+          borderRadius: 4,
           overflow: "hidden",
           border: "1px solid var(--border)",
           background: "#f1f5f9",
@@ -65,26 +66,29 @@ export const StageTimelineRibbon: React.FC<Props> = ({
         {steps.map((step) => {
           const pct = (Math.max(1, step.tokens) / totalTok) * 100;
           const hasErr = step.tool_calls.some((c) => c.is_error || (c.exit_code ?? 0) !== 0);
-          const color = hasErr
-            ? "#dc2626"
-            : STAGE_META[step.stage_hint]?.color ?? "#64748b";
-          const isActive = activeStep === step.step_number;
+          const isFocus = activeStep === step.step_number;
+          const isLinked = Boolean(linkedSteps?.has(step.step_number));
+          const isKey = step.stage_hint === "execute" || step.stage_hint === "verify";
+
+          let color = "#cbd5e1";
+          if (isFocus) color = "#2563eb";
+          else if (hasErr) color = "#dc2626";
+          else if (isLinked) color = "#93c5fd";
+          else if (isKey) color = "#475569";
+
           return (
             <button
               key={step.step_id}
-              title={`Step #${step.step_number} · ${STAGE_META[step.stage_hint]?.label ?? step.stage_hint} · ${step.tokens} tok${hasErr ? " · ERROR" : ""}`}
+              title={`Turn #${step.step_number} · ${step.stage_hint}${hasErr ? " · error" : ""}${isLinked ? " · causally linked to focus" : ""}`}
               onClick={() => onJumpStep(step.step_number)}
               style={{
                 width: `${pct}%`,
-                minWidth: 5,
+                minWidth: 4,
                 height: "100%",
                 border: "none",
-                borderRight: "1px solid rgba(255,255,255,0.45)",
+                borderRight: "1px solid rgba(255,255,255,0.65)",
                 padding: 0,
                 background: color,
-                opacity: isActive ? 1 : 0.82,
-                outline: isActive ? "2px solid #0f172a" : "none",
-                outlineOffset: -2,
                 cursor: "pointer",
               }}
             />

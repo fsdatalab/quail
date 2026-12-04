@@ -13,16 +13,16 @@ import type {
 const LOCAL_LABELS_KEY = "quail_audit_explorer_labels_v2";
 
 const FINDING_META: Record<string, { label: string; tone: string; color: string }> = {
-  resolved: { label: "Resolved", tone: "ok", color: "#16a34a" },
+  resolved: { label: "Resolved", tone: "ok", color: "#15803d" },
   passed_own_tests_failed_eval: {
     label: "Passed own tests, failed eval",
-    tone: "warn",
-    color: "#d97706",
+    tone: "",
+    color: "#64748b",
   },
-  stuck_in_loop: { label: "Stuck in tool loop", tone: "danger", color: "#ea580c" },
-  max_iterations_exhausted: { label: "Hit 100-turn limit", tone: "danger", color: "#dc2626" },
-  infra_timeout: { label: "API / infra timeout", tone: "purple", color: "#7c3aed" },
-  wrong_patch: { label: "Wrong patch", tone: "", color: "#64748b" },
+  stuck_in_loop: { label: "Stuck in tool loop", tone: "", color: "#94a3b8" },
+  max_iterations_exhausted: { label: "Hit 100-turn limit", tone: "", color: "#cbd5e1" },
+  infra_timeout: { label: "API / infra timeout", tone: "", color: "#e2e8f0" },
+  wrong_patch: { label: "Wrong patch", tone: "", color: "#475569" },
 };
 
 const FALLBACK_PRESETS: SqlPreset[] = [
@@ -635,8 +635,8 @@ export const App: React.FC = () => {
                   <div className="audit-bar" data-testid="inline-audit-bar">
                     <div className="audit-bar-text">
                       <div>
-                        <strong style={{ color: "#991b1b" }}>
-                          Automated Label: {selectedMeta?.label ?? selectedRow.finding_label}
+                        <strong style={{ color: "var(--text)" }}>
+                          Automated label: {selectedMeta?.label ?? selectedRow.finding_label}
                         </strong>
                         {selectedRow.finding_step && (
                           <span style={{ marginLeft: 6, color: "var(--muted)" }}>
@@ -645,7 +645,7 @@ export const App: React.FC = () => {
                         )}
                       </div>
                       {selectedRow.finding_quote && (
-                        <div style={{ fontFamily: "var(--mono)", fontSize: 11.5, color: "#7f1d1d", marginTop: 3 }}>
+                        <div style={{ fontFamily: "var(--mono)", fontSize: 11.5, color: "var(--text-secondary)", marginTop: 3 }}>
                           “{selectedRow.finding_quote.slice(0, 140)}”
                         </div>
                       )}
@@ -743,6 +743,7 @@ export const App: React.FC = () => {
                     trace={trace}
                     flaggedStep={selectedRow.finding_step}
                     evidenceSnippet={selectedRow.finding_quote}
+                    activeQueryId={activePresetId}
                     jumpTargetStep={jumpTargetStep}
                     onJumpHandled={() => setJumpTargetStep(null)}
                   />
