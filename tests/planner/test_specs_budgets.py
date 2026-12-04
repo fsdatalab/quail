@@ -107,6 +107,7 @@ def test_hybrid_budget_reserves_checkpoints_and_two_execution_chunks(
         "num_state_slots": slots,
         "gdn_state_shape": (24, 32, 128, 128),
         "conv_state_shape": (24, 3, 8_192),
+        "ngram_state_shape": None,
     }
     with pytest.raises(ValueError, match="holds no checkpoint"):
         budgets.hybrid_arena_pages(model, H100_SXM, chunk, 1e7)

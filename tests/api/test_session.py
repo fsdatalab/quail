@@ -48,7 +48,7 @@ def test_session_requires_model_and_device_and_loads_the_models_tokenizer(
         sources.append(f"{name}@{revision}")
         return TOKENIZER
 
-    monkeypatch.setattr("quail.api.session.resolve_model_path", resolve)
+    monkeypatch.setattr("quail.specs.files.resolve_model_path", resolve)
     with quail.Session(CONFIG) as session:
         token_ids = session.tokenizer("hello world")
         text = session.tokenizer.decode(token_ids)
