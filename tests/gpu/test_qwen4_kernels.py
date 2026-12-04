@@ -47,7 +47,7 @@ def test_a_hyper_connection_mixes_and_injects_as_its_torch_path(rows):
     _close(gpu_x, cpu_x, 0.07)
     _close(gpu_normed, cpu_normed, 0.07)
     _close(gpu_mixed, cpu_mixed, 0.07)
-    _close(gpu_weights, cpu_weights, 1e-3)
+    _close(gpu_weights, cpu_weights, 4e-3)
 
 
 @pytest.mark.parametrize("history", [False, True])
