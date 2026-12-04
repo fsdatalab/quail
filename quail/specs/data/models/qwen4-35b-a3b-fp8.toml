@@ -23,7 +23,7 @@ kv_bytes = 2.0
 # The text model's tensors and the fp8 n-gram table, from the
 # safetensors headers; the vision tower and MTP head are not loaded.
 # An estimate until a load is measured.
-w_mem_bytes = 58_351_282_714
+w_mem_bytes = 37_870_823_962
 vocab = 248_320
 tied_head = false
 weight_precision = "fp8"
@@ -42,7 +42,7 @@ layer_kinds = [
     "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
 ]
 max_num_seqs = 512
-chunk_cap_tokens = 12_288
+chunk_cap_tokens = 32_768
 moe_backend = "triton"
 attn_output_gate = true
 gdn_key_heads = 16

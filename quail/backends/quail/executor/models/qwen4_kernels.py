@@ -81,29 +81,6 @@ def _kernels() -> dict:
                          mask=row_mask[:, None])
 
     @triton.jit
-    def ngram_embed(
-        ids_ptr, prev1_ptr, prev2_ptr, mult_ptr, vocab_ptr, offset_ptr,
-        table_ptr, scale_ptr, out_ptr, stride_table, stride_out,
-        HEADS: tl.constexpr, HEADS_PER_NGRAM: tl.constexpr, DIM: tl.constexpr,
-    ):
-        row = tl.program_id(0).to(tl.int64)
-        heads = tl.arange(0, HEADS)
-        dims = tl.arange(0, DIM)
-        current = tl.load(ids_ptr + row).to(tl.int64)
-        prev1 = tl.load(prev1_ptr + row).to(tl.int64)
-        prev2 = tl.load(prev2_ptr + row).to(tl.int64)
-        bigram = (current * tl.load(mult_ptr)) ^ (prev1 * tl.load(mult_ptr + 1))
-        trigram = bigram ^ (prev2 * tl.load(mult_ptr + 2))
-        mixed = tl.where(heads < HEADS_PER_NGRAM, bigram, trigram)
-        vocab = tl.load(vocab_ptr + heads)
-        index = mixed % vocab
-        index = tl.where(index < 0, index + vocab, index) + tl.load(offset_ptr + heads)
-        values = tl.load(table_ptr + index[:, None] * stride_table + dims[None, :])
-        scale = tl.load(scale_ptr).to(tl.float32)
-        tl.store(out_ptr + row * stride_out + heads[:, None] * DIM + dims[None, :],
-                 (values.to(tl.float32) * scale).to(tl.bfloat16))
-
-    @triton.jit
     def ngram_gate(
         kv_ptr, x_ptr, wk_ptr, wq_ptr, wc_ptr, g_ptr, gn_ptr, stride_kv,
         stride_x, stride_g, eps, gate_scale, STREAMS: tl.constexpr,
@@ -169,7 +146,7 @@ def _kernels() -> dict:
                  (gated + silu.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16))
 
     _KERNELS.update(hc_inject_norm=hc_inject_norm, hc_mix=hc_mix,
-                    ngram_embed=ngram_embed, ngram_gate=ngram_gate,
+                    ngram_gate=ngram_gate,
                     ngram_conv=ngram_conv)
     return _KERNELS
 
@@ -271,6 +248,10 @@ def ngram_embed(ids, prev1, prev2, multipliers, vocab_sizes, offsets, table,
                 scale, heads_per_ngram):
     """Hash each row's bigram and trigram and read their table rows.
 
+    The table stays in host memory: a row reads 16 of its 160 million
+    rows, so the hashed indices go to the host and the rows read come
+    back to the device.
+
     Args:
         ids: (rows,) token ids.
         prev1: (rows,) the token before each row, or the reset token.
@@ -278,7 +259,7 @@ def ngram_embed(ids, prev1, prev2, multipliers, vocab_sizes, offsets, table,
         multipliers: (3,) int64 hash multipliers.
         vocab_sizes: (heads,) int64 rows of each hash head's table part.
         offsets: (heads,) int64 first row of each head's part.
-        table: (table rows, dim) fp8 table.
+        table: (table rows, dim) fp8 table, in host memory.
         scale: (1,) the table's dequantization scale.
         heads_per_ngram: Hash heads per n-gram length.
 
@@ -288,26 +269,16 @@ def ngram_embed(ids, prev1, prev2, multipliers, vocab_sizes, offsets, table,
     import torch
 
     rows, (heads, dim) = ids.shape[0], (vocab_sizes.shape[0], table.shape[1])
-    if not ids.is_cuda:
-        current, one, two = ids.long(), prev1.long(), prev2.long()
-        bigram = current * multipliers[0] ^ one * multipliers[1]
-        trigram = bigram ^ two * multipliers[2]
-        mixed = torch.where(
-            torch.arange(heads) < heads_per_ngram, bigram[:, None], trigram[:, None])
-        index = torch.remainder(mixed, vocab_sizes) + offsets
-        values = table[index].float() * scale.float()
-        return values.to(torch.bfloat16).reshape(rows, heads * dim)
-    out = torch.empty((rows, heads * dim), dtype=torch.bfloat16, device=ids.device)
-    if rows == 0:
-        return out
-    launch_triton(
-        _kernels()["ngram_embed"], (rows,),
-        (ids, prev1, prev2, multipliers, vocab_sizes, offsets, table, scale,
-         out, table.stride(0), out.stride(0)),
-        key=(heads, heads_per_ngram, dim),
-        kwargs=dict(HEADS=heads, HEADS_PER_NGRAM=heads_per_ngram, DIM=dim,
-                    num_warps=4))
-    return out
+    current, one, two = ids.long(), prev1.long(), prev2.long()
+    bigram = current * multipliers[0] ^ one * multipliers[1]
+    trigram = bigram ^ two * multipliers[2]
+    mixed = torch.where(
+        torch.arange(heads, device=ids.device) < heads_per_ngram,
+        bigram[:, None], trigram[:, None])
+    index = torch.remainder(mixed, vocab_sizes) + offsets
+    values = table[index.reshape(-1).to(table.device)].to(ids.device)
+    values = values.float() * scale.float()
+    return values.to(torch.bfloat16).reshape(rows, heads * dim)
 
 
 def ngram_gate(kv, x, key_weight, query_weight, conv_weight, eps, streams):

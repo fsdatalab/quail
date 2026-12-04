@@ -10,7 +10,8 @@ sparse attention budget, so its attention reads every row, as Quail's.
 Quail runs the same prompts through its stage executor in chunks of
 256 tokens: the long review spans several chunks, and both questions
 read each review's checkpoint, so the n-gram state crosses chunks and
-slots. The two sides run different kernels in bf16 and fp8, and the
+slots, eagerly and then replaying CUDA graphs. The two sides run
+different kernels in bf16 and fp8, and the
 model amplifies their rounding: Quail's own margin for one prompt moves
 from -2.5 to -4.25 between chunk layouts. The test checks that the
 TRUE-against-FALSE margins agree in sign, and in value within that
@@ -132,13 +133,15 @@ def reference(prompts, answer_ids, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def quail(prompts, answer_ids, reference):
-    """Per review and question, Quail's TRUE and FALSE logits.
+    """Per review and question, Quail's TRUE and FALSE logits, eager and replayed.
 
     Loaded after the reference, so the two copies never share the GPU.
+    The second run replays CUDA graphs between the token mixers.
     """
     import numpy as np
 
     from quail.backends.quail.executor.arena import KVArena
+    from quail.backends.quail.executor.cuda_graphs import PiecewiseGraphs
     from quail.backends.quail.executor.model_loading import (
         full_output_head,
         load_model,
@@ -171,11 +174,21 @@ def quail(prompts, answer_ids, reference):
                  for review in REVIEWS]
     stage = Stage(suffixes=[list(prompt.tail_token_ids) for prompt in lowered],
                   readout=readout)
-    answers, _, _ = StageExecutor(torch, arena, pipeline, [stage], documents,
-                                  BUDGET, paged=True).run()
-    return [np.asarray(answers[0][document])[question].tolist()
-            for document in range(len(REVIEWS))
-            for question in range(len(QUESTIONS))]
+
+    def run():
+        answers, _, _ = StageExecutor(torch, arena, pipeline, [stage], documents,
+                                      BUDGET, paged=True).run()
+        return [np.asarray(answers[0][document])[question].tolist()
+                for document in range(len(REVIEWS))
+                for question in range(len(QUESTIONS))]
+
+    eager = run()
+    graphs = PiecewiseGraphs.for_specs(pipeline, spec, device)
+    graphs.prepare()
+    pipeline.piecewise_graphs = graphs
+    replayed = run()
+    assert graphs.replays == graphs.passes > 0
+    return eager, replayed
 
 
 def _margins(rows, answer_ids):
@@ -190,11 +203,20 @@ def test_the_preamble_is_the_same_for_every_question(prompts):
 
 def test_each_question_answers_as_the_checkpoints_own_model(
         answer_ids, reference, quail):
-    expected, found = _margins(reference, answer_ids), _margins(quail, answer_ids)
+    expected, found = _margins(reference, answer_ids), _margins(quail[0], answer_ids)
     print("reference margins", [round(value, 3) for value in expected])
     print("quail margins    ", [round(value, 3) for value in found])
     assert [value > 0 for value in found] == [value > 0 for value in expected]
     gaps = [abs(a - b) for a, b in zip(found, expected)]
+    assert sum(gaps) / len(gaps) <= MEAN_MARGIN_TOLERANCE
+    assert max(gaps) <= MARGIN_TOLERANCE
+
+
+def test_replayed_graphs_answer_as_the_eager_pass(answer_ids, quail):
+    eager, replayed = (_margins(rows, answer_ids) for rows in quail)
+    print("replayed margins ", [round(value, 3) for value in replayed])
+    assert [value > 0 for value in replayed] == [value > 0 for value in eager]
+    gaps = [abs(a - b) for a, b in zip(replayed, eager)]
     assert sum(gaps) / len(gaps) <= MEAN_MARGIN_TOLERANCE
     assert max(gaps) <= MARGIN_TOLERANCE
 

@@ -40,7 +40,11 @@ def hyper_connection(config, inject: bool = True) -> nn.Module:
 
 
 def ngram_layer(config, table_rows: int) -> nn.Module:
-    """The parameters of the n-gram layer, named as in the checkpoint."""
+    """The parameters of the n-gram layer, named as in the checkpoint.
+
+    The table is a plain tensor, not a buffer, so it stays in host
+    memory when the model moves to a GPU.
+    """
     width = config.hc_count * config.hidden_size
     heads = (config.ngram_size - 1) * config.heads_per_ngram
     module = _weights(
@@ -56,8 +60,9 @@ def ngram_layer(config, table_rows: int) -> nn.Module:
     embedding.register_buffer(
         "ngram_heads_vocab_sizes", torch.zeros(heads, dtype=torch.long))
     table = nn.Module()
-    table.register_buffer("weight", torch.zeros(
-        (table_rows, config.ple_embed_dim // heads), dtype=torch.float8_e4m3fn))
+    table.weight = torch.zeros(
+        (table_rows, config.ple_embed_dim // heads), dtype=torch.float8_e4m3fn,
+        device="cpu")
     table.register_buffer("weight_scale", torch.ones(1, dtype=torch.bfloat16))
     embedding.ngram_embedding = table
     module.ple_embedding = embedding
@@ -97,6 +102,10 @@ class Qwen4MoeQuailForConditionalGeneration(Qwen3_5MoeForConditionalGeneration):
                 for name, tensor in [*module.named_parameters(),
                                      *module.named_buffers()]:
                     found[f"{prefix}{part}.{name}"] = tensor
+            if hasattr(layer, "ple"):
+                table = layer.ple.ple_embedding.ngram_embedding
+                found[f"{prefix}ple.ple_embedding.ngram_embedding.weight"] = (
+                    table.weight)
         for name, tensor in text.hyper_connection_mixer.named_parameters():
             found[f"model.language_model.hyper_connection_mixer.{name}"] = tensor
         return found

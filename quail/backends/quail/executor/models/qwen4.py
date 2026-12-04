@@ -178,6 +178,9 @@ class Qwen4Pipeline(Qwen35Pipeline):
         self.ngrams = {index: _ngram(torch, layer.ple)
                        for index, layer in enumerate(self.layers)
                        if hasattr(layer, "ple")}
+        if any(not hasattr(self.layers[index], "linear_attn")
+               for index in self.ngrams):
+            raise ValueError("an n-gram layer must be a Gated DeltaNet layer")
 
     def _mixed(self, connection, x, y, inject, *, final=False):
         """Inject y into the streams, then mix them into the next block's input."""
@@ -287,3 +290,75 @@ class Qwen4Pipeline(Qwen35Pipeline):
             self.final_mix, x.index_select(0, final), y.index_select(0, final),
             inject.index_select(0, final), final=True)
         return mixed
+
+    def boundary(self, num_tokens, device):
+        """Qwen3.5's mixer tensors, the stream residual, and the inject weights."""
+        import torch
+
+        return dict(
+            super().boundary(num_tokens, device),
+            residual=torch.zeros((num_tokens, self.spec.residual_width),
+                                 dtype=torch.bfloat16, device=device),
+            inject=torch.zeros((num_tokens, self.streams), dtype=torch.float32,
+                               device=device))
+
+    def piece(self, index, buffers):
+        """Finish the previous layer, then mix the next mixer's inputs.
+
+        The previous mixer's output projection, its expert block, and
+        both injections; then the next layer's mix and input
+        projections. Before an n-gram layer the piece stops at the
+        injection, and the mixer runs the rest eagerly.
+        """
+        x = buffers.residual
+        y = inject = None
+        if index == 0:
+            x.copy_(self.embed(buffers.ids).repeat(1, self.streams))
+        else:
+            layer = self.layers[index - 1]
+            if hasattr(layer, "linear_attn"):
+                y = self._gdn_output(layer.linear_attn, buffers.core, buffers.z)
+            else:
+                y = self._attention_output(
+                    layer.self_attn, buffers.attention, buffers.gate)
+            mixed, inject = self._mixed(
+                self.connections[index - 1][1], x, y, buffers.inject)
+            y = self.feed_forwards[index - 1](mixed)
+        if index == len(self.layers):
+            mixed, _ = self._mixed(self.final_mix, x, y, inject, final=True)
+            buffers.output.copy_(mixed)
+            return
+        before = self.connections[index][0]
+        if index in self.ngrams:
+            hc_inject_norm(x, before.norm, self.eps, self.streams, y, inject)
+            return
+        mixed, weights = self._mixed(before, x, y, inject)
+        buffers.inject.copy_(weights)
+        layer = self.layers[index]
+        if hasattr(layer, "linear_attn"):
+            inputs = self._gdn_inputs(layer.linear_attn, mixed)
+        else:
+            inputs = self._attention_inputs(
+                layer.self_attn, mixed, buffers.positions,
+                targets=dict(q_out=buffers.q, k_out=buffers.k, v_out=buffers.v,
+                             gate_out=buffers.gate))
+        for name, tensor in inputs.items():
+            target = getattr(buffers, name)
+            if target is not tensor:
+                target.copy_(tensor)
+        if not hasattr(layer, "linear_attn"):
+            buffers.write_kv(self.engine, buffers.k, buffers.v, index)
+
+    def mixer(self, index, buffers, chunk):
+        """The layer's token mixer; an n-gram layer and its mix run first."""
+        if index in self.ngrams:
+            rows = chunk.tokens
+            x = buffers.residual[:rows]
+            phases = [phase for phase in chunk.meta["gdn"] if phase is not None]
+            self._ngram_layer(self.ngrams[index], x, chunk.input_ids, phases)
+            mixed, weights = self._mixed(self.connections[index][0], x, None, None)
+            buffers.inject[:rows].copy_(weights)
+            inputs = self._gdn_inputs(self.layers[index].linear_attn, mixed)
+            for name, tensor in inputs.items():
+                getattr(buffers, name)[:rows].copy_(tensor)
+        super().mixer(index, buffers, chunk)

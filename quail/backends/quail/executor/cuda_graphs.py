@@ -71,8 +71,9 @@ class PiecewiseBuffers:
 
     The model pipeline names the tensors its pieces and token mixers
     pass between them (ModelPipeline.boundary); these are shared by
-    every model: input ids and positions, the running residual, the
-    final rows, and the fixed KV write mappings a piece writes through.
+    every model: input ids and positions, the running residual (which
+    a pipeline with a wider residual replaces), the final rows, and the
+    fixed KV write mappings a piece writes through.
 
     Only real rows reach a token mixer. Padding therefore has no KV
     writes, sequence boundaries, state, or reads. GEMM tiling can change
@@ -99,8 +100,8 @@ class PiecewiseBuffers:
             residual = torch.zeros((num_tokens, width), dtype=torch.bfloat16,
                                    device=device)
             rows = dict(ids=ids, positions=torch.zeros_like(ids),
-                        residual=residual, output=torch.empty_like(residual),
-                        **pipeline.boundary(num_tokens, device))
+                        residual=residual, output=torch.empty_like(residual))
+            rows |= pipeline.boundary(num_tokens, device)
         else:
             rows = {name: tensor[:num_tokens]
                     for name, tensor in storage.rows.items()}

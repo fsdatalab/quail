@@ -16,6 +16,7 @@ from quail.common.budgets import graph_memory_bytes, graph_token_buckets
 from quail.specs import (
     H100_SXM,
     LFM2_2_6B_BF16,
+    MODELS,
     QWEN3_4B_FP8,
     QWEN3_5_2B_SAE_BF16,
     QWEN3_5_4B_BF16,
@@ -45,8 +46,9 @@ def pipeline():
     return model
 
 
-def test_dense_models_capture_the_stock_vllm_sizes_and_other_models_stay_eager():
-    for model in [QWEN3_4B_FP8, QWEN3_5_4B_BF16]:
+def test_qwen_models_capture_the_stock_vllm_sizes_and_other_models_stay_eager():
+    for model in [QWEN3_4B_FP8, QWEN3_5_4B_BF16, QWEN3_6_35B_A3B_FP8,
+                  MODELS["qwen4-35b-a3b-fp8"]]:
         buckets = graph_token_buckets(model, H100_SXM)
         assert len(buckets) == 81, model.name
         assert buckets[0] == 1, model.name
@@ -57,8 +59,8 @@ def test_dense_models_capture_the_stock_vllm_sizes_and_other_models_stay_eager()
         assert graph_memory_bytes(model, H100_SXM) == (
             2 * buckets[-1] * model.act_per_token), model.name
 
-    # experts, SAE readouts, and LFM2 keep the eager path
-    for model in [QWEN3_6_35B_A3B_FP8, QWEN3_5_2B_SAE_BF16, LFM2_2_6B_BF16]:
+    # SAE readouts and LFM2 keep the eager path
+    for model in [QWEN3_5_2B_SAE_BF16, LFM2_2_6B_BF16]:
         assert PiecewiseGraphs.for_specs(None, model, H100_SXM) is None, model.name
         assert graph_memory_bytes(model, H100_SXM) == 0, model.name
 

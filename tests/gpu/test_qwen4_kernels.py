@@ -91,7 +91,8 @@ def test_the_ngram_layer_kernels_match_their_torch_paths(history):
         return None if tensor is None else tensor.cuda()
 
     gpu_embedded = ngram_embed(*map(cuda, (ids, prev1, prev2, multipliers,
-                                           vocab_sizes, offsets, table, scale)), 8)
+                                           vocab_sizes, offsets)), table,
+                               cuda(scale), 8)
     gpu_gated, gpu_normed = ngram_gate(cuda(kv), cuda(x), *map(cuda, norms),
                                        1e-6, STREAMS)
     gpu_out = torch.zeros(rows, width, dtype=torch.bfloat16, device="cuda")
