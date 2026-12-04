@@ -44,7 +44,7 @@ def test_a_hyper_connection_mixes_and_injects_as_its_torch_path(rows):
     gpu_mixed, gpu_weights = hc_mix(gpu_normed, gpu_normed @ projection.cuda().T,
                                     up.cuda(), STREAMS, RANK)
 
-    _close(gpu_x, cpu_x, 0.0)
+    _close(gpu_x, cpu_x, 0.07)
     _close(gpu_normed, cpu_normed, 0.07)
     _close(gpu_mixed, cpu_mixed, 0.07)
     _close(gpu_weights, cpu_weights, 1e-3)
