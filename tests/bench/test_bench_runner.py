@@ -1,5 +1,7 @@
 """CPU checks for Quail's QUAIL-B runner: plans to queries, results to ids."""
 
+from pathlib import Path
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 from helpers.oracle import Oracle, finish, oracle_executor, question_text
@@ -350,7 +352,7 @@ def test_benchmark_results_and_scoring(tmp_path):
         output = run_output(result, SPEC.info, CORPUS)
         output.prompt_pieces = prompt_pieces(query, SPEC.info,
                                              join_anchors(result))
-        tokenizer_name = sess.model.hf_name
+        tokenizer_name = str(Path(sess.tokenizer_file).parent)
 
     evaluation = evaluate(SPEC, output, _truth(), CORPUS)
     assert evaluation["answer_accuracy"]["evaluated"] == 4
