@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { StageTimelineRibbon } from "./components/StageTimelineRibbon";
-import { StepCard, UnifiedDiffView } from "./components/TrajectoryViewer";
+import { FisheyeTraceView } from "./components/FisheyeTraceView";
+import { UnifiedDiffView } from "./components/TrajectoryViewer";
 import type {
   CalibrationSummary,
   DashboardBundle,
@@ -156,10 +156,8 @@ export const App: React.FC = () => {
 
   const [selectedTid, setSelectedTid] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<"transcript" | "patch" | "compare">("transcript");
-  const [stepFilter, setStepFilter] = useState<"all" | "errors" | "edits_tests">("all");
-  const [compareMode, setCompareMode] = useState<"patch" | "steps">("patch");
-  const [activeStep, setActiveStep] = useState<number | null>(null);
-  const [showProblem, setShowProblem] = useState<boolean>(false);
+  const [compareMode, setCompareMode] = useState<"steps" | "patch">("steps");
+  const [jumpTargetStep, setJumpTargetStep] = useState<number | null>(null);
 
   const [trace, setTrace] = useState<TrajectoryRecord | null>(null);
   const [siblingTrace, setSiblingTrace] = useState<TrajectoryRecord | null>(null);
@@ -167,7 +165,6 @@ export const App: React.FC = () => {
   const [busyLabel, setBusyLabel] = useState<boolean>(false);
 
   const traceCacheRef = useRef<Map<string, TrajectoryRecord>>(new Map());
-  const transcriptRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -317,8 +314,7 @@ export const App: React.FC = () => {
     }
     let alive = true;
     setLoadingTrace(true);
-    setActiveStep(selectedRow.finding_step ?? null);
-    setShowProblem(false);
+    setJumpTargetStep(null);
     if (activePresetId === "paired" && selectedRow.sibling_trajectory_id) {
       setInspectorTab("compare");
     } else if (inspectorTab === "compare" && !selectedRow.sibling_trajectory_id) {
@@ -418,24 +414,8 @@ export const App: React.FC = () => {
 
   const jumpToStep = (stepNumber: number) => {
     setInspectorTab("transcript");
-    setStepFilter("all");
-    setActiveStep(stepNumber);
-    requestAnimationFrame(() => {
-      const el = transcriptRef.current?.querySelector(`[data-step="${stepNumber}"]`);
-      el?.scrollIntoView({ behavior: "smooth", block: "center" });
-    });
+    setJumpTargetStep(stepNumber);
   };
-
-  const visibleSteps = useMemo(() => {
-    const steps = trace?.steps ?? [];
-    if (stepFilter === "errors") {
-      return steps.filter((s) => s.tool_calls.some((c) => c.is_error || (c.exit_code ?? 0) !== 0));
-    }
-    if (stepFilter === "edits_tests") {
-      return steps.filter((s) => s.stage_hint === "execute" || s.stage_hint === "verify");
-    }
-    return steps;
-  }, [trace, stepFilter]);
 
   if (error) {
     return <div style={{ padding: 24 }}>Failed to load audit bundle: {error}</div>;
@@ -731,29 +711,15 @@ export const App: React.FC = () => {
                   )}
                 </div>
 
-                {inspectorTab === "transcript" && (
-                  <div className="tab-strip">
-                    {(
-                      [
-                        ["all", "All turns"],
-                        ["edits_tests", "Edits & Tests"],
-                        ["errors", "Errors only"],
-                      ] as const
-                    ).map(([id, label]) => (
-                      <button
-                        key={id}
-                        className={`tab-btn ${stepFilter === id ? "active" : ""}`}
-                        style={{ padding: "4px 9px", fontSize: 11.5 }}
-                        onClick={() => setStepFilter(id)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
                 {inspectorTab === "compare" && (
                   <div className="tab-strip">
+                    <button
+                      className={`tab-btn ${compareMode === "steps" ? "active" : ""}`}
+                      style={{ padding: "4px 9px", fontSize: 11.5 }}
+                      onClick={() => setCompareMode("steps")}
+                    >
+                      Compare Behavior (Fisheye)
+                    </button>
                     <button
                       className={`tab-btn ${compareMode === "patch" ? "active" : ""}`}
                       style={{ padding: "4px 9px", fontSize: 11.5 }}
@@ -761,18 +727,11 @@ export const App: React.FC = () => {
                     >
                       Compare Git Patches
                     </button>
-                    <button
-                      className={`tab-btn ${compareMode === "steps" ? "active" : ""}`}
-                      style={{ padding: "4px 9px", fontSize: 11.5 }}
-                      onClick={() => setCompareMode("steps")}
-                    >
-                      Compare Turns
-                    </button>
                   </div>
                 )}
               </div>
 
-              <div className="inspector-body" ref={transcriptRef}>
+              <div className="inspector-body">
                 {loadingTrace && (
                   <div style={{ padding: 24, color: "var(--muted)" }}>
                     Loading real trajectory transcript and git diff…
@@ -780,62 +739,13 @@ export const App: React.FC = () => {
                 )}
 
                 {!loadingTrace && trace && inspectorTab === "transcript" && (
-                  <>
-                    {trace.problem_statement && (
-                      <div
-                        style={{
-                          border: "1px solid var(--border)",
-                          borderRadius: 8,
-                          padding: "9px 13px",
-                          marginBottom: 12,
-                          background: "var(--surface)",
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            cursor: "pointer",
-                            alignItems: "center",
-                          }}
-                          onClick={() => setShowProblem((v) => !v)}
-                        >
-                          <strong style={{ fontSize: 12.5 }}>
-                            GitHub Issue Description ({trace.repo ?? trace.task_id})
-                          </strong>
-                          <span style={{ fontSize: 12, color: "var(--accent)", fontWeight: 500 }}>
-                            {showProblem ? "Hide ▲" : "Read issue ▼"}
-                          </span>
-                        </div>
-                        {showProblem && (
-                          <pre className="mono-pre light" style={{ maxHeight: 240, marginTop: 8 }}>
-                            {trace.problem_statement}
-                          </pre>
-                        )}
-                      </div>
-                    )}
-
-                    <StageTimelineRibbon
-                      steps={trace.steps}
-                      activeStep={activeStep}
-                      onJumpStep={jumpToStep}
-                    />
-
-                    {visibleSteps.length === 0 ? (
-                      <div style={{ padding: 20, color: "var(--muted)" }}>
-                        No turns match the current turn filter.
-                      </div>
-                    ) : (
-                      visibleSteps.map((step) => (
-                        <StepCard
-                          key={step.step_id}
-                          step={step}
-                          highlighted={activeStep === step.step_number}
-                          evidenceSnippet={selectedRow.finding_quote}
-                        />
-                      ))
-                    )}
-                  </>
+                  <FisheyeTraceView
+                    trace={trace}
+                    flaggedStep={selectedRow.finding_step}
+                    evidenceSnippet={selectedRow.finding_quote}
+                    jumpTargetStep={jumpTargetStep}
+                    onJumpHandled={() => setJumpTargetStep(null)}
+                  />
                 )}
 
                 {!loadingTrace && trace && inspectorTab === "patch" && (
@@ -878,16 +788,7 @@ export const App: React.FC = () => {
                         {compareMode === "patch" ? (
                           <UnifiedDiffView patch={rec.model_patch} />
                         ) : (
-                          <div>
-                            {rec.steps.map((s) => (
-                              <StepCard
-                                key={s.step_id}
-                                step={s}
-                                highlighted={false}
-                                evidenceSnippet=""
-                              />
-                            ))}
-                          </div>
+                          <FisheyeTraceView trace={rec} />
                         )}
                       </div>
                     ))}
