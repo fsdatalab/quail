@@ -5,6 +5,7 @@ interface Props {
   steps: StepItem[];
   activeStep: number | null;
   linkedSteps?: Set<number>;
+  loopSteps?: Set<number>;
   onJumpStep: (stepNumber: number) => void;
 }
 
@@ -12,6 +13,7 @@ export const StageTimelineRibbon: React.FC<Props> = ({
   steps,
   activeStep,
   linkedSteps,
+  loopSteps,
   onJumpStep,
 }) => {
   if (steps.length === 0) return null;
@@ -47,7 +49,7 @@ export const StageTimelineRibbon: React.FC<Props> = ({
           </span>
           <span>
             <span className="legend-dot" style={{ background: "#dc2626" }} />
-            Error
+            Loop / Error
           </span>
         </div>
       </div>
@@ -66,20 +68,21 @@ export const StageTimelineRibbon: React.FC<Props> = ({
         {steps.map((step) => {
           const pct = (Math.max(1, step.tokens) / totalTok) * 100;
           const hasErr = step.tool_calls.some((c) => c.is_error || (c.exit_code ?? 0) !== 0);
+          const isLoop = Boolean(loopSteps?.has(step.step_number));
           const isFocus = activeStep === step.step_number;
           const isLinked = Boolean(linkedSteps?.has(step.step_number));
           const isKey = step.stage_hint === "execute" || step.stage_hint === "verify";
 
           let color = "#cbd5e1";
           if (isFocus) color = "#2563eb";
-          else if (hasErr) color = "#dc2626";
+          else if (isLoop || hasErr) color = "#dc2626";
           else if (isLinked) color = "#93c5fd";
           else if (isKey) color = "#475569";
 
           return (
             <button
               key={step.step_id}
-              title={`Turn #${step.step_number} · ${step.stage_hint}${hasErr ? " · error" : ""}${isLinked ? " · causally linked to focus" : ""}`}
+              title={`Turn #${step.step_number} · ${step.stage_hint}${isLoop ? " · stuck loop" : ""}${hasErr ? " · error" : ""}${isLinked ? " · causally linked to focus" : ""}`}
               onClick={() => onJumpStep(step.step_number)}
               style={{
                 width: `${pct}%`,

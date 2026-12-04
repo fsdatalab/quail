@@ -742,6 +742,7 @@ export const App: React.FC = () => {
                   <FisheyeTraceView
                     trace={trace}
                     flaggedStep={selectedRow.finding_step}
+                    findingLabel={selectedRow.finding_label}
                     evidenceSnippet={selectedRow.finding_quote}
                     activeQueryId={activePresetId}
                     jumpTargetStep={jumpTargetStep}
