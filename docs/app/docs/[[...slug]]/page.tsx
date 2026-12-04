@@ -11,7 +11,7 @@ import { notFound } from 'next/navigation';
 import { getMDXComponents } from '@/components/mdx';
 import type { Metadata } from 'next';
 import { createRelativeLink } from 'fumadocs-ui/mdx';
-import { gitConfig } from '@/lib/shared';
+import { appName, gitConfig, siteDescription, siteUrl } from '@/lib/shared';
 
 export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const params = await props.params;
@@ -64,14 +64,21 @@ export async function generateMetadata(props: PageProps<'/docs/[[...slug]]'>): P
   const page = source.getPage(params.slug);
   if (!page) notFound();
 
+  const url = `${siteUrl}${page.url}`;
+  const description =
+    page.data.description ?? (page.slugs.length === 0 ? siteDescription : undefined);
+
   return {
     title: page.data.title,
-    description: page.data.description,
+    description,
+    alternates: {
+      canonical: url,
+    },
     openGraph: {
       title: page.data.title,
-      description: page.data.description,
-      url: page.url,
-      siteName: 'Quail',
+      description,
+      url,
+      siteName: appName,
       images: { url: getPageImageUrl(page).url, width: 1200, height: 630 },
     },
     twitter: {
