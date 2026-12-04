@@ -163,6 +163,37 @@ export interface CalibrationSummary {
   }>;
 }
 
+export interface RolloutIndexRow {
+  trajectory_id: string;
+  task_id: string;
+  repo: string;
+  reward: number;
+  stop_reason: string;
+  error_type: string | null;
+  pred_passes_gen_tests: number | null;
+  num_steps: number;
+  total_tokens: number;
+  num_search_calls: number;
+  has_tool_loop: boolean;
+  top_repeated_sig: string;
+  top_repeated_count: number;
+  has_patch: boolean;
+  patch_lines: number;
+  finding_label: string;
+  finding_query_id: string;
+  finding_step: number | null;
+  finding_quote: string;
+  sibling_trajectory_id: string | null;
+  sibling_reward: number | null;
+}
+
+export interface SqlPreset {
+  id: string;
+  label: string;
+  description: string;
+  sql: string;
+}
+
 export interface DashboardBundle {
   schema_version: string;
   snapshot_id: string;
@@ -176,6 +207,8 @@ export interface DashboardBundle {
     ckpt_a: number;
     ckpt_b: number;
   };
+  rollouts?: RolloutIndexRow[];
+  sql_presets?: SqlPreset[];
   monitoring: {
     timeseries: TimeseriesRow[];
     errors: Array<Record<string, unknown>>;
