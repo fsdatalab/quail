@@ -21,7 +21,9 @@ image = gpu_image(
               f"transformers==5.19.0",
               f"/usr/local/bin/python3 -m pip install --quiet --target "
               f"{QWEN4_REFERENCE_PACKAGES} "
-              f"transformers==5.26.0 accelerate==1.16.0",
+              f"transformers==5.26.0",
+              f"/usr/local/bin/python3 -m pip install --quiet --no-deps --target "
+              f"{QWEN4_REFERENCE_PACKAGES} accelerate==1.16.0",
               )).add_local_python_source("experiments")
 
 app = modal.App("quail-milestone1")
