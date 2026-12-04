@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://pypi.org/project/quail-engine/"><img src="https://img.shields.io/pypi/v/quail-engine" alt="PyPI"></a>
   <a href="https://crates.io/crates/quail-engine"><img src="https://img.shields.io/crates/v/quail-engine" alt="crates.io"></a>
-  <a href="https://fsdatalab.github.io/quail"><img src="https://img.shields.io/badge/docs-fsdatalab.github.io%2Fquail-blue" alt="Docs"></a>
+  <a href="https://fsdatalab.github.io/quail/docs"><img src="https://img.shields.io/badge/docs-fsdatalab.github.io%2Fquail-blue" alt="Docs"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
 
@@ -21,7 +21,7 @@ Quail runs SQL with AI functions. An AI function, such as
 Quail is an [Apache DataFusion](https://datafusion.apache.org) extension:
 we use DataFusion to parse, plan, and run the rest of the SQL.
 
-[Documentation](https://fsdatalab.github.io/quail) |
+[Documentation](https://fsdatalab.github.io/quail/docs) |
 [Quickstart](https://fsdatalab.github.io/quail/docs/user-guide/quickstart) |
 [QUAIL-B](https://github.com/fsdatalab/quail-bench) |
 [When to use Quail](https://fsdatalab.github.io/quail/docs/when-to-use)

@@ -24,7 +24,7 @@ dependencies = [
 quail-server = "quail.remote.server:main"
 
 [project.urls]
-Documentation = "https://fsdatalab.github.io/quail"
+Documentation = "https://fsdatalab.github.io/quail/docs"
 Repository = "https://github.com/fsdatalab/quail"
 Issues = "https://github.com/fsdatalab/quail/issues"
 
