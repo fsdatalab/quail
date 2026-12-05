@@ -738,6 +738,7 @@ export const App: React.FC = () => {
                     activeQueryId={activePresetId}
                     jumpTargetStep={jumpTargetStep}
                     onJumpHandled={() => setJumpTargetStep(null)}
+                    onOpenVerifier={() => setInspectorTab("patch")}
                   />
                 )}
 

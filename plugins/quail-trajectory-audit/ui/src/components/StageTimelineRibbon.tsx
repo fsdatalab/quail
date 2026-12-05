@@ -6,6 +6,7 @@ interface Props {
   activeStep: number | null;
   linkedSteps?: Set<number>;
   loopSteps?: Set<number>;
+  foldedSteps?: Set<number>;
   onJumpStep: (stepNumber: number) => void;
 }
 
@@ -14,6 +15,7 @@ export const StageTimelineRibbon: React.FC<Props> = ({
   activeStep,
   linkedSteps,
   loopSteps,
+  foldedSteps,
   onJumpStep,
 }) => {
   if (steps.length === 0) return null;
@@ -27,18 +29,20 @@ export const StageTimelineRibbon: React.FC<Props> = ({
         const isLoop = Boolean(loopSteps?.has(step.step_number));
         const isFocus = activeStep === step.step_number;
         const isLinked = Boolean(linkedSteps?.has(step.step_number));
+        const isFolded = Boolean(foldedSteps?.has(step.step_number));
         const isKey = step.stage_hint === "execute" || step.stage_hint === "verify";
 
-        let color = "#e2e8f0";
+        let color = "#cbd5e1";
         if (isFocus) color = "#2563eb";
         else if (isLoop || hasErr) color = "#dc2626";
         else if (isLinked) color = "#93c5fd";
-        else if (isKey) color = "#64748b";
+        else if (isFolded) color = "#e2e8f0";
+        else if (isKey) color = "#475569";
 
         return (
           <button
             key={step.step_id}
-            title={`Turn #${step.step_number} · ${step.stage_hint}${isLoop ? " · stuck loop" : ""}${hasErr ? " · error" : ""}${isLinked ? " · shared file" : ""}`}
+            title={`Turn #${step.step_number} · ${step.stage_hint}${isLoop ? " · loop" : ""}${hasErr ? " · error" : ""}${isLinked ? " · same artifact" : ""}${isFolded ? " · folded" : ""}`}
             onClick={() => onJumpStep(step.step_number)}
             style={{
               width: `${pct}%`,

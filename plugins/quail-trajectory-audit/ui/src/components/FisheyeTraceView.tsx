@@ -2,65 +2,61 @@ import React, { useEffect, useMemo, useState } from "react";
 import type { StepItem, TrajectoryRecord } from "../types";
 import { StageTimelineRibbon } from "./StageTimelineRibbon";
 
-export type ZoomPreset = "overview" | "balanced" | "full";
-type ActionPolarity = "inspect" | "mutate" | "verify" | "plan" | "respond";
+type EventKind = "loop" | "error" | "mutate" | "verify" | "submit" | "read" | "wait";
 
 interface ParsedStep {
   step: StepItem;
   index: number;
-  polarity: ActionPolarity;
-  intentText: string;
-  isSilent: boolean;
-  isFillerIntent: boolean;
-  isPivotIntent: boolean;
-  actionHeadline: string;
+  kind: EventKind;
+  factHeadline: string;
   outcomeNote: string;
+  agentBelief: string;
   hasError: boolean;
-  isEdit: boolean;
-  isScratchEdit: boolean;
-  isTest: boolean;
   isFinish: boolean;
   hasCodeOrRaw: boolean;
-  touchedFiles: string[];
-  repoFiles: string[];
+  artifacts: string[];
   loopKey: string;
   loopActionLabel: string;
-  errorType: string;
   outputFingerprint: string;
 }
 
-interface ChildActionUnit {
-  childIndex: number;
+interface EventUnit {
+  eventIndex: number;
   steps: ParsedStep[];
   primary: ParsedStep;
-  isStuckLoop: boolean;
+  kind: EventKind;
+  isLoop: boolean;
   hasError: boolean;
   isFlagged: boolean;
   sameOutputCount: number;
-  headline: string;
-  note: string;
-}
-
-interface GoalNode {
-  goalIndex: number;
-  polarity: ActionPolarity;
-  polarityLabel: string;
-  title: string;
-  subline: string;
-  steps: ParsedStep[];
-  children: ChildActionUnit[];
   startStepNum: number;
   endStepNum: number;
-  hasStuckLoop: boolean;
-  maxLoopCount: number;
-  errorCount: number;
-  editCount: number;
-  testCount: number;
-  readCount: number;
-  isFinishGoal: boolean;
-  isFlaggedGoal: boolean;
-  repoFiles: string[];
+  factHeadline: string;
+  outcomeNote: string;
+  agentBelief: string;
+  artifacts: string[];
   totalTokens: number;
+  api: number;
+  apiReason: string;
+}
+
+interface ScoredEvent {
+  unit: EventUnit;
+  distance: number;
+  distReason: string;
+  sharedArtifact: string | null;
+  touchesVerdictArtifact: boolean;
+  doi: number;
+  tier: "focus" | "expanded" | "compact" | "folded";
+}
+
+interface VerdictInfo {
+  passed: boolean;
+  summary: string;
+  failedTests: string[];
+  assertionLine: string;
+  targetArtifacts: string[];
+  isVerifierReport: boolean;
 }
 
 interface Props {
@@ -71,6 +67,7 @@ interface Props {
   activeQueryId?: string;
   jumpTargetStep?: number | null;
   onJumpHandled?: () => void;
+  onOpenVerifier?: () => void;
 }
 
 function formatTok(n: number): string {
@@ -79,7 +76,7 @@ function formatTok(n: number): string {
 
 function shortPath(p: string): string {
   if (!p) return "";
-  let cleaned = p
+  const cleaned = p
     .replace(/^\/workspace\/[^/]+\//, "")
     .replace(/^\/workspace\//, "")
     .replace(/^\/?app\//, "")
@@ -94,10 +91,11 @@ function shortPath(p: string): string {
 function isScratchFile(path: string): boolean {
   const base = path.split("/").pop()?.toLowerCase() ?? "";
   return (
-    !path.includes("/") &&
-    /^(reproduce|debug|verify|understand|simple_|final_|exact_|comprehensive_|edge_case_|original_issue_|test_.*disambig|test_path|test_sentinel|test_pyarrow)/.test(
-      base
-    )
+    base === "test_outputs.py" ||
+    (!path.includes("/") &&
+      /^(reproduce|debug|verify|understand|simple_|final_|exact_|comprehensive_|edge_case_|original_issue_)/.test(
+        base
+      ))
   );
 }
 
@@ -109,7 +107,7 @@ function stripCodeAndNoise(text: string): string {
   return text
     .replace(/<uploaded_files>[\s\S]*?<\/uploaded_files>/gi, "")
     .replace(/```[\s\S]*?```/g, " ")
-    .replace(/^\s*#{1,4}\s*(?:Phase\s+\d+\.?|\d+\.\d+(?:-\d+\.\d+)?\s*)?/gm, "")
+    .replace(/^\s*#{1,4}\s*/gm, "")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
@@ -123,7 +121,7 @@ function stripCheerleading(text: string): string {
         /^(?:Perfect|Excellent|Great|Good|Fantastic|Awesome|Wonderful|Nice|Aha|Right|Okay|OK|Sure|Yes|Now|So|Alright)[!,.:]?\s+/i,
         ""
       )
-      .replace(/^(?:Final Summary|Summary of Changes Made|Problem Analysis|Problem Explanation|Requirements Verification)\s*[:\-–—]?\s*/i, "")
+      .replace(/^(?:Analysis|Plan|Final Summary|Summary of Changes Made)\s*[:\-–—]?\s*/i, "")
       .trim();
     if (next === out || next.length < 16) break;
     out = next;
@@ -138,12 +136,35 @@ function wordTruncate(text: string, maxChars: number): string {
   return (lastSpace > maxChars * 0.6 ? cut.slice(0, lastSpace) : cut).trimEnd() + "…";
 }
 
+function firstSentence(text: string, maxChars = 116): string {
+  const clean = stripCheerleading(stripCodeAndNoise(text));
+  if (!clean) return "";
+  const m = clean.match(/^(.{18,}?[.!?])(?:\s|$)/);
+  const candidate = m ? m[1] : clean;
+  return wordTruncate(candidate, maxChars);
+}
+
+function extractFilesFromText(text: string): string[] {
+  const cleaned = text.replace(/\/workspace\/[^/\s]+\//g, "");
+  const matches =
+    cleaned.match(
+      /(?:\/app\/[A-Za-z0-9_./-]+|\b[A-Za-z_][A-Za-z0-9_/-]*\.(?:py|r|R|sh|c|cpp|h|rs|js|ts|tsx|html|sql|json|yaml|yml|toml|md|csv|db|txt|ml)\b)/g
+    ) || [];
+  return Array.from(
+    new Set(
+      matches
+        .map(shortPath)
+        .filter((f) => Boolean(f) && !isScratchFile(f) && !f.endsWith(".pyc"))
+    )
+  ).slice(0, 5);
+}
+
 function extractUserSummary(problemStatement?: string): { headline: string; preview: string; full: string } {
   const full = (problemStatement || "").trim();
   if (!full) {
     return {
-      headline: "Solve repository issue",
-      preview: "No user prompt text was recorded for this trajectory.",
+      headline: "Solve task",
+      preview: "",
       full: "",
     };
   }
@@ -160,27 +181,92 @@ function extractUserSummary(problemStatement?: string): { headline: string; prev
     .filter((l) => l.length > 8 && !l.startsWith("<") && !l.startsWith("```") && !l.startsWith("/workspace"));
   const cleaned = stripCodeAndNoise(core);
   const firstSentMatch = cleaned.match(/^(.{20,130}?[.!?])(?:\s|$)/);
-  const rawHeadline = lines.length > 1 && lines[0].length <= 120 ? lines[0] : firstSentMatch ? firstSentMatch[1] : lines[0] || cleaned;
-  const headline = wordTruncate(rawHeadline, 112);
+  const rawHeadline =
+    lines.length > 1 && lines[0].length <= 120
+      ? lines[0]
+      : firstSentMatch
+        ? firstSentMatch[1]
+        : lines[0] || cleaned;
+  const headline = wordTruncate(rawHeadline, 114);
   let rest = "";
   if (lines.length > 1 && lines[0].length <= 120) {
     rest = stripCodeAndNoise(lines.slice(1).join(" "));
   } else if (firstSentMatch) {
     rest = cleaned.slice(firstSentMatch[1].length).trim();
   }
-  const preview = rest.length > 12 ? wordTruncate(rest, 240) : "";
+  const preview = rest.length > 12 ? wordTruncate(rest, 220) : "";
   return { headline, preview, full };
 }
 
-function extractFilesFromText(text: string): string[] {
-  const cleaned = text.replace(/\/workspace\/[^/\s]+\//g, "");
-  const matches = cleaned.match(/\b[A-Za-z_][A-Za-z0-9_/-]*\.(?:py|ts|tsx|js|rs|toml|yaml|yml|json|md)\b/g) || [];
-  return Array.from(new Set(matches.map(shortPath).filter(Boolean))).slice(0, 5);
+function extractVerdict(trace: TrajectoryRecord, findingLabel: string): VerdictInfo {
+  const passed = trace.reward >= 0.5;
+  const patch = (trace.model_patch || "").trim();
+  const isVerifierReport = patch.startsWith("--- Terminal-Bench");
+  const failedTests: string[] = [];
+  let assertionLine = "";
+  const artifactSet = new Set<string>();
+  let summary = passed ? "All verifier checks passed" : findingLabel.replace(/_/g, " ") || "Failed evaluation";
+
+  if (isVerifierReport) {
+    const lines = patch.split("\n");
+    const hdr = lines[0]?.replace(/^---\s*|\s*---$/g, "").trim();
+    if (hdr) summary = hdr.replace(/^Terminal-Bench 2\.1 Verifier \(CTRF\):\s*/i, "Verifier: ");
+    for (const line of lines) {
+      if (line.startsWith("- FAIL ")) {
+        const rawName = line.replace(/^- FAIL\s+/, "").trim();
+        failedTests.push(rawName.replace(/^test_outputs\.py::/, ""));
+        const aboutMatch = rawName.match(/test_([a-z0-9_]+)/i);
+        if (aboutMatch) {
+          const hint = aboutMatch[1].replace(/_file$|_exists$|_valid$|_completeness$/, "");
+          if (hint && hint.length >= 3) {
+            // Hints are matched against trace artifacts below if needed
+          }
+        }
+      } else if (!assertionLine && line.startsWith("-   ") && /\b(assert |AssertionError|Error:|FAILED)/.test(line)) {
+        assertionLine = line.replace(/^-\s+/, "").trim().slice(0, 120);
+      }
+      if (line.startsWith("-   ")) {
+        for (const f of extractFilesFromText(line)) artifactSet.add(f);
+      }
+    }
+    if (!assertionLine) {
+      const msgLine = lines.find((l) => l.startsWith("@@ "));
+      if (msgLine) assertionLine = msgLine.replace(/^@@\s+/, "").trim().slice(0, 120);
+    }
+  } else if (patch) {
+    const diffMatches = patch.match(/^diff --git a\/\S+ b\/(\S+)/gm) || [];
+    for (const dm of diffMatches) {
+      const m = dm.match(/b\/(\S+)/);
+      if (m) artifactSet.add(shortPath(m[1]));
+    }
+    if (!passed && findingLabel === "passed_own_tests_failed_eval") {
+      summary = "Agent tests passed, ground-truth eval failed";
+    } else if (!passed && findingLabel === "stuck_in_loop") {
+      summary = "Aborted: stuck in repeated tool loop";
+    }
+  }
+
+  return {
+    passed,
+    summary,
+    failedTests: failedTests.slice(0, 4),
+    assertionLine,
+    targetArtifacts: Array.from(artifactSet).slice(0, 4),
+    isVerifierReport,
+  };
 }
 
-function extractErrorType(output: string): string {
-  const m = output.match(/\b([A-Z][A-Za-z]+Error|Exception|FAILED|Timeout)\b/);
-  return m ? m[1] : "";
+function summarizeErrorOutput(output: string): string {
+  const lines = output.split("\n").map((l) => l.trim()).filter(Boolean);
+  const hit = lines.find((l) =>
+    /CONFLICT|AssertionError|SyntaxError|TypeError|AttributeError|ImportError|ModuleNotFoundError|fatal:|FAILED|No such file|command not found|Permission denied|Error:/i.test(
+      l
+    )
+  );
+  if (hit) return wordTruncate(hit, 110);
+  const testMatch = output.match(/(\d+\s+(?:passed|failed|error|skipped)[^\n]{0,60})/i);
+  if (testMatch) return testMatch[1].trim();
+  return "Exited with error";
 }
 
 function summarizeCodeDiff(cmd: string): string {
@@ -190,443 +276,293 @@ function summarizeCodeDiff(cmd: string): string {
   const [oldPart, newPart] = rest.split("\n+++ new\n");
   const delLines = oldPart ? oldPart.split("\n").length : 0;
   const addLines = newPart ? newPart.split("\n").length : 0;
-  return `+${addLines} / -${delLines}`;
+  return `+${addLines}/-${delLines}`;
 }
 
-function summarizeTestResult(output: string, isError: boolean): string {
-  const match = output.match(/(\d+\s+(?:passed|failed|error|skipped)[^\n]{0,60})/i);
-  if (match) return match[1].trim();
-  const errLine = output
-    .split("\n")
-    .find((l) => /AssertionError|SyntaxError|TypeError|AttributeError|ImportError|FAILED|Error:/.test(l));
-  if (errLine) return errLine.trim().slice(0, 95);
-  return isError ? "Exited with error" : "";
-}
+function summarizeBashFact(cmd: string, output: string, isError: boolean, primaryFile: string): {
+  kind: EventKind;
+  headline: string;
+  outcome: string;
+  loopKey: string;
+  loopLabel: string;
+} {
+  const lines = cmd.split("\n").map((l) => l.trim()).filter(Boolean);
+  const fullLow = cmd.toLowerCase();
+  const firstLine = lines[0] || cmd;
+  const firstLow = firstLine.toLowerCase();
+  const normKey = cmd.replace(/\s+/g, " ").slice(0, 88);
 
-function firstSentence(text: string, maxChars = 108): string {
-  const clean = stripCheerleading(stripCodeAndNoise(text));
-  if (!clean) return "";
-  const m = clean.match(/^(.{18,}?[.!?])(?:\s|$)/);
-  const candidate = m ? m[1] : clean;
-  return candidate.length <= maxChars ? candidate : candidate.slice(0, maxChars - 1).trimEnd() + "…";
-}
-
-function isContinuationFiller(intent: string): boolean {
-  if (!intent) return true;
-  if (
-    intent.length < 75 &&
-    /^(let me |let's |now let me |now,? let's |let me also |let's continue |let's check |let me check |let me look |let me see |let me find )/i.test(
-      intent
-    )
-  ) {
-    return true;
+  if (/pytest|unittest|nosetests|python3?\s+-m\s+test|tox|cargo test|test_outputs|rscript/.test(fullLow)) {
+    const testCmd =
+      lines.find((l) => /pytest|unittest|test_outputs|rscript|cargo test/i.test(l)) || firstLine;
+    const shortCmd = wordTruncate(testCmd.replace(/^python3?\s+-m\s+/, ""), 66);
+    const outMatch = output.match(/(\d+\s+(?:passed|failed|error|skipped)[^\n]{0,55})/i);
+    return {
+      kind: isError ? "error" : "verify",
+      headline: `${shortCmd} — ${isError ? "FAILED" : "PASSED"}`,
+      outcome: isError ? summarizeErrorOutput(output) : outMatch ? outMatch[1].trim() : "",
+      loopKey: `test:${normKey}:${isError ? "err" : "ok"}`,
+      loopLabel: shortCmd,
+    };
   }
-  return false;
-}
 
-function isStrongPivot(intent: string): boolean {
-  if (!intent || intent.length < 35) return false;
-  return /\b(found the issue|found it|i see (?:several|the) issue|still (?:having|the same) error|wait,|aha!|getting overly complex|step back|not right|however,|instead|problem fixed|requirements verification|final summary|final review)\b/i.test(
-    intent
+  // Detect concrete mutations inside multi-command bash batches (e.g. git cherry-pick, heredoc write, apt-get)
+  const mutationLine = lines.find((l) =>
+    /(?:git\s+(?:cherry-pick|commit|merge|checkout|reset|rebase|add)|cat\s+>|<<|tee\s+|sed\s+-i|apt-get|pip\s+install|make\b|gcc\b|g\+\+\b|cargo\s+build|write_text\(|mv\s+|cp\s+|rm\s+)/i.test(
+      l
+    )
   );
+  if (mutationLine) {
+    let headline = wordTruncate(mutationLine, 70);
+    if (/<<|cat\s+>|write_text\(|tee\s+/i.test(mutationLine) && primaryFile) {
+      headline = `Write ${primaryFile}`;
+    } else if (lines.length > 1) {
+      headline = `${wordTruncate(mutationLine, 60)} (+${lines.length - 1} cmd)`;
+    }
+    const hasConflict = /CONFLICT/i.test(output);
+    return {
+      kind: isError || hasConflict ? "error" : "mutate",
+      headline: hasConflict ? `${headline} — CONFLICT` : headline,
+      outcome: isError || hasConflict ? summarizeErrorOutput(output) : "",
+      loopKey: `mut:${normKey}:${isError ? "err" : "ok"}`,
+      loopLabel: wordTruncate(mutationLine, 48),
+    };
+  }
+
+  if (/^(?:c-c|ctrl\+c)$/i.test(firstLine)) {
+    return {
+      kind: "wait",
+      headline: "Interrupt running command (Ctrl+C)",
+      outcome: isError ? summarizeErrorOutput(output) : "",
+      loopKey: "ctrl_c",
+      loopLabel: "Ctrl+C",
+    };
+  }
+
+  if (/^(?:grep|rg|find|ls|pwd|cat|head|tail|sed\s+-n|xxd|strings|which|file|stat|wc|git\s+(?:log|reflog|show|status|diff|branch))\b/.test(firstLow)) {
+    const shortCmd =
+      lines.length > 1 ? `${wordTruncate(firstLine, 54)} (+${lines.length - 1} cmd)` : wordTruncate(firstLine, 70);
+    return {
+      kind: isError ? "error" : "read",
+      headline: shortCmd,
+      outcome: isError ? summarizeErrorOutput(output) : "",
+      loopKey: `read:${normKey}:${isError ? "err" : "ok"}`,
+      loopLabel: wordTruncate(firstLine, 48),
+    };
+  }
+
+  const shortCmd =
+    lines.length > 1 ? `${wordTruncate(firstLine, 54)} (+${lines.length - 1} cmd)` : wordTruncate(firstLine, 70);
+  return {
+    kind: isError ? "error" : /^python3?\s+/.test(firstLow) ? "verify" : "mutate",
+    headline: shortCmd,
+    outcome: isError ? summarizeErrorOutput(output) : "",
+    loopKey: `bash:${normKey}:${isError ? "err" : "ok"}`,
+    loopLabel: wordTruncate(firstLine, 48),
+  };
 }
 
 function parseSteps(steps: StepItem[]): ParsedStep[] {
   return steps.map((step, index) => {
     const rawIntent = (step.content || step.thinking || "").trim();
-    const intentText = stripCodeAndNoise(rawIntent);
-    const isSilent = intentText.length < 4;
+    const agentBelief = firstSentence(rawIntent, 128);
     const hasError = step.tool_calls.some((c) => c.is_error || (c.exit_code ?? 0) !== 0);
 
-    let polarity: ActionPolarity = "plan";
-    let isEdit = false;
-    let isScratchEdit = false;
-    let isTest = false;
-    let isFinish = false;
-    let actionHeadline = "";
+    let kind: EventKind = "read";
+    let factHeadline = "";
     let outcomeNote = "";
-    let errorType = "";
-    let loopKey = `msg:${step.stage_hint}:${index}`;
-    let loopActionLabel = "action";
-    const fileSet = new Set<string>();
-    const repoFileSet = new Set<string>();
+    let isFinish = false;
+    let loopKey = `step:${index}`;
+    let loopActionLabel = "step";
+    const artifactSet = new Set<string>();
     const outputs: string[] = [];
 
     for (const call of step.tool_calls) {
-      const f = shortPath(call.target_path);
-      if (f) {
-        fileSet.add(f);
-        if (!isScratchFile(f)) repoFileSet.add(f);
+      const target = shortPath(call.target_path);
+      if (target && !isScratchFile(target)) artifactSet.add(target);
+      for (const f of extractFilesFromText(call.command || "")) artifactSet.add(f);
+      if (call.output) {
+        outputs.push(call.output.trim().slice(0, 140));
+        for (const f of extractFilesFromText(call.output.slice(0, 600))) artifactSet.add(f);
       }
-      for (const extraF of extractFilesFromText(call.command || "")) {
-        fileSet.add(extraF);
-        if (!isScratchFile(extraF)) repoFileSet.add(extraF);
-      }
-      if (call.output) outputs.push(call.output.trim().slice(0, 140));
-      if (call.is_error && call.output && !errorType) {
-        errorType = extractErrorType(call.output);
-      }
-
+      const primaryFile = target || Array.from(artifactSet)[0] || "";
       const rawCmd = (call.command || "").trim();
       const cmd = stripWorkspaceCd(rawCmd);
 
       if (call.tool_name === "finish") {
         isFinish = true;
-        polarity = "respond";
-        actionHeadline = "Declared task complete";
-        outcomeNote = stripCheerleading(stripCodeAndNoise(rawCmd.replace(/^finish:\s*/i, ""))).slice(0, 180);
+        kind = "submit";
+        factHeadline = "Declared task complete";
+        outcomeNote = firstSentence(rawCmd.replace(/^finish:\s*/i, ""), 140);
         loopKey = "finish";
-        loopActionLabel = "finish()";
+        loopActionLabel = "finish";
       } else if (call.tool_name === "wait_poll") {
-        polarity = "plan";
-        actionHeadline = "Wait for running command";
-        loopKey = "wait_poll:terminal";
+        kind = hasError ? "error" : "wait";
+        factHeadline = "Wait for terminal output";
+        outcomeNote = hasError ? summarizeErrorOutput(call.output || "") : "";
+        loopKey = "wait_poll";
         loopActionLabel = "wait for terminal";
       } else if (call.tool_name === "task_tracker") {
-        polarity = "plan";
+        kind = "wait";
         const isView = /"command"\s*:\s*"view"/.test(rawCmd);
-        const isPlan = /"command"\s*:\s*"plan"/.test(rawCmd);
-        if (isView) {
-          actionHeadline = 'task_tracker("view")';
-          loopKey = "task_tracker:view";
-          loopActionLabel = 'task_tracker("view")';
-        } else if (isPlan) {
-          actionHeadline = 'task_tracker("plan")';
-          loopKey = "task_tracker:plan";
-          loopActionLabel = 'task_tracker("plan")';
-        } else {
-          actionHeadline = "task_tracker()";
-          loopKey = `task_tracker:${rawCmd.slice(0, 40)}`;
-          loopActionLabel = "task_tracker()";
-        }
+        factHeadline = isView ? 'task_tracker("view")' : "task_tracker()";
+        loopKey = isView ? "task_tracker:view" : `task_tracker:${rawCmd.slice(0, 32)}`;
+        loopActionLabel = factHeadline;
       } else if (call.tool_name === "str_replace_editor") {
         if (rawCmd.startsWith("str_replace")) {
-          isEdit = true;
-          isScratchEdit = Boolean(f && isScratchFile(f));
-          polarity = isScratchEdit ? "verify" : "mutate";
           const delta = summarizeCodeDiff(rawCmd);
-          actionHeadline = `Edit ${f || "file"}${delta ? ` (${delta})` : ""}`;
-          loopKey = `edit:${f}:${hasError ? errorType : "ok"}`;
-          loopActionLabel = `edit ${f || "file"}`;
+          kind = hasError ? "error" : "mutate";
+          factHeadline = `Edit ${primaryFile || "file"}${delta ? ` (${delta})` : ""}`;
+          outcomeNote = hasError ? summarizeErrorOutput(call.output || "") : "";
+          loopKey = `edit:${primaryFile}:${hasError ? "err" : "ok"}`;
+          loopActionLabel = `edit ${primaryFile || "file"}`;
         } else if (rawCmd.startsWith("create")) {
-          isEdit = true;
-          isScratchEdit = Boolean(f && isScratchFile(f));
-          polarity = isScratchEdit ? "verify" : "mutate";
-          actionHeadline = `Create ${f || "file"}`;
-          loopKey = `create:${f}`;
-          loopActionLabel = `create ${f || "file"}`;
+          kind = hasError ? "error" : "mutate";
+          factHeadline = `Create ${primaryFile || "file"}`;
+          outcomeNote = hasError ? summarizeErrorOutput(call.output || "") : "";
+          loopKey = `create:${primaryFile}`;
+          loopActionLabel = `create ${primaryFile || "file"}`;
         } else {
-          polarity = "inspect";
           const rangeMatch = rawCmd.match(/lines\s*\[[^\]]+\]/i);
-          actionHeadline = actionHeadline || `Read ${f || "directory"}${rangeMatch ? ` ${rangeMatch[0]}` : ""}`;
-          const rangeKey = rangeMatch ? rangeMatch[0] : "full";
-          loopKey = hasError ? `view_err:${f}:${errorType || "err"}` : `view:${f}:${rangeKey}`;
-          loopActionLabel = `read ${f || "file"}${rangeMatch ? ` ${rangeMatch[0]}` : ""}`;
+          kind = hasError ? "error" : "read";
+          factHeadline = `Read ${primaryFile || "directory"}${rangeMatch ? ` ${rangeMatch[0]}` : ""}`;
+          outcomeNote = hasError ? summarizeErrorOutput(call.output || "") : "";
+          loopKey = `view:${primaryFile}:${rangeMatch ? rangeMatch[0] : "full"}`;
+          loopActionLabel = factHeadline;
         }
       } else if (call.tool_name === "execute_bash") {
-        const firstLine = cmd.split("\n")[0];
-        const low = firstLine.toLowerCase();
-        const fullLow = cmd.toLowerCase();
-        if (/pytest|unittest|nosetests|python -m test|tox|cargo test|test_outputs|rscript/.test(fullLow)) {
-          isTest = true;
-          polarity = "verify";
-          outcomeNote = summarizeTestResult(call.output || "", Boolean(call.is_error));
-          const shortTest = firstLine.replace(/^python3?\s+-m\s+/, "").slice(0, 56);
-          actionHeadline = `${shortTest} — ${call.is_error ? "FAILED" : "PASSED"}`;
-          const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
-          loopKey = `test:${normCmd}:${call.is_error ? errorType || "fail" : "pass"}`;
-          loopActionLabel = shortTest;
-        } else if (/(?:<<|cat\s+>|tee\s+|sed\s+-i|git\s+(?:cherry-pick|commit|merge|checkout|add)|apt-get|pip\s+install|write_text\()/.test(fullLow)) {
-          isEdit = true;
-          polarity = "mutate";
-          const shortCmd = firstLine.slice(0, 58) + (firstLine.length > 58 ? "…" : "");
-          actionHeadline = shortCmd;
-          const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
-          loopKey = `bash:${normCmd}:${call.is_error ? errorType || "err" : "ok"}`;
-          loopActionLabel = shortCmd;
-          if (call.is_error && call.output) outcomeNote = summarizeTestResult(call.output, true);
-        } else if (/^(?:grep|rg|find|ls|pwd|cat|head|tail|xxd|strings|which|git\s+(?:log|reflog|show|status|diff|branch))\b/.test(low)) {
-          polarity = "inspect";
-          const shortCmd = firstLine.slice(0, 58) + (firstLine.length > 58 ? "…" : "");
-          actionHeadline = actionHeadline || shortCmd;
-          const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
-          loopKey = `bash:${normCmd}:${call.is_error ? errorType || "err" : "ok"}`;
-          loopActionLabel = shortCmd;
-          if (call.is_error && call.output) outcomeNote = summarizeTestResult(call.output, true);
-        } else if (/^python3?\s+/.test(low)) {
-          polarity = "verify";
-          const shortCmd = firstLine.slice(0, 58) + (firstLine.length > 58 ? "…" : "");
-          actionHeadline = shortCmd;
-          const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
-          loopKey = `py:${normCmd}:${call.is_error ? errorType || "err" : "ok"}`;
-          loopActionLabel = shortCmd;
-          if (call.is_error && call.output) outcomeNote = summarizeTestResult(call.output, true);
-        } else {
-          polarity = "mutate";
-          const shortCmd = firstLine.slice(0, 58) + (firstLine.length > 58 ? "…" : "");
-          actionHeadline = actionHeadline || shortCmd;
-          const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
-          loopKey = `bash:${normCmd}:${call.is_error ? errorType || "err" : "ok"}`;
-          loopActionLabel = shortCmd;
-          if (call.is_error && call.output) outcomeNote = summarizeTestResult(call.output, true);
-        }
+        const res = summarizeBashFact(cmd, call.output || "", Boolean(call.is_error), primaryFile);
+        kind = res.kind;
+        factHeadline = res.headline;
+        outcomeNote = res.outcome;
+        loopKey = res.loopKey;
+        loopActionLabel = res.loopLabel;
       } else {
-        const name = call.tool_name.toLowerCase();
-        if (/get|list|search|find|read|check|verify|lookup|fetch|view/.test(name)) {
-          polarity = "inspect";
-        } else if (/create|update|write|delete|patch|post|put|submit|book|cancel|refund/.test(name)) {
-          polarity = "mutate";
-        } else {
-          polarity = "verify";
-        }
-        actionHeadline = `${call.tool_name}(${cmd.slice(0, 48)})`;
-        loopKey = `${name}:${cmd.replace(/\s+/g, " ").slice(0, 72)}:${hasError ? "err" : "ok"}`;
+        kind = hasError ? "error" : "mutate";
+        factHeadline = `${call.tool_name}(${wordTruncate(cmd, 52)})`;
+        outcomeNote = hasError ? summarizeErrorOutput(call.output || "") : "";
+        loopKey = `${call.tool_name}:${cmd.slice(0, 60)}`;
         loopActionLabel = `${call.tool_name}()`;
       }
     }
 
-    if (!actionHeadline) {
-      actionHeadline = firstSentence(intentText, 85) || "Agent reasoning";
+    if (!factHeadline) {
+      factHeadline = agentBelief || "Agent reasoning";
+      kind = "read";
     }
-
-    const hasCodeOrRaw = step.tool_calls.some((c) => Boolean(c.command || c.output));
 
     return {
       step,
       index,
-      polarity,
-      intentText,
-      isSilent,
-      isFillerIntent: isContinuationFiller(intentText),
-      isPivotIntent: isStrongPivot(intentText),
-      actionHeadline,
+      kind,
+      factHeadline,
       outcomeNote,
+      agentBelief,
       hasError,
-      isEdit,
-      isScratchEdit,
-      isTest,
       isFinish,
-      hasCodeOrRaw,
-      touchedFiles: Array.from(fileSet),
-      repoFiles: Array.from(repoFileSet),
+      hasCodeOrRaw: step.tool_calls.some((c) => Boolean(c.command || c.output)),
+      artifacts: Array.from(artifactSet).slice(0, 4),
       loopKey,
       loopActionLabel,
-      errorType,
       outputFingerprint: outputs.join("|"),
     };
   });
 }
 
-function polarityToLabel(p: ActionPolarity, hasLoop: boolean, hasEdit: boolean): string {
-  if (hasLoop) return "Loop";
-  if (p === "respond") return "Submit";
-  if (p === "mutate" || hasEdit) return "Edit";
-  if (p === "verify") return "Test";
-  if (p === "inspect") return "Read";
-  return "Plan";
-}
-
-function buildChildUnits(steps: ParsedStep[], flaggedStep?: number | null): ChildActionUnit[] {
+function buildEventUnits(
+  parsed: ParsedStep[],
+  verdictArtifacts: Set<string>,
+  flaggedStep?: number | null
+): EventUnit[] {
   const groups: ParsedStep[][] = [];
   let i = 0;
-  while (i < steps.length) {
-    const start = steps[i];
+  while (i < parsed.length) {
+    const start = parsed[i];
     let j = i + 1;
-    const mergeable = !start.isFinish && (!start.isEdit || start.hasError);
-    while (mergeable && j < steps.length && steps[j].loopKey === start.loopKey) {
+    // Compress consecutive identical calls (waits, loops, duplicate finish confirmations)
+    const mergeable = start.isFinish || start.kind === "wait" || start.kind === "read" || start.hasError;
+    while (mergeable && j < parsed.length && parsed[j].loopKey === start.loopKey) {
       j++;
     }
-    groups.push(steps.slice(i, j));
+    groups.push(parsed.slice(i, j));
     i = j;
   }
 
-  return groups.map((grp, childIndex) => {
+  return groups.map((grp, eventIndex) => {
     const primary = grp[0];
-    const isStuckLoop = grp.length >= 3;
+    const isLoop = !primary.isFinish && grp.length >= 3;
     const hasError = grp.some((s) => s.hasError);
     const isFlagged = flaggedStep != null && grp.some((s) => s.step.step_number === flaggedStep);
     const sameOutputCount =
       grp.length > 1 && grp.every((s) => s.outputFingerprint && s.outputFingerprint === grp[0].outputFingerprint)
         ? grp.length
         : 0;
+    const artifacts = Array.from(new Set(grp.flatMap((s) => s.artifacts)));
+    const touchesVerdict = artifacts.some((a) => verdictArtifacts.has(a));
+    const kind: EventKind = isLoop ? "loop" : primary.kind;
 
-    const headline = isStuckLoop
-      ? `Repeated ${primary.loopActionLabel} ${grp.length}× in a row`
-      : primary.actionHeadline;
+    // Concrete Furnas A-Priori Importance API(x)
+    let api = 2.0;
+    let apiReason = "read";
+    if (kind === "loop") {
+      api = 8.5;
+      apiReason = `loop ×${grp.length}`;
+    } else if (kind === "error") {
+      api = 7.5;
+      apiReason = "error";
+    } else if (kind === "submit") {
+      api = 7.0;
+      apiReason = "submit";
+    } else if (kind === "mutate") {
+      api = 6.5;
+      apiReason = "mutation";
+    } else if (kind === "verify") {
+      api = 6.0;
+      apiReason = "test";
+    } else if (kind === "wait") {
+      api = 1.0;
+      apiReason = "wait";
+    }
+    if (isFlagged) {
+      api += 2.0;
+      apiReason = `${apiReason} + flagged`;
+    }
+    if (touchesVerdict) {
+      api += 1.5;
+      apiReason = `${apiReason} + verdict file`;
+    }
 
-    const noteParts: string[] = [];
-    if (isStuckLoop && sameOutputCount > 0) {
-      noteParts.push(`Identical output on all ${grp.length} calls.`);
-    }
-    if (primary.outcomeNote) {
-      noteParts.push(primary.outcomeNote);
-    } else if (primary.intentText && primary.intentText !== primary.actionHeadline) {
-      const cleaned = firstSentence(primary.intentText, 125);
-      if (cleaned && cleaned !== headline) noteParts.push(cleaned);
-    }
+    const factHeadline = isLoop
+      ? `Repeated ${primary.loopActionLabel} ${grp.length}×`
+      : primary.isFinish && grp.length > 1
+        ? "Declared task complete"
+        : primary.factHeadline;
+
+    const lastBelief = [...grp].reverse().find((s) => s.agentBelief)?.agentBelief || primary.agentBelief;
+    const outcomeNote = isLoop && sameOutputCount > 0
+      ? `Identical output on all ${grp.length} calls.${primary.outcomeNote ? ` ${primary.outcomeNote}` : ""}`
+      : primary.outcomeNote;
 
     return {
-      childIndex,
+      eventIndex,
       steps: grp,
       primary,
-      isStuckLoop,
+      kind,
+      isLoop,
       hasError,
       isFlagged,
       sameOutputCount,
-      headline,
-      note: noteParts.join(" "),
+      startStepNum: grp[0].step.step_number,
+      endStepNum: grp[grp.length - 1].step.step_number,
+      factHeadline,
+      outcomeNote,
+      agentBelief: primary.isFinish ? lastBelief : primary.agentBelief,
+      artifacts,
+      totalTokens: grp.reduce((acc, s) => acc + s.step.tokens, 0),
+      api,
+      apiReason,
     };
   });
-}
-
-function buildUniversalGoalTree(steps: ParsedStep[], flaggedStep?: number | null): GoalNode[] {
-  if (steps.length === 0) return [];
-
-  const buckets: { polarity: ActionPolarity; steps: ParsedStep[] }[] = [];
-  let current: { polarity: ActionPolarity; steps: ParsedStep[] } | null = null;
-
-  for (let i = 0; i < steps.length; i++) {
-    const s = steps[i];
-    if (!current) {
-      current = { polarity: s.polarity, steps: [s] };
-      continue;
-    }
-
-    const prev = current.steps[current.steps.length - 1];
-    const curLen = current.steps.length;
-
-    if (s.isSilent) {
-      current.steps.push(s);
-      if (s.isEdit && !s.isScratchEdit) current.polarity = "mutate";
-      continue;
-    }
-
-    if (s.isFinish) {
-      if (current.polarity === "respond") {
-        current.steps.push(s);
-      } else {
-        buckets.push(current);
-        current = { polarity: "respond", steps: [s] };
-      }
-      continue;
-    }
-
-    if (s.loopKey === prev.loopKey) {
-      current.steps.push(s);
-      continue;
-    }
-
-    const realPolarityShift =
-      (current.polarity === "inspect" && s.polarity === "mutate") ||
-      (current.polarity === "mutate" && s.polarity === "verify" && curLen >= 2) ||
-      (current.polarity === "verify" && s.polarity === "mutate") ||
-      (current.polarity === "inspect" && s.polarity === "verify" && curLen >= 3) ||
-      (current.polarity === "verify" && s.polarity === "inspect" && curLen >= 3) ||
-      (current.polarity !== "plan" &&
-        s.polarity === "plan" &&
-        s.step.tool_calls.some((c) => c.tool_name === "task_tracker"));
-
-    const substantivePivot = s.isPivotIntent && !s.isFillerIntent && curLen >= 3;
-    const longBurstSplit = curLen >= 8 && s.polarity !== "plan" && prev.polarity !== s.polarity;
-
-    if (realPolarityShift || substantivePivot || longBurstSplit) {
-      buckets.push(current);
-      current = { polarity: s.polarity, steps: [s] };
-    } else {
-      current.steps.push(s);
-      if (current.polarity === "plan" && s.polarity !== "plan") {
-        current.polarity = s.polarity;
-      }
-    }
-  }
-  if (current) buckets.push(current);
-
-  const merged: { polarity: ActionPolarity; steps: ParsedStep[] }[] = [];
-  for (let b = 0; b < buckets.length; b++) {
-    const cur = buckets[b];
-    const next = buckets[b + 1];
-    if (
-      cur.steps.length === 1 &&
-      cur.steps[0].step.tool_calls.length === 0 &&
-      !cur.steps[0].isFinish &&
-      next &&
-      !next.steps[0].isFinish
-    ) {
-      next.steps = [...cur.steps, ...next.steps];
-      continue;
-    }
-    merged.push(cur);
-  }
-
-  return merged.map((b, goalIndex) => {
-    const children = buildChildUnits(b.steps, flaggedStep);
-    const hasStuckLoop = children.some((c) => c.isStuckLoop);
-    const maxLoopCount = children.reduce((m, c) => (c.isStuckLoop ? Math.max(m, c.steps.length) : m), 0);
-    const errorCount = b.steps.filter((s) => s.hasError).length;
-    const editCount = b.steps.filter((s) => s.isEdit && !s.isScratchEdit).length;
-    const testCount = b.steps.filter((s) => s.isTest).length;
-    const readCount = b.steps.filter((s) => s.polarity === "inspect").length;
-    const isFinishGoal = b.steps.some((s) => s.isFinish);
-    const isFlaggedGoal = flaggedStep != null && b.steps.some((s) => s.step.step_number === flaggedStep);
-    const repoFiles = Array.from(new Set(b.steps.flatMap((s) => s.repoFiles)));
-    const totalTokens = b.steps.reduce((acc, s) => acc + s.step.tokens, 0);
-
-    // Choose a concrete, non-cheerleading title
-    const intentCandidates = b.steps.filter((s) => !s.isSilent && s.intentText.length >= 16);
-    const pivotMsg =
-      intentCandidates.find((s) => s.isPivotIntent) ??
-      intentCandidates.find((s) => !s.isFillerIntent) ??
-      intentCandidates[0];
-    let title = pivotMsg ? firstSentence(pivotMsg.intentText, 108) : "";
-    const isEmptyCheer =
-      !title ||
-      /^(everything is working|all tests are passing|the fix is working|the implementation is working|all existing tests)/i.test(
-        title
-      );
-    if (isEmptyCheer) {
-      const loopChild = children.find((c) => c.isStuckLoop);
-      if (loopChild) title = loopChild.headline;
-      else if (editCount > 0) title = `Edit ${repoFiles.slice(0, 2).join(", ") || "code"}`;
-      else if (testCount > 0) title = `Run tests (${repoFiles.slice(0, 2).join(", ") || `${testCount}×`})`;
-      else if (readCount > 0 && repoFiles.length > 0) title = `Inspect ${repoFiles.slice(0, 3).join(", ")}`;
-      else title = b.steps[0].actionHeadline;
-    }
-
-    // Secondary line ONLY when a distinct closing outcome exists (never repeat title!)
-    const lastIntentStep = [...intentCandidates].reverse().find((s) => s !== pivotMsg && s.intentText.length >= 24);
-    const closingPart = lastIntentStep ? firstSentence(lastIntentStep.intentText, 115) : "";
-    const subline =
-      closingPart && closingPart.slice(0, 28).toLowerCase() !== title.slice(0, 28).toLowerCase()
-        ? closingPart
-        : "";
-
-    return {
-      goalIndex,
-      polarity: b.polarity,
-      polarityLabel: polarityToLabel(b.polarity, hasStuckLoop, editCount > 0),
-      title,
-      subline,
-      steps: b.steps,
-      children,
-      startStepNum: b.steps[0].step.step_number,
-      endStepNum: b.steps[b.steps.length - 1].step.step_number,
-      hasStuckLoop,
-      maxLoopCount,
-      errorCount,
-      editCount,
-      testCount,
-      readCount,
-      isFinishGoal,
-      isFlaggedGoal,
-      repoFiles,
-      totalTokens,
-    };
-  });
-}
-
-// Furnas (1986) Tree DOI: DOI_tree(x | y) = -d_tree(x, y) - d_tree(x, root)
-function furnasGoalChildDoi(goalIdx: number, focusGoalIdx: number): number {
-  return goalIdx === focusGoalIdx ? -3 : -7;
 }
 
 const ContextFoldedOutput: React.FC<{ text: string; isError?: boolean }> = ({ text, isError }) => {
@@ -634,14 +570,14 @@ const ContextFoldedOutput: React.FC<{ text: string; isError?: boolean }> = ({ te
   const lines = useMemo(() => text.split("\n"), [text]);
   const anchorIdx = useMemo(() => {
     const idx = lines.findIndex((l) =>
-      /FAILED|Error:|AssertionError|Traceback|SyntaxError|passed|failed/.test(l)
+      /CONFLICT|FAILED|Error:|AssertionError|Traceback|SyntaxError|fatal:|passed|failed/i.test(l)
     );
     return idx >= 0 ? idx : Math.max(0, lines.length - 5);
   }, [lines]);
 
-  if (showAll || lines.length <= 10) {
+  if (showAll || lines.length <= 9) {
     return (
-      <pre className={`mono-pre ${isError ? "" : "light"}`} style={{ maxHeight: 260 }}>
+      <pre className={`mono-pre ${isError ? "" : "light"}`} style={{ maxHeight: 240 }}>
         {text}
       </pre>
     );
@@ -655,7 +591,7 @@ const ContextFoldedOutput: React.FC<{ text: string; isError?: boolean }> = ({ te
           ··· {start} lines above hidden — show full output
         </button>
       )}
-      <pre className={`mono-pre ${isError ? "" : "light"}`} style={{ margin: 0, borderRadius: 0 }}>
+      <pre className={`mono-pre ${isError ? "" : "light"}`} style={{ margin: 0 }}>
         {lines.slice(start, end).join("\n")}
       </pre>
       {lines.length - end > 0 && (
@@ -674,75 +610,65 @@ export const FisheyeTraceView: React.FC<Props> = ({
   activeQueryId = "all",
   jumpTargetStep,
   onJumpHandled,
+  onOpenVerifier,
 }) => {
-  const [zoom, setZoom] = useState<ZoomPreset>("overview");
-  const [focusGoalIdx, setFocusGoalIdx] = useState<number>(0);
-  const [focusChildIdx, setFocusChildIdx] = useState<number>(0);
+  // Continuous Furnas DOI threshold τ (higher = stricter skeleton, lower = show more context)
+  const [doiCutoff, setDoiCutoff] = useState<number>(2.5);
+  const [focusIdx, setFocusIdx] = useState<number>(0);
   const [expandedUserMsg, setExpandedUserMsg] = useState<boolean>(false);
 
-  const parsedSteps = useMemo(() => parseSteps(trace.steps), [trace.steps]);
-  const goals = useMemo(
-    () => buildUniversalGoalTree(parsedSteps, flaggedStep),
-    [parsedSteps, flaggedStep]
-  );
   const userSummary = useMemo(
     () => extractUserSummary(trace.problem_statement),
     [trace.problem_statement]
   );
+  const verdict = useMemo(
+    () => extractVerdict(trace, findingLabel),
+    [trace, findingLabel]
+  );
+  const verdictArtifactSet = useMemo(() => new Set(verdict.targetArtifacts), [verdict.targetArtifacts]);
 
-  const loopStepNums = useMemo(() => {
-    const s = new Set<number>();
-    for (const g of goals) {
-      for (const c of g.children) {
-        if (c.isStuckLoop) {
-          for (const st of c.steps) s.add(st.step.step_number);
-        }
-      }
-    }
-    return s;
-  }, [goals]);
+  const parsedSteps = useMemo(() => parseSteps(trace.steps), [trace.steps]);
+  const events = useMemo(
+    () => buildEventUnits(parsedSteps, verdictArtifactSet, flaggedStep),
+    [parsedSteps, verdictArtifactSet, flaggedStep]
+  );
 
-  const defaultFocus = useMemo(() => {
-    if (goals.length === 0) return { goalIdx: 0, childIdx: 0 };
-    const loopGoals = goals.filter((g) => g.hasStuckLoop);
-    if (loopGoals.length > 0 && (findingLabel === "stuck_in_loop" || activeQueryId === "stuck_in_loop")) {
-      const targetG = loopGoals[loopGoals.length - 1];
-      const targetC = targetG.children.find((c) => c.isStuckLoop)?.childIndex ?? 0;
-      return { goalIdx: targetG.goalIndex, childIdx: targetC };
+  // Pick highest-signal initial focus y (loop when auditing loops -> decisive error/mutation on verdict artifact -> flagged -> loop -> error -> submit)
+  const defaultFocusIdx = useMemo(() => {
+    if (events.length === 0) return 0;
+    const loops = events.filter((e) => e.isLoop);
+    if (loops.length > 0 && (findingLabel === "stuck_in_loop" || activeQueryId === "stuck_in_loop")) {
+      return loops[loops.length - 1].eventIndex;
     }
-    const flaggedG = goals.find((g) => g.isFlaggedGoal);
-    if (flaggedG) {
-      const targetC = flaggedG.children.find((c) => c.isFlagged)?.childIndex ?? 0;
-      return { goalIdx: flaggedG.goalIndex, childIdx: targetC };
-    }
-    if (loopGoals.length > 0) {
-      const targetG = loopGoals[loopGoals.length - 1];
-      const targetC = targetG.children.find((c) => c.isStuckLoop)?.childIndex ?? 0;
-      return { goalIdx: targetG.goalIndex, childIdx: targetC };
-    }
-    const lastG = goals[goals.length - 1];
-    return { goalIdx: lastG.goalIndex, childIdx: Math.max(0, lastG.children.length - 1) };
-  }, [goals, findingLabel, activeQueryId]);
+    const verdictErr = [...events]
+      .reverse()
+      .find((e) => e.hasError && e.artifacts.some((a) => verdictArtifactSet.has(a)));
+    if (verdictErr) return verdictErr.eventIndex;
+    const verdictMut = [...events]
+      .reverse()
+      .find((e) => e.kind === "mutate" && e.artifacts.some((a) => verdictArtifactSet.has(a)));
+    if (verdictMut) return verdictMut.eventIndex;
+    const flagged = events.find((e) => e.isFlagged);
+    if (flagged) return flagged.eventIndex;
+    if (loops.length > 0) return loops[loops.length - 1].eventIndex;
+    const lastErr = [...events].reverse().find((e) => e.hasError);
+    if (lastErr) return lastErr.eventIndex;
+    return events.length - 1;
+  }, [events, findingLabel, activeQueryId, verdictArtifactSet]);
 
   useEffect(() => {
     setExpandedUserMsg(false);
-    setFocusGoalIdx(defaultFocus.goalIdx);
-    setFocusChildIdx(defaultFocus.childIdx);
-  }, [trace.trajectory_id, defaultFocus]);
+    setFocusIdx(defaultFocusIdx);
+  }, [trace.trajectory_id, defaultFocusIdx]);
 
   const jumpToStepNumber = (stepNumber: number) => {
-    for (const g of goals) {
-      for (const c of g.children) {
-        if (c.steps.some((st) => st.step.step_number === stepNumber)) {
-          setFocusGoalIdx(g.goalIndex);
-          setFocusChildIdx(c.childIndex);
-          requestAnimationFrame(() => {
-            const el = document.querySelector(`[data-goal="${g.goalIndex}"]`);
-            el?.scrollIntoView({ behavior: "smooth", block: "center" });
-          });
-          return;
-        }
-      }
+    const match = events.find((e) => e.steps.some((s) => s.step.step_number === stepNumber));
+    if (match) {
+      setFocusIdx(match.eventIndex);
+      requestAnimationFrame(() => {
+        const el = document.querySelector(`[data-event="${match.eventIndex}"]`);
+        el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
     }
   };
 
@@ -753,58 +679,133 @@ export const FisheyeTraceView: React.FC<Props> = ({
     }
   }, [jumpTargetStep]);
 
-  const { sharedFileByGoal, linkedStepNums } = useMemo(() => {
-    const focused = goals[focusGoalIdx];
-    const map = new Map<number, string>();
-    const linked = new Set<number>();
-    if (!focused || focused.repoFiles.length === 0) {
-      return { sharedFileByGoal: map, linkedStepNums: linked };
-    }
-    const focusSet = new Set(focused.repoFiles);
-    const matches: { goal: GoalNode; file: string }[] = [];
-    for (const g of goals) {
-      if (g.goalIndex === focusGoalIdx) continue;
-      if (g.editCount === 0 && g.errorCount === 0) continue;
-      const common = g.repoFiles.find((f) => focusSet.has(f));
-      if (common) matches.push({ goal: g, file: common });
-    }
-    for (const m of matches.slice(0, 3)) {
-      map.set(m.goal.goalIndex, m.file);
-      for (const st of m.goal.steps) linked.add(st.step.step_number);
-    }
-    return { sharedFileByGoal: map, linkedStepNums: linked };
-  }, [goals, focusGoalIdx]);
+  // Compute true Furnas DOI(x | y) = API(x) - min(D_time(x, y), D_causal(x, y))
+  const scoredEvents: ScoredEvent[] = useMemo(() => {
+    const focusEvent = events[focusIdx];
+    const focusArtifacts = new Set(focusEvent?.artifacts ?? []);
 
-  const focusedStepNum =
-    goals[focusGoalIdx]?.children[focusChildIdx]?.primary.step.step_number ??
-    goals[focusGoalIdx]?.startStepNum ??
-    1;
+    return events.map((unit) => {
+      if (unit.eventIndex === focusIdx) {
+        return {
+          unit,
+          distance: 0,
+          distReason: "focus",
+          sharedArtifact: null,
+          touchesVerdictArtifact: unit.artifacts.some((a) => verdictArtifactSet.has(a)),
+          doi: unit.api,
+          tier: "focus",
+        };
+      }
+
+      const delta = Math.abs(unit.eventIndex - focusIdx);
+      const dTime = Math.min(8.0, 1.6 * Math.log2(1 + delta));
+      const sharedFocusFile = unit.artifacts.find((a) => focusArtifacts.has(a)) ?? null;
+      const sharedVerdictFile = unit.artifacts.find((a) => verdictArtifactSet.has(a)) ?? null;
+      const sharedArtifact = sharedFocusFile ?? sharedVerdictFile;
+      const dCausal = sharedArtifact ? 1.5 : Infinity;
+
+      const useCausal = dCausal < dTime;
+      const distance = Number((useCausal ? dCausal : dTime).toFixed(1));
+      const distReason = useCausal
+        ? `same file (${sharedArtifact})`
+        : delta === 1
+          ? "adjacent"
+          : `${delta} away`;
+
+      const doi = Number((unit.api - distance).toFixed(1));
+      let tier: ScoredEvent["tier"];
+      if (doiCutoff <= -6.0) {
+        tier = doi >= 2.0 ? "expanded" : "compact";
+      } else if (doi >= doiCutoff + 2.0) {
+        tier = "expanded";
+      } else if (doi >= doiCutoff) {
+        tier = "compact";
+      } else {
+        tier = "folded";
+      }
+
+      return {
+        unit,
+        distance,
+        distReason,
+        sharedArtifact,
+        touchesVerdictArtifact: Boolean(sharedVerdictFile),
+        doi,
+        tier,
+      };
+    });
+  }, [events, focusIdx, doiCutoff, verdictArtifactSet]);
+
+  // Group contiguous folded events into fisheye gap bands
+  const displayItems = useMemo(() => {
+    const out: Array<{ type: "event"; item: ScoredEvent } | { type: "gap"; items: ScoredEvent[] }> = [];
+    for (const se of scoredEvents) {
+      if (se.tier === "folded") {
+        const last = out[out.length - 1];
+        if (last && last.type === "gap") {
+          last.items.push(se);
+        } else {
+          out.push({ type: "gap", items: [se] });
+        }
+      } else {
+        out.push({ type: "event", item: se });
+      }
+    }
+    return out;
+  }, [scoredEvents]);
+
+  const { loopStepNums, linkedStepNums, foldedStepNums } = useMemo(() => {
+    const loops = new Set<number>();
+    const linked = new Set<number>();
+    const folded = new Set<number>();
+    for (const se of scoredEvents) {
+      for (const st of se.unit.steps) {
+        if (se.unit.isLoop) loops.add(st.step.step_number);
+        if (se.sharedArtifact && se.tier !== "focus") linked.add(st.step.step_number);
+        if (se.tier === "folded") folded.add(st.step.step_number);
+      }
+    }
+    return { loopStepNums: loops, linkedStepNums: linked, foldedStepNums: folded };
+  }, [scoredEvents]);
+
+  const focusedStepNum = events[focusIdx]?.startStepNum ?? 1;
+  const visibleEventCount = scoredEvents.filter((s) => s.tier !== "folded").length;
 
   return (
     <div className="trace-document" data-testid="fisheye-trace-view">
-      {/* Razor-thin timeline + inline depth controls (zero extra box!) */}
+      {/* Fisheye Detail Controls + Timeline Ribbon */}
       <div className="timeline-wrap">
         <div className="timeline-meta" data-testid="fisheye-zoom-bar">
-          <div className="timeline-controls">
+          <div className="fisheye-slider-bar">
+            <span className="fisheye-label">DOI cutoff</span>
             <button
-              className={`btn-ghost ${zoom === "overview" ? "active" : ""}`}
-              onClick={() => setZoom("overview")}
+              className={`btn-ghost ${doiCutoff >= 4.5 ? "active" : ""}`}
+              onClick={() => setDoiCutoff(5.0)}
             >
-              Focus branch
+              Skeleton
             </button>
+            <input
+              type="range"
+              className="doi-range"
+              min={-7}
+              max={6}
+              step={0.5}
+              value={-doiCutoff}
+              onChange={(e) => setDoiCutoff(-Number(e.target.value))}
+              aria-label="Fisheye detail level"
+              title="Slide right to lower DOI cutoff and reveal more context"
+            />
             <button
-              className={`btn-ghost ${zoom === "balanced" ? "active" : ""}`}
-              onClick={() => setZoom("balanced")}
+              className={`btn-ghost ${doiCutoff <= -5.5 ? "active" : ""}`}
+              onClick={() => setDoiCutoff(-7.0)}
             >
-              Edits &amp; errors
+              All ({events.length})
             </button>
-            <button
-              className={`btn-ghost ${zoom === "full" ? "active" : ""}`}
-              onClick={() => setZoom("full")}
-            >
-              Expand all ({parsedSteps.length})
-            </button>
+            <span className="fisheye-count">
+              showing {visibleEventCount}/{events.length} events
+            </span>
           </div>
+
           <div className="timeline-legend">
             <span>
               <span className="legend-dot" style={{ background: "#2563eb" }} />
@@ -812,11 +813,15 @@ export const FisheyeTraceView: React.FC<Props> = ({
             </span>
             <span>
               <span className="legend-dot" style={{ background: "#dc2626" }} />
-              Loop / Error
+              Error / Loop
             </span>
             <span>
               <span className="legend-dot" style={{ background: "#93c5fd" }} />
               Same file
+            </span>
+            <span>
+              <span className="legend-dot" style={{ background: "#475569" }} />
+              Mutation
             </span>
           </div>
         </div>
@@ -825,11 +830,12 @@ export const FisheyeTraceView: React.FC<Props> = ({
           activeStep={focusedStepNum}
           linkedSteps={linkedStepNums}
           loopSteps={loopStepNums}
+          foldedSteps={foldedStepNums}
           onJumpStep={jumpToStepNumber}
         />
       </div>
 
-      {/* Depth 1: Flat Editorial USER Prompt */}
+      {/* Pinned Anchor 1 (API = ∞): USER Task Prompt */}
       <section
         className="user-section"
         data-testid="user-message-card"
@@ -837,7 +843,7 @@ export const FisheyeTraceView: React.FC<Props> = ({
       >
         <div className="user-section-head">
           <div style={{ minWidth: 0 }}>
-            <span className="speaker-label">USER</span>
+            <span className="speaker-label">TASK</span>
             <span className="user-title">{userSummary.headline}</span>
           </div>
           <button
@@ -859,35 +865,94 @@ export const FisheyeTraceView: React.FC<Props> = ({
         )}
       </section>
 
-      {/* Depth 2: Flat Hairline Goal Outline (Furnas Tree DOI) */}
-      <div className="goal-outline" data-testid="goal-tree-branch">
-        {goals.map((goal) => {
-          const isFocusGoal = goal.goalIndex === focusGoalIdx;
-          const childDoi = furnasGoalChildDoi(goal.goalIndex, focusGoalIdx);
-          const showChildren =
-            zoom === "full" ||
-            childDoi >= -5 ||
-            (zoom === "balanced" && (goal.hasStuckLoop || goal.errorCount > 0 || goal.editCount > 0));
-          const sharedFile = sharedFileByGoal.get(goal.goalIndex) ?? null;
+      {/* Pinned Anchor 2 (API = ∞): Ground-Truth Verdict & Failing Artifact */}
+      <section
+        className={`verdict-section ${verdict.passed ? "is-pass" : "is-fail"}`}
+        data-testid="verdict-anchor"
+      >
+        <div className="verdict-head">
+          <div className="verdict-main">
+            <span className={`speaker-label ${verdict.passed ? "ok-ink" : "danger-ink"}`}>
+              {verdict.passed ? "PASS" : "VERDICT"}
+            </span>
+            <span className="verdict-summary">{verdict.summary}</span>
+            {verdict.failedTests.length > 0 && (
+              <span className="verdict-tests">
+                {verdict.failedTests.join(", ")}
+              </span>
+            )}
+          </div>
+          <div className="verdict-right">
+            {verdict.targetArtifacts.map((file) => (
+              <button
+                key={file}
+                className="text-link-btn"
+                title={`Jump to last edit or error touching ${file}`}
+                onClick={() => {
+                  const target = [...events]
+                    .reverse()
+                    .find((e) => e.artifacts.includes(file));
+                  if (target) setFocusIdx(target.eventIndex);
+                }}
+              >
+                {file}
+              </button>
+            ))}
+            {onOpenVerifier && trace.model_patch && (
+              <button className="text-link-btn muted" onClick={onOpenVerifier}>
+                {verdict.isVerifierReport ? "Full verifier →" : "Git diff →"}
+              </button>
+            )}
+          </div>
+        </div>
+        {verdict.assertionLine && !verdict.passed && (
+          <div className="verdict-assertion">{verdict.assertionLine}</div>
+        )}
+      </section>
 
+      {/* Continuous Furnas Fisheye Spine: DOI(x | y) = API(x) - D(x, y) */}
+      <div className="fisheye-spine" data-testid="goal-tree-branch">
+        {displayItems.map((entry, idx) => {
+          if (entry.type === "gap") {
+            const first = entry.items[0].unit;
+            const last = entry.items[entry.items.length - 1].unit;
+            const stepSpan =
+              first.startStepNum === last.endStepNum
+                ? `#${first.startStepNum}`
+                : `#${first.startStepNum}–#${last.endStepNum}`;
+            const numSteps = entry.items.reduce((acc, s) => acc + s.unit.steps.length, 0);
+            const reads = entry.items.filter((s) => s.unit.kind === "read").reduce((a, s) => a + s.unit.steps.length, 0);
+            const waits = entry.items.filter((s) => s.unit.kind === "wait").reduce((a, s) => a + s.unit.steps.length, 0);
+            const other = numSteps - reads - waits;
+            const parts: string[] = [];
+            if (reads > 0) parts.push(`${reads} read${reads === 1 ? "" : "s"}`);
+            if (waits > 0) parts.push(`${waits} wait${waits === 1 ? "" : "s"}`);
+            if (other > 0) parts.push(`${other} other`);
+            const totalTok = entry.items.reduce((acc, s) => acc + s.unit.totalTokens, 0);
+            const midTarget = entry.items[Math.floor(entry.items.length / 2)].unit.eventIndex;
+
+            return (
+              <button
+                key={`gap-${idx}`}
+                className="fisheye-gap"
+                data-testid="fisheye-gap"
+                onClick={() => setFocusIdx(midTarget)}
+              >
+                <span className="gap-range">{stepSpan}</span>
+                <span className="gap-label">
+                  ··· {numSteps} turn{numSteps === 1 ? "" : "s"} folded ({parts.join(", ")}) — click to focus
+                </span>
+                <span className="gap-meta">{formatTok(totalTok)} tok</span>
+              </button>
+            );
+          }
+
+          const se = entry.item;
           return (
-            <GoalOutlineItem
-              key={goal.goalIndex}
-              goal={goal}
-              isFocusGoal={isFocusGoal}
-              focusChildIdx={isFocusGoal ? focusChildIdx : -1}
-              showChildren={showChildren}
-              sharedFile={sharedFile}
-              onSelectGoal={() => {
-                setFocusGoalIdx(goal.goalIndex);
-                const preferredChild =
-                  goal.children.find((c) => c.isStuckLoop || c.isFlagged || c.hasError)?.childIndex ?? 0;
-                setFocusChildIdx(preferredChild);
-              }}
-              onSelectChild={(cIdx) => {
-                setFocusGoalIdx(goal.goalIndex);
-                setFocusChildIdx(cIdx);
-              }}
+            <FisheyeEventRow
+              key={se.unit.primary.step.step_id}
+              scored={se}
+              onFocus={() => setFocusIdx(se.unit.eventIndex)}
             />
           );
         })}
@@ -896,276 +961,166 @@ export const FisheyeTraceView: React.FC<Props> = ({
   );
 };
 
-const GoalOutlineItem: React.FC<{
-  goal: GoalNode;
-  isFocusGoal: boolean;
-  focusChildIdx: number;
-  showChildren: boolean;
-  sharedFile: string | null;
-  onSelectGoal: () => void;
-  onSelectChild: (childIndex: number) => void;
-}> = ({
-  goal,
-  isFocusGoal,
-  focusChildIdx,
-  showChildren,
-  sharedFile,
-  onSelectGoal,
-  onSelectChild,
-}) => {
-  const hasAnomaly = goal.hasStuckLoop || goal.errorCount > 0;
-  const stepSpan =
-    goal.startStepNum === goal.endStepNum
-      ? `#${goal.startStepNum}`
-      : `#${goal.startStepNum}–#${goal.endStepNum}`;
-
-  const summaryBits: string[] = [];
-  if (goal.readCount > 0) summaryBits.push(`${goal.readCount} read${goal.readCount === 1 ? "" : "s"}`);
-  if (goal.editCount > 0) summaryBits.push(`${goal.editCount} edit${goal.editCount === 1 ? "" : "s"}`);
-  if (goal.testCount > 0) summaryBits.push(`${goal.testCount} test${goal.testCount === 1 ? "" : "s"}`);
-  if (summaryBits.length === 0) summaryBits.push(`${goal.steps.length}t`);
-
-  return (
-    <div
-      data-testid={goal.hasStuckLoop ? "stuck-loop-goal" : "goal-card"}
-      data-goal={goal.goalIndex}
-      data-focused={isFocusGoal ? "true" : "false"}
-      className={`goal-item ${isFocusGoal ? "is-focus" : sharedFile ? "is-linked" : ""} ${
-        hasAnomaly ? "has-anomaly" : ""
-      }`}
-      onClick={() => {
-        if (!isFocusGoal) onSelectGoal();
-      }}
-    >
-      <div className="goal-row">
-        <div className="goal-row-main">
-          <span className="goal-chevron">{showChildren ? "▾" : "▸"}</span>
-          <span className="goal-range">{stepSpan}</span>
-          <span className="goal-title">{goal.title}</span>
-        </div>
-        <div className="goal-meta-right">
-          {goal.hasStuckLoop && (
-            <span className="status-text danger" data-testid="goal-loop-badge">
-              Loop ×{goal.maxLoopCount}
-            </span>
-          )}
-          {!goal.hasStuckLoop && goal.errorCount > 0 && (
-            <span className="status-text danger">
-              {goal.errorCount} err
-            </span>
-          )}
-          {goal.isFinishGoal && <span className="status-text ok">Submit</span>}
-          {sharedFile && (
-            <span className="status-text accent" data-testid="causal-link-badge">
-              {sharedFile}
-            </span>
-          )}
-          <span>{summaryBits.join(" · ")}</span>
-          <span>{formatTok(goal.totalTokens)} tok</span>
-        </div>
-      </div>
-
-      {/* Collapsed Goal shows concise files or outcome subline without ever duplicating the title */}
-      {!showChildren && (goal.subline || goal.repoFiles.length > 0) && (
-        <div className="goal-subline">
-          {goal.subline || goal.repoFiles.slice(0, 3).join(", ")}
-        </div>
-      )}
-
-      {/* Depth 3: Flat Indented Child Timeline (collapse single-child leaf cleanly without duplicating #step) */}
-      {showChildren && (
-        <div className="child-list" onClick={(e) => e.stopPropagation()}>
-          {goal.children.map((child) => (
-            <ChildTimelineRow
-              key={child.primary.step.step_id}
-              child={child}
-              goalTitle={goal.title}
-              isSingleChild={goal.children.length === 1}
-              isFocus={isFocusGoal && child.childIndex === focusChildIdx}
-              onFocus={() => onSelectChild(child.childIndex)}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  );
+const KIND_LABELS: Record<EventKind, string> = {
+  loop: "LOOP",
+  error: "ERROR",
+  mutate: "EDIT",
+  verify: "TEST",
+  submit: "SUBMIT",
+  read: "READ",
+  wait: "WAIT",
 };
 
-const ChildTimelineRow: React.FC<{
-  child: ChildActionUnit;
-  goalTitle: string;
-  isSingleChild: boolean;
-  isFocus: boolean;
+const FisheyeEventRow: React.FC<{
+  scored: ScoredEvent;
   onFocus: () => void;
-}> = ({ child, goalTitle, isSingleChild, isFocus, onFocus }) => {
-  const [showRawCode, setShowRawCode] = useState(false);
-  const [showFullProse, setShowFullProse] = useState(false);
-  const [expandLoopTurns, setExpandLoopTurns] = useState(false);
+}> = ({ scored, onFocus }) => {
+  const { unit, tier, doi, distance, distReason, sharedArtifact } = scored;
+  const isFocus = tier === "focus";
+  const isCompact = tier === "compact";
 
-  const { primary, steps, isStuckLoop, hasError, headline, note } = child;
-  const firstNum = steps[0].step.step_number;
-  const lastNum = steps[steps.length - 1].step.step_number;
-  const isRange = steps.length > 1;
-  const totalTok = steps.reduce((acc, s) => acc + s.step.tokens, 0);
+  const [showRaw, setShowRaw] = useState(isFocus);
+  const [showFullBelief, setShowFullBelief] = useState(false);
+  const [expandLoop, setExpandLoop] = useState(false);
 
   useEffect(() => {
+    setShowRaw(isFocus);
     if (!isFocus) {
-      setShowRawCode(false);
-      setShowFullProse(false);
+      setShowFullBelief(false);
     }
   }, [isFocus]);
 
-  // Avoid echoing the parent Goal title verbatim (e.g. "I successfully..." vs "I have successfully...")
-  const norm = (s: string) => s.toLowerCase().replace(/\b(i have|i've|i)\b/g, "").replace(/[^a-z0-9]/g, "").slice(0, 26);
-  const distinctNote = note && norm(note) !== norm(goalTitle) ? note : "";
+  const stepSpan =
+    unit.startStepNum === unit.endStepNum
+      ? `#${unit.startStepNum}`
+      : `#${unit.startStepNum}–#${unit.endStepNum}`;
+  const kindTone =
+    unit.kind === "loop" || unit.kind === "error"
+      ? "danger"
+      : unit.kind === "submit"
+        ? "ok"
+        : unit.kind === "mutate" || unit.kind === "verify"
+          ? "ink"
+          : "muted";
+  const doiFormula = `DOI ${doi.toFixed(1)} = API ${unit.api.toFixed(1)} (${unit.apiReason}) − D ${distance.toFixed(1)} (${distReason})`;
 
-  if (isSingleChild && !isRange) {
-    return (
-      <div
-        data-testid={isStuckLoop ? "stuck-loop-card" : "child-action-card"}
-        data-step={primary.step.step_number}
-        data-focused={isFocus ? "true" : "false"}
-        style={{ padding: "2px 0 2px 4px" }}
-      >
-        {(showFullProse ? primary.intentText : distinctNote) && (
-          <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5, marginBottom: 6 }}>
-            {showFullProse ? primary.intentText : distinctNote}
-          </div>
-        )}
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <span style={{ fontSize: 11.5, color: "var(--muted)", fontFamily: "var(--mono)" }}>
-            {headline}
-          </span>
-          {primary.intentText.length > 130 && (
-            <button className="text-link-btn muted" onClick={() => setShowFullProse((v) => !v)}>
-              {showFullProse ? "Less reasoning" : "Full reasoning"}
-            </button>
-          )}
-          {primary.hasCodeOrRaw && (
-            <button
-              className="text-link-btn"
-              data-testid="toggle-raw-code-btn"
-              onClick={() => setShowRawCode((v) => !v)}
-            >
-              {showRawCode ? "Hide code & output" : "Inspect code & output"}
-            </button>
-          )}
-        </div>
-        {showRawCode && (
-          <div style={{ marginTop: 8 }} data-testid="raw-code-panel">
-            {primary.step.tool_calls.map((call) => (
-              <div key={call.tool_call_id} style={{ marginBottom: 10 }}>
-                <div style={{ fontSize: 11, fontWeight: 600, color: "var(--muted)", marginBottom: 4 }}>
-                  {call.tool_name}
-                  {call.target_path ? ` · ${shortPath(call.target_path)}` : ""}
-                </div>
-                {call.command && <ContextFoldedOutput text={call.command} isError={false} />}
-                {call.output && (
-                  <div style={{ marginTop: 6 }}>
-                    <ContextFoldedOutput text={call.output} isError={Boolean(call.is_error)} />
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    );
-  }
+  const distinctBelief =
+    unit.agentBelief &&
+    unit.agentBelief.slice(0, 26).toLowerCase() !== unit.factHeadline.slice(0, 26).toLowerCase()
+      ? unit.agentBelief
+      : "";
 
   return (
     <div
-      data-testid={isStuckLoop ? "stuck-loop-card" : "child-action-card"}
-      data-step={primary.step.step_number}
+      data-testid={unit.isLoop ? "stuck-loop-card" : "fisheye-event"}
+      data-event={unit.eventIndex}
+      data-step={unit.startStepNum}
       data-focused={isFocus ? "true" : "false"}
-      className={`child-row ${isFocus ? "is-focus" : ""} ${isStuckLoop || hasError ? "is-error" : ""}`}
+      data-tier={tier}
+      className={`event-row tier-${tier} ${
+        unit.isLoop || unit.hasError ? "is-error" : sharedArtifact ? "is-linked" : ""
+      }`}
       onClick={() => {
         if (!isFocus) onFocus();
       }}
     >
-      <div className="child-row-top">
-        <div className="child-row-left">
-          <span className="child-step-num">
-            {isRange ? `#${firstNum}–#${lastNum}` : `#${firstNum}`}
+      <div className="event-top">
+        <div className="event-left">
+          <span className="event-step">{stepSpan}</span>
+          <span className={`event-kind ${kindTone}`}>
+            {unit.isLoop ? `LOOP ×${unit.steps.length}` : KIND_LABELS[unit.kind]}
           </span>
-          {isStuckLoop && <span className="status-text danger">Loop ×{steps.length}</span>}
-          {!isStuckLoop && hasError && <span className="status-text danger">ERR</span>}
-          {primary.isFinish && <span className="status-text ok">SUBMIT</span>}
-          <span className="child-headline">{headline}</span>
+          <span className="event-fact">{unit.factHeadline}</span>
         </div>
-        <span style={{ fontSize: 11, color: "var(--faint)", fontFamily: "var(--mono)", flexShrink: 0 }}>
-          {formatTok(totalTok)} tok
-        </span>
+        <div className="event-right">
+          {sharedArtifact && !isFocus && (
+            <span className="status-text accent" title={`Causal match on ${sharedArtifact}`}>
+              {sharedArtifact}
+            </span>
+          )}
+          <span className="doi-readout" title={doiFormula}>
+            DOI {doi >= 0 ? `+${doi.toFixed(1)}` : doi.toFixed(1)}
+          </span>
+          <span className="event-tok">{formatTok(unit.totalTokens)} tok</span>
+        </div>
       </div>
 
-      {(showFullProse ? primary.intentText : distinctNote) && (
-        <div className="child-note">
-          {showFullProse ? primary.intentText : distinctNote}
-        </div>
-      )}
-
-      {(isFocus || isRange) && (
-        <div className="child-actions-bar" onClick={(e) => e.stopPropagation()}>
-          {isRange && (
-            <button
-              className="text-link-btn"
-              data-testid="expand-loop-turns-btn"
-              onClick={() => setExpandLoopTurns((v) => !v)}
-            >
-              {expandLoopTurns
-                ? `Hide ${steps.length} calls`
-                : `Show all ${steps.length} ${isStuckLoop ? "loop " : ""}calls`}
-            </button>
-          )}
-          {isFocus && primary.intentText.length > 130 && (
-            <button className="text-link-btn muted" onClick={() => setShowFullProse((v) => !v)}>
-              {showFullProse ? "Less reasoning" : "Full reasoning"}
-            </button>
-          )}
-          {isFocus && primary.hasCodeOrRaw && (
-            <button
-              className="text-link-btn"
-              data-testid="toggle-raw-code-btn"
-              onClick={() => setShowRawCode((v) => !v)}
-            >
-              {showRawCode ? "Hide code & output" : "Inspect code & output"}
-            </button>
-          )}
-        </div>
-      )}
-
-      {expandLoopTurns && isRange && (
-        <div className="loop-sublist" onClick={(e) => e.stopPropagation()}>
-          {steps.map((s) => (
-            <div key={s.step.step_id} className="loop-subitem">
-              <span>
-                <strong style={{ fontFamily: "var(--mono)" }}>#{s.step.step_number}</strong> · {s.actionHeadline}
-              </span>
-              <span style={{ fontFamily: "var(--mono)", color: "var(--faint)" }}>
-                {formatTok(s.step.tokens)} tok
-              </span>
+      {/* Expanded & Focus tiers show ground-truth outcome + secondary agent belief */}
+      {!isCompact && (
+        <>
+          {unit.outcomeNote && (
+            <div className={`event-outcome ${unit.hasError || unit.isLoop ? "danger-ink" : ""}`}>
+              {unit.outcomeNote}
             </div>
-          ))}
-        </div>
-      )}
+          )}
 
-      {isFocus && showRawCode && (
-        <div className="raw-payload" data-testid="raw-code-panel" onClick={(e) => e.stopPropagation()}>
-          {primary.step.tool_calls.map((call) => (
-            <div key={call.tool_call_id} style={{ marginBottom: 10 }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: "var(--muted)", marginBottom: 4 }}>
-                {call.tool_name}
-                {call.target_path ? ` · ${shortPath(call.target_path)}` : ""}
-              </div>
-              {call.command && <ContextFoldedOutput text={call.command} isError={false} />}
-              {call.output && (
-                <div style={{ marginTop: 6 }}>
-                  <ContextFoldedOutput text={call.output} isError={Boolean(call.is_error)} />
+          {(showFullBelief ? unit.primary.step.content || unit.primary.step.thinking : distinctBelief) && (
+            <div className="event-belief">
+              {showFullBelief ? unit.primary.step.content || unit.primary.step.thinking : distinctBelief}
+            </div>
+          )}
+
+          <div className="event-actions" onClick={(e) => e.stopPropagation()}>
+            {unit.steps.length > 1 && (
+              <button
+                className="text-link-btn"
+                data-testid="expand-loop-turns-btn"
+                onClick={() => setExpandLoop((v) => !v)}
+              >
+                {expandLoop ? `Hide ${unit.steps.length} calls` : `Show all ${unit.steps.length} calls`}
+              </button>
+            )}
+            {unit.primary.hasCodeOrRaw && (
+              <button
+                className="text-link-btn"
+                data-testid="toggle-raw-code-btn"
+                onClick={() => setShowRaw((v) => !v)}
+              >
+                {showRaw ? "Hide command & output" : "Inspect command & output"}
+              </button>
+            )}
+            {(unit.primary.step.content.length > 130 || unit.primary.step.thinking.length > 40) && (
+              <button className="text-link-btn muted" onClick={() => setShowFullBelief((v) => !v)}>
+                {showFullBelief ? "Less reasoning" : "Agent reasoning"}
+              </button>
+            )}
+            {isFocus && (
+              <span className="doi-explain">
+                API {unit.api.toFixed(1)} ({unit.apiReason}) · D 0.0
+              </span>
+            )}
+          </div>
+
+          {expandLoop && unit.steps.length > 1 && (
+            <div className="loop-sublist" onClick={(e) => e.stopPropagation()}>
+              {unit.steps.map((s) => (
+                <div key={s.step.step_id} className="loop-subitem">
+                  <span>
+                    <strong style={{ fontFamily: "var(--mono)" }}>#{s.step.step_number}</strong> · {s.factHeadline}
+                  </span>
+                  <span style={{ fontFamily: "var(--mono)", color: "var(--faint)" }}>
+                    {formatTok(s.step.tokens)} tok
+                  </span>
                 </div>
-              )}
+              ))}
             </div>
-          ))}
-        </div>
+          )}
+
+          {showRaw && (
+            <div className="raw-payload" data-testid="raw-code-panel" onClick={(e) => e.stopPropagation()}>
+              {unit.primary.step.tool_calls.map((call) => (
+                <div key={call.tool_call_id} style={{ marginBottom: 8 }}>
+                  {call.command && <ContextFoldedOutput text={call.command} isError={false} />}
+                  {call.output && (
+                    <div style={{ marginTop: 6 }}>
+                      <ContextFoldedOutput text={call.output} isError={Boolean(call.is_error)} />
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </div>
   );
