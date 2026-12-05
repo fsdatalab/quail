@@ -132,14 +132,48 @@ def _extract_task_description(user_msg: str) -> str:
     return _clean_ansi(body).strip()[:3200]
 
 
+WRITE_TARGET_RE = re.compile(
+    r"(?:open\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"][wa]|Path\(\s*['\"]([^'\"]+)['\"]\s*\)\.write_(?:text|bytes)|(?:cat|echo|printf)\s+[^|\n]*>\s*([^\s;&|'\"]+)|tee\s+(?:-a\s+)?([^\s;&|'\"]+)|>\s*(/app/[^\s;&|'\"]+))"
+)
+
+
 def _extract_target_path(cmd: str) -> str:
+    wm = WRITE_TARGET_RE.search(cmd)
+    if wm:
+        for grp in wm.groups():
+            if grp:
+                return grp.strip()
     m = FILE_PATH_RE.search(cmd)
     return m.group(1) if m else ""
+
+
+def _writes_file(cmd: str) -> bool:
+    if WRITE_TARGET_RE.search(cmd):
+        return True
+    low = cmd.lower()
+    return any(
+        k in low
+        for k in (
+            "sed -i",
+            "git cherry-pick",
+            "git commit",
+            "git merge",
+            "git checkout",
+            "git add",
+            "apt-get install",
+            "pip install",
+            "mv ",
+            "cp ",
+            "rm ",
+        )
+    )
 
 
 def _classify_bash_stage(cmd: str) -> str:
     low = cmd.strip().lower()
     if not low:
+        return "execute"
+    if _writes_file(cmd):
         return "execute"
     if any(
         k in low
@@ -158,32 +192,7 @@ def _classify_bash_stage(cmd: str) -> str:
         )
     ):
         return "verify"
-    if any(
-        k in low
-        for k in (
-            "<<",
-            " > ",
-            "cat >",
-            "tee ",
-            "sed -i",
-            "git cherry-pick",
-            "git commit",
-            "git merge",
-            "git checkout",
-            "git add",
-            "apt-get",
-            "pip install",
-            "make ",
-            "gcc ",
-            "g++ ",
-            "cargo build",
-            "mv ",
-            "rm ",
-            "write_text(",
-        )
-    ):
-        return "execute"
-    if "python3 -c" in low or "python -c" in low:
+    if "python3 -c" in low or "python -c" in low or "python3 - <<" in low or "python - <<" in low:
         return "verify"
     first = low.split()[0] if low.split() else ""
     if first in ("ls", "pwd", "cat", "head", "tail", "find", "grep", "rg", "which", "file", "stat", "wc", "ps", "env", "uname", "du", "df", "xxd", "strings"):
@@ -193,29 +202,21 @@ def _classify_bash_stage(cmd: str) -> str:
     return "execute"
 
 
+ERROR_LINE_RE = re.compile(
+    r"(?:Traceback \(most recent call last\)"
+    r"|CONFLICT \("
+    r"|^fatal:"
+    r"|^bash: .*(?:command not found|No such file or directory|Permission denied)"
+    r"|^(?:Assertion|Syntax|Name|Type|Value|Import|ModuleNotFound|UnicodeDecode|FileNotFound|Permission|Runtime|Key|Index|ZeroDivision|OSError|IOError)Error:"
+    r"|^FAILED\s+"
+    r"|Segmentation fault"
+    r"|Exit code [1-9]\b)",
+    re.MULTILINE,
+)
+
+
 def _is_terminal_error(out: str) -> bool:
-    low = out.lower()
-    return any(
-        tok in low
-        for tok in (
-            "traceback (most recent call last)",
-            "assertionerror",
-            "syntaxerror",
-            "nameerror",
-            "typeerror",
-            "valueerror",
-            "modulenotfounderror",
-            "command not found",
-            "no such file or directory",
-            "permission denied",
-            "segmentation fault",
-            "fatal:",
-            "failed",
-            "error:",
-            "exit code 1",
-            "exit code 2",
-        )
-    )
+    return bool(ERROR_LINE_RE.search(out))
 
 
 def _format_verifier_report(ctrf: dict[str, Any] | None, res: dict[str, Any]) -> tuple[str, int, int, str]:
@@ -231,6 +232,22 @@ def _format_verifier_report(ctrf: dict[str, Any] | None, res: dict[str, Any]) ->
         total = int(summary.get("tests") or len(tests))
         failed_n = int(summary.get("failed") or 0)
         lines.append(f"--- Terminal-Bench 2.1 Verifier (CTRF): {passed}/{total} passed, {failed_n} failed ---")
+
+        # Scan full trace of failed tests BEFORE trimming so target files (e.g. /app/gblock.txt) are never lost
+        target_files: list[str] = []
+        for t in tests:
+            if str(t.get("status") or "") == "passed":
+                continue
+            full_trace = str(t.get("trace") or "")
+            for m in FILE_PATH_RE.finditer(full_trace):
+                fp = m.group(1).lstrip("/")
+                if fp.startswith("app/"):
+                    fp = fp[4:]
+                if fp and "test_outputs" not in fp and fp not in target_files:
+                    target_files.append(fp)
+        if target_files:
+            lines.append(f"@@ Target files: {', '.join(target_files[:4])}")
+
         for t in tests:
             status = str(t.get("status") or "unknown")
             name = str(t.get("name") or "test")
@@ -244,7 +261,6 @@ def _format_verifier_report(ctrf: dict[str, Any] | None, res: dict[str, Any]) ->
                     lines.append(f"@@ {msg}")
                 if trace:
                     tlines = trace.splitlines()
-                    # Keep the assertion / E AssertionError tail where pytest prints the actual failure
                     tail = tlines[-18:] if len(tlines) > 18 else tlines
                     for tline in tail:
                         lines.append(f"-   {tline}")
@@ -404,11 +420,16 @@ def _parse_trial(
                 sig_norm = re.sub(r"\s+", " ", first_cmd)[:64]
                 sig = f"bash: {sig_norm}".strip()[:96]
                 cmd_sigs.append(sig)
+                cmd_clipped = (
+                    cmds_joined
+                    if len(cmds_joined) <= 2200
+                    else cmds_joined[:1500] + "\n... (middle truncated) ...\n" + cmds_joined[-600:]
+                )
                 parsed_tcs.append(
                     {
                         "tool_call_id": non_empty_cmds[0][0],
                         "tool_name": "execute_bash",
-                        "command": cmds_joined[:1400],
+                        "command": cmd_clipped,
                         "target_path": target_path,
                         "command_signature": sig,
                         "stage_hint": stage,

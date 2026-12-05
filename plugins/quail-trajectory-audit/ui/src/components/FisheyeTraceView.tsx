@@ -206,6 +206,15 @@ function extractVerdict(trace: TrajectoryRecord, findingLabel: string): VerdictI
     if (hdr) summary = hdr.replace(/^Terminal-Bench 2\.1 Verifier \(CTRF\):\s*/i, "Verifier: ");
     const eLines: string[] = [];
     for (const line of lines) {
+      if (line.startsWith("@@ Target files:")) {
+        const files = line
+          .replace(/^@@ Target files:\s*/i, "")
+          .split(",")
+          .map((s) => shortPath(s.trim()))
+          .filter(Boolean);
+        for (const f of files) artifactSet.add(f);
+        continue;
+      }
       if (line.startsWith("- FAIL ")) {
         const rawName = line.replace(/^- FAIL\s+/, "").trim();
         failedTests.push(rawName.replace(/^test_outputs\.py::/, ""));
@@ -223,7 +232,7 @@ function extractVerdict(trace: TrajectoryRecord, findingLabel: string): VerdictI
     if (eLines.length > 0) {
       assertionLine = wordTruncate(eLines.slice(0, 2).join(" · "), 140);
     } else if (!assertionLine) {
-      const msgLine = lines.find((l) => l.startsWith("@@ "));
+      const msgLine = lines.find((l) => l.startsWith("@@ ") && !l.startsWith("@@ Target files:"));
       if (msgLine) assertionLine = wordTruncate(msgLine.replace(/^@@\s+/, "").trim(), 130);
     }
   } else if (patch) {
@@ -274,7 +283,8 @@ function classifyBashStep(
   cmd: string,
   output: string,
   isError: boolean,
-  intentSentence: string
+  intentSentence: string,
+  callStageHint: string
 ): {
   kind: EventKind;
   headline: string;
@@ -295,8 +305,11 @@ function classifyBashStep(
   const isInlineScript =
     /python3?\s+(?:-\s*<<|-c\b)|<<\s*['"]?(?:PY|EOF|SCRIPT|R|BASH)/i.test(cmd) ||
     lines.length >= 6;
-  const writesFileInScript =
-    /(?:open\([^)]+,\s*['"]w|write_text\(|cat\s+>\s*\/|tee\s+\/|sed\s+-i|>\s*\/app\/)/i.test(cmd);
+    const writesFileInScript =
+      callStageHint === "execute" ||
+      /(?:open\([^)]+,\s*['"][wa]|write_text\(|write_bytes\(|cat\s+>\s*\/|tee\s+\/|sed\s+-i|>\s*\/app\/)/i.test(
+        cmd
+      );
   const isValidationScript =
     /pytest|unittest|test_outputs|validation|validate|verify|check/i.test(intentSentence + " " + firstLine);
 
@@ -416,6 +429,7 @@ function parseSteps(steps: StepItem[]): ParsedStep[] {
     let loopActionLabel = "step";
     const artifactSet = new Set<string>();
     const outputs: string[] = [];
+    for (const f of extractFilesFromText(step.content || "")) artifactSet.add(f);
 
     for (const call of step.tool_calls) {
       const target = shortPath(call.target_path);
@@ -473,7 +487,13 @@ function parseSteps(steps: StepItem[]): ParsedStep[] {
           loopActionLabel = headline;
         }
       } else if (call.tool_name === "execute_bash") {
-        const res = classifyBashStep(cmd, call.output || "", Boolean(call.is_error), intentSentence);
+        const res = classifyBashStep(
+          cmd,
+          call.output || "",
+          Boolean(call.is_error),
+          intentSentence,
+          call.stage_hint || ""
+        );
         kind = res.kind;
         headline = res.headline;
         secondaryNote = res.secondaryNote;
