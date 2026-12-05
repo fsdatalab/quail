@@ -45,6 +45,7 @@ from quail.execution.finished import (
     report,
 )
 from quail.execution.ids import id_positions
+from quail.execution.precondition import is_preconditioned
 from quail.execution.rows import Rows
 from quail.physical import AiFilter, AiJoin
 
@@ -188,8 +189,7 @@ class RegionExecution:
         types = self.model.operator_types
 
         def group_key(node):
-            alone = (not types[node.type_name].combine
-                     or getattr(node, "precondition", None) is not None)
+            alone = not types[node.type_name].combine or is_preconditioned(node)
             return (node.type_name, node.node_id if alone else None)
 
         operators = []
@@ -197,7 +197,7 @@ class RegionExecution:
             members = list(group)
             operator = types[members[0].type_name].build(
                 self, members, tuple(operators))
-            if len(nodes) > 1 and getattr(members[0], "precondition", None) is not None:
+            if len(nodes) > 1 and is_preconditioned(members[0]):
                 operator.precondition_gate = PreconditionGate.build(
                     self, members[0], tuple(operators))
             operators.append(operator)

@@ -108,17 +108,23 @@ class FilterOperator(SingleNodeOperator):
         """Advance a document on the answer the filter keeps: no when negated.
 
         A filter that returns its answer keeps every document, so the next
-        operator asks about each from the same KV, and a later operator's
-        precondition reads the answer as soon as it lands.
+        operator asks about each from the same KV; a gated filter also
+        keeps each document its gate keeps. Either records the answer as it
+        lands, for a later operator's precondition or term of its OR.
         """
-        if getattr(self.node, "answer", None) is not None:
-            def keep(anchor, row):
-                self.answers[anchor] = [int(bool(row[0]) != self.node.negated)]
-                return True
+        node, gate = self.node, self.precondition_gate
+        answer = getattr(node, "answer", None)
+        if answer is None and gate is None:
+            if node.negated:
+                self.stages[0].decide = lambda _, row: not any(row)
+            return
 
-            self.stages[0].decide = keep
-        elif self.node.negated:
-            self.stages[0].decide = lambda _, row: not any(row)
+        def keep(anchor, row):
+            passed = bool(row[0]) != node.negated
+            self.answers[anchor] = [int(passed)]
+            return passed or answer is not None or gate.keeps(self.ids[anchor])
+
+        self.stages[0].decide = keep
 
     def settle(self, document, survived, row):
         self.finished.append((document, survived, bool(row[0]) if len(row) else None))
@@ -130,17 +136,23 @@ class FilterOperator(SingleNodeOperator):
         "documents"}``, where ``documents`` lists ``[document id, stage,
         passed]`` per document. The documents that passed are the rows
         of the filter's rows port. A filter that returns its answer keeps
-        every document, with its answer.
+        every document, with its answer. A filter that leaves its OR
+        undecided returns no rows, which its whole result gives.
         """
         finished, self.finished = self.finished, []
         if getattr(self.node, "answer", None) is not None:
             return self._answered_rows(finished)
         sink = answer_sink()
-        if sink is not None and finished:
+        gated = self.precondition_gate is not None
+        documents = [[int(self.ids[document]), 0,
+                      answer != self.node.negated if gated else survived]
+                     for document, survived, answer in finished
+                     if not gated or answer is not None]
+        if sink is not None and documents:
             sink({"kind": "filter", "node": self.node.node_id,
-                  "alias": self.node.alias, "stages": 1,
-                  "documents": [[int(self.ids[document]), 0, passed]
-                                for document, passed, _ in finished]})
+                  "alias": self.node.alias, "stages": 1, "documents": documents})
+        if self.node.disjunction is not None and not self.node.closes_disjunction:
+            return []
         passed = [document for document, survived, _ in finished if survived]
         return passed_rows(self.node, self.node.alias,
                            [self.ids[document] for document in passed])
@@ -204,7 +216,6 @@ class ConditionGate(SingleNodeOperator):
     """
 
     stages = ()
-    miss = Stage.DROP
 
     @classmethod
     def build(cls, region, nodes, chain):
@@ -231,16 +242,6 @@ class ConditionGate(SingleNodeOperator):
             for operator in producers.values()}
         self.accepted = {}
         self.decided = {}
-
-    @property
-    def predicate(self):
-        """The expression a document's tested values must make TRUE."""
-        return self.node.predicate
-
-    @property
-    def reads(self) -> tuple:
-        """The columns the predicate reads."""
-        return self.node.tested_columns
 
     @property
     def answer_dependencies(self):
@@ -274,8 +275,9 @@ class ConditionGate(SingleNodeOperator):
         if not keys:
             return keys
         documents = [key[1] for key in keys]
-        values = {column: self.read(column, documents) for column in self.reads}
-        kept = accepts(self.predicate, pa.table(values))
+        values = {column: self.read(column, documents)
+                  for column in self.node.tested_columns}
+        kept = accepts(self.node.predicate, pa.table(values))
         kept = kept.to_numpy(zero_copy_only=False).tolist()
         self.decided.update(zip(keys, kept))
         return [key for key, keep in zip(keys, kept) if keep]
@@ -283,13 +285,14 @@ class ConditionGate(SingleNodeOperator):
     def gate(self, key):
         kept = self.decided.pop(key, None)
         if kept is not None:
-            return None if kept else self.miss
-        values = {column: self.read(column, [key[1]]) for column in self.reads}
+            return None if kept else Stage.DROP
+        values = {column: self.read(column, [key[1]])
+                  for column in self.node.tested_columns}
         token = tuple(_hashable(found[0].as_py()) for found in values.values())
         if token not in self.accepted:
             self.accepted[token] = bool(
-                accepts(self.predicate, pa.table(values))[0].as_py())
-        return None if self.accepted[token] else self.miss
+                accepts(self.node.predicate, pa.table(values))[0].as_py())
+        return None if self.accepted[token] else Stage.DROP
 
     def settle(self, document, survived, row):
         if survived:
@@ -317,40 +320,99 @@ class ConditionGate(SingleNodeOperator):
 
 
 class PreconditionGate(ConditionGate):
-    """A preconditioned operator's test, asked as each document enters its stages.
+    """A preconditioned node's test, asked as each document enters its stages.
 
-    Where the precondition is not TRUE, an AI filter that drops rows
-    drops the document; any other operator skips its stages, and the
-    document goes on to the next operator with its KV.
+    The model is asked where the precondition is TRUE and, for a
+    short-circuit term of an OR, no earlier term passed. An AI filter
+    that drops rows keeps a document whatever the model answers while
+    its OR stays undecided, or once a term of the OR passed it: the OR's
+    alternative or an earlier AI filter. It drops an unasked document it
+    does not keep. Any other node skips an unasked document's stages, and
+    the document goes on to the next operator with its KV.
     """
 
     @classmethod
     def build(cls, region, node, chain):
-        """Bind a node's precondition to the operators before it and the table."""
+        """Bind a node's conditions to the operators before it and the table."""
         alias = node.alias if isinstance(node, AiFilter) else node.spec.aliases[0]
-        return cls(node, _producers(_precondition_columns(node), chain), None,
-                   region.context.sources.get(columns_key(alias)))
+        disjunction = getattr(node, "disjunction", None)
+        terms = tuple(operator for operator in chain
+                      if disjunction is not None and any(
+                          getattr(member, "disjunction", None) == disjunction
+                          for member in operator.nodes))
+        return cls(node, _producers(_condition_columns(node), chain),
+                   region.context.sources.get(columns_key(alias)), terms)
 
-    @property
-    def predicate(self):
-        return self.node.precondition
+    def __init__(self, node, producers, columns, terms):
+        super().__init__(node, producers, None, columns)
+        self.terms = terms
+        self.positions.update({
+            id(term): {document: index for index, document in enumerate(term.ids)}
+            for term in terms})
 
-    @property
-    def reads(self) -> tuple:
-        return _precondition_columns(self.node)
+    def decide(self, keys):
+        """Decide the documents of keys together; return the keys asked."""
+        verdicts = self._verdicts([key[1] for key in keys])
+        self.decided.update(zip(keys, verdicts))
+        return [key for key, verdict in zip(keys, verdicts) if verdict is None]
 
-    @property
-    def miss(self):
-        """DROP for an AI filter that drops rows, SKIP for any other node."""
-        dropped = (isinstance(self.node, AiFilter)
-                   and getattr(self.node, "answer", None) is None)
-        return Stage.DROP if dropped else Stage.SKIP
+    def gate(self, key):
+        if key in self.decided:
+            return self.decided.pop(key)
+        return self._verdicts([key[1]])[0]
+
+    def keeps(self, document) -> bool:
+        """Whether the node keeps the document whatever the model answers."""
+        node = self.node
+        if (not isinstance(node, AiFilter) or node.answer is not None
+                or node.disjunction is not None and not node.closes_disjunction):
+            return True
+        return self._earlier([document])[0] or self._holds(
+            node.alternative, [document], False)[0]
+
+    def _verdicts(self, documents) -> list:
+        """None for each document the model is asked about, else SKIP or DROP."""
+        asked = self._holds(self.node.precondition, documents, True)
+        if getattr(self.node, "short_circuit", False):
+            asked = [ask and not earlier for ask, earlier
+                     in zip(asked, self._earlier(documents))]
+        return [None if ask else Stage.SKIP if self.keeps(document) else Stage.DROP
+                for ask, document in zip(asked, documents)]
+
+    def _earlier(self, documents) -> list:
+        """Whether a term of the OR before this node passed each document."""
+        if not self.terms:
+            return [False] * len(documents)
+        alternative = self._holds(self.node.alternative, documents, False)
+        return [passed or any(
+                    term.answers.get(self.positions[id(term)][document]) == [1]
+                    for term in self.terms)
+                for passed, document in zip(alternative, documents)]
+
+    def _holds(self, condition, documents, default) -> list:
+        """Whether condition is TRUE for each document; default without one."""
+        if condition is None:
+            return [default] * len(documents)
+        names = dict.fromkeys(reference.column for reference in condition.references)
+        values = {name: self.read(name, documents) for name in names}
+        if len(documents) != 1:
+            return [bool(found) for found in
+                    accepts(condition, pa.table(values)).to_pylist()]
+        token = (id(condition), *(_hashable(found[0].as_py())
+                                  for found in values.values()))
+        if token not in self.accepted:
+            self.accepted[token] = bool(
+                accepts(condition, pa.table(values))[0].as_py())
+        return [self.accepted[token]]
 
 
-def _precondition_columns(node) -> tuple:
-    """The columns a node's precondition reads, once each."""
+def _condition_columns(node) -> tuple:
+    """The columns a node's precondition and alternative read, once each."""
+    conditions = (getattr(node, "precondition", None),
+                  getattr(node, "alternative", None))
     return tuple(dict.fromkeys(
-        reference.column for reference in node.precondition.references))
+        reference.column for condition in conditions if condition is not None
+        for reference in condition.references))
 
 
 def _producers(names, chain) -> dict:

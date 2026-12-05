@@ -443,9 +443,6 @@ impl PhysicalNode {
     }
 
     pub fn can_follow(&self, previous: &PhysicalNode, first: &PhysicalNode) -> bool {
-        if self.runs_alone() {
-            return false;
-        }
         match self {
             PhysicalNode::Filter(_) => true,
             PhysicalNode::AiClassify(node) => {
@@ -473,9 +470,6 @@ impl PhysicalNode {
     }
 
     pub fn can_precede(&self, consumer: &PhysicalNode) -> bool {
-        if self.runs_alone() {
-            return false;
-        }
         match self {
             PhysicalNode::AiJoin(node) => match consumer {
                 PhysicalNode::AiJoin(next) => {
@@ -499,13 +493,6 @@ impl PhysicalNode {
             PhysicalNode::AiSaeFeatures(node) => node.attributes.precondition.as_ref(),
             _ => None,
         }
-    }
-
-    pub fn runs_alone(&self) -> bool {
-        let ored = matches!(self, PhysicalNode::AiFilter(node)
-            if node.attributes.disjunction.is_some());
-        let paired_precondition = self.precondition().is_some() && self.spec_aliases().len() == 2;
-        self.alternative().is_some() || ored || paired_precondition
     }
 
     pub fn answer(&self) -> Option<&String> {

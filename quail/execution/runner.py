@@ -12,6 +12,7 @@ from quail.execution.deduplicate import MODEL_NODES, deduplicate
 from quail.execution.finished import renumbered, report_outputs
 from quail.execution.metrics import NodeMetrics, NodeResult, RunResult
 from quail.execution.precondition import (
+    is_preconditioned,
     preconditioned,
     present_join_inputs,
     reads_null_documents,
@@ -130,7 +131,7 @@ class GenericRunner:
         for pipeline in list(pipelines.values()):
             if len(pipeline) > 1 and (any(
                     reads_null_documents(member, context) for member in pipeline)
-                    or not _gates_preconditions(pipeline, context)):
+                    or not _gates_preconditions(pipeline, graph, context)):
                 for member in pipeline:
                     if isinstance(member, MODEL_NODES):
                         pipelines[member.node_id] = (member,)
@@ -159,7 +160,7 @@ class GenericRunner:
                     inputs[member.node_id] = present_join_inputs(
                         member, inputs[member.node_id], context)
                 gated = len(pipeline) > 1 and any(
-                    _precondition(member) for member in pipeline)
+                    is_preconditioned(member) for member in pipeline)
                 precondition = None if gated else preconditioned(
                     node,
                     inputs[node.node_id],
@@ -241,10 +242,6 @@ class GenericRunner:
         return RunResult(values[root], node_results, metrics)
 
 
-def _precondition(node):
-    return getattr(node, "precondition", None)
-
-
 def _answer_columns(node) -> tuple[str, ...]:
     """The answer columns a model node computes that a later precondition can read."""
     if isinstance(node, AiFilter):
@@ -254,27 +251,36 @@ def _answer_columns(node) -> tuple[str, ...]:
     return ()
 
 
-def _gates_preconditions(pipeline, context) -> bool:
+def _gates_preconditions(pipeline, graph, context) -> bool:
     """Whether a pipeline asks each preconditioned member only where it holds.
 
-    The model must not ask a pass group's questions together, and each
-    column a precondition reads must be its table's or an earlier
-    member's answer.
+    The model must not ask a pass group's questions together, each
+    column a precondition or alternative reads must be its table's or an
+    earlier member's answer, and every term of a member's OR must run in
+    the pipeline.
     """
-    if not any(_precondition(member) for member in pipeline):
+    if not any(is_preconditioned(member) for member in pipeline):
         return True
     if not context.model_execution.gates_preconditions:
         return False
+    inside = {member.node_id for member in pipeline}
+    elsewhere = {getattr(node, "disjunction", None) for node in graph.nodes
+                 if node.node_id not in inside}
     answered = set()
     for member in pipeline:
-        precondition = _precondition(member)
-        if precondition is not None:
+        disjunction = getattr(member, "disjunction", None)
+        if disjunction is not None and disjunction in elsewhere:
+            return False
+        conditions = [condition for condition in (
+            getattr(member, "precondition", None),
+            getattr(member, "alternative", None)) if condition is not None]
+        if conditions:
             alias = (member.alias if isinstance(member, AiFilter)
                      else member.spec.aliases[0])
             columns = context.sources.get(columns_key(alias))
             held = answered | set(() if columns is None else columns.column_names)
-            if any(reference.column not in held
-                   for reference in precondition.references):
+            if any(reference.column not in held for condition in conditions
+                   for reference in condition.references):
                 return False
         answered.update(_answer_columns(member))
     return True
@@ -288,7 +294,7 @@ def _with_unasked_rows(pipeline, inputs, results, values, context) -> dict:
     """
     results = dict(results)
     for member in pipeline:
-        if _precondition(member) is None:
+        if not is_preconditioned(member):
             continue
         read = {port.name: (results[port.source.node_id].outputs[port.source.port]
                             if port.source.node_id in results
