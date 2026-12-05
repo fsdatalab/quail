@@ -14,6 +14,13 @@ HF_BASE = f"https://huggingface.co/datasets/{HF_REPO}/resolve/main"
 HF_TREE_API = f"https://huggingface.co/api/datasets/{HF_REPO}/tree/main/traces"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+SECRET_SCRUB_RES = (
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{12,}"), "<REDACTED_GH_TOKEN>"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "<REDACTED_AWS_KEY>"),
+    (re.compile(r"hf_[A-Za-z0-9]{12,}"), "<REDACTED_HF_TOKEN>"),
+    (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "<REDACTED_API_KEY>"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "<REDACTED_PRIVATE_KEY>"),
+)
 FILE_PATH_RE = re.compile(
     r"(/app/[A-Za-z0-9_./-]+|\b[A-Za-z_][A-Za-z0-9_/-]*\.(?:py|r|R|sh|c|cpp|h|rs|js|ts|html|sql|json|yaml|yml|toml|txt|md|cfg|conf|ml)\b)"
 )
@@ -106,7 +113,10 @@ def _fetch_json(url: str, timeout: int = 20) -> Any:
 
 
 def _clean_ansi(text: str) -> str:
-    return ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+    for pat, repl in SECRET_SCRUB_RES:
+        cleaned = pat.sub(repl, cleaned)
+    return cleaned
 
 
 def _extract_task_description(user_msg: str) -> str:
