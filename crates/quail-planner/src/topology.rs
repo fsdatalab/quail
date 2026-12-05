@@ -504,7 +504,8 @@ impl PhysicalNode {
     pub fn runs_alone(&self) -> bool {
         let ored = matches!(self, PhysicalNode::AiFilter(node)
             if node.attributes.disjunction.is_some());
-        self.precondition().is_some() || self.alternative().is_some() || ored
+        let paired_precondition = self.precondition().is_some() && self.spec_aliases().len() == 2;
+        self.alternative().is_some() || ored || paired_precondition
     }
 
     pub fn answer(&self) -> Option<&String> {

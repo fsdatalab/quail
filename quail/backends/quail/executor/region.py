@@ -32,6 +32,7 @@ from quail.backends.quail.executor.model_operator import (
     stage_slices,
     survival,
 )
+from quail.backends.quail.executor.operators.filter import PreconditionGate
 from quail.backends.quail.executor.stages import Stage
 from quail.common.tokens import DocumentKeys, DocumentPrefixes
 from quail.execution.answer_stops import answer_stop
@@ -187,14 +188,19 @@ class RegionExecution:
         types = self.model.operator_types
 
         def group_key(node):
-            return (node.type_name,
-                    None if types[node.type_name].combine else node.node_id)
+            alone = (not types[node.type_name].combine
+                     or getattr(node, "precondition", None) is not None)
+            return (node.type_name, node.node_id if alone else None)
 
         operators = []
         for _, group in groupby(nodes, group_key):
             members = list(group)
-            operators.append(types[members[0].type_name].build(
-                self, members, tuple(operators)))
+            operator = types[members[0].type_name].build(
+                self, members, tuple(operators))
+            if len(nodes) > 1 and getattr(members[0], "precondition", None) is not None:
+                operator.precondition_gate = PreconditionGate.build(
+                    self, members[0], tuple(operators))
+            operators.append(operator)
         return operators
 
     def _table(self) -> RegionDocuments:

@@ -22,6 +22,7 @@ from quail.execution.metrics import NodeMetrics, NodeResult
 from quail.execution.result import filter_answer_table
 from quail.execution.rows import Rows
 from quail.execution.runtimes.filter import filter_scores, tested_table
+from quail.physical import AiFilter
 from quail.progress import answer_sink
 
 NAN_KEY = ("NaN",)
@@ -75,12 +76,30 @@ class FilterOperator(SingleNodeOperator):
         self.finished = []
         self.priors, self.prior_tables = [], []
 
+    @property
+    def tested_columns(self) -> tuple:
+        """The filter's answer column, when it returns one."""
+        answer = getattr(self.node, "answer", None)
+        return () if answer is None else (answer,)
+
+    def tested_values(self, column, positions):
+        """Read the filter's answers at positions, NULL where it was not asked."""
+        return pa.array([bool(self.answers[position][0])
+                         if position in self.answers else None
+                         for position in positions], pa.bool_())
+
     @staticmethod
     def prepare_group(operators):
-        """Retain the common question preamble across consecutive filters."""
+        """Retain the common question preamble across consecutive filters.
+
+        A filter that may skip a document does not write the preamble for
+        the filters after it, so they each write their whole question.
+        """
+        frames = operators[0].frames and all(
+            operator.precondition_gate is None for operator in operators[:-1])
         stages = filter_stages(
             [operator.node.question_token_ids for operator in operators],
-            operators[0].stages[0].readout, operators[0].frames)
+            operators[0].stages[0].readout, frames)
         for operator, stage in zip(operators, stages):
             operator.stages = [stage]
             operator._keep_answer()
@@ -89,10 +108,15 @@ class FilterOperator(SingleNodeOperator):
         """Advance a document on the answer the filter keeps: no when negated.
 
         A filter that returns its answer keeps every document, so the next
-        operator asks about each from the same KV.
+        operator asks about each from the same KV, and a later operator's
+        precondition reads the answer as soon as it lands.
         """
         if getattr(self.node, "answer", None) is not None:
-            self.stages[0].decide = lambda _, row: True
+            def keep(anchor, row):
+                self.answers[anchor] = [int(bool(row[0]) != self.node.negated)]
+                return True
+
+            self.stages[0].decide = keep
         elif self.node.negated:
             self.stages[0].decide = lambda _, row: not any(row)
 
@@ -146,8 +170,7 @@ class FilterOperator(SingleNodeOperator):
         """Record filter answers and leave token accounting to the region."""
         for stage in every:
             for document, row in stage.items():
-                self.answers.setdefault(document, []).append(
-                    int(bool(row[0]) != self.node.negated))
+                self.answers[document] = [int(bool(row[0]) != self.node.negated)]
         return len(self.answers) * (len(self.stages[0].suffixes[0])
                                     + self.frame_tokens
                                     + self.canvas_tokens)
@@ -181,22 +204,17 @@ class ConditionGate(SingleNodeOperator):
     """
 
     stages = ()
+    miss = Stage.DROP
 
     @classmethod
     def build(cls, region, nodes, chain):
         """Bind a condition to the operators computing its columns and the table."""
         node = nodes[0]
         source_id = node.inputs[0].source.node_id
-        producers = {}
-        for name in node.tested_columns:
-            operator = next((operator for operator in reversed(chain)
-                             if name in operator.tested_columns), None)
-            if operator is not None:
-                producers[name] = operator
         source = next(operator for operator in reversed(chain)
                       if any(member.node_id == source_id
                              for member in operator.nodes))
-        return cls(node, producers, source,
+        return cls(node, _producers(node.tested_columns, chain), source,
                    region.context.sources.get(columns_key(node.aliases[0])),
                    region.document_ids)
 
@@ -213,6 +231,16 @@ class ConditionGate(SingleNodeOperator):
             for operator in producers.values()}
         self.accepted = {}
         self.decided = {}
+
+    @property
+    def predicate(self):
+        """The expression a document's tested values must make TRUE."""
+        return self.node.predicate
+
+    @property
+    def reads(self) -> tuple:
+        """The columns the predicate reads."""
+        return self.node.tested_columns
 
     @property
     def answer_dependencies(self):
@@ -246,9 +274,8 @@ class ConditionGate(SingleNodeOperator):
         if not keys:
             return keys
         documents = [key[1] for key in keys]
-        values = {column: self.read(column, documents)
-                  for column in self.node.tested_columns}
-        kept = accepts(self.node.predicate, pa.table(values))
+        values = {column: self.read(column, documents) for column in self.reads}
+        kept = accepts(self.predicate, pa.table(values))
         kept = kept.to_numpy(zero_copy_only=False).tolist()
         self.decided.update(zip(keys, kept))
         return [key for key, keep in zip(keys, kept) if keep]
@@ -256,14 +283,13 @@ class ConditionGate(SingleNodeOperator):
     def gate(self, key):
         kept = self.decided.pop(key, None)
         if kept is not None:
-            return None if kept else Stage.DROP
-        values = {column: self.read(column, [key[1]])
-                  for column in self.node.tested_columns}
+            return None if kept else self.miss
+        values = {column: self.read(column, [key[1]]) for column in self.reads}
         token = tuple(_hashable(found[0].as_py()) for found in values.values())
         if token not in self.accepted:
             self.accepted[token] = bool(
-                accepts(self.node.predicate, pa.table(values))[0].as_py())
-        return None if self.accepted[token] else Stage.DROP
+                accepts(self.predicate, pa.table(values))[0].as_py())
+        return None if self.accepted[token] else self.miss
 
     def settle(self, document, survived, row):
         if survived:
@@ -288,6 +314,54 @@ class ConditionGate(SingleNodeOperator):
             return filter_scores(self.node, rows)
         return filter_scores(self.node, rows, tested_table(
             self.node, rows, lambda name, ids: self.read(name, ids.to_pylist())))
+
+
+class PreconditionGate(ConditionGate):
+    """A preconditioned operator's test, asked as each document enters its stages.
+
+    Where the precondition is not TRUE, an AI filter that drops rows
+    drops the document; any other operator skips its stages, and the
+    document goes on to the next operator with its KV.
+    """
+
+    @classmethod
+    def build(cls, region, node, chain):
+        """Bind a node's precondition to the operators before it and the table."""
+        alias = node.alias if isinstance(node, AiFilter) else node.spec.aliases[0]
+        return cls(node, _producers(_precondition_columns(node), chain), None,
+                   region.context.sources.get(columns_key(alias)))
+
+    @property
+    def predicate(self):
+        return self.node.precondition
+
+    @property
+    def reads(self) -> tuple:
+        return _precondition_columns(self.node)
+
+    @property
+    def miss(self):
+        """DROP for an AI filter that drops rows, SKIP for any other node."""
+        dropped = (isinstance(self.node, AiFilter)
+                   and getattr(self.node, "answer", None) is None)
+        return Stage.DROP if dropped else Stage.SKIP
+
+
+def _precondition_columns(node) -> tuple:
+    """The columns a node's precondition reads, once each."""
+    return tuple(dict.fromkeys(
+        reference.column for reference in node.precondition.references))
+
+
+def _producers(names, chain) -> dict:
+    """Map each column name to the last operator of chain that computes it."""
+    producers = {}
+    for name in names:
+        operator = next((operator for operator in reversed(chain)
+                         if name in operator.tested_columns), None)
+        if operator is not None:
+            producers[name] = operator
+    return producers
 
 
 def _hashable(value):
