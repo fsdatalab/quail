@@ -2743,6 +2743,7 @@ def qsa_flashinfer_primts_prefill(
     max_seq_len: int,
     softmax_scale: float | None = None,
     workspace_cache: dict,
+    meta: dict | None = None,
     group_size: int = 8,
 ):
     """Run FlashInfer 0.7.6 PrimTS grouped-query block-sparse prefill on SM100."""
@@ -2804,8 +2805,6 @@ def qsa_flashinfer_primts_prefill(
     if buf is None or buf.numel() < needed:
         buf = torch.empty(needed, dtype=torch.uint8, device=q.device)
         workspace_cache["buf"] = buf
-        workspace_cache.pop("wrapper", None)
-        workspace_cache.pop("plan_key", None)
     workspace = buf[:needed]
     scale = head_dim**-0.5 if softmax_scale is None else softmax_scale
     positions_1d = positions[0] if positions.ndim == 2 else positions
@@ -2824,8 +2823,10 @@ def qsa_flashinfer_primts_prefill(
         k_hnd.dtype,
         out.dtype,
     )
-    wrapper = workspace_cache.get("wrapper")
-    if wrapper is None or workspace_cache.get("plan_key") != plan_key:
+    wrapper = None
+    if meta is not None and meta.get("_primts_plan_key") == plan_key:
+        wrapper = meta.get("_primts_wrapper")
+    if wrapper is None:
         wrapper = QTokenKvBlockSparsePagedTSWrapper()
         wrapper.plan(
             qo_indptr.numel() - 1,
@@ -2845,8 +2846,9 @@ def qsa_flashinfer_primts_prefill(
             kv_dtype=k_hnd.dtype,
             out_dtype=out.dtype,
         )
-        workspace_cache["wrapper"] = wrapper
-        workspace_cache["plan_key"] = plan_key
+        if meta is not None:
+            meta["_primts_wrapper"] = wrapper
+            meta["_primts_plan_key"] = plan_key
     wrapper.run(
         q,
         (k_hnd, v_hnd),
