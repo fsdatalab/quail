@@ -464,6 +464,8 @@ class Qwen4Pipeline(ModelPipeline):
         num_pages = self.arena.num_pages
         if self._qsa_pages == num_pages and self.qsa_raw_k:
             return
+        self.qsa_raw_k = []
+        self.qsa_compressed_k = []
         page_tokens = self.arena.page_tokens
         indexer = self.attention_layer.self_attn.indexer
         head_dim = indexer.index_head_dim
