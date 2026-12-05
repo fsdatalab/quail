@@ -393,10 +393,6 @@ impl PhysicalNode {
             PhysicalNode::Filter(node) if node.attributes.aliases.len() == 1 => {
                 node.attributes.aliases.clone()
             }
-            PhysicalNode::AiScore(node) => match &node.attributes.spec {
-                Some(spec) if spec.aliases.len() == 1 => vec![spec.aliases[0].clone()],
-                _ => Vec::new(),
-            },
             _ if self.is_inference() => self.spec_aliases().into_iter().take(1).collect(),
             _ => Vec::new(),
         }

@@ -16,13 +16,8 @@ from helpers.transcript import Transcripts, assert_transcript
 
 import quail
 from quail.api.config import EngineConfig
-from quail.backends.quail.executor.operators.score import candidate_rows, scored_result
 from quail.catalog import Catalog, DocumentProvider
-from quail.common.pairs import NULL_DOCUMENT, columns_key
-from quail.execution.precondition import preconditioned
-from quail.execution.rows import Rows
-from quail.execution.runner import ExecutionContext
-from quail.physical import AiScore, Filter, PortRef, ScoreSpec, input_ports
+from quail.physical import AiScore, Filter
 
 PROJECTION_SQL = (
     "SELECT d.id, "
@@ -290,34 +285,65 @@ rows 1
 """)
 
 
-@pytest.mark.parametrize(("left", "right"), [([], [0]), ([0], [])])
-@pytest.mark.parametrize("chosen", [False, True])
-def test_a_pair_score_returns_no_rows_when_an_input_is_empty(left, right, chosen):
-    sources = [PortRef("input:l", "rows:l"), PortRef("input:r", "rows:r")]
-    values = [Rows({alias: pa.array(ids, pa.int32())})
-              for alias, ids in (("l", left), ("r", right))]
-    if chosen:
-        sources.append(PortRef("join", "pairs:0"))
-        values.append(pa.table({alias: pa.array([0], pa.int32())
-                                for alias in ("l", "r")}))
-    node = AiScore(node_id="score", inputs=input_ports(tuple(sources)),
-                   spec=ScoreSpec(name="score", aliases=("l", "r"),
-                                  query_template="Same animal? {0} {1}",
-                                  arguments=(("l", "body"), ("r", "body")),
-                                  expected_rows=1, estimated_seconds=0.0,
-                                  prompt_token_parts=((), (), ())))
-    inputs = {port.name: value for port, value in zip(node.inputs, values)}
-    context = ExecutionContext(runtimes={}, sources={
-        columns_key(alias): pa.table({NULL_DOCUMENT: [True]})
-        for alias in ("l", "r")})
+@pytest.mark.parametrize("empty", ["l", "r"])
+def test_a_pair_score_returns_no_score_when_an_input_has_no_document(empty):
+    tables = {alias: pa.table({
+        "id": [f"{alias}0"], "c0": [None if alias == empty else "A cat."]},
+        schema=pa.schema([("id", pa.string()), ("c0", pa.string())]))
+        for alias in ("l", "r")}
 
-    condition = preconditioned(node, inputs, context)
-    candidates, priors = candidate_rows(node, condition.inputs(inputs))
-    assert len(candidates) == 0
-    result = condition.expanded(scored_result(
-        node, candidates.array(), [], priors, fresh_tokens=0))
-    assert result.outputs[node.rows_port].to_pydict() == {
-        "l": [], "r": [], "score": []}
+    def answer(kind, prompt, rows):
+        return 0.875
+
+    with Transcripts(tables, answer) as runs:
+        assert_transcript(runs.query(
+            "SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(PROMPT("
+            "'Same animal? {0} {1}', l.c0, r.c0)) AS score FROM l CROSS JOIN r",
+            dialect="bq"), """\
+--- SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(PROMPT('Same animal? {0} {1}',
+    l.c0, r.c0)) AS score FROM l CROSS JOIN r ---
+plan
+  score = ai_score('Same animal? {0} {1}', l.c0, r.c0)
+asked 0 of 0
+rows 1
+  l0, r0, NULL
+""")
+
+
+def _same_animal(kind, prompt, rows):
+    if kind == "filter":
+        return rows[0] != "l1"
+    return 0.125 * (int(rows[0][1:]) + 2 * int(rows[1][1:]) + 1)
+
+
+def test_a_pair_score_asks_only_the_left_documents_a_filter_keeps():
+    tables = {alias: pa.table({
+        "id": [f"{alias}{index}" for index in range(count)],
+        "body": [f"{alias} animal {index}" for index in range(count)]})
+        for alias, count in (("l", 3), ("r", 2))}
+    sql = ("SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(PROMPT("
+           "'Same animal? {0} {1}', l.body, r.body)) AS score FROM l CROSS JOIN r "
+           "WHERE AI.IF(PROMPT('Furry? {0}', l.body))")
+    with Transcripts(tables, _same_animal) as runs:
+        assert_transcript(runs.query(sql, dialect="bq"), """\
+--- SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(PROMPT('Same animal? {0} {1}',
+    l.body, r.body)) AS score FROM l CROSS JOIN r WHERE AI.IF(PROMPT('Furry? {0}',
+    l.body)) ---
+plan
+  score = ai_score('Same animal? {0} {1}', l.body, r.body)
+  __quail_answer_1 = ai_filter('Furry? {0}', l.body), inline_predicate:
+      __quail_answer_1, returns: []
+asked 7 of 10
+  'Furry? {0}': l0 TRUE, l1 FALSE, l2 TRUE
+  'Same animal? {0} {1}': l0+r0 0.125, l0+r1 0.375, l2+r0 0.375, l2+r1 0.625
+rows 4
+  l0, r0, 0.125
+  l0, r1, 0.375
+  l2, r0, 0.375
+  l2, r1, 0.625
+""")
+        assert "ai_filter:l -> ai-score:0" in runs.session.sql(
+            sql, dialect="bq").explain()
 
 
 SCORED_REVIEWS = {"r": pa.table({

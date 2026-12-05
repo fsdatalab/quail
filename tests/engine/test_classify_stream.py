@@ -521,11 +521,11 @@ class ScoringModel(LabelingModel):
     """Answer label and join suffixes from truth, and every score suffix."""
 
     def forward_chunk(self, chunk):
-        if all(suffix[-1] == SCORE_TAIL + 1 for spec in chunk.specs
-               for suffix in spec["suffixes"]):
+        suffixes = [suffix for spec in chunk.specs for suffix in spec["suffixes"]]
+        if any(suffix[-1] == SCORE_TAIL + 1 for suffix in suffixes):
             self.launched.append(chunk.specs)
-            return [len(suffix) % 7 / 7 for spec in chunk.specs
-                    for suffix in spec["suffixes"]]
+            return [len(suffix) % 7 / 7 if suffix[-1] == SCORE_TAIL + 1 else 0
+                    for suffix in suffixes]
         return super().forward_chunk(chunk)
 
 
@@ -613,7 +613,7 @@ RECORDED_CHUNKS = {
     "joined": (12, "55f1c193ef72a23fbfc8dc00d047765ea31d1de12af325e43122dae6e6a66abd",
                {"classify:rp": 171, "group:0": 644, "group:1": 42},
                "fd3e330ee7483b08ce830d7f9c3f4311ec75f5fc84baa60c26f5b8d2586f8653"),
-    "scores": (11, "3df9fe4b1a1c24825d426a989aadbd756a76ff6df372fa2c38a98119b213fbc0",
+    "scores": (11, "4a0e4938c9c4db0ba8e82388978cf099209070d8769752decc1658aaeb44aaac",
                {"score:r": 350, "score:rp": 756},
                "ed9e621af73aec0d0776ad29f9a842bdc902b273f45d5454c6b646fb653d49d4"),
 }

@@ -7,7 +7,7 @@ of two tables or the pairs a hash join chose, and shares each left
 document's KV across its partners.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 import numpy as np
 import pyarrow as pa
@@ -28,6 +28,7 @@ from quail.backends.quail.reranker import (
     scored_batch,
 )
 from quail.common.expressions import PROBABILITIES_SUFFIX
+from quail.common.pairs import RowGroups
 from quail.common.selection import document_positions
 from quail.common.tokens import concat_tokens
 from quail.execution.finished import (
@@ -44,93 +45,10 @@ from quail.progress import answer_sink
 from quail.specs.base import CANVAS_ENTROPY_NATS, CANVAS_SEED
 
 
-@dataclass(frozen=True)
-class ScoreRows:
-    """Document indices with an optional unexpanded Cartesian product."""
-
-    columns: tuple[np.ndarray, ...]
-    product: bool = False
-
-    def __len__(self):
-        if self.product:
-            return len(self.columns[0]) * len(self.columns[1])
-        return len(self.columns[0])
-
-    def array(self) -> np.ndarray:
-        """Every row as one array, one column per alias, in input order.
-
-        A product's rows run through the second alias for each row of the
-        first.
-        """
-        if self.product:
-            left, right = self.columns
-            return np.column_stack((np.repeat(left, len(right)),
-                                    np.tile(right, len(left))))
-        return np.column_stack(self.columns)
-
-
 def _ids(value, alias: str) -> np.ndarray:
     if isinstance(value, pa.Table):
         value = value.column(alias)
     return id_positions(value)
-
-
-def candidate_rows(node, inputs):
-    """Return the rows a score or classification reads and its priors by alias.
-
-    Args:
-        node: The AiScore or AiClassify.
-        inputs: Its input values by port name.
-
-    Returns:
-        The ScoreRows, and alias -> the Rows whose values its rows keep.
-    """
-    spec = node.spec
-    by_alias = {}
-    priors = {}
-    pairs = None
-    for port in node.inputs:
-        value = inputs[port.name]
-        if port.value_type is ValueType.PAIRS:
-            pairs = value
-            continue
-        if port.value_type is ValueType.ROWS:
-            if port.source.port.startswith("rows:"):
-                value = rows_of(value, port.source.port.split(":", 1)[1])
-            for alias in spec.aliases:
-                if alias in value.ids:
-                    by_alias[alias] = id_positions(value.ids[alias])
-                    priors[alias] = value
-    if len(spec.aliases) == 1:
-        return ScoreRows((by_alias[spec.aliases[0]],)), priors
-    left, right = spec.aliases
-    if pairs is None:
-        return ScoreRows((by_alias[left], by_alias[right]), product=True), priors
-    selected = pairs.filter(pc.and_(
-        pc.is_in(pairs.column(left), value_set=pa.array(by_alias[left])),
-        pc.is_in(pairs.column(right), value_set=pa.array(by_alias[right])),
-    ))
-    return ScoreRows((_ids(selected, left), _ids(selected, right))), priors
-
-
-def hinted_rows(node, rows: ScoreRows):
-    """Callable(row position) -> whether the region's hint drops the row, or None.
-
-    A row is dropped when the hint drops the document of any of its
-    tables.
-    """
-    if not hinting():
-        return None
-    aliases = node.spec.aliases
-    width = len(rows.columns[-1])
-
-    def skip(position):
-        places = ((position // width, position % width) if rows.product
-                  else (position,) * len(aliases))
-        return not all(keeps(alias, int(documents[place])) for alias, documents, place
-                       in zip(aliases, rows.columns, places))
-
-    return skip
 
 
 def value_type(spec) -> pa.DataType:
@@ -267,8 +185,7 @@ class ScoreOperator(ColumnOperator, SingleNodeOperator):
             raise ValueError("AI.SCORE needs a score specification")
         if len(node.spec.aliases) == 1:
             return cls(region, node, chain)
-        rows, priors = candidate_rows(node, region.node_inputs(node))
-        return PairScoreOperator(region.query, node, rows, priors, region.documents)
+        return PairScoreOperator(region, node, chain)
 
     def __init__(self, region, node, chain):
         spec = node.spec
@@ -421,125 +338,167 @@ class ScoreOperator(ColumnOperator, SingleNodeOperator):
 class PairScoreOperator(SingleNodeOperator):
     """AI.SCORE over pairs of two tables' documents.
 
-    Each left document is a prefix; its partners are asked after its KV.
+    The score asks each left document's partners after the document's
+    KV: every right document, or the partners a hash join chose. It
+    reads the left documents the operator before it keeps, or its own
+    input when it is first, so a filter of the left table shares each
+    document's KV with it.
 
     Args:
-        state: The query's GPU state.
+        region: The RegionExecution running the chain.
         node: The AiScore.
-        rows: Its ScoreRows.
-        priors: alias -> the Rows whose values its rows keep.
-        documents: Tokenized documents by alias.
+        chain: The operators before it, in order.
     """
 
     @classmethod
     def alone(cls, region, operators, table, settings):
-        """A score reads no limit; it skips the rows the region's hint drops."""
+        """A score reads no limit."""
         return replace(settings, label=f"score {operators[0].node.spec.name}",
-                       limit=None, attention=None, skip=operators[0].skip)
+                       limit=None, attention=None)
 
-    def __init__(self, state, node, rows: ScoreRows, priors, documents):
+    def __init__(self, region, node, chain):
         spec = node.spec
         parts = spec.prompt_token_parts
         if len(spec.arguments) != 2 or len(parts) != 3:
             raise ValueError("AI.SCORE needs one prompt argument per document relation")
-        self.state = state
-        self.node = node
-        self.priors = priors
-        self.rows = rows = np.asarray(rows.array(), dtype=np.int32).reshape(-1, 2)
-        self.scores = np.full(len(rows), np.nan, dtype=np.float32)
-        self.skipped = np.zeros(len(rows), dtype=bool)
-        self.sent = np.zeros(len(rows), dtype=bool)
-        self.finished = []
-        hinted = hinted_rows(node, ScoreRows((rows[:, 0], rows[:, 1])))
-        self.skip = None
-        if hinted is not None:
-            def skip(position):
-                self.skipped[position] = hinted(position)
-                return bool(self.skipped[position])
-
-            self.skip = skip
-        if not len(rows):
-            self.stages, self.total = (), 0
-            self.table = _table([], [])
-            return
+        state = region.query
         left, right = spec.aliases
-        anchors, anchor_index = np.unique(rows[:, 0], return_inverse=True)
-        candidates, candidate_index = np.unique(rows[:, 1], return_inverse=True)
-        prefixes = [concat_tokens(parts[0], documents[left][document_id], parts[1])
-                    for document_id in anchors]
-        suffixes = [concat_tokens(documents[right][document_id], parts[2])
-                    for document_id in candidates]
-        self.order = order = np.argsort(anchor_index, kind="stable")
-        self.offsets = offsets = np.concatenate(
-            ([0], np.cumsum(np.bincount(anchor_index))))
-        partners = [candidate_index[order[start:end]]
-                    for start, end in zip(offsets[:-1], offsets[1:])]
-        prefix_lengths = np.asarray([len(prefix) for prefix in prefixes])
-        suffix_lengths = np.asarray([len(suffix) for suffix in suffixes])
-        self.total = int(prefix_lengths[anchor_index].sum()
-                         + suffix_lengths[candidate_index].sum())
-        self.stages = [Stage(suffixes=suffixes, readout=score_readout(state),
-                             requests=lambda key: partners[key[2]])]
-        self.table = _table(prefixes, [("score", spec.name, index)
-                                       for index in range(len(prefixes))])
+        self.node = node
+        self.ids = region.document_ids()
+        self.position = document_positions(self.ids)
+        inputs = region.node_inputs(node)
+        self.priors, _ = prior_inputs(node, chain, inputs)
+        self.prior_tables = {}
+        pairs = None
+        for port in node.inputs:
+            if port.value_type is ValueType.PAIRS:
+                pairs = inputs[port.name]
+            elif port.name in inputs and port.source.port.startswith("rows:"):
+                alias = port.source.port.split(":", 1)[1]
+                self.prior_tables[alias] = rows_of(inputs[port.name], alias)
+        self.candidates = np.unique(id_positions(self.prior_tables[right].ids[right]))
+        self.allowed = None
+        if pairs is not None:
+            known = np.isin(_ids(pairs, right), self.candidates)
+            self.allowed = RowGroups(
+                _ids(pairs, left)[known],
+                np.searchsorted(self.candidates, _ids(pairs, right)[known]))
+        documents = region.documents
+        self.left_tokens = len(parts[0]) + np.asarray(
+            [len(documents[left][document_id]) for document_id in self.ids],
+            dtype=np.int64)
+        causal = state.loaded_model.pipeline.mask == "causal"
+        frame = list(parts[1]) if causal else []
+        suffixes = [concat_tokens(() if causal else parts[1],
+                                  documents[right][document_id], parts[2])
+                    for document_id in self.candidates]
+        self.frame_length = len(parts[1]) if causal else 0
+        self.suffix_lengths = np.asarray([len(suffix) for suffix in suffixes],
+                                         dtype=np.int64)
+        self.partners = {}
+        self.scores = {}
+        self.sent = {}
+        self.finished = []
+        self.stages = [] if not len(self.candidates) else [Stage(
+            suffixes=suffixes, readout=score_readout(state), frame=frame,
+            requests=lambda key: self._partners(self.position[key[1]]),
+            decide=lambda anchor, row: True, label=f"score {spec.name}")]
 
-    def layout(self, region):
-        return self.table
+    def _partners(self, anchor) -> np.ndarray:
+        """The partners an anchor asks, by candidate index, chosen once."""
+        found = self.partners.get(anchor)
+        if found is None:
+            right = self.node.spec.aliases[1]
+            found = (np.arange(len(self.candidates)) if self.allowed is None
+                     else np.sort(np.asarray(
+                         self.allowed.get(int(self.ids[anchor])), dtype=np.int64)))
+            if hinting():
+                found = found[np.fromiter(
+                    (keeps(right, int(self.candidates[index])) for index in found),
+                    dtype=bool, count=len(found))]
+            self.partners[anchor] = found
+            self.scores[anchor] = np.full(len(found), np.nan, dtype=np.float32)
+            self.sent[anchor] = np.zeros(len(found), dtype=bool)
+        return found
 
-    def _positions(self, anchor) -> np.ndarray:
-        """The row positions an anchor asks."""
-        return self.order[self.offsets[anchor]:self.offsets[anchor + 1]]
-
-    def _fill(self, anchor, row) -> None:
-        """Store an anchor's scores from its answer row."""
-        if len(row):
-            self.scores[self._positions(anchor)] = np.asarray(row, dtype=np.float32)
+    def _fill(self, anchor, start, answers) -> None:
+        """Store an anchor's scores from the answers of its requests."""
+        if len(answers):
+            self._partners(anchor)
+            self.scores[anchor][start:start + len(answers)] = np.asarray(
+                answers, dtype=np.float32)
 
     def settle(self, document, survived, row):
-        self._fill(document, row)
-        self.finished.extend(self._positions(document).tolist())
+        if document in self.scores and np.isnan(self.scores[document]).any():
+            self._fill(document, 0, row)
+        self.finished.append(document)
 
     def answered(self, anchor, stage, start, end, answers):
         """Score a left document's partners as their answers arrive."""
-        positions = self._positions(anchor)[start:end]
-        self.scores[positions] = np.asarray(answers, dtype=np.float32)
-        self.finished.extend(positions.tolist())
+        self._fill(anchor, start, answers)
+        self.finished.append(anchor)
         return True
 
+    def _take(self, anchors):
+        """The scored rows of anchors not sent yet, and their scores."""
+        rows, values = [], []
+        for anchor in anchors:
+            if anchor not in self.scores:
+                continue
+            ready = ~self.sent[anchor] & ~np.isnan(self.scores[anchor])
+            self.sent[anchor] |= ready
+            partners = self.candidates[self.partners[anchor][ready]]
+            rows.append(np.column_stack(
+                (np.full(len(partners), self.ids[anchor]), partners)))
+            values.extend(self.scores[anchor][ready].tolist())
+        rows = (np.concatenate(rows) if rows else np.empty((0, 2))).astype(np.int32)
+        return rows.reshape(-1, 2), values
+
     def take_finished(self):
-        """Send newly scored rows to the answer sink; return their rows."""
-        positions = sorted({position for position in self.finished
-                            if not self.sent[position] and not self.skipped[position]
-                            and not np.isnan(self.scores[position])})
-        self.finished = []
-        if not positions:
-            return []
-        self.sent[positions] = True
-        rows, values = self.rows[positions], self.scores[positions].tolist()
+        """Send newly scored rows to the answer sink; return their rows.
+
+        A score whose rows carry the columns of an operator before it in
+        the chain reports its rows with its result instead.
+        """
+        finished, self.finished = self.finished, []
+        rows, values = self._take(sorted(set(finished)))
         _send(self.node, rows, values)
+        if self.priors:
+            return []
         return finished_scores(self.node, rows, values)
 
     def read_answers(self, every) -> int:
-        """Send the scores not yet sent; return the full prompt token count."""
+        """Send the scores not yet sent; return the tokens asked after documents."""
         for answers in every[:1]:
             for anchor, row in answers.items():
-                if np.isnan(self.scores[self._positions(anchor)]).any():
-                    self._fill(anchor, row)
-        rest = np.flatnonzero(~self.sent & ~self.skipped & ~np.isnan(self.scores))
-        self.sent[rest] = True
-        _send(self.node, self.rows[rest], self.scores[rest].tolist())
-        return self.total
+                if anchor not in self.scores or np.isnan(self.scores[anchor]).any():
+                    self._fill(anchor, 0, row)
+        _send(self.node, *self._take(sorted(self.scores)))
+        return sum(self.frame_length + int(self.suffix_lengths[
+            self.partners[anchor][~np.isnan(scores)]].sum())
+            for anchor, scores in self.scores.items() if len(scores))
 
     def result(self, fresh_tokens, gpu_s, chunks, stats) -> NodeResult:
-        asked = ~self.skipped
-        return scored_result(
-            self.node, self.rows[asked], self.scores[asked], self.priors,
-            fresh_tokens=fresh_tokens, cached_tokens=self.total - fresh_tokens,
+        """The scored pairs, with the columns of the rows the score reads."""
+        left = self.node.spec.aliases[0]
+        rows, values, total = [], [], 0
+        for anchor in sorted(self.scores):
+            asked = ~np.isnan(self.scores[anchor])
+            partners = self.partners[anchor][asked]
+            if not len(partners):
+                continue
+            rows.append(np.column_stack(
+                (np.full(len(partners), self.ids[anchor]), self.candidates[partners])))
+            values.extend(self.scores[anchor][asked].tolist())
+            total += int(self.left_tokens[anchor] + self.frame_length
+                         + self.suffix_lengths[partners].sum())
+        rows = (np.concatenate(rows) if rows else np.empty((0, 2))).astype(np.int32)
+        found = scored_result(
+            self.node, rows.reshape(-1, 2), values, self.prior_tables,
+            fresh_tokens=fresh_tokens, cached_tokens=max(0, total - fresh_tokens),
             borrowed_tokens=stats.get("borrowed_tokens", 0),
             pack_s=stats.get("pack_s", 0.0), gpu_s=gpu_s, chunks=chunks)
-
-
-def _table(prefixes, keys, tree=None):
-    from quail.backends.quail.executor.region import RegionDocuments
-
-    return RegionDocuments(prefixes, keys, tree)
+        port = self.node.rows_port
+        return NodeResult(
+            {port: join_prior_rows(found.outputs[port], left, self.priors, ())},
+            found.metrics)
