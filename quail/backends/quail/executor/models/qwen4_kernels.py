@@ -73,27 +73,40 @@ def _kernels() -> dict:
             tl.extra.cuda.gdc_launch_dependents()
         tl.store(y_ptr + row * stride_y + offsets, y, mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["num_rows"])
     def hc_silu_kernel(
         x_ptr,
         y_ptr,
+        num_rows,
         stride_x,
         stride_y,
         DIM: tl.constexpr,
         HC: tl.constexpr,
+        BLOCK_R: tl.constexpr,
         PDL: tl.constexpr,
     ):
         BLOCK: tl.constexpr = triton.next_power_of_2(DIM)
-        row = tl.program_id(0).to(tl.int64)
+        rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
         offs = tl.arange(0, BLOCK)
-        mask = offs < DIM
+        mask = (rows[:, None] < num_rows) & (offs[None, :] < DIM)
         if PDL:
             tl.extra.cuda.gdc_wait()
-        x = tl.load(x_ptr + row * stride_x + offs, mask).to(tl.float32) / HC
+        x = (
+            tl.load(
+                x_ptr + rows[:, None] * stride_x + offs[None, :],
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            * (1.0 / HC)
+        )
         y = x * tl.sigmoid(x)
         if PDL:
             tl.extra.cuda.gdc_launch_dependents()
-        tl.store(y_ptr + row * stride_y + offs, y, mask)
+        tl.store(
+            y_ptr + rows[:, None] * stride_y + offs[None, :],
+            y.to(y_ptr.dtype.element_ty),
+            mask=mask,
+        )
 
     @triton.jit
     def hc_gate_mix_kernel(
@@ -210,6 +223,7 @@ def _kernels() -> dict:
         stride_res,
         stride_inj,
         stride_shared,
+        stride_gate,
         stride_out,
         HC_DIM: tl.constexpr,
         HC: tl.constexpr,
@@ -239,7 +253,7 @@ def _kernels() -> dict:
             shared = tl.load(
                 shared_ptr + row * stride_shared + offs_inner, mask_inner, other=0.0
             )
-            gate = tl.sigmoid(tl.load(gate_ptr + row).to(tl.float32))
+            gate = tl.sigmoid(tl.load(gate_ptr + row * stride_gate).to(tl.float32))
             block = block.to(tl.float32) + gate * shared.to(tl.float32)
         if HAS_INJ:
             inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
@@ -263,63 +277,58 @@ def _kernels() -> dict:
         stride_res,
         stride_inj,
         stride_shared,
+        stride_gate,
         stride_out,
         stride_y,
         HC_DIM: tl.constexpr,
         HC: tl.constexpr,
         W_SHARED: tl.constexpr,
         EPS: tl.constexpr,
-        BLOCK: tl.constexpr,
         HAS_INJ: tl.constexpr,
         HAS_SHARED: tl.constexpr,
         PDL: tl.constexpr,
     ):
-        HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
-        NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK)
-        NUM_TILES_PAD: tl.constexpr = triton.next_power_of_2(NUM_TILES)
-        pid = tl.program_id(0)
-        row = (pid // HC).to(tl.int64)
-        stream = pid % HC
-        offs_hc = tl.arange(0, HC_PAD)
-        mask_hc = offs_hc < HC
-        tile_ids = tl.arange(0, NUM_TILES_PAD)
-        offs_inner = tile_ids[:, None] * BLOCK + tl.arange(0, BLOCK)[None, :]
+        BLOCK: tl.constexpr = triton.next_power_of_2(HC_DIM)
+        row = tl.program_id(0).to(tl.int64)
+        offs_inner = tl.arange(0, BLOCK)
         mask_inner = offs_inner < HC_DIM
-        offs = stream * HC_DIM + offs_inner
-        w_offs = offs_inner if W_SHARED else offs
         if PDL:
             tl.extra.cuda.gdc_wait()
-        res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
-        if HAS_INJ:
-            inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
         block = tl.load(
             block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0
-        )
+        ).to(tl.float32)
         if HAS_SHARED:
             shared = tl.load(
                 shared_ptr + row * stride_shared + offs_inner, mask_inner, other=0.0
+            ).to(tl.float32)
+            gate = tl.sigmoid(tl.load(gate_ptr + row * stride_gate).to(tl.float32))
+            block = block + gate * shared
+        inv_hc: tl.constexpr = 1.0 / HC
+        for stream in tl.static_range(HC):
+            offs = stream * HC_DIM + offs_inner
+            w_offs = offs_inner if W_SHARED else offs
+            res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0).to(
+                tl.float32
             )
-            gate = tl.sigmoid(tl.load(gate_ptr + row).to(tl.float32))
-            block = block.to(tl.float32) + gate * shared.to(tl.float32)
-        if HAS_INJ:
-            inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
-            block = block.to(tl.float32) * tl.sum(
-                tl.where(offs_hc == stream, inj, 0.0)
+            if HAS_INJ:
+                inj_s = tl.load(inj_ptr + row * stride_inj + stream).to(tl.float32)
+                w_inj = 2.0 * tl.sigmoid(inj_s * inv_hc)
+                out = (res + block * w_inj).to(out_ptr.dtype.element_ty)
+            else:
+                out = (res + block).to(out_ptr.dtype.element_ty)
+            tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
+            out_f = out.to(tl.float32)
+            rrms = tl.rsqrt(tl.sum(out_f * out_f, axis=0) / HC_DIM + EPS)
+            w = tl.load(w_ptr + w_offs, mask_inner, other=0.0).to(tl.float32)
+            y = out_f * rrms
+            y += y * w
+            tl.store(
+                y_ptr + row * stride_y + offs,
+                y.to(y_ptr.dtype.element_ty),
+                mask=mask_inner,
             )
-        out = (res.to(tl.float32) + block.to(tl.float32)).to(out_ptr.dtype.element_ty)
-        if not HAS_INJ:
-            w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
-        tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
-        out_f = out.to(tl.float32)
-        sum_sq = tl.sum(tl.sum(out_f * out_f, axis=1), axis=0)
-        rrms = tl.rsqrt(sum_sq / HC_DIM + EPS)
-        if HAS_INJ:
-            w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
-        y = out_f * rrms
-        y += y * w.to(tl.float32)
         if PDL:
             tl.extra.cuda.gdc_launch_dependents()
-        tl.store(y_ptr + row * stride_y + offs, y, mask_inner)
 
     @triton.jit(do_not_specialize=["num_tokens", "num_reqs", "binary_search_iters"])
     def ple_ngram_ids_kernel(
@@ -1327,6 +1336,730 @@ def _kernels() -> dict:
         )
         store_qat_row(dst, x, HEAD_DIM)
 
+    @triton.jit
+    def qsa_copy_indexer_tail_kernel(
+        raw_cache_ptr,
+        comp_cache_ptr,
+        tail_src_ptr,
+        tail_dst_ptr,
+        stride_raw,
+        stride_comp,
+        COMPRESS_RATIO: tl.constexpr,
+        HD: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        dst = tl.load(tail_dst_ptr + row).to(tl.int64)
+        if dst < 0:
+            return
+        src = tl.load(tail_src_ptr + row).to(tl.int64)
+        offs = tl.arange(0, BLOCK)
+        mask = offs < HD
+        raw_vals = tl.load(
+            raw_cache_ptr + src * stride_raw + offs, mask=mask, other=0.0
+        )
+        tl.store(raw_cache_ptr + dst * stride_raw + offs, raw_vals, mask=mask)
+        if (dst % COMPRESS_RATIO) == (COMPRESS_RATIO - 1):
+            comp_vals = tl.load(
+                comp_cache_ptr + (src // COMPRESS_RATIO) * stride_comp + offs,
+                mask=mask,
+                other=0.0,
+            )
+            tl.store(
+                comp_cache_ptr + (dst // COMPRESS_RATIO) * stride_comp + offs,
+                comp_vals,
+                mask=mask,
+            )
+
+    @triton.jit
+    def gdn_fused_gather_conv_prep_kernel(
+        qkv_ptr,
+        a_ptr,
+        b_ptr,
+        rows_ptr,
+        cu_ptr,
+        w_ptr,
+        a_log_ptr,
+        dt_bias_ptr,
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        g_ptr,
+        beta_ptr,
+        conv_state_ptr,
+        read_slots_ptr,
+        write_slots_ptr,
+        stride_qkv,
+        stride_a,
+        stride_b,
+        stride_q,
+        stride_k,
+        stride_v,
+        stride_state_slot,
+        stride_state_t,
+        stride_state_c,
+        H_K: tl.constexpr,
+        H_V: tl.constexpr,
+        K_DIM: tl.constexpr,
+        V_DIM: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        HAS_ROWS: tl.constexpr,
+        HAS_READ: tl.constexpr,
+        WRITE_STATE: tl.constexpr,
+    ):
+        seq = tl.program_id(0).to(tl.int64)
+        tile_t = tl.program_id(1)
+        head_id = tl.program_id(2)
+        seq_start = tl.load(cu_ptr + seq).to(tl.int64)
+        seq_end = tl.load(cu_ptr + seq + 1).to(tl.int64)
+        seq_len = seq_end - seq_start
+        t0 = tile_t * BLOCK_T
+        if t0 >= seq_len:
+            return
+        t_local = t0 + tl.arange(0, BLOCK_T)
+        t_mask = t_local < seq_len
+        phase_position = seq_start + t_local
+        read_slot = (
+            tl.load(read_slots_ptr + seq).to(tl.int64)
+            if HAS_READ
+            else tl.zeros((), dtype=tl.int64)
+        )
+
+        if head_id < H_K:
+            d = tl.arange(0, K_DIM)
+            for is_k in tl.static_range(2):
+                c_base = (is_k * H_K + head_id) * K_DIM + d
+                w0 = tl.load(w_ptr + c_base * 4 + 0).to(tl.float32)
+                w1 = tl.load(w_ptr + c_base * 4 + 1).to(tl.float32)
+                w2 = tl.load(w_ptr + c_base * 4 + 2).to(tl.float32)
+                w3 = tl.load(w_ptr + c_base * 4 + 3).to(tl.float32)
+                acc = tl.zeros((BLOCK_T, K_DIM), dtype=tl.float32)
+                for tap in tl.static_range(4):
+                    src_local = t_local - (3 - tap)
+                    in_seq = t_mask & (src_local >= 0)
+                    safe_phase = tl.where(in_seq, seq_start + src_local, 0)
+                    src_row = (
+                        tl.load(rows_ptr + safe_phase, mask=in_seq, other=0).to(
+                            tl.int64
+                        )
+                        if HAS_ROWS
+                        else safe_phase
+                    )
+                    x_val = tl.load(
+                        qkv_ptr + src_row[:, None] * stride_qkv + c_base[None, :],
+                        mask=in_seq[:, None],
+                        other=0.0,
+                    ).to(tl.float32)
+                    if HAS_READ:
+                        from_state = t_mask & (src_local < 0)
+                        st_index = tl.where(from_state, 3 + src_local, 0).to(tl.int64)
+                        st_val = tl.load(
+                            conv_state_ptr
+                            + read_slot * stride_state_slot
+                            + st_index[:, None] * stride_state_t
+                            + c_base[None, :] * stride_state_c,
+                            mask=from_state[:, None],
+                            other=0.0,
+                        ).to(tl.float32)
+                        x_val = tl.where(from_state[:, None], st_val, x_val)
+                    wt = (
+                        w0
+                        if tap == 0
+                        else (w1 if tap == 1 else (w2 if tap == 2 else w3))
+                    )
+                    acc += x_val * wt[None, :]
+                conv = (acc * tl.sigmoid(acc)).to(q_ptr.dtype.element_ty).to(tl.float32)
+                inv = tl.rsqrt(tl.sum(conv * conv, axis=1) + 1e-6)
+                normed = (conv * inv[:, None]).to(q_ptr.dtype.element_ty)
+                if is_k == 0:
+                    tl.store(
+                        q_ptr
+                        + phase_position[:, None] * stride_q
+                        + head_id * K_DIM
+                        + d[None, :],
+                        normed,
+                        mask=t_mask[:, None],
+                    )
+                else:
+                    tl.store(
+                        k_ptr
+                        + phase_position[:, None] * stride_k
+                        + head_id * K_DIM
+                        + d[None, :],
+                        normed,
+                        mask=t_mask[:, None],
+                    )
+                if WRITE_STATE and t0 + BLOCK_T >= seq_len:
+                    slot = tl.load(write_slots_ptr + seq).to(tl.int64)
+                    for step in tl.static_range(3):
+                        src_l = seq_len - 3 + step
+                        valid_s = src_l >= 0
+                        safe_p = tl.where(valid_s, seq_start + src_l, 0)
+                        s_row = (
+                            tl.load(rows_ptr + safe_p, mask=valid_s, other=0).to(
+                                tl.int64
+                            )
+                            if HAS_ROWS
+                            else safe_p
+                        )
+                        sv = tl.load(
+                            qkv_ptr + s_row * stride_qkv + c_base,
+                            mask=valid_s,
+                            other=0.0,
+                        )
+                        tl.store(
+                            conv_state_ptr
+                            + slot * stride_state_slot
+                            + step * stride_state_t
+                            + c_base * stride_state_c,
+                            sv,
+                        )
+        else:
+            hv = head_id - H_K
+            d = tl.arange(0, V_DIM)
+            c_base = 2 * H_K * K_DIM + hv * V_DIM + d
+            w0 = tl.load(w_ptr + c_base * 4 + 0).to(tl.float32)
+            w1 = tl.load(w_ptr + c_base * 4 + 1).to(tl.float32)
+            w2 = tl.load(w_ptr + c_base * 4 + 2).to(tl.float32)
+            w3 = tl.load(w_ptr + c_base * 4 + 3).to(tl.float32)
+            acc = tl.zeros((BLOCK_T, V_DIM), dtype=tl.float32)
+            for tap in tl.static_range(4):
+                src_local = t_local - (3 - tap)
+                in_seq = t_mask & (src_local >= 0)
+                safe_phase = tl.where(in_seq, seq_start + src_local, 0)
+                src_row = (
+                    tl.load(rows_ptr + safe_phase, mask=in_seq, other=0).to(tl.int64)
+                    if HAS_ROWS
+                    else safe_phase
+                )
+                x_val = tl.load(
+                    qkv_ptr + src_row[:, None] * stride_qkv + c_base[None, :],
+                    mask=in_seq[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                if HAS_READ:
+                    from_state = t_mask & (src_local < 0)
+                    st_index = tl.where(from_state, 3 + src_local, 0).to(tl.int64)
+                    st_val = tl.load(
+                        conv_state_ptr
+                        + read_slot * stride_state_slot
+                        + st_index[:, None] * stride_state_t
+                        + c_base[None, :] * stride_state_c,
+                        mask=from_state[:, None],
+                        other=0.0,
+                    ).to(tl.float32)
+                    x_val = tl.where(from_state[:, None], st_val, x_val)
+                wt = w0 if tap == 0 else (w1 if tap == 1 else (w2 if tap == 2 else w3))
+                acc += x_val * wt[None, :]
+            conv_v = (acc * tl.sigmoid(acc)).to(v_ptr.dtype.element_ty)
+            tl.store(
+                v_ptr
+                + phase_position[:, None] * stride_v
+                + hv * V_DIM
+                + d[None, :],
+                conv_v,
+                mask=t_mask[:, None],
+            )
+            if WRITE_STATE and t0 + BLOCK_T >= seq_len:
+                slot = tl.load(write_slots_ptr + seq).to(tl.int64)
+                for step in tl.static_range(3):
+                    src_l = seq_len - 3 + step
+                    valid_s = src_l >= 0
+                    safe_p = tl.where(valid_s, seq_start + src_l, 0)
+                    s_row = (
+                        tl.load(rows_ptr + safe_p, mask=valid_s, other=0).to(tl.int64)
+                        if HAS_ROWS
+                        else safe_p
+                    )
+                    sv = tl.load(
+                        qkv_ptr + s_row * stride_qkv + c_base,
+                        mask=valid_s,
+                        other=0.0,
+                    )
+                    tl.store(
+                        conv_state_ptr
+                        + slot * stride_state_slot
+                        + step * stride_state_t
+                        + c_base * stride_state_c,
+                        sv,
+                    )
+            a_log_val = tl.load(a_log_ptr + hv).to(tl.float32)
+            dt_bias_val = tl.load(dt_bias_ptr + hv).to(tl.float32)
+            row_cur = (
+                tl.load(rows_ptr + phase_position, mask=t_mask, other=0).to(tl.int64)
+                if HAS_ROWS
+                else phase_position
+            )
+            a_val = tl.load(
+                a_ptr + row_cur * stride_a + hv, mask=t_mask, other=0.0
+            ).to(tl.float32)
+            b_val = tl.load(
+                b_ptr + row_cur * stride_b + hv, mask=t_mask, other=0.0
+            ).to(tl.float32)
+            x_gate = a_val + dt_bias_val
+            softplus = tl.where(
+                x_gate > 0,
+                x_gate + tl.log(1.0 + tl.exp(-x_gate)),
+                tl.log(1.0 + tl.exp(x_gate)),
+            )
+            softplus = tl.where(x_gate <= 20.0, softplus, x_gate)
+            g_val = tl.exp(-tl.exp(a_log_val) * softplus)
+            beta_val = tl.sigmoid(b_val)
+            tl.store(g_ptr + phase_position * H_V + hv, g_val, mask=t_mask)
+            tl.store(beta_ptr + phase_position * H_V + hv, beta_val, mask=t_mask)
+
+    @triton.jit
+    def gdn_scatter_gated_norm_kernel(
+        core_ptr,
+        rows_ptr,
+        z_ptr,
+        w_ptr,
+        out_ptr,
+        stride_core,
+        stride_z,
+        stride_out,
+        eps,
+        HEADS: tl.constexpr,
+        D: tl.constexpr,
+        HEADS_PER_BLOCK: tl.constexpr,
+        HAS_ROWS: tl.constexpr,
+        PDL: tl.constexpr,
+    ):
+        src_row = tl.program_id(0).to(tl.int64)
+        dst_row = tl.load(rows_ptr + src_row).to(tl.int64) if HAS_ROWS else src_row
+        h_offs = tl.program_id(1).to(tl.int64) * HEADS_PER_BLOCK + tl.arange(
+            0, HEADS_PER_BLOCK
+        )
+        d_offs = tl.arange(0, D)
+        mask = (h_offs < HEADS)[:, None]
+        offsets = h_offs[:, None] * D + d_offs[None, :]
+        w = tl.load(w_ptr + d_offs).to(tl.float32)
+        if PDL:
+            tl.extra.cuda.gdc_wait()
+        x = tl.load(
+            core_ptr + src_row * stride_core + offsets, mask=mask, other=0.0
+        ).to(tl.float32)
+        z = tl.load(
+            z_ptr + dst_row * stride_z + offsets, mask=mask, other=0.0
+        ).to(tl.float32)
+        normed = (
+            x
+            * tl.math.rsqrt(tl.sum(x * x, axis=1) / D + eps)[:, None]
+            * w[None, :]
+        )
+        gated = (normed * tl.sigmoid(z)).to(out_ptr.dtype.element_ty)
+        if PDL:
+            tl.extra.cuda.gdc_launch_dependents()
+        tl.store(out_ptr + dst_row * stride_out + offsets, gated, mask=mask)
+
+    @triton.jit
+    def gdn_suffix1_readonly_kernel(
+        qkv_ptr,
+        a_ptr,
+        b_ptr,
+        rows_ptr,
+        read_slots_ptr,
+        conv_w_ptr,
+        conv_state_ptr,
+        a_log_ptr,
+        dt_bias_ptr,
+        gdn_state_ptr,
+        z_ptr,
+        norm_w_ptr,
+        out_ptr,
+        stride_qkv,
+        stride_a,
+        stride_b,
+        stride_z,
+        stride_out,
+        stride_cs_slot,
+        stride_cs_t,
+        stride_cs_c,
+        stride_gs_slot,
+        scale,
+        eps,
+        H_K: tl.constexpr,
+        H_V: tl.constexpr,
+        K_DIM: tl.constexpr,
+        V_DIM: tl.constexpr,
+        BV: tl.constexpr,
+        HAS_ROWS: tl.constexpr,
+    ):
+        seq_head = tl.program_id(0)
+        seq = (seq_head // H_V).to(tl.int64)
+        hv = seq_head % H_V
+        hk = hv // (H_V // H_K)
+        row = tl.load(rows_ptr + seq).to(tl.int64) if HAS_ROWS else seq
+        slot = tl.load(read_slots_ptr + seq).to(tl.int64)
+        offs_k = tl.arange(0, K_DIM)
+        cs_base = conv_state_ptr + slot * stride_cs_slot
+        qkv_row = qkv_ptr + row * stride_qkv
+
+        cq = hk * K_DIM + offs_k
+        q_acc = (
+            tl.load(cs_base + 0 * stride_cs_t + cq * stride_cs_c).to(tl.float32)
+            * tl.load(conv_w_ptr + cq * 4 + 0).to(tl.float32)
+            + tl.load(cs_base + 1 * stride_cs_t + cq * stride_cs_c).to(tl.float32)
+            * tl.load(conv_w_ptr + cq * 4 + 1).to(tl.float32)
+            + tl.load(cs_base + 2 * stride_cs_t + cq * stride_cs_c).to(tl.float32)
+            * tl.load(conv_w_ptr + cq * 4 + 2).to(tl.float32)
+            + tl.load(qkv_row + cq).to(tl.float32)
+            * tl.load(conv_w_ptr + cq * 4 + 3).to(tl.float32)
+        )
+        q = (q_acc * tl.sigmoid(q_acc)).to(tl.bfloat16).to(tl.float32)
+        q = (q * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6)).to(tl.bfloat16).to(
+            tl.float32
+        ) * scale
+
+        ck = (H_K + hk) * K_DIM + offs_k
+        k_acc = (
+            tl.load(cs_base + 0 * stride_cs_t + ck * stride_cs_c).to(tl.float32)
+            * tl.load(conv_w_ptr + ck * 4 + 0).to(tl.float32)
+            + tl.load(cs_base + 1 * stride_cs_t + ck * stride_cs_c).to(tl.float32)
+            * tl.load(conv_w_ptr + ck * 4 + 1).to(tl.float32)
+            + tl.load(cs_base + 2 * stride_cs_t + ck * stride_cs_c).to(tl.float32)
+            * tl.load(conv_w_ptr + ck * 4 + 2).to(tl.float32)
+            + tl.load(qkv_row + ck).to(tl.float32)
+            * tl.load(conv_w_ptr + ck * 4 + 3).to(tl.float32)
+        )
+        k = (k_acc * tl.sigmoid(k_acc)).to(tl.bfloat16).to(tl.float32)
+        k = (k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)).to(tl.bfloat16).to(
+            tl.float32
+        )
+
+        a_val = tl.load(a_ptr + row * stride_a + hv).to(tl.float32) + tl.load(
+            dt_bias_ptr + hv
+        ).to(tl.float32)
+        softplus = tl.where(
+            a_val > 0,
+            a_val + tl.log(1.0 + tl.exp(-a_val)),
+            tl.log(1.0 + tl.exp(a_val)),
+        )
+        decay = tl.exp(
+            -tl.exp(tl.load(a_log_ptr + hv).to(tl.float32))
+            * tl.where(a_val <= 20.0, softplus, a_val)
+        )
+        beta = tl.sigmoid(tl.load(b_ptr + row * stride_b + hv).to(tl.float32))
+
+        gs_base = gdn_state_ptr + slot * stride_gs_slot + hv * V_DIM * K_DIM
+        sum_sq = tl.zeros((), dtype=tl.float32)
+        for vb in tl.static_range(V_DIM // BV):
+            ov = vb * BV + tl.arange(0, BV)
+            cv = 2 * H_K * K_DIM + hv * V_DIM + ov
+            v_acc = (
+                tl.load(cs_base + 0 * stride_cs_t + cv * stride_cs_c).to(tl.float32)
+                * tl.load(conv_w_ptr + cv * 4 + 0).to(tl.float32)
+                + tl.load(cs_base + 1 * stride_cs_t + cv * stride_cs_c).to(tl.float32)
+                * tl.load(conv_w_ptr + cv * 4 + 1).to(tl.float32)
+                + tl.load(cs_base + 2 * stride_cs_t + cv * stride_cs_c).to(tl.float32)
+                * tl.load(conv_w_ptr + cv * 4 + 2).to(tl.float32)
+                + tl.load(qkv_row + cv).to(tl.float32)
+                * tl.load(conv_w_ptr + cv * 4 + 3).to(tl.float32)
+            )
+            v = (v_acc * tl.sigmoid(v_acc)).to(tl.bfloat16).to(tl.float32)
+            state = tl.load(gs_base + ov[:, None] * K_DIM + offs_k[None, :]) * decay
+            dv = (v - tl.sum(state * k[None, :], axis=1)) * beta
+            state = state + dv[:, None] * k[None, :]
+            o_blk = tl.sum(state * q[None, :], axis=1).to(tl.bfloat16)
+            tl.store(out_ptr + row * stride_out + hv * V_DIM + ov, o_blk)
+            of = o_blk.to(tl.float32)
+            sum_sq += tl.sum(of * of, axis=0)
+        offs_v = tl.arange(0, V_DIM)
+        o_full = tl.load(out_ptr + row * stride_out + hv * V_DIM + offs_v).to(
+            tl.float32
+        )
+        z_full = tl.load(z_ptr + row * stride_z + hv * V_DIM + offs_v).to(tl.float32)
+        nw = tl.load(norm_w_ptr + offs_v).to(tl.float32)
+        rrms = tl.rsqrt(sum_sq / V_DIM + eps)
+        gated = (o_full * rrms * nw * tl.sigmoid(z_full)).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + row * stride_out + hv * V_DIM + offs_v, gated)
+
+    @triton.jit
+    def qsa_group_union_mark_kernel(
+        indices_ptr,
+        positions_ptr,
+        group_starts_ptr,
+        group_lens_ptr,
+        bitmap_ptr,
+        stride_indices,
+        stride_bitmap,
+        BLOCK_TOPK: tl.constexpr,
+        COMPRESS_RATIO: tl.constexpr,
+        MAX_BLOCKS: tl.constexpr,
+    ):
+        group_id = tl.program_id(0).to(tl.int64)
+        q_local = tl.program_id(1)
+        group_len = tl.load(group_lens_ptr + group_id)
+        if q_local >= group_len:
+            return
+        row = tl.load(group_starts_ptr + group_id).to(tl.int64) + q_local
+        position = tl.load(positions_ptr + row).to(tl.int32)
+        visible = tl.maximum(position + 1, 0) // COMPRESS_RATIO
+        num_selected = tl.minimum(visible, BLOCK_TOPK)
+        bit = 1 << q_local
+        bitmap_base = bitmap_ptr + group_id * stride_bitmap
+        indices_base = indices_ptr + row * stride_indices
+        offs = tl.arange(0, 128)
+        for start in tl.static_range(0, BLOCK_TOPK, 128):
+            k = start + offs
+            valid = k < num_selected
+            block_id = tl.load(indices_base + k, mask=valid, other=-1)
+            valid &= (block_id >= 0) & (block_id < MAX_BLOCKS)
+            tl.atomic_or(
+                bitmap_base + tl.where(valid, block_id, 0), bit, mask=valid
+            )
+
+    @triton.jit
+    def qsa_group_union_compact_kernel(
+        bitmap_ptr,
+        union_ids_ptr,
+        union_masks_ptr,
+        union_counts_ptr,
+        stride_bitmap,
+        stride_out,
+        MAX_BLOCKS: tl.constexpr,
+        TILE_B: tl.constexpr,
+    ):
+        group_id = tl.program_id(0).to(tl.int64)
+        bitmap_base = bitmap_ptr + group_id * stride_bitmap
+        id_base = union_ids_ptr + group_id * stride_out
+        mask_base = union_masks_ptr + group_id * stride_out
+        offs = tl.arange(0, TILE_B)
+        cursor = tl.zeros((), dtype=tl.int32)
+        for start in range(0, MAX_BLOCKS, TILE_B):
+            b = start + offs
+            valid = b < MAX_BLOCKS
+            entry = tl.load(bitmap_base + b, mask=valid, other=0)
+            nonzero = valid & (entry != 0)
+            nonzero_i = nonzero.to(tl.int32)
+            count = tl.sum(nonzero_i, axis=0)
+            if count > 0:
+                slot = cursor + tl.cumsum(nonzero_i, axis=0) - 1
+                tl.store(id_base + slot, b, mask=nonzero)
+                tl.store(mask_base + slot, entry, mask=nonzero)
+                cursor += count
+                tl.store(bitmap_base + b, 0, mask=nonzero)
+        tl.store(union_counts_ptr + group_id, cursor)
+
+    @triton.jit(do_not_specialize=["num_cache_blocks", "num_requests"])
+    def qsa_grouped_sparse_gqa_kernel(
+        q_ptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        union_ids_ptr,
+        union_masks_ptr,
+        union_counts_ptr,
+        group_starts_ptr,
+        group_lens_ptr,
+        group_reqs_ptr,
+        positions_ptr,
+        block_table_ptr,
+        output_ptr,
+        output_gate_ptr,
+        softmax_scale,
+        stride_q_row,
+        stride_q_head,
+        stride_k_block,
+        stride_k_token,
+        stride_k_head,
+        stride_v_block,
+        stride_v_token,
+        stride_v_head,
+        stride_union,
+        stride_table_req,
+        stride_output_row,
+        stride_output_head,
+        stride_gate_row,
+        stride_gate_head,
+        num_cache_blocks,
+        num_requests,
+        COMPRESS_RATIO: tl.constexpr,
+        PAGE_SIZE: tl.constexpr,
+        PAGE_TABLE_WIDTH: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        G: tl.constexpr,
+        BLOCKS_PER_TILE: tl.constexpr,
+        NUM_STAGES: tl.constexpr,
+        HAS_GATE: tl.constexpr,
+    ):
+        group_id = tl.program_id(0).to(tl.int64)
+        kv_head = tl.program_id(1)
+        group_start = tl.load(group_starts_ptr + group_id).to(tl.int64)
+        group_len = tl.load(group_lens_ptr + group_id).to(tl.int32)
+        req = tl.load(group_reqs_ptr + group_id).to(tl.int64)
+        num_union = tl.load(union_counts_ptr + group_id).to(tl.int32)
+
+        M_ROWS: tl.constexpr = G * GROUP_SIZE
+        m_offs = tl.arange(0, M_ROWS)
+        q_local = m_offs // GROUP_SIZE
+        head_in_group = m_offs % GROUP_SIZE
+        q_valid = q_local < group_len
+        q_rows = group_start + tl.where(q_valid, q_local, 0)
+        q_heads = kv_head * GROUP_SIZE + head_in_group
+        d_offs = tl.arange(0, HEAD_DIM)
+
+        query = tl.load(
+            q_ptr
+            + q_rows[:, None] * stride_q_row
+            + q_heads[:, None] * stride_q_head
+            + d_offs[None, :],
+            mask=q_valid[:, None],
+            other=0.0,
+        )
+        q_bit = (1 << q_local).to(tl.int32)
+        max_val = tl.full((M_ROWS,), -1.0e20, dtype=tl.float32)
+        norm = tl.zeros((M_ROWS,), dtype=tl.float32)
+        acc = tl.zeros((M_ROWS, HEAD_DIM), dtype=tl.float32)
+        score_scale = softmax_scale * 1.4426950408889634
+
+        blk_offs = tl.arange(0, BLOCKS_PER_TILE)
+        sub_offs = tl.arange(0, COMPRESS_RATIO)
+        PAGE_BLOCKS: tl.constexpr = PAGE_SIZE // COMPRESS_RATIO
+        TILE_TOKENS: tl.constexpr = BLOCKS_PER_TILE * COMPRESS_RATIO
+        req_table_base = block_table_ptr + req * stride_table_req
+        uid_base = union_ids_ptr + group_id * stride_union
+        umk_base = union_masks_ptr + group_id * stride_union
+        tile_end = tl.cdiv(num_union, BLOCKS_PER_TILE)
+
+        for tile in tl.range(0, tile_end, 1, num_stages=NUM_STAGES):
+            b_offset = tile * BLOCKS_PER_TILE + blk_offs
+            b_valid = b_offset < num_union
+            blk_id = tl.load(uid_base + b_offset, mask=b_valid, other=0)
+            blk_mask = tl.load(umk_base + b_offset, mask=b_valid, other=0)
+            logical_page = blk_id // PAGE_BLOCKS
+            page_blk_off = (blk_id % PAGE_BLOCKS) * COMPRESS_RATIO
+            phys_page = tl.load(
+                req_table_base + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=b_valid & (logical_page < PAGE_TABLE_WIDTH),
+                other=0,
+            ).to(tl.int64)
+            token_page = tl.reshape(
+                tl.broadcast_to(phys_page[:, None], (BLOCKS_PER_TILE, COMPRESS_RATIO)),
+                (TILE_TOKENS,),
+            )
+            token_off = tl.reshape(
+                page_blk_off[:, None] + sub_offs[None, :], (TILE_TOKENS,)
+            )
+            token_mask = tl.reshape(
+                tl.broadcast_to(
+                    tl.where(b_valid, blk_mask, 0)[:, None],
+                    (BLOCKS_PER_TILE, COMPRESS_RATIO),
+                ),
+                (TILE_TOKENS,),
+            )
+            token_valid = tl.reshape(
+                tl.broadcast_to(b_valid[:, None], (BLOCKS_PER_TILE, COMPRESS_RATIO)),
+                (TILE_TOKENS,),
+            )
+            k_tile = tl.load(
+                k_cache_ptr
+                + token_page[:, None] * stride_k_block
+                + token_off[:, None] * stride_k_token
+                + kv_head * stride_k_head
+                + d_offs[None, :],
+                mask=token_valid[:, None],
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            scores = tl.dot(query, tl.trans(k_tile), out_dtype=tl.float32) * score_scale
+            member = (token_mask[None, :] & q_bit[:, None]) != 0
+            scores = tl.where(member, scores, -float("inf"))
+            t_max = tl.max(scores, axis=1)
+            new_max = tl.maximum(max_val, t_max)
+            alpha = tl.math.exp2(max_val - new_max)
+            weights = tl.where(member, tl.math.exp2(scores - new_max[:, None]), 0.0)
+            v_tile = tl.load(
+                v_cache_ptr
+                + token_page[:, None] * stride_v_block
+                + token_off[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + d_offs[None, :],
+                mask=token_valid[:, None],
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            acc = acc * alpha[:, None] + tl.dot(
+                weights.to(v_tile.dtype), v_tile, out_dtype=tl.float32
+            )
+            norm = norm * alpha + tl.sum(weights, axis=1)
+            max_val = new_max
+
+        q_position = tl.load(positions_ptr + q_rows, mask=q_valid, other=0).to(tl.int32)
+        q_tail_lo = ((q_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
+        first_position = tl.load(positions_ptr + group_start).to(tl.int32)
+        last_position = tl.load(
+            positions_ptr + group_start + tl.maximum(group_len - 1, 0)
+        ).to(tl.int32)
+        tail_base = ((first_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
+        TAIL_W: tl.constexpr = 16
+        t_offs = tl.arange(0, TAIL_W)
+        t_token = tail_base + t_offs
+        t_in_range = t_token <= last_position
+        t_page_l = t_token // PAGE_SIZE
+        t_page_off = t_token % PAGE_SIZE
+        t_valid = t_in_range & (t_page_l < PAGE_TABLE_WIDTH)
+        t_phys = tl.load(
+            req_table_base + tl.minimum(t_page_l, PAGE_TABLE_WIDTH - 1),
+            mask=t_valid,
+            other=0,
+        ).to(tl.int64)
+        k_tail = tl.load(
+            k_cache_ptr
+            + t_phys[:, None] * stride_k_block
+            + t_page_off[:, None] * stride_k_token
+            + kv_head * stride_k_head
+            + d_offs[None, :],
+            mask=t_valid[:, None],
+            other=0.0,
+        )
+        scores = tl.dot(query, tl.trans(k_tail), out_dtype=tl.float32) * score_scale
+        tail_member = (
+            q_valid[:, None]
+            & (t_token[None, :] >= q_tail_lo[:, None])
+            & (t_token[None, :] <= q_position[:, None])
+        )
+        scores = tl.where(tail_member, scores, -float("inf"))
+        t_max = tl.max(scores, axis=1)
+        new_max = tl.maximum(max_val, t_max)
+        alpha = tl.math.exp2(max_val - new_max)
+        weights = tl.where(tail_member, tl.math.exp2(scores - new_max[:, None]), 0.0)
+        v_tail = tl.load(
+            v_cache_ptr
+            + t_phys[:, None] * stride_v_block
+            + t_page_off[:, None] * stride_v_token
+            + kv_head * stride_v_head
+            + d_offs[None, :],
+            mask=t_valid[:, None],
+            other=0.0,
+        )
+        acc = acc * alpha[:, None] + tl.dot(
+            weights.to(v_tail.dtype), v_tail, out_dtype=tl.float32
+        )
+        norm = norm * alpha + tl.sum(weights, axis=1)
+
+        safe_norm = tl.where(norm[:, None] > 0.0, norm[:, None], 1.0)
+        result = tl.where(norm[:, None] > 0.0, acc / safe_norm, 0.0).to(tl.bfloat16)
+        if HAS_GATE:
+            gv = tl.load(
+                output_gate_ptr
+                + q_rows[:, None] * stride_gate_row
+                + q_heads[:, None] * stride_gate_head
+                + d_offs[None, :],
+                mask=q_valid[:, None],
+                other=0.0,
+            )
+            sig = tl.sigmoid(gv.to(tl.float32)).to(tl.bfloat16)
+            result = (result.to(tl.float32) * sig.to(tl.float32)).to(tl.bfloat16)
+        tl.store(
+            output_ptr
+            + q_rows[:, None] * stride_output_row
+            + q_heads[:, None] * stride_output_head
+            + d_offs[None, :],
+            result,
+            mask=q_valid[:, None],
+        )
+
     _KERNELS.update(
         grouped_gemma_rmsnorm=grouped_gemma_rmsnorm_kernel,
         hc_silu=hc_silu_kernel,
@@ -1342,23 +2075,31 @@ def _kernels() -> dict:
         qsa_index_q_norm_rope=qsa_index_q_norm_rope_kernel,
         qsa_scatter_raw_k=qsa_scatter_raw_k_kernel,
         qsa_compress_k=qsa_compress_k_kernel,
+        qsa_copy_indexer_tail=qsa_copy_indexer_tail_kernel,
         qsa_mqa_paged_prefill=qsa_mqa_paged_prefill_kernel,
         qsa_sparse_paged_gqa_splitk=qsa_sparse_paged_gqa_splitk_kernel,
         qsa_sparse_paged_gqa_reduce=qsa_sparse_paged_gqa_reduce_kernel,
+        qsa_group_union_mark=qsa_group_union_mark_kernel,
+        qsa_group_union_compact=qsa_group_union_compact_kernel,
+        qsa_grouped_sparse_gqa=qsa_grouped_sparse_gqa_kernel,
         zero_partial_tail=zero_partial_tail_kernel,
         store_nvfp4=store_nvfp4_kernel,
+        gdn_fused_gather_conv_prep=gdn_fused_gather_conv_prep_kernel,
+        gdn_scatter_gated_norm=gdn_scatter_gated_norm_kernel,
+        gdn_suffix1_readonly=gdn_suffix1_readonly_kernel,
     )
     return _KERNELS
 
 
 def _split_block_output(block_output):
     if not isinstance(block_output, GatedSharedMoEOutput):
-        return block_output, None, None, 0
+        return block_output, None, None, 0, 0
     return (
         block_output.routed,
         block_output.shared,
         block_output.shared_gate,
         block_output.shared.stride(0),
+        block_output.shared_gate.stride(0),
     )
 
 
@@ -1394,13 +2135,21 @@ def hc_silu(x, num_streams: int):
     out = x.new_empty(x.shape)
     if rows == 0:
         return out
+    block_rows = 8 if rows >= 64 else 1
     pdl = pdl_enabled(x.device, rows)
     launch_triton(
         _kernels()["hc_silu"],
-        (rows,),
-        (x, out, x.stride(0), out.stride(0)),
-        key=(width, num_streams, pdl),
-        kwargs=dict(DIM=width, HC=num_streams, PDL=pdl, launch_pdl=pdl),
+        ((rows + block_rows - 1) // block_rows,),
+        (x, out, rows, x.stride(0), out.stride(0)),
+        key=(width, num_streams, block_rows, pdl),
+        kwargs=dict(
+            DIM=width,
+            HC=num_streams,
+            BLOCK_R=block_rows,
+            PDL=pdl,
+            num_warps=4,
+            launch_pdl=pdl,
+        ),
     )
     return out
 
@@ -1486,7 +2235,9 @@ def hc_up_gate_mix_triton(lowrank, xn, w_up, num_streams: int = 4):
 
 def hc_combine(residual, block_output, injection_logits, num_streams: int):
     """Inject a sublayer output (optionally with gated shared MoE) into streams."""
-    routed, shared, shared_gate, stride_shared = _split_block_output(block_output)
+    routed, shared, shared_gate, stride_shared, stride_gate = _split_block_output(
+        block_output
+    )
     rows, width = residual.shape
     hc_dim = width // num_streams
     out = residual.new_empty(residual.shape)
@@ -1510,6 +2261,7 @@ def hc_combine(residual, block_output, injection_logits, num_streams: int):
             residual.stride(0),
             injection_logits.stride(0) if has_inj else 0,
             stride_shared,
+            stride_gate,
             out.stride(0),
         ),
         key=(hc_dim, num_streams, block, has_inj, has_shared, pdl),
@@ -1535,9 +2287,12 @@ def hc_combine_norm(
     num_streams: int,
     *,
     inplace: bool = False,
+    num_warps: int = 8,
 ):
     """Fuse HC residual combine (with optional gated shared MoE) and Gemma norm."""
-    routed, shared, shared_gate, stride_shared = _split_block_output(block_output)
+    routed, shared, shared_gate, stride_shared, stride_gate = _split_block_output(
+        block_output
+    )
     rows, width = residual.shape
     hc_dim = width // num_streams
     out = residual if inplace else residual.new_empty(residual.shape)
@@ -1547,11 +2302,10 @@ def hc_combine_norm(
     has_inj = injection_logits is not None
     has_shared = shared is not None
     w_shared = norm_weight.numel() == hc_dim
-    block = 512
     pdl = pdl_enabled(residual.device, rows)
     launch_triton(
         _kernels()["hc_combine_norm"],
-        (rows * num_streams,),
+        (rows,),
         (
             routed,
             residual,
@@ -1565,19 +2319,20 @@ def hc_combine_norm(
             residual.stride(0),
             injection_logits.stride(0) if has_inj else 0,
             stride_shared,
+            stride_gate,
             out.stride(0),
             y.stride(0),
         ),
-        key=(hc_dim, num_streams, w_shared, eps, block, has_inj, has_shared, pdl),
+        key=(hc_dim, num_streams, w_shared, eps, has_inj, has_shared, num_warps, pdl),
         kwargs=dict(
             HC_DIM=hc_dim,
             HC=num_streams,
             W_SHARED=w_shared,
             EPS=eps,
-            BLOCK=block,
             HAS_INJ=has_inj,
             HAS_SHARED=has_shared,
             PDL=pdl,
+            num_warps=num_warps,
             launch_pdl=pdl,
         ),
     )
@@ -1905,15 +2660,25 @@ def qsa_update_indexer_cache(
     head_dim = raw_k.shape[-1]
     block = 1 << (head_dim - 1).bit_length()
     if tail_src is not None and tail_src.numel() > 0:
-        valid = tail_dst >= 0
-        if valid.any():
-            ts, td = tail_src[valid], tail_dst[valid]
-            raw_cache[td] = raw_cache[ts]
-            completed = (td % compress_ratio) == (compress_ratio - 1)
-            if completed.any():
-                compressed_cache[td[completed] // compress_ratio] = compressed_cache[
-                    ts[completed] // compress_ratio
-                ]
+        launch_triton(
+            _kernels()["qsa_copy_indexer_tail"],
+            (tail_src.numel(),),
+            (
+                raw_cache,
+                compressed_cache,
+                tail_src,
+                tail_dst,
+                raw_cache.stride(0),
+                compressed_cache.stride(0),
+            ),
+            key=(compress_ratio, head_dim, block, compressed_cache.dtype),
+            kwargs=dict(
+                COMPRESS_RATIO=compress_ratio,
+                HD=head_dim,
+                BLOCK=block,
+                num_warps=4,
+            ),
+        )
     num_writes = dst.numel()
     if num_writes == 0:
         return
@@ -1976,7 +2741,9 @@ def qsa_update_indexer_cache(
     )
 
 
-def _select_topk_blocks(logits, visible_blocks, block_topk: int, block_indices):
+def _select_topk_blocks(
+    logits, visible_blocks, block_topk: int, block_indices, workspace_cache=None
+):
     import torch
 
     rows, cols = logits.shape
@@ -1995,9 +2762,15 @@ def _select_topk_blocks(logits, visible_blocks, block_topk: int, block_indices):
             if use_coop
             else torch.ops._C.persistent_topk
         )
-        workspace = torch.empty(
-            (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=logits.device
+        workspace = (
+            None if workspace_cache is None else workspace_cache.get("topk_ws")
         )
+        if workspace is None or workspace.device != logits.device:
+            workspace = torch.empty(
+                (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=logits.device
+            )
+            if workspace_cache is not None:
+                workspace_cache["topk_ws"] = workspace
         op(logits, visible_blocks, block_indices, workspace, block_topk, cols)
         return
     mask = (
@@ -2031,6 +2804,7 @@ def qsa_select_blocks(
     max_seq_len: int,
     block_topk: int = 512,
     compress_ratio: int = 4,
+    workspace_cache: dict | None = None,
 ):
     """Score compressed blocks with paged MQA and select top-k block IDs."""
     import torch
@@ -2047,9 +2821,13 @@ def qsa_select_blocks(
         return block_indices
     rows_per_chunk = max(1, _MAX_INDEXER_LOGITS_BYTES // (logits_width * 4))
     chunk_rows = min(rows, rows_per_chunk)
-    workspace = torch.empty(
-        (chunk_rows, logits_width), dtype=torch.float32, device=q_index.device
-    )
+    needed_elems = chunk_rows * logits_width
+    buf = None if workspace_cache is None else workspace_cache.get("logits_buf")
+    if buf is None or buf.numel() < needed_elems or buf.device != q_index.device:
+        buf = torch.empty((needed_elems,), dtype=torch.float32, device=q_index.device)
+        if workspace_cache is not None:
+            workspace_cache["logits_buf"] = buf
+    workspace = buf[:needed_elems].view(chunk_rows, logits_width)
     is_fp8 = compressed_k_cache.dtype == torch.float8_e4m3fn
     tile_r, stages, warps = (32, 2, 8) if is_fp8 else (64, 2, 4)
     block_cols, k_tiles = 64, 16
@@ -2104,7 +2882,11 @@ def qsa_select_blocks(
             ),
         )
         _select_topk_blocks(
-            logits, visible_blocks[start:end], block_topk, block_indices[start:end]
+            logits,
+            visible_blocks[start:end],
+            block_topk,
+            block_indices[start:end],
+            workspace_cache=workspace_cache,
         )
     return block_indices
 
@@ -2292,6 +3074,7 @@ def qsa_flashinfer_primts_prefill(
     max_seq_len: int,
     softmax_scale: float | None = None,
     workspace_cache: dict,
+    meta: dict | None = None,
     group_size: int = 8,
 ):
     """Run FlashInfer 0.7.6 PrimTS grouped-query block-sparse prefill on SM100."""
@@ -2356,8 +3139,7 @@ def qsa_flashinfer_primts_prefill(
     workspace = buf[:needed]
     scale = head_dim**-0.5 if softmax_scale is None else softmax_scale
     positions_1d = positions[0] if positions.ndim == 2 else positions
-    wrapper = QTokenKvBlockSparsePagedTSWrapper()
-    wrapper.plan(
+    plan_key = (
         qo_indptr.numel() - 1,
         num_q_heads,
         num_kv_heads,
@@ -2366,15 +3148,38 @@ def qsa_flashinfer_primts_prefill(
         page_size,
         block_indices.shape[1],
         aligned_max_kv,
-        device=q.device,
-        workspace_buffer=workspace,
-        group_size=group_size,
-        packed_query=True,
-        split_kv=False,
-        q_dtype=q.dtype,
-        kv_dtype=k_hnd.dtype,
-        out_dtype=out.dtype,
+        group_size,
+        needed,
+        q.dtype,
+        k_hnd.dtype,
+        out.dtype,
     )
+    wrapper = None
+    if meta is not None and meta.get("_primts_plan_key") == plan_key:
+        wrapper = meta.get("_primts_wrapper")
+    if wrapper is None:
+        wrapper = QTokenKvBlockSparsePagedTSWrapper()
+        wrapper.plan(
+            qo_indptr.numel() - 1,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            compress_ratio,
+            page_size,
+            block_indices.shape[1],
+            aligned_max_kv,
+            device=q.device,
+            workspace_buffer=workspace,
+            group_size=group_size,
+            packed_query=True,
+            split_kv=False,
+            q_dtype=q.dtype,
+            kv_dtype=k_hnd.dtype,
+            out_dtype=out.dtype,
+        )
+        if meta is not None:
+            meta["_primts_wrapper"] = wrapper
+            meta["_primts_plan_key"] = plan_key
     wrapper.run(
         q,
         (k_hnd, v_hnd),
@@ -2389,6 +3194,401 @@ def qsa_flashinfer_primts_prefill(
     )
     if gate is not None:
         sigmoid_gate(out.reshape(rows, -1), gate)
+    return out
+
+
+def qsa_grouped_sparse_paged_attention(
+    q,
+    k_cache,
+    v_cache,
+    block_indices,
+    positions,
+    block_table,
+    cu_q_cpu,
+    *,
+    gate=None,
+    compress_ratio: int = 4,
+    max_seq_len: int,
+    softmax_scale: float | None = None,
+    workspace_cache: dict,
+    meta: dict | None = None,
+    cache_key: str = "_qsa_h100_groups",
+    group_size: int = 8,
+):
+    """Run grouped block-union sparse paged GQA on Hopper."""
+    import torch
+
+    rows, num_q_heads, head_dim = q.shape
+    num_blocks, page_size, num_kv_heads, _ = k_cache.shape
+    head_group = num_q_heads // num_kv_heads
+    block_topk = block_indices.shape[1]
+    scale = head_dim**-0.5 if softmax_scale is None else softmax_scale
+    out = torch.empty((rows, num_q_heads, head_dim), dtype=q.dtype, device=q.device)
+    if rows == 0:
+        return out
+    max_blocks = max(64, ((max_seq_len + compress_ratio - 1) // compress_ratio))
+    max_blocks = ((max_blocks + 255) // 256) * 256
+    group_info = None if meta is None else meta.get(cache_key)
+    if group_info is None:
+        cu_list = cu_q_cpu.tolist() if hasattr(cu_q_cpu, "tolist") else list(cu_q_cpu)
+        starts, lens, reqs = [], [], []
+        for req_index in range(len(cu_list) - 1):
+            r_start, r_end = int(cu_list[req_index]), int(cu_list[req_index + 1])
+            for start in range(r_start, r_end, group_size):
+                starts.append(start)
+                lens.append(min(group_size, r_end - start))
+                reqs.append(req_index)
+        group_info = (
+            len(starts),
+            torch.tensor(starts, dtype=torch.int32, device=q.device),
+            torch.tensor(lens, dtype=torch.int32, device=q.device),
+            torch.tensor(reqs, dtype=torch.int32, device=q.device),
+        )
+        if meta is not None:
+            meta[cache_key] = group_info
+    num_groups, group_starts, group_lens, group_reqs = group_info
+    needed = num_groups * max_blocks
+    bitmap_buf = workspace_cache.get("h100_bitmap")
+    if (
+        bitmap_buf is None
+        or bitmap_buf.numel() < needed
+        or bitmap_buf.device != q.device
+    ):
+        bitmap_buf = torch.zeros((needed,), dtype=torch.int32, device=q.device)
+        workspace_cache["h100_bitmap"] = bitmap_buf
+    union_ids_buf = workspace_cache.get("h100_union_ids")
+    if (
+        union_ids_buf is None
+        or union_ids_buf.numel() < needed
+        or union_ids_buf.device != q.device
+    ):
+        union_ids_buf = torch.empty((needed,), dtype=torch.int32, device=q.device)
+        workspace_cache["h100_union_ids"] = union_ids_buf
+    union_masks_buf = workspace_cache.get("h100_union_masks")
+    if (
+        union_masks_buf is None
+        or union_masks_buf.numel() < needed
+        or union_masks_buf.device != q.device
+    ):
+        union_masks_buf = torch.empty((needed,), dtype=torch.int32, device=q.device)
+        workspace_cache["h100_union_masks"] = union_masks_buf
+    union_counts_buf = workspace_cache.get("h100_union_counts")
+    if (
+        union_counts_buf is None
+        or union_counts_buf.numel() < num_groups
+        or union_counts_buf.device != q.device
+    ):
+        union_counts_buf = torch.empty(
+            (num_groups,), dtype=torch.int32, device=q.device
+        )
+        workspace_cache["h100_union_counts"] = union_counts_buf
+    bitmap = bitmap_buf[:needed].view(num_groups, max_blocks)
+    union_ids = union_ids_buf[:needed].view(num_groups, max_blocks)
+    union_masks = union_masks_buf[:needed].view(num_groups, max_blocks)
+    union_counts = union_counts_buf[:num_groups]
+    positions_1d = positions[0] if positions.ndim == 2 else positions
+    launch_triton(
+        _kernels()["qsa_group_union_mark"],
+        (num_groups, group_size),
+        (
+            block_indices,
+            positions_1d,
+            group_starts,
+            group_lens,
+            bitmap,
+            block_indices.stride(0),
+            bitmap.stride(0),
+        ),
+        key=(block_topk, compress_ratio, max_blocks, group_size),
+        kwargs=dict(
+            BLOCK_TOPK=block_topk,
+            COMPRESS_RATIO=compress_ratio,
+            MAX_BLOCKS=max_blocks,
+            num_warps=4,
+        ),
+    )
+    launch_triton(
+        _kernels()["qsa_group_union_compact"],
+        (num_groups,),
+        (
+            bitmap,
+            union_ids,
+            union_masks,
+            union_counts,
+            bitmap.stride(0),
+            union_ids.stride(0),
+        ),
+        key=(max_blocks,),
+        kwargs=dict(MAX_BLOCKS=max_blocks, TILE_B=256, num_warps=4),
+    )
+    has_gate = gate is not None
+    gate_3d = gate.view(rows, num_q_heads, head_dim) if has_gate else out
+    launch_triton(
+        _kernels()["qsa_grouped_sparse_gqa"],
+        (num_groups, num_kv_heads),
+        (
+            q,
+            k_cache,
+            v_cache,
+            union_ids,
+            union_masks,
+            union_counts,
+            group_starts,
+            group_lens,
+            group_reqs,
+            positions_1d,
+            block_table,
+            out,
+            gate_3d,
+            scale,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(2),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            v_cache.stride(2),
+            union_ids.stride(0),
+            block_table.stride(0),
+            out.stride(0),
+            out.stride(1),
+            gate_3d.stride(0),
+            gate_3d.stride(1),
+            num_blocks,
+            block_table.shape[0],
+        ),
+        key=(
+            compress_ratio,
+            page_size,
+            block_table.shape[1],
+            head_group,
+            head_dim,
+            group_size,
+            has_gate,
+        ),
+        kwargs=dict(
+            COMPRESS_RATIO=compress_ratio,
+            PAGE_SIZE=page_size,
+            PAGE_TABLE_WIDTH=block_table.shape[1],
+            GROUP_SIZE=head_group,
+            HEAD_DIM=head_dim,
+            G=group_size,
+            BLOCKS_PER_TILE=8,
+            NUM_STAGES=3,
+            HAS_GATE=has_gate,
+            num_warps=4,
+        ),
+    )
+    return out
+
+
+def gdn_fused_gather_conv_prep(
+    qkv,
+    a,
+    b,
+    phase,
+    conv_weight,
+    a_log,
+    dt_bias,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    conv_state_pool=None,
+):
+    """Fuse GDN row gather, causal conv1d, Q/K L2-norm, and gate prep."""
+    import torch
+
+    num_seqs = len(phase.lengths)
+    total_tokens = int(sum(phase.lengths))
+    max_len = max(phase.lengths, default=0)
+    dtype = qkv.dtype
+    device = qkv.device
+    q = torch.empty((total_tokens, num_k_heads, head_k_dim), dtype=dtype, device=device)
+    k = torch.empty((total_tokens, num_k_heads, head_k_dim), dtype=dtype, device=device)
+    v = torch.empty((total_tokens, num_v_heads, head_v_dim), dtype=dtype, device=device)
+    g = torch.empty((total_tokens, num_v_heads), dtype=torch.float32, device=device)
+    beta = torch.empty((total_tokens, num_v_heads), dtype=torch.float32, device=device)
+    if total_tokens == 0:
+        return q, k, v, g, beta
+    has_rows = not phase.contiguous_from_zero
+    has_read = conv_state_pool is not None and phase.read_slots is not None
+    write_state = conv_state_pool is not None and phase.write_slots is not None
+    block_t = 32
+    max_tiles = (max_len + block_t - 1) // block_t
+    rows_arg = phase.rows if has_rows else phase.cu_seqlens
+    state_arg = conv_state_pool if (has_read or write_state) else qkv
+    read_slots_arg = phase.read_slots if has_read else phase.cu_seqlens
+    slots_arg = phase.write_slots if write_state else phase.cu_seqlens
+    state_strides = (
+        conv_state_pool.stride() if (has_read or write_state) else (0, 0, 0)
+    )
+    launch_triton(
+        _kernels()["gdn_fused_gather_conv_prep"],
+        (num_seqs, max_tiles, num_k_heads + num_v_heads),
+        (
+            qkv,
+            a,
+            b,
+            rows_arg,
+            phase.cu_seqlens,
+            conv_weight,
+            a_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state_arg,
+            read_slots_arg,
+            slots_arg,
+            qkv.stride(0),
+            a.stride(0),
+            b.stride(0),
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            state_strides[0],
+            state_strides[1],
+            state_strides[2],
+        ),
+        key=(
+            num_k_heads,
+            num_v_heads,
+            head_k_dim,
+            head_v_dim,
+            block_t,
+            has_rows,
+            has_read,
+            write_state,
+        ),
+        kwargs=dict(
+            H_K=num_k_heads,
+            H_V=num_v_heads,
+            K_DIM=head_k_dim,
+            V_DIM=head_v_dim,
+            BLOCK_T=block_t,
+            HAS_ROWS=has_rows,
+            HAS_READ=has_read,
+            WRITE_STATE=write_state,
+            num_warps=4,
+        ),
+    )
+    return q, k, v, g, beta
+
+
+def gdn_scatter_gated_norm(core, rows, z, weight, eps: float, out):
+    """Scatter GDN core outputs, apply per-head RMSNorm, and sigmoid-gate by z."""
+    count, heads, width = core.shape
+    if count == 0:
+        return out
+    core_2d = core.reshape(count, heads * width)
+    z_2d = z.view(z.shape[0], heads * width)
+    heads_per_block = 16 if heads >= 16 else heads
+    warps = 8 if heads_per_block >= 16 else 4
+    has_rows = rows is not None
+    rows_arg = rows if has_rows else core_2d
+    pdl = pdl_enabled(core.device, count)
+    launch_triton(
+        _kernels()["gdn_scatter_gated_norm"],
+        (count, (heads + heads_per_block - 1) // heads_per_block),
+        (
+            core_2d,
+            rows_arg,
+            z_2d,
+            weight,
+            out,
+            core_2d.stride(0),
+            z_2d.stride(0),
+            out.stride(0),
+            eps,
+        ),
+        key=(heads, width, heads_per_block, has_rows, warps, pdl),
+        kwargs=dict(
+            HEADS=heads,
+            D=width,
+            HEADS_PER_BLOCK=heads_per_block,
+            HAS_ROWS=has_rows,
+            PDL=pdl,
+            num_warps=warps,
+            launch_pdl=pdl,
+        ),
+    )
+    return out
+
+
+def gdn_suffix1_readonly(
+    qkv,
+    a,
+    b,
+    phase,
+    conv_weight,
+    conv_state_pool,
+    a_log,
+    dt_bias,
+    gdn_state_pool,
+    z,
+    norm_weight,
+    out,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    eps: float,
+):
+    """Run read-only 1-token GDN conv, recurrence, and gated norm without state copy."""
+    num_seqs = len(phase.lengths)
+    if num_seqs == 0:
+        return out
+    has_rows = not phase.contiguous_from_zero
+    rows_arg = phase.rows if has_rows else phase.read_slots
+    z_2d = z.view(z.shape[0], num_v_heads * head_v_dim)
+    scale = head_k_dim**-0.5
+    cs_slot, cs_t, cs_c = conv_state_pool.stride()
+    launch_triton(
+        _kernels()["gdn_suffix1_readonly"],
+        (num_seqs * num_v_heads,),
+        (
+            qkv,
+            a,
+            b,
+            rows_arg,
+            phase.read_slots,
+            conv_weight,
+            conv_state_pool,
+            a_log,
+            dt_bias,
+            gdn_state_pool,
+            z_2d,
+            norm_weight,
+            out,
+            qkv.stride(0),
+            a.stride(0),
+            b.stride(0),
+            z_2d.stride(0),
+            out.stride(0),
+            cs_slot,
+            cs_t,
+            cs_c,
+            gdn_state_pool.stride(0),
+            scale,
+            eps,
+        ),
+        key=(num_k_heads, num_v_heads, head_k_dim, head_v_dim, has_rows),
+        kwargs=dict(
+            H_K=num_k_heads,
+            H_V=num_v_heads,
+            K_DIM=head_k_dim,
+            V_DIM=head_v_dim,
+            BV=16,
+            HAS_ROWS=has_rows,
+            num_warps=4,
+        ),
+    )
     return out
 
 

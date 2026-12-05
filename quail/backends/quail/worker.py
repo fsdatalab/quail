@@ -157,12 +157,13 @@ class LoadedGpu:
                 releases the captured graphs before its arena takes
                 their memory.
         """
+        use_graphs = writes_answers or self.spec.arch == "qwen4"
         if arena_pages is not None:
             slots = checkpoint_arena_args(
                 self.spec, self.device, chunk_tokens, arena_pages[0],
                 writes_answers)
             graphs = self.pipeline.piecewise_graphs
-            if graphs is not None and (not writes_answers or tuple(arena_pages)
+            if graphs is not None and (not use_graphs or tuple(arena_pages)
                     != (self.arena.num_pages, self.arena.num_sliding_pages)):
                 self.torch.cuda.synchronize()
                 graphs.invalidate()
@@ -213,7 +214,8 @@ class LoadedGpu:
                                     model=self.model)
                 tier = warm["tier"]
             graphs = self.pipeline.piecewise_graphs
-            if graphs is not None and writes_answers and graphs.prepare():
+            use_graphs = writes_answers or self.spec.arch == "qwen4"
+            if graphs is not None and use_graphs and graphs.prepare():
                 tier = tier or "graphs"
         if tier is None:
             return 0.0, None
