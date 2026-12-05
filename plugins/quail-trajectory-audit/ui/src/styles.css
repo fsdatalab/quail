@@ -13,13 +13,16 @@
   --accent: #2563eb;
   --accent-wash: #f8fbff;
   --ok: #15803d;
+  --ok-wash: #f0fdf4;
   --danger: #dc2626;
+  --danger-wash: #fef2f2;
   --mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
   --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
 * {
   box-sizing: border-box;
+  border-radius: 0;
 }
 
 html,
@@ -44,7 +47,7 @@ body,
   background: var(--bg);
 }
 
-/* Single compact 44px top bar (Brand + Filter Tabs + SQL + Pass Stat) */
+/* Single compact 44px top bar (Brand + Dataset + Filter Tabs + Stats + SQL) */
 .topbar {
   display: flex;
   align-items: center;
@@ -60,7 +63,7 @@ body,
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   min-width: 0;
   height: 100%;
   overflow-x: auto;
@@ -86,6 +89,37 @@ body,
   height: 16px;
   background: var(--border);
   flex-shrink: 0;
+}
+
+/* Borderless inline dataset switcher */
+.dataset-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.dataset-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 4px 7px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+
+.dataset-btn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.dataset-btn.active {
+  color: var(--text);
+  font-weight: 600;
+  background: var(--surface-hover);
 }
 
 .preset-tabs {
@@ -124,8 +158,8 @@ body,
 .preset-pill.active::after {
   content: "";
   position: absolute;
-  left: 8px;
-  right: 8px;
+  left: 6px;
+  right: 6px;
   bottom: 0;
   height: 2px;
   background: var(--accent);
@@ -145,7 +179,7 @@ body,
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
   flex-shrink: 0;
   font-size: 12px;
   color: var(--muted);
@@ -195,7 +229,7 @@ body,
 /* Main Split Pane */
 .split-workspace {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
+  grid-template-columns: 296px minmax(0, 1fr);
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -207,7 +241,7 @@ body,
   }
 }
 
-/* Left Rail: Flat Hairline List (Jakob's Law, zero card soup) */
+/* Left Rail: Flat Hairline List (zero boxes, pure editorial hairlines) */
 .list-pane {
   display: flex;
   flex-direction: column;
@@ -218,8 +252,9 @@ body,
 
 .list-controls {
   display: flex;
-  gap: 6px;
-  padding: 8px 10px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
 }
@@ -227,27 +262,33 @@ body,
 .search-input {
   flex: 1;
   min-width: 0;
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
+  padding: 5px 2px;
+  border: none;
+  border-bottom: 1px solid transparent;
   font-size: 12px;
   color: var(--text);
-  background: var(--surface-subtle);
+  background: transparent;
 }
 
 .search-input:focus {
   outline: none;
-  border-color: var(--accent);
-  background: var(--bg);
+  border-bottom-color: var(--accent);
 }
 
 .sort-select {
-  padding: 5px 6px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
+  padding: 4px 2px;
+  border: none;
+  border-left: 1px solid var(--border);
+  padding-left: 8px;
   font-size: 11.5px;
-  background: var(--bg);
-  color: var(--text-secondary);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.sort-select:focus {
+  outline: none;
+  color: var(--text);
 }
 
 .rollout-list {
@@ -359,11 +400,10 @@ body,
   background: var(--bg);
 }
 
-/* Single compact trace header (Title + Tabs + Inline Agree/False Alarm) */
 .inspector-header {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   padding: 10px 24px 0 24px;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
@@ -444,20 +484,20 @@ body,
 .tab-btn.active::after {
   content: "";
   position: absolute;
-  left: 6px;
-  right: 6px;
+  left: 4px;
+  right: 4px;
   bottom: -1px;
   height: 2px;
   background: var(--accent);
 }
 
-/* Clean ghost/outline controls (zero heavy visual clutter) */
+/* Borderless sharp architectural controls (ZERO bordered rounded boxes) */
 .btn-ghost {
-  border: 1px solid transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--muted);
   padding: 4px 8px;
-  border-radius: 5px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
@@ -465,66 +505,71 @@ body,
 }
 
 .btn-ghost:hover {
-  background: var(--surface-hover);
   color: var(--text);
+  background: var(--surface-hover);
 }
 
 .btn-ghost.active {
-  background: var(--surface-hover);
   color: var(--text);
   font-weight: 600;
+  border-bottom-color: var(--text);
 }
 
 .btn-sm {
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: none;
+  background: transparent;
   color: var(--text-secondary);
   padding: 4px 9px;
-  border-radius: 5px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  font-family: var(--mono);
 }
 
 .btn-sm:hover {
-  border-color: var(--border-strong);
+  background: var(--surface-hover);
   color: var(--text);
 }
 
+.btn-sm.is-active {
+  background: var(--text);
+  color: #ffffff;
+}
+
 .btn-ok {
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: none;
+  border-left: 2px solid var(--ok);
+  background: var(--ok-wash);
   color: var(--ok);
   padding: 4px 10px;
-  border-radius: 5px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .btn-ok:hover,
 .btn-ok.is-active {
   background: var(--ok);
-  border-color: var(--ok);
   color: #ffffff;
 }
 
 .btn-danger {
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: none;
+  border-left: 2px solid var(--danger);
+  background: var(--danger-wash);
   color: var(--danger);
   padding: 4px 10px;
-  border-radius: 5px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .btn-danger:hover,
 .btn-danger.is-active {
   background: var(--danger);
-  border-color: var(--danger);
   color: #ffffff;
 }
 
@@ -539,7 +584,7 @@ body,
   max-width: 960px;
 }
 
-/* Precision Razor-Thin Timeline Bar */
+/* Sharp Razor-Thin Timeline Ribbon */
 .timeline-wrap {
   margin-bottom: 14px;
 }
@@ -549,7 +594,7 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 5px;
+  margin-bottom: 6px;
   font-size: 11.5px;
   color: var(--muted);
   flex-wrap: wrap;
@@ -558,41 +603,39 @@ body,
 .timeline-controls {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
 }
 
 .timeline-legend {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   font-size: 11px;
   color: var(--muted);
 }
 
 .legend-dot {
   display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  margin-right: 4px;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
   vertical-align: middle;
 }
 
 .timeline-bar {
   display: flex;
   width: 100%;
-  height: 8px;
-  border-radius: 999px;
+  height: 6px;
   overflow: hidden;
   background: #f1f5f9;
 }
 
-/* Depth 1: Flat Editorial USER Prompt Block (no gray box soup) */
+/* Depth 1: Flat Editorial USER Prompt Block */
 .user-section {
-  padding: 12px 0 14px 14px;
+  padding: 10px 0 14px 14px;
   border-left: 3px solid var(--text);
   border-bottom: 1px solid var(--border);
-  margin-bottom: 8px;
+  margin-bottom: 6px;
   cursor: pointer;
 }
 
@@ -637,12 +680,12 @@ body,
   line-height: 1.55;
   max-height: 320px;
   overflow-y: auto;
-  padding: 10px 12px;
+  padding: 10px 14px;
   background: var(--surface-subtle);
   border-left: 2px solid var(--border-strong);
 }
 
-/* Depth 2: Flat Hairline Goal Outline (ZERO nested cards!) */
+/* Depth 2: Flat Hairline Goal Outline (ZERO cards) */
 .goal-outline {
   display: flex;
   flex-direction: column;
@@ -757,7 +800,7 @@ body,
   white-space: normal;
 }
 
-/* Depth 3: Flat Indented Child Timeline (NO inner bordered cards!) */
+/* Depth 3: Flat Indented Child Timeline (zero bordered cards) */
 .child-list {
   margin-top: 8px;
   margin-left: 20px;
@@ -769,8 +812,7 @@ body,
 }
 
 .child-row {
-  padding: 6px 8px;
-  border-radius: 4px;
+  padding: 6px 10px;
   cursor: pointer;
   transition: background 0.1s ease;
 }
@@ -843,7 +885,7 @@ body,
 .child-actions-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   margin-top: 6px;
   margin-left: 52px;
 }
@@ -884,7 +926,7 @@ body,
   color: var(--text-secondary);
 }
 
-/* Depth 4: Context-Folded Raw Code / Output */
+/* Depth 4: Flat Left-Ruled Code / Terminal Strips (ZERO 4-sided rounded boxes) */
 .raw-payload {
   margin-top: 8px;
   margin-left: 52px;
@@ -897,7 +939,8 @@ body,
   background: #0f172a;
   color: #e2e8f0;
   padding: 9px 12px;
-  border-radius: 5px;
+  border: none;
+  border-left: 2px solid #334155;
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -907,13 +950,19 @@ body,
 .mono-pre.light {
   background: var(--surface-subtle);
   color: var(--text);
-  border: 1px solid var(--border);
+  border: none;
+  border-left: 2px solid var(--border-strong);
 }
 
 .folded-log-box {
-  border: 1px solid var(--border);
-  border-radius: 5px;
+  border: none;
+  border-left: 2px solid var(--border-strong);
   overflow: hidden;
+}
+
+.folded-log-box .mono-pre,
+.folded-log-box .mono-pre.light {
+  border-left: none;
 }
 
 .folded-log-btn {
@@ -925,7 +974,7 @@ body,
   color: #334155;
   font-family: var(--mono);
   font-size: 11px;
-  padding: 4px 10px;
+  padding: 4px 12px;
   cursor: pointer;
 }
 
@@ -933,30 +982,29 @@ body,
   background: #cbd5e1;
 }
 
-/* Unified Diff Viewer */
+/* Flat Left-Ruled Diff / Verifier Report */
 .diff-box {
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.5;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  overflow: hidden;
-  background: var(--bg);
+  border: none;
+  border-left: 2px solid var(--border-strong);
+  background: var(--surface-subtle);
 }
 
 .diff-line {
-  padding: 1px 12px;
+  padding: 2px 12px;
   white-space: pre-wrap;
   word-break: break-word;
 }
 
 .diff-line.add {
-  background: #ecfdf5;
+  background: var(--ok-wash);
   color: #14532d;
 }
 
 .diff-line.del {
-  background: #fef2f2;
+  background: var(--danger-wash);
   color: #7f1d1d;
 }
 
@@ -967,12 +1015,12 @@ body,
 }
 
 .diff-line.file {
-  background: #f8fafc;
+  background: #f1f5f9;
   color: var(--text);
   font-weight: 600;
-  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
   padding-top: 6px;
-  padding-bottom: 4px;
+  padding-bottom: 6px;
 }
 
 /* Compare Grid */

@@ -82,6 +82,7 @@ function shortPath(p: string): string {
   let cleaned = p
     .replace(/^\/workspace\/[^/]+\//, "")
     .replace(/^\/workspace\//, "")
+    .replace(/^\/?app\//, "")
     .replace(/^[^/]*__[^/]*\//, "")
     .replace(/^\d+(?:\.\d+)*\//, "")
     .replace(/^\.\//, "");
@@ -130,6 +131,13 @@ function stripCheerleading(text: string): string {
   return out ? out.charAt(0).toUpperCase() + out.slice(1) : text;
 }
 
+function wordTruncate(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const cut = text.slice(0, maxChars - 1);
+  const lastSpace = cut.lastIndexOf(" ");
+  return (lastSpace > maxChars * 0.6 ? cut.slice(0, lastSpace) : cut).trimEnd() + "…";
+}
+
 function extractUserSummary(problemStatement?: string): { headline: string; preview: string; full: string } {
   const full = (problemStatement || "").trim();
   if (!full) {
@@ -148,13 +156,19 @@ function extractUserSummary(problemStatement?: string): { headline: string; prev
         .trim();
   const lines = core
     .split("\n")
-    .map((l) => l.replace(/^#+\s*/, "").replace(/^[-*]\s*/, "").trim())
+    .map((l) => stripCodeAndNoise(l.replace(/^#+\s*/, "").replace(/^[-*]\s*/, "")))
     .filter((l) => l.length > 8 && !l.startsWith("<") && !l.startsWith("```") && !l.startsWith("/workspace"));
   const cleaned = stripCodeAndNoise(core);
-  const headline = (lines[0] || cleaned.slice(0, 96)).slice(0, 110);
-  const rest = lines.length > 1 ? stripCodeAndNoise(lines.slice(1).join(" ")) : cleaned;
-  const previewSrc = rest.length > 20 ? rest : cleaned;
-  const preview = previewSrc.length > 240 ? previewSrc.slice(0, 239).trimEnd() + "…" : previewSrc;
+  const firstSentMatch = cleaned.match(/^(.{20,130}?[.!?])(?:\s|$)/);
+  const rawHeadline = lines.length > 1 && lines[0].length <= 120 ? lines[0] : firstSentMatch ? firstSentMatch[1] : lines[0] || cleaned;
+  const headline = wordTruncate(rawHeadline, 112);
+  let rest = "";
+  if (lines.length > 1 && lines[0].length <= 120) {
+    rest = stripCodeAndNoise(lines.slice(1).join(" "));
+  } else if (firstSentMatch) {
+    rest = cleaned.slice(firstSentMatch[1].length).trim();
+  }
+  const preview = rest.length > 12 ? wordTruncate(rest, 240) : "";
   return { headline, preview, full };
 }
 
@@ -259,10 +273,15 @@ function parseSteps(steps: StepItem[]): ParsedStep[] {
       if (call.tool_name === "finish") {
         isFinish = true;
         polarity = "respond";
-        actionHeadline = "Submitted final patch";
+        actionHeadline = "Declared task complete";
         outcomeNote = stripCheerleading(stripCodeAndNoise(rawCmd.replace(/^finish:\s*/i, ""))).slice(0, 180);
         loopKey = "finish";
         loopActionLabel = "finish()";
+      } else if (call.tool_name === "wait_poll") {
+        polarity = "plan";
+        actionHeadline = "Wait for running command";
+        loopKey = "wait_poll:terminal";
+        loopActionLabel = "wait for terminal";
       } else if (call.tool_name === "task_tracker") {
         polarity = "plan";
         const isView = /"command"\s*:\s*"view"/.test(rawCmd);
@@ -307,7 +326,8 @@ function parseSteps(steps: StepItem[]): ParsedStep[] {
       } else if (call.tool_name === "execute_bash") {
         const firstLine = cmd.split("\n")[0];
         const low = firstLine.toLowerCase();
-        if (/pytest|unittest|nosetests|python -m test|tox|cargo test/.test(low)) {
+        const fullLow = cmd.toLowerCase();
+        if (/pytest|unittest|nosetests|python -m test|tox|cargo test|test_outputs|rscript/.test(fullLow)) {
           isTest = true;
           polarity = "verify";
           outcomeNote = summarizeTestResult(call.output || "", Boolean(call.is_error));
@@ -316,7 +336,16 @@ function parseSteps(steps: StepItem[]): ParsedStep[] {
           const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
           loopKey = `test:${normCmd}:${call.is_error ? errorType || "fail" : "pass"}`;
           loopActionLabel = shortTest;
-        } else if (/^(?:grep|rg|find|ls|pwd|cat|head|tail|git\s+(?:log|show|status|diff))\b/.test(low)) {
+        } else if (/(?:<<|cat\s+>|tee\s+|sed\s+-i|git\s+(?:cherry-pick|commit|merge|checkout|add)|apt-get|pip\s+install|write_text\()/.test(fullLow)) {
+          isEdit = true;
+          polarity = "mutate";
+          const shortCmd = firstLine.slice(0, 58) + (firstLine.length > 58 ? "…" : "");
+          actionHeadline = shortCmd;
+          const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
+          loopKey = `bash:${normCmd}:${call.is_error ? errorType || "err" : "ok"}`;
+          loopActionLabel = shortCmd;
+          if (call.is_error && call.output) outcomeNote = summarizeTestResult(call.output, true);
+        } else if (/^(?:grep|rg|find|ls|pwd|cat|head|tail|xxd|strings|which|git\s+(?:log|reflog|show|status|diff|branch))\b/.test(low)) {
           polarity = "inspect";
           const shortCmd = firstLine.slice(0, 58) + (firstLine.length > 58 ? "…" : "");
           actionHeadline = actionHeadline || shortCmd;
@@ -473,8 +502,12 @@ function buildUniversalGoalTree(steps: ParsedStep[], flaggedStep?: number | null
     }
 
     if (s.isFinish) {
-      buckets.push(current);
-      current = { polarity: "respond", steps: [s] };
+      if (current.polarity === "respond") {
+        current.steps.push(s);
+      } else {
+        buckets.push(current);
+        current = { polarity: "respond", steps: [s] };
+      }
       continue;
     }
 
@@ -494,8 +527,9 @@ function buildUniversalGoalTree(steps: ParsedStep[], flaggedStep?: number | null
         s.step.tool_calls.some((c) => c.tool_name === "task_tracker"));
 
     const substantivePivot = s.isPivotIntent && !s.isFillerIntent && curLen >= 3;
+    const longBurstSplit = curLen >= 8 && s.polarity !== "plan" && prev.polarity !== s.polarity;
 
-    if (realPolarityShift || substantivePivot) {
+    if (realPolarityShift || substantivePivot || longBurstSplit) {
       buckets.push(current);
       current = { polarity: s.polarity, steps: [s] };
     } else {
@@ -821,7 +855,7 @@ export const FisheyeTraceView: React.FC<Props> = ({
             {userSummary.full}
           </div>
         ) : (
-          <div className="user-preview">{userSummary.preview}</div>
+          userSummary.preview && <div className="user-preview">{userSummary.preview}</div>
         )}
       </section>
 

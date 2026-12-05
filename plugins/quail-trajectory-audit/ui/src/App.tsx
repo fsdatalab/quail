@@ -10,16 +10,51 @@ import type {
   TrajectoryRecord,
 } from "./types";
 
-const LOCAL_LABELS_KEY = "quail_audit_explorer_labels_v2";
+type StaticDatasetId = "tbench" | "swerebench";
+
+const DATASETS: Record<
+  StaticDatasetId,
+  { label: string; bundleUrl: string; tracePrefix: string; defaultPreset: string; storageKey: string }
+> = {
+  tbench: {
+    label: "Terminal-Bench 2.1",
+    bundleUrl: "/tbench-bundle.json",
+    tracePrefix: "/tbench-traces",
+    defaultPreset: "failed",
+    storageKey: "quail_audit_labels_tbench_v1",
+  },
+  swerebench: {
+    label: "SWE-rebench",
+    bundleUrl: "/sample-bundle.json",
+    tracePrefix: "/traces",
+    defaultPreset: "passed_own_tests_failed_eval",
+    storageKey: "quail_audit_explorer_labels_v2",
+  },
+};
 
 const FINDING_META: Record<string, { label: string; tone: string; color: string }> = {
-  resolved: { label: "Resolved", tone: "ok", color: "#15803d" },
+  resolved: { label: "Passed", tone: "ok", color: "#15803d" },
+  partial_verifier_pass: {
+    label: "Partial verifier pass",
+    tone: "",
+    color: "#64748b",
+  },
+  verifier_failed: {
+    label: "Failed verifier tests",
+    tone: "",
+    color: "#475569",
+  },
+  infra_invalid: {
+    label: "Infra / harness invalid",
+    tone: "",
+    color: "#94a3b8",
+  },
   passed_own_tests_failed_eval: {
     label: "Passed own tests, failed eval",
     tone: "",
     color: "#64748b",
   },
-  stuck_in_loop: { label: "Stuck in tool loop", tone: "", color: "#94a3b8" },
+  stuck_in_loop: { label: "Command / wait loop", tone: "", color: "#94a3b8" },
   max_iterations_exhausted: { label: "Hit 100-turn limit", tone: "", color: "#cbd5e1" },
   infra_timeout: { label: "API / infra timeout", tone: "", color: "#e2e8f0" },
   wrong_patch: { label: "Wrong patch", tone: "", color: "#475569" },
@@ -147,9 +182,10 @@ function buildRolloutsFallback(bundle: DashboardBundle): RolloutIndexRow[] {
 export const App: React.FC = () => {
   const [bundle, setBundle] = useState<DashboardBundle | null>(null);
   const [sampleMode, setSampleMode] = useState<boolean>(false);
+  const [datasetId, setDatasetId] = useState<StaticDatasetId>("tbench");
   const [error, setError] = useState<string>("");
 
-  const [activePresetId, setActivePresetId] = useState<string>("passed_own_tests_failed_eval");
+  const [activePresetId, setActivePresetId] = useState<string>("failed");
   const [showSql, setShowSql] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [sortBy, setSortBy] = useState<"default" | "steps_desc" | "tokens_desc" | "steps_asc">("default");
@@ -165,41 +201,57 @@ export const App: React.FC = () => {
   const [busyLabel, setBusyLabel] = useState<boolean>(false);
 
   const traceCacheRef = useRef<Map<string, TrajectoryRecord>>(new Map());
+  const liveCheckedRef = useRef<boolean>(false);
+
+  const loadStaticDataset = useCallback(async (id: StaticDatasetId) => {
+    const cfg = DATASETS[id];
+    const res = await fetch(cfg.bundleUrl);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = (await res.json()) as DashboardBundle;
+    try {
+      const saved = window.localStorage.getItem(cfg.storageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved) as CalibrationSummary["labels"];
+        data.calibration = computeLocalCalibration(data.root_cause.findings, parsed);
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return { data, cfg };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     async function load() {
-      try {
-        const res = await fetch("/api/bundle");
-        const ct = res.headers.get("content-type") ?? "";
-        if (res.ok && ct.includes("application/json")) {
-          const data = (await res.json()) as DashboardBundle;
-          if (!cancelled) {
-            setBundle(data);
-            setSampleMode(false);
-            if (!data.sql_presets) setActivePresetId("all");
-          }
-          return;
-        }
-      } catch {
-        // Static hosting falls back to real SWE-rebench sample cohort
-      }
-      try {
-        const res = await fetch("/sample-bundle.json");
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as DashboardBundle;
+      if (!liveCheckedRef.current) {
+        liveCheckedRef.current = true;
         try {
-          const saved = window.localStorage.getItem(LOCAL_LABELS_KEY);
-          if (saved) {
-            const parsed = JSON.parse(saved) as CalibrationSummary["labels"];
-            data.calibration = computeLocalCalibration(data.root_cause.findings, parsed);
+          const res = await fetch("/api/bundle");
+          const ct = res.headers.get("content-type") ?? "";
+          if (res.ok && ct.includes("application/json")) {
+            const data = (await res.json()) as DashboardBundle;
+            if (!cancelled) {
+              setBundle(data);
+              setSampleMode(false);
+              setActivePresetId(data.sql_presets?.[0]?.id ?? "all");
+            }
+            return;
           }
         } catch {
-          // Ignore storage read errors
+          // Static hosting falls back to bundled real datasets
         }
+      }
+      try {
+        const { data, cfg } = await loadStaticDataset(datasetId);
         if (!cancelled) {
           setBundle(data);
           setSampleMode(true);
+          setSelectedTid(null);
+          setTrace(null);
+          setSiblingTrace(null);
+          setSearchQuery("");
+          setInspectorTab("transcript");
+          setActivePresetId(cfg.defaultPreset);
         }
       } catch (err) {
         if (!cancelled) setError(String(err));
@@ -209,11 +261,12 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [datasetId, loadStaticDataset]);
 
   const fetchTrajectory = useCallback(
     async (trajectoryId: string): Promise<TrajectoryRecord | null> => {
-      const cached = traceCacheRef.current.get(trajectoryId);
+      const cacheKey = `${sampleMode ? datasetId : "live"}:${trajectoryId}`;
+      const cached = traceCacheRef.current.get(cacheKey);
       if (cached) return cached;
       if (!sampleMode) {
         try {
@@ -221,7 +274,7 @@ export const App: React.FC = () => {
           const ct = res.headers.get("content-type") ?? "";
           if (res.ok && ct.includes("application/json")) {
             const rec = (await res.json()) as TrajectoryRecord;
-            traceCacheRef.current.set(trajectoryId, rec);
+            traceCacheRef.current.set(cacheKey, rec);
             return rec;
           }
         } catch {
@@ -229,16 +282,17 @@ export const App: React.FC = () => {
         }
       }
       try {
-        const res = await fetch(`/traces/${encodeURIComponent(trajectoryId)}.json`);
+        const prefix = DATASETS[datasetId].tracePrefix;
+        const res = await fetch(`${prefix}/${encodeURIComponent(trajectoryId)}.json`);
         if (!res.ok) return null;
         const rec = (await res.json()) as TrajectoryRecord;
-        traceCacheRef.current.set(trajectoryId, rec);
+        traceCacheRef.current.set(cacheKey, rec);
         return rec;
       } catch {
         return null;
       }
     },
-    [sampleMode]
+    [sampleMode, datasetId]
   );
 
   const allRollouts = useMemo(() => (bundle ? buildRolloutsFallback(bundle) : []), [bundle]);
@@ -255,27 +309,22 @@ export const App: React.FC = () => {
     return map;
   }, [bundle?.calibration.labels]);
 
+  const matchesPreset = useCallback((row: RolloutIndexRow, presetId: string): boolean => {
+    if (presetId === "all") return true;
+    if (presetId === "failed") return row.reward < 0.5;
+    if (presetId === "resolved") return row.reward >= 0.5;
+    if (presetId === "paired") return Boolean(row.sibling_trajectory_id) && row.reward < 0.5;
+    if (presetId === "stuck_in_loop") return row.finding_label === "stuck_in_loop" || row.has_tool_loop;
+    return row.finding_label === presetId;
+  }, []);
+
   const countForPreset = useCallback(
-    (presetId: string): number => {
-      if (presetId === "all") return allRollouts.length;
-      if (presetId === "failed") return allRollouts.filter((r) => r.reward < 0.5).length;
-      if (presetId === "paired") {
-        return allRollouts.filter((r) => r.sibling_trajectory_id && r.reward < 0.5).length;
-      }
-      return allRollouts.filter((r) => r.finding_label === presetId).length;
-    },
-    [allRollouts]
+    (presetId: string): number => allRollouts.filter((r) => matchesPreset(r, presetId)).length,
+    [allRollouts, matchesPreset]
   );
 
   const filteredRollouts = useMemo(() => {
-    let rows = allRollouts;
-    if (activePresetId === "failed") {
-      rows = rows.filter((r) => r.reward < 0.5);
-    } else if (activePresetId === "paired") {
-      rows = rows.filter((r) => Boolean(r.sibling_trajectory_id) && r.reward < 0.5);
-    } else if (activePresetId !== "all") {
-      rows = rows.filter((r) => r.finding_label === activePresetId);
-    }
+    let rows = allRollouts.filter((r) => matchesPreset(r, activePresetId));
     if (searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
       rows = rows.filter((r) =>
@@ -289,7 +338,7 @@ export const App: React.FC = () => {
     else if (sortBy === "steps_asc") copy.sort((a, b) => a.num_steps - b.num_steps);
     else if (sortBy === "tokens_desc") copy.sort((a, b) => b.total_tokens - a.total_tokens);
     return copy;
-  }, [allRollouts, activePresetId, searchQuery, sortBy]);
+  }, [allRollouts, activePresetId, matchesPreset, searchQuery, sortBy]);
 
   useEffect(() => {
     if (filteredRollouts.length === 0) {
@@ -359,6 +408,7 @@ export const App: React.FC = () => {
           }
           return;
         }
+        const storageKey = DATASETS[datasetId].storageKey;
         setBundle((prev) => {
           if (!prev) return prev;
           const itemId = `${queryId}:${tid}`;
@@ -375,7 +425,7 @@ export const App: React.FC = () => {
             },
           ];
           try {
-            window.localStorage.setItem(LOCAL_LABELS_KEY, JSON.stringify(nextLabels));
+            window.localStorage.setItem(storageKey, JSON.stringify(nextLabels));
           } catch {
             // Ignore storage write errors
           }
@@ -388,7 +438,7 @@ export const App: React.FC = () => {
         setBusyLabel(false);
       }
     },
-    [selectedRow, sampleMode]
+    [selectedRow, sampleMode, datasetId]
   );
 
   // Keyboard navigation for fast trace review
@@ -421,7 +471,7 @@ export const App: React.FC = () => {
     return <div style={{ padding: 24 }}>Failed to load audit bundle: {error}</div>;
   }
   if (!bundle) {
-    return <div style={{ padding: 24, color: "var(--muted)" }}>Loading real SWE-rebench traces…</div>;
+    return <div style={{ padding: 24, color: "var(--muted)" }}>Loading traces…</div>;
   }
 
   const activePreset = presets.find((p) => p.id === activePresetId) ?? presets[0];
@@ -430,6 +480,7 @@ export const App: React.FC = () => {
 
   const currentVerdict = selectedRow ? labelByTraj.get(selectedRow.trajectory_id) : undefined;
   const selectedMeta = selectedRow ? FINDING_META[selectedRow.finding_label] : undefined;
+  const isVerifierReport = Boolean(trace?.model_patch?.startsWith("--- Terminal-Bench"));
 
   return (
     <div className="workspace-shell">
@@ -438,6 +489,22 @@ export const App: React.FC = () => {
           <div className="topbar-brand">
             <h1>Quail Audit</h1>
           </div>
+          {sampleMode && (
+            <>
+              <div className="topbar-divider" />
+              <div className="dataset-switch" data-testid="dataset-switch">
+                {(["tbench", "swerebench"] as StaticDatasetId[]).map((id) => (
+                  <button
+                    key={id}
+                    className={`dataset-btn ${datasetId === id ? "active" : ""}`}
+                    onClick={() => setDatasetId(id)}
+                  >
+                    {DATASETS[id].label}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
           <div className="topbar-divider" />
           <div className="preset-tabs" role="tablist">
             {presets.map((preset) => (
@@ -462,7 +529,7 @@ export const App: React.FC = () => {
             <strong>{bundle.calibration.num_labeled}</strong> audited
           </span>
           <button
-            className="btn-sm"
+            className={`btn-sm ${showSql ? "is-active" : ""}`}
             onClick={() => setShowSql((v) => !v)}
             data-testid="toggle-sql-btn"
           >
@@ -491,7 +558,7 @@ export const App: React.FC = () => {
             <input
               className="search-input"
               type="text"
-              placeholder="Filter repo or issue…"
+              placeholder={datasetId === "tbench" ? "Filter task…" : "Filter repo or issue…"}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -512,7 +579,8 @@ export const App: React.FC = () => {
               const meta = FINDING_META[row.finding_label];
               const isSel = row.trajectory_id === selectedTid;
               const verdict = labelByTraj.get(row.trajectory_id);
-              const showFindingLine = activePresetId === "all" || activePresetId === "paired";
+              const showFindingLine =
+                activePresetId === "all" || activePresetId === "failed" || activePresetId === "paired";
               return (
                 <button
                   key={row.trajectory_id}
@@ -529,13 +597,16 @@ export const App: React.FC = () => {
                   {showFindingLine && (
                     <div className="rollout-row-finding">
                       {meta?.label ?? row.finding_label}
+                      {row.repo && row.repo.includes("tests") ? ` · ${row.repo}` : ""}
                     </div>
                   )}
                   <div className="rollout-row-meta">
                     <span>
                       {row.num_steps > 0 ? `${row.num_steps}t · ` : ""}
                       {(row.total_tokens / 1000).toFixed(1)}k tok
-                      {row.has_patch ? ` · ${row.patch_lines}L` : ""}
+                      {row.has_tool_loop && row.top_repeated_count >= 3
+                        ? ` · loop ×${row.top_repeated_count}`
+                        : ""}
                     </span>
                     <span style={{ display: "inline-flex", gap: 6 }}>
                       {verdict && (
@@ -570,7 +641,11 @@ export const App: React.FC = () => {
                       {selectedRow.reward >= 0.5 ? "PASS" : "FAIL"}
                     </span>
                     <span className="inspector-sub">
-                      {selectedMeta?.label ?? selectedRow.finding_label} · {trace?.num_steps ?? selectedRow.num_steps} turns · {(trace?.total_tokens ?? selectedRow.total_tokens).toLocaleString()} tok
+                      {selectedMeta?.label ?? selectedRow.finding_label}
+                      {selectedRow.repo && selectedRow.repo.includes("tests") ? ` (${selectedRow.repo})` : ""}
+                      {" · "}
+                      {trace?.num_steps ?? selectedRow.num_steps} turns ·{" "}
+                      {(trace?.total_tokens ?? selectedRow.total_tokens).toLocaleString()} tok
                     </span>
                   </div>
 
@@ -614,7 +689,9 @@ export const App: React.FC = () => {
                       className={`tab-btn ${inspectorTab === "patch" ? "active" : ""}`}
                       onClick={() => setInspectorTab("patch")}
                     >
-                      Git Patch ({selectedRow.patch_lines > 0 ? `${selectedRow.patch_lines}L` : "empty"})
+                      {isVerifierReport
+                        ? `Verifier (${selectedRow.repo || `${selectedRow.patch_lines}L`})`
+                        : `Git Patch (${selectedRow.patch_lines > 0 ? `${selectedRow.patch_lines}L` : "empty"})`}
                     </button>
                     {selectedRow.sibling_trajectory_id && (
                       <button
