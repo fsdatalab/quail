@@ -245,6 +245,13 @@ impl<'a> Walk<'a> {
         self.order.iter().copied()
     }
 
+    pub(super) fn is_column(&self, node: &AiNode) -> bool {
+        node.is_column()
+            || (node.function() == "ai_score"
+                && !node.is_join()
+                && self.call_tables(&node.call()).len() == 1)
+    }
+
     pub(super) fn call_tables(&self, expr: &Expr) -> BTreeSet<String> {
         self.through(expr)
             .column_refs()

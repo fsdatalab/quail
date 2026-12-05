@@ -86,15 +86,12 @@ pub fn hash_join_nodes(
     scan_ports: &BTreeMap<String, PortRef>,
 ) -> Vec<PhysicalNode> {
     let mut nodes = Vec::new();
-    for (position, join) in found.joins.iter().enumerate() {
-        let conditions = &join.on;
-        let (left, right) = match (conditions.first(), &join.filter) {
-            (Some(first), _) => (argument_alias(&first.left), argument_alias(&first.right)),
-            (None, Some(_)) => match call_aliases(asked_call(&join.predicate)).as_slice() {
-                [left, right] => (left.clone(), right.clone()),
-                _ => continue,
-            },
-            (None, None) => continue,
+    for (position, join) in found.hash_joins().into_iter().enumerate() {
+        let conditions = join.on;
+        let (left, right) = match (conditions.first(), join.filter, join.aliases.as_slice()) {
+            (Some(first), _, _) => (argument_alias(&first.left), argument_alias(&first.right)),
+            (None, Some(_), [left, right]) => (left.clone(), right.clone()),
+            _ => continue,
         };
         let on: Vec<(ValueExpression, ValueExpression)> = conditions
             .iter()
@@ -113,7 +110,7 @@ pub fn hash_join_nodes(
                 left: left.clone(),
                 right: right.clone(),
                 on,
-                filter: join.filter.clone(),
+                filter: join.filter.cloned(),
                 written_position: position as i64,
                 pair_fraction: pair_fractions.get(&position).copied().unwrap_or(1.0),
             },
@@ -263,9 +260,9 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         let emitted = (|| -> Result<_, CompileError> {
             let ports = self.emit_documents(ports)?;
             let (mut ports, joins) = self.emit_joins(ports)?;
-            self.emit_join_answers(&joins)?;
+            let classified = self.emit_join_answers(&ports, &joins)?;
             self.emit_after_joins(&mut ports)?;
-            let score_pairs = self.emit_pair_scores(&ports, &joins)?;
+            let score_pairs = self.emit_pair_scores(&ports, &joins)?.or(classified);
             Ok((ports, joins, score_pairs))
         })();
         let (ports, joins, score_pairs) = match emitted {
@@ -381,7 +378,7 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
             .collect();
         for alias in aliases {
             let lifted = self.after_joins.get(&alias).cloned().unwrap_or_default();
-            let kinds: Kinds = [ASK, "classify", "extract", "features", "map"]
+            let kinds: Kinds = [ASK, "classify", "extract", "features", "map", "score"]
                 .into_iter()
                 .filter(|kind| !lifted.contains(kind))
                 .collect();
@@ -421,17 +418,12 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         }
         let mut port = port;
         let mut flow = RowFlow::new(expected_rows);
-        let mut scores_pending = kinds.contains(ASK) && self.scoring.is_some();
         let mut previous: Option<usize> = None;
         for run in &runs {
             let kind = steps[run[0]].kind;
             let resident =
                 previous.is_some_and(|previous| resident_after(&steps[previous], &steps[run[0]]));
             let expected_rows = flow.rows();
-            if kind != ASK && scores_pending {
-                port = self.emit_projected_scores(alias, expected_rows, port)?;
-                scores_pending = false;
-            }
             let mut asked = Vec::new();
             for index in run {
                 asked.push(flow.asked(steps[*index].or_term.as_ref()));
@@ -445,12 +437,8 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                         StepKey::Name(_) => unreachable!("an ask has a position"),
                     })
                     .collect();
-                port = if self.scoring.is_some() {
-                    self.emit_scores(alias, &positions, expected_rows, port)?
-                } else {
-                    let followed = *run.last().expect("a step") != steps.len() - 1;
-                    self.emit_filter(alias, &positions, &asked, port, followed)?
-                };
+                let followed = *run.last().expect("a step") != steps.len() - 1;
+                port = self.emit_filter(alias, &positions, &asked, port, followed)?;
             } else {
                 let columns: Vec<SemanticColumn> = run
                     .iter()
@@ -467,9 +455,6 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                 port = self.emit_columns(alias, expected_rows, port, &columns, resident)?;
             }
             previous = run.last().copied();
-        }
-        if scores_pending {
-            port = self.emit_projected_scores(alias, flow.rows(), port)?;
         }
         Ok(port)
     }
@@ -574,7 +559,6 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         pair_fraction: f64,
         prefix_groups: Option<f64>,
     ) -> Result<PortRef, CompileError> {
-        let context = self.context;
         let scoring = self.scoring.as_ref().expect("a score plan");
         let name = scoring
             .projected
@@ -582,9 +566,38 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
             .find(|(_, call)| *call.prompt == *prompt)
             .map(|(name, _)| name.clone())
             .unwrap_or_else(|| fallback.to_string());
-        let (spec, work) = score_spec(
+        let node = self.score_node(
             prompt,
             &name,
+            inputs,
+            expected_rows,
+            mean_tokens,
+            pair_fraction,
+            prefix_groups,
+            None,
+        )?;
+        let port = port_of(node.id(), node.rows_port());
+        self.nodes.push(node);
+        Ok(port)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_node(
+        &mut self,
+        prompt: &Prompt,
+        name: &str,
+        inputs: &[PortRef],
+        expected_rows: f64,
+        mean_tokens: f64,
+        pair_fraction: f64,
+        prefix_groups: Option<f64>,
+        precondition: Option<ValueExpression>,
+    ) -> Result<PhysicalNode, CompileError> {
+        let context = self.context;
+        let scoring = self.scoring.as_ref().expect("a score plan");
+        let (spec, work) = score_spec(
+            prompt,
+            name,
             expected_rows,
             Some(mean_tokens),
             context,
@@ -623,12 +636,7 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         let scoring = self.scoring.as_mut().expect("a score plan");
         let node_id = format!("ai-score:{}", scoring.index);
         scoring.index += 1;
-        let rows_port = if spec.aliases.len() == 1 {
-            format!("rows:{}", spec.aliases[0])
-        } else {
-            "rows".to_string()
-        };
-        self.nodes.push(PhysicalNode::AiScore(tagged_node(
+        let node = PhysicalNode::AiScore(tagged_node(
             &node_id,
             inputs,
             AiScoreAttributes {
@@ -638,14 +646,15 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                 keep_kv: false,
                 pass_group: -1,
                 document_ends: Value::Array(Vec::new()),
+                precondition,
             },
-        )));
+        ));
         match scoring.names.iter_mut().find(|(found, _)| found == prompt) {
-            Some(slot) => slot.1 = name,
-            None => scoring.names.push((prompt.clone(), name)),
+            Some(slot) => slot.1 = name.to_string(),
+            None => scoring.names.push((prompt.clone(), name.to_string())),
         }
         scoring.work = &scoring.work + &work;
-        Ok(port_of(&node_id, rows_port))
+        Ok(node)
     }
 
     fn comparison(
@@ -707,72 +716,6 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
 
     fn mean_tokens(&self, alias: &str) -> f64 {
         self.order.statistics.stats[alias].mean_document_tokens()
-    }
-
-    fn emit_scores(
-        &mut self,
-        alias: &str,
-        positions: &[usize],
-        expected_rows: f64,
-        port: PortRef,
-    ) -> Result<PortRef, CompileError> {
-        let mut port = port;
-        let mut expected_rows = expected_rows;
-        for position in positions {
-            let predicate = self.filters_of(alias)[*position].clone();
-            let prompt = (*asked_call(&predicate.expression).prompt).clone();
-            let mut source = port;
-            if !self.scored(&prompt) {
-                source = self.score(
-                    &prompt,
-                    &format!("__score_{alias}_{position}"),
-                    &[source],
-                    expected_rows,
-                    self.mean_tokens(alias),
-                    1.0,
-                    None,
-                )?;
-            }
-            port = self.comparison(
-                &predicate.expression,
-                predicate.selectivity,
-                source,
-                &[alias.to_string()],
-                *position,
-            );
-            expected_rows *= effective_selectivity(predicate.selectivity);
-        }
-        Ok(port)
-    }
-
-    fn emit_projected_scores(
-        &mut self,
-        alias: &str,
-        expected_rows: f64,
-        port: PortRef,
-    ) -> Result<PortRef, CompileError> {
-        let projected = self
-            .scoring
-            .as_ref()
-            .expect("a score plan")
-            .projected
-            .clone();
-        let mut port = port;
-        for (name, call) in projected {
-            if call_aliases(&call) != [alias.to_string()] || self.scored(&call.prompt) {
-                continue;
-            }
-            port = self.score(
-                &call.prompt,
-                &name,
-                &[port],
-                expected_rows,
-                self.mean_tokens(alias),
-                1.0,
-                None,
-            )?;
-        }
-        Ok(port)
     }
 
     fn emit_score_pair(
@@ -885,6 +828,9 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                 }
                 PhysicalNode::AiMap(map) => {
                     names.push(map.attributes.spec.as_ref().expect("a spec").name.clone());
+                }
+                PhysicalNode::AiScore(score) => {
+                    names.push(score.attributes.spec.as_ref().expect("a spec").name.clone());
                 }
                 PhysicalNode::AiSaeFeatures(features) => {
                     names.push(
@@ -1001,6 +947,19 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         let model = context.model.name.clone();
         let inputs = std::slice::from_ref(&port);
         let expected_rows = expected_rows * column.asked_fraction();
+        if column.call.kind == "score" {
+            let mean_tokens = self.mean_tokens(&column.alias());
+            return self.score_node(
+                &column.call.prompt,
+                &column.name,
+                inputs,
+                expected_rows,
+                mean_tokens,
+                1.0,
+                None,
+                column.precondition.clone(),
+            );
+        }
         if column.call.kind == "label" {
             let table = classify_statistics(context, &column.alias(), &[])?;
             let (spec, work) =
@@ -1212,8 +1171,13 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         Ok((ports, joins))
     }
 
-    fn emit_join_answers(&mut self, joins: &JoinPorts) -> Result<(), CompileError> {
+    fn emit_join_answers(
+        &mut self,
+        ports: &BTreeMap<String, PortRef>,
+        joins: &JoinPorts,
+    ) -> Result<Option<PortRef>, CompileError> {
         let context = self.context;
+        let mut classified = None;
         for (call, _) in label_calls(self.operators) {
             let aliases = call_aliases(&call);
             if aliases.len() != 2 {
@@ -1231,24 +1195,48 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                     break;
                 }
             }
-            let (anchor, stage) = stage.expect("a classification of joined rows without its join");
+            let anchor = match &stage {
+                Some((anchor, _)) => anchor.clone(),
+                None => aliases[0].clone(),
+            };
             let partner = aliases
                 .iter()
                 .find(|alias| **alias != anchor)
                 .expect("a partner")
                 .clone();
             let table = classify_statistics(context, &anchor, &[])?;
-            let position = stage.written_position;
-            let join = &self.operators.joins[position];
+            let position = match &stage {
+                Some((_, stage)) => Some(stage.written_position),
+                None => self.operators.key_join_position(&aliases),
+            };
             let expected = &self.order.expected_rows;
-            let pairs = effective_selectivity(join.selectivity)
-                * context
-                    .pair_fractions
-                    .get(&position)
-                    .copied()
+            let kept = match &stage {
+                Some((_, stage)) => {
+                    effective_selectivity(self.operators.joins[stage.written_position].selectivity)
+                }
+                None => 1.0,
+            };
+            let pairs = kept
+                * position
+                    .and_then(|found| context.pair_fractions.get(&found).copied())
                     .unwrap_or(1.0)
                 * expected[&anchor]
                 * expected[&partner];
+            let inputs = match &stage {
+                Some((_, stage)) => vec![port_of(
+                    &joins.node_ids[&stage.written_position],
+                    format!("join_answers:{}", stage.written_position),
+                )],
+                None => {
+                    let mut inputs = vec![ports[&anchor].clone(), ports[&partner].clone()];
+                    inputs.extend(
+                        position
+                            .into_iter()
+                            .flat_map(|found| self.pair_inputs(found)),
+                    );
+                    inputs
+                }
+            };
             let name = self
                 .label_names
                 .iter()
@@ -1265,19 +1253,14 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                 context.tokenizer,
             )?;
             let index = self.count_of("quail.ai_classify");
-            let node = classify_node(
-                &format!("ai-classify:{index}"),
-                &[port_of(
-                    &joins.node_ids[&position],
-                    format!("join_answers:{position}"),
-                )],
-                spec,
-                context.model.name.clone(),
-                None,
-            );
+            let node_id = format!("ai-classify:{index}");
+            let node = classify_node(&node_id, &inputs, spec, context.model.name.clone(), None);
+            if stage.is_none() {
+                classified = Some(port_of(&node_id, node.rows_port()));
+            }
             self.nodes.push(node);
         }
-        Ok(())
+        Ok(classified)
     }
 
     fn emit_after_joins(
@@ -1331,8 +1314,36 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
             None => Vec::new(),
         };
         for (_, call) in projected {
-            if call_aliases(&call).len() == 2 && !self.scored(&call.prompt) {
-                score_pairs = Some(self.emit_score_pair(&call.prompt, 0, 1.0, &[], ports)?);
+            let aliases = call_aliases(&call);
+            if aliases.len() == 2 && !self.scored(&call.prompt) {
+                let asked = self.operators.joins.iter().position(|join| {
+                    join.semantics == "full"
+                        && call_aliases(asked_call(&join.predicate))
+                            .iter()
+                            .collect::<BTreeSet<_>>()
+                            == aliases.iter().collect()
+                });
+                let position = asked.or_else(|| self.operators.key_join_position(&aliases));
+                let pair_inputs = match asked {
+                    Some(found) => vec![port_of(
+                        &joins.node_ids[&found],
+                        format!("join_answers:{found}"),
+                    )],
+                    None => position.map_or(Vec::new(), |found| self.pair_inputs(found)),
+                };
+                let pair_fraction = position
+                    .and_then(|found| self.context.pair_fractions.get(&found).copied())
+                    .unwrap_or(1.0)
+                    * asked.map_or(1.0, |found| {
+                        effective_selectivity(self.operators.joins[found].selectivity)
+                    });
+                score_pairs = Some(self.emit_score_pair(
+                    &call.prompt,
+                    position.unwrap_or(0),
+                    pair_fraction,
+                    &pair_inputs,
+                    ports,
+                )?);
             }
         }
         Ok(score_pairs)
@@ -1508,7 +1519,11 @@ pub fn joined_classification_refusal(nodes: &[PhysicalNode]) -> Option<Refusal> 
         let Some(spec) = &classify.attributes.spec else {
             continue;
         };
-        if spec.aliases.len() != 2 {
+        let joined = node
+            .inputs()
+            .iter()
+            .any(|input| input.source.port.starts_with("join_answers:"));
+        if spec.aliases.len() != 2 || !joined {
             continue;
         }
         let in_pipeline = pipelines.get(node.id()).is_some_and(|members| {

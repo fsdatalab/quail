@@ -652,6 +652,8 @@ physical_nodes! {
         keep_kv: bool,
         pass_group: i64,
         document_ends: Value,
+        #[serde(default)]
+        precondition: Option<ValueExpression>,
     }
     Filter(FilterAttributes) = "quail.filter" {
         predicate: Option<ValueExpression>,

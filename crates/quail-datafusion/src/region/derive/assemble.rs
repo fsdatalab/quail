@@ -1,6 +1,6 @@
 use super::binding::{Binder, check_labels, unsupported};
 use super::placement::{PlacedConditions, Term};
-use super::relation::{JoinSpec, Relation, check_calls, check_joins};
+use super::relation::{JoinSpec, Relation, check_calls, check_joins, key_joins};
 use super::walk::{Kind, Walk};
 use super::{ByAlias, lookup, note, push};
 use crate::ai::AiNode;
@@ -47,8 +47,9 @@ impl<'w, 'a> Assembly<'w, 'a> {
             .filter_map(|column| Some((aliased_call(column, &[])?, column_name(column, true))))
             .collect();
         let specs: Vec<&JoinSpec> = joins.values().collect();
-        check_joins(&equalities, &join_filters, &tables, &specs, &projected)?;
-        check_calls(&filters, &specs, &projected)?;
+        let key_joins = key_joins(&equalities, &join_filters, &projected, binder)?;
+        check_joins(&tables, &specs, &projected)?;
+        check_calls(&filters, &specs)?;
         let (names, computed) = binder.column_operators();
         let mut terms: Vec<Term> = conditions
             .drain(..)
@@ -75,7 +76,10 @@ impl<'w, 'a> Assembly<'w, 'a> {
             filters,
             joins,
             conditions,
-            found: Operators::default(),
+            found: Operators {
+                key_joins,
+                ..Operators::default()
+            },
             placed: Vec::new(),
             noted: Vec::new(),
         })
@@ -116,6 +120,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
         matches!(&self.walk.get(id).kind, Kind::Ai(node)
             if node.is_predicate()
                 && !node.is_join()
+                && !self.walk.is_column(node)
                 && self.walk.call_tables(&node.call()).len() < 2)
     }
 
@@ -153,7 +158,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
         for id in self.walk.ids() {
             if let Kind::Ai(node) = &self.walk.get(id).kind
                 && node.precondition().is_some()
-                && (node.function() == "ai_score" || node.is_join())
+                && (node.is_join() || (node.function() == "ai_score" && !self.walk.is_column(node)))
             {
                 return None;
             }
@@ -165,7 +170,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
                         ..self.binder.scan(alias)
                     });
                 }
-                Kind::Ai(node) if !node.is_column() => {
+                Kind::Ai(node) if !self.walk.is_column(node) => {
                     if !self.is_table_filter(id) {
                         self.place_join(id)?;
                     } else if !self.walk.get(id).parent.is_some_and(|parent| {
@@ -175,7 +180,8 @@ impl<'w, 'a> Assembly<'w, 'a> {
                         self.place_filters(id)?;
                     }
                 }
-                Kind::Ai(node) if node.function() == "ai_score" => {}
+                Kind::Ai(node)
+                    if node.function() == "ai_score" && self.call_tables(id).len() != 1 => {}
                 Kind::Ai(node) => self.place_column(id, node)?,
                 _ => {}
             }
@@ -259,9 +265,8 @@ impl<'w, 'a> Assembly<'w, 'a> {
     }
 
     fn bound_columns(&mut self, node: &AiNode) -> Option<(&'static str, Vec<(ModelCall, String)>)> {
-        let kind = node.column_kind()?;
         let found = self.binder.answer(node.answer())?;
-        Some((kind, found.calls.clone()))
+        Some((found.kind, found.calls.clone()))
     }
 
     fn bound_precondition(&mut self, node: &AiNode) -> Option<Option<ValueExpression>> {
@@ -276,7 +281,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
 
     fn place_column(&mut self, id: usize, node: &AiNode) -> Option<()> {
         let read: Vec<String> = self.call_tables(id).into_iter().collect();
-        let is_column = |kind: &Kind| matches!(kind, Kind::Ai(found) if found.is_column());
+        let is_column = |kind: &Kind| matches!(kind, Kind::Ai(found) if found.is_column() && found.function() != "ai_score");
         if read.len() == 2 {
             let continues = |id: usize| {
                 self.walk.get(id).parent.is_some_and(|parent| {
@@ -340,6 +345,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
             "label" => &mut self.found.classifies,
             "extract" => &mut self.found.extracts,
             "map" => &mut self.found.maps,
+            "score" => &mut self.found.scores,
             _ => &mut self.found.sae_features,
         }
     }
@@ -349,6 +355,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
             "label" => &self.found.classifies,
             "extract" => &self.found.extracts,
             "map" => &self.found.maps,
+            "score" => &self.found.scores,
             _ => &self.found.sae_features,
         };
         &list[position]
@@ -383,18 +390,10 @@ pub(super) fn set_scan_columns(found: &mut Operators) {
         .flatten()
         .collect();
     let mut valued: Vec<ColumnRef> = selected.clone();
-    valued.extend(
-        read.joins
-            .iter()
-            .flat_map(|join| &join.on)
-            .flat_map(equality_refs),
-    );
-    valued.extend(
-        read.joins
-            .iter()
-            .filter_map(|join| join.filter.as_ref())
-            .flat_map(column_references),
-    );
+    for join in read.hash_joins() {
+        valued.extend(join.on.iter().flat_map(equality_refs));
+        valued.extend(join.filter.into_iter().flat_map(column_references));
+    }
     valued.extend(
         read.scans
             .iter()
@@ -411,6 +410,10 @@ pub(super) fn set_scan_columns(found: &mut Operators) {
     let mut needed: Vec<ColumnRef> = selected;
     for join in read.joins.iter().rev() {
         needed.extend(asked_refs(&join.predicate));
+        needed.extend(join.on.iter().flat_map(equality_refs));
+        needed.extend(join.filter.iter().flat_map(column_references));
+    }
+    for join in &read.key_joins {
         needed.extend(join.on.iter().flat_map(equality_refs));
         needed.extend(join.filter.iter().flat_map(column_references));
     }

@@ -9,7 +9,7 @@ use crate::physical::{
 use crate::tagged_struct;
 use serde_json::Value;
 
-use crate::expressions::{call_aliases, column_references};
+use crate::expressions::{asked_call, call_aliases, column_references};
 
 tagged_struct! {
     Schema(SchemaFields, SchemaTagged) = "pyarrow.Schema" {
@@ -131,6 +131,21 @@ pub struct SemanticJoin {
     pub outer_aliases: Vec<String>,
 }
 
+pub struct HashJoined<'a> {
+    pub on: &'a [Equality],
+    pub filter: Option<&'a ValueExpression>,
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyJoin {
+    pub left: String,
+    pub right: String,
+    pub on: Vec<Equality>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<ValueExpression>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Projection {
     pub columns: Vec<Projected>,
@@ -145,11 +160,15 @@ pub struct Operators {
     pub filters: Vec<(String, Vec<FilterPredicate>)>,
     pub filters_before_joins: Vec<(String, Vec<bool>)>,
     pub joins: Vec<SemanticJoin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_joins: Vec<KeyJoin>,
     pub projections: Vec<ValueExpression>,
     pub classifies: Vec<SemanticColumn>,
     pub extracts: Vec<SemanticColumn>,
     pub sae_features: Vec<SemanticColumn>,
     pub maps: Vec<SemanticColumn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scores: Vec<SemanticColumn>,
     pub column_filters: Vec<(String, Vec<ColumnTest>)>,
     pub projection: Projection,
     pub fetch: Option<i64>,
@@ -159,6 +178,27 @@ pub struct Operators {
 }
 
 impl Operators {
+    pub fn hash_joins(&self) -> Vec<HashJoined<'_>> {
+        let asked = self.joins.iter().map(|join| HashJoined {
+            on: &join.on,
+            filter: join.filter.as_ref(),
+            aliases: call_aliases(asked_call(&join.predicate)),
+        });
+        let keyed = self.key_joins.iter().map(|join| HashJoined {
+            on: &join.on,
+            filter: join.filter.as_ref(),
+            aliases: vec![join.left.clone(), join.right.clone()],
+        });
+        asked.chain(keyed).collect()
+    }
+
+    pub fn key_join_position(&self, aliases: &[String]) -> Option<usize> {
+        self.key_joins
+            .iter()
+            .position(|join| aliases.contains(&join.left) && aliases.contains(&join.right))
+            .map(|index| self.joins.len() + index)
+    }
+
     pub fn writes_answers(&self) -> bool {
         !(self.maps.is_empty() && self.extracts.is_empty())
     }
@@ -185,6 +225,7 @@ impl Operators {
             .chain(&self.extracts)
             .chain(&self.sae_features)
             .chain(&self.maps)
+            .chain(&self.scores)
     }
 }
 

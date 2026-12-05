@@ -559,6 +559,7 @@ impl Executor {
             && operators.extracts.is_empty()
             && operators.sae_features.is_empty()
             && operators.maps.is_empty()
+            && operators.scores.is_empty()
             && operators.projections.is_empty());
         if !asks_model {
             return Ok(None);

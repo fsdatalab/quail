@@ -40,6 +40,8 @@ from quail.physical import (
 STOP = 0
 # a token the model does not choose
 UNLIKELY = -100.0
+# a false answer's score, above every planted AI.SCORE value
+SURE = 2.0
 # the share of probability a classification gives the planted label
 LABEL_SHARE = 0.8
 # the arena's pages and tokens per page, and the features a row keeps
@@ -165,21 +167,23 @@ class PlantedModel:
         Raises:
             KeyError: No operator of the region asks the prompt.
         """
-        if key[0] == "score":
-            node = next(node for node in self.asking.values()
-                        if isinstance(node, AiScore) and node.spec.name == key[1])
-            return self._score(row, node, tokens)
         alias, document = _alias(key[0]), int(key[1])
         after = tuple(tokens[self.prefix_tokens[key]:])
-        frame = False
-        for node in self.asking.values():
-            if isinstance(node, AiScore) or alias != node.document_aliases[0]:
+        frame = answered = False
+        # a score with a filter's prompt reads the same row; the score writes last
+        for node in sorted(self.asking.values(),
+                           key=lambda node: isinstance(node, AiScore)):
+            if not node.document_aliases or alias != node.document_aliases[0]:
+                continue
+            if answered and not isinstance(node, AiScore):
                 continue
             head = self._head(node)
             if after[:len(head)] == head and self._asked(
                     row, node, document, after[len(head):]):
-                return None
+                answered = True
             frame = frame or head[:len(after)] == after
+        if answered:
+            return None
         if not frame:
             raise KeyError(f"no operator of {alias!r} asks {self._text(after)!r}")
         # a frame's own row: nothing reads it
@@ -222,6 +226,14 @@ class PlantedModel:
             self._bit(row, self._planted(
                 node, (document, *partners),
                 lambda: oracle._join_answer(node, document, partners)))
+        elif isinstance(node, AiScore):
+            partners = self._documents(
+                rest, [(alias, ()) for alias in spec.aliases[1:]],
+                tuple(spec.prompt_token_parts[-1]) if spec.aliases[1:] else ())
+            if partners is None:
+                return False
+            ids = (document, *partners)
+            row[self.yes] = self._planted(node, ids, lambda: oracle.score(spec, ids))
         elif isinstance(node, AiClassify) and spec.partner is not None:
             partners = self._documents(rest, [(spec.partner, ())],
                                        tuple(spec.prompt_token_parts[1]))
@@ -290,25 +302,7 @@ class PlantedModel:
         return None
 
     def _bit(self, row, answer) -> None:
-        row[self.yes if answer else self.no] = 0.0
-
-    def _score(self, row, node, tokens) -> None:
-        """Write a score's value as the yes token's score.
-
-        Raises:
-            KeyError: The score does not ask the prompt.
-        """
-        spec = node.spec
-        parts = [tuple(part) for part in spec.prompt_token_parts]
-        ids = None
-        if tuple(tokens[:len(parts[0])]) == parts[0]:
-            ids = self._documents(
-                tokens[len(parts[0]):],
-                list(zip(spec.aliases, [(), *parts[1:-1]])), parts[-1])
-        if ids is None:
-            raise KeyError(f"{spec.name!r} does not ask {self._text(tokens)!r}")
-        row[self.yes] = self._planted(node, ids, lambda:
-                                      self.oracle.score(spec, ids))
+        row[self.yes if answer else self.no] = 0.0 if answer else SURE
 
     def _label(self, row, node, ids, path) -> None:
         """Write the planted label's next token after the path so far.

@@ -105,6 +105,7 @@ fn lifted(found: &Operators) -> Option<Operators> {
         &mut lifted.extracts,
         &mut lifted.sae_features,
         &mut lifted.maps,
+        &mut lifted.scores,
     ] {
         let places: Vec<(Place, String)> = list
             .iter()

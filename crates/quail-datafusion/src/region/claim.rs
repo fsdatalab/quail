@@ -198,6 +198,11 @@ fn claim_needed(plan: LogicalPlan, needed: Option<Vec<Column>>) -> Result<Logica
     if !calls_ai(&plan)? {
         return Ok(plan);
     }
+    if asks_below_subquery(&plan)
+        && let Ok(claimed) = claim_run(&plan, needed.clone(), false)?
+    {
+        return Ok(claimed);
+    }
     if let Some((chain, restore)) = isolate_chain(&plan)? {
         let renamed = needed.as_ref().map(|needed| {
             plan.schema()
@@ -393,6 +398,14 @@ fn isolate_chain(plan: &LogicalPlan) -> Result<Option<(LogicalPlan, Vec<Expr>)>>
         })
         .collect();
     Ok(Some((input, restore)))
+}
+
+fn asks_below_subquery(plan: &LogicalPlan) -> bool {
+    let (nodes, bottom) = AiNode::run(plan);
+    !nodes.is_empty()
+        && matches!(bottom, LogicalPlan::SubqueryAlias(_))
+        && calls_ai(bottom).unwrap_or(false)
+        && quail_plans(bottom).unwrap_or(false)
 }
 
 fn is_table(plan: &LogicalPlan) -> bool {
