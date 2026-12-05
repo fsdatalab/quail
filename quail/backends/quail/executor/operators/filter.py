@@ -19,6 +19,7 @@ from quail.execution.finished import finished_rows, finished_table
 from quail.execution.ids import document_ids as arrow_ids
 from quail.execution.ids import id_positions
 from quail.execution.metrics import NodeMetrics, NodeResult
+from quail.execution.precondition import condition_columns
 from quail.execution.result import filter_answer_table
 from quail.execution.rows import Rows
 from quail.execution.runtimes.filter import filter_scores, tested_table
@@ -329,6 +330,10 @@ class PreconditionGate(ConditionGate):
     alternative or an earlier AI filter. It drops an unasked document it
     does not keep. Any other node skips an unasked document's stages, and
     the document goes on to the next operator with its KV.
+
+    A gate that reads only the table's columns decides every document
+    of the chain at once; one that reads earlier answers decides the
+    documents entering a stage together.
     """
 
     @classmethod
@@ -340,79 +345,69 @@ class PreconditionGate(ConditionGate):
                       if disjunction is not None and any(
                           getattr(member, "disjunction", None) == disjunction
                           for member in operator.nodes))
-        return cls(node, _producers(_condition_columns(node), chain),
-                   region.context.sources.get(columns_key(alias)), terms)
+        return cls(node, _producers(condition_columns(node), chain),
+                   region.context.sources.get(columns_key(alias)), terms,
+                   region.document_ids())
 
-    def __init__(self, node, producers, columns, terms):
+    def __init__(self, node, producers, columns, terms, ids):
         super().__init__(node, producers, None, columns)
         self.terms = terms
+        self.ids = ids
         self.positions.update({
             id(term): {document: index for index, document in enumerate(term.ids)}
             for term in terms})
+        self.verdicts = {}
 
     def decide(self, keys):
         """Decide the documents of keys together; return the keys asked."""
-        verdicts = self._verdicts([key[1] for key in keys])
-        self.decided.update(zip(keys, verdicts))
-        return [key for key, verdict in zip(keys, verdicts) if verdict is None]
+        self._decide([key[1] for key in keys])
+        return [key for key in keys if self.verdicts[key[1]][0] is None]
 
     def gate(self, key):
-        if key in self.decided:
-            return self.decided.pop(key)
-        return self._verdicts([key[1]])[0]
+        self._decide([key[1]])
+        return self.verdicts[key[1]][0]
 
     def keeps(self, document) -> bool:
         """Whether the node keeps the document whatever the model answers."""
+        return self.verdicts[document][1]
+
+    def _decide(self, documents) -> None:
+        """Record each undecided document's verdict and whether the node keeps it."""
+        if self.producers or self.terms:
+            documents = [document for document in documents
+                         if document not in self.verdicts]
+        elif documents[0] not in self.verdicts:
+            documents = self.ids.tolist()
+        else:
+            return
+        if not documents:
+            return
         node = self.node
+        asked = self._holds(node.precondition, documents, True)
+        earlier = np.zeros(len(documents), bool)
+        if self.terms:
+            earlier = self._holds(node.alternative, documents, False) | np.fromiter(
+                (any(term.answers.get(self.positions[id(term)][document]) == [1]
+                     for term in self.terms) for document in documents),
+                bool, len(documents))
+        if getattr(node, "short_circuit", False):
+            asked &= ~earlier
         if (not isinstance(node, AiFilter) or node.answer is not None
                 or node.disjunction is not None and not node.closes_disjunction):
-            return True
-        return self._earlier([document])[0] or self._holds(
-            node.alternative, [document], False)[0]
+            kept = np.ones(len(documents), bool)
+        else:
+            kept = earlier | self._holds(node.alternative, documents, False)
+        verdicts = np.where(asked, None, np.where(kept, Stage.SKIP, Stage.DROP))
+        self.verdicts.update(zip(documents, zip(verdicts.tolist(), kept.tolist())))
 
-    def _verdicts(self, documents) -> list:
-        """None for each document the model is asked about, else SKIP or DROP."""
-        asked = self._holds(self.node.precondition, documents, True)
-        if getattr(self.node, "short_circuit", False):
-            asked = [ask and not earlier for ask, earlier
-                     in zip(asked, self._earlier(documents))]
-        return [None if ask else Stage.SKIP if self.keeps(document) else Stage.DROP
-                for ask, document in zip(asked, documents)]
-
-    def _earlier(self, documents) -> list:
-        """Whether a term of the OR before this node passed each document."""
-        if not self.terms:
-            return [False] * len(documents)
-        alternative = self._holds(self.node.alternative, documents, False)
-        return [passed or any(
-                    term.answers.get(self.positions[id(term)][document]) == [1]
-                    for term in self.terms)
-                for passed, document in zip(alternative, documents)]
-
-    def _holds(self, condition, documents, default) -> list:
+    def _holds(self, condition, documents, default) -> np.ndarray:
         """Whether condition is TRUE for each document; default without one."""
         if condition is None:
-            return [default] * len(documents)
+            return np.full(len(documents), default)
         names = dict.fromkeys(reference.column for reference in condition.references)
-        values = {name: self.read(name, documents) for name in names}
-        if len(documents) != 1:
-            return [bool(found) for found in
-                    accepts(condition, pa.table(values)).to_pylist()]
-        token = (id(condition), *(_hashable(found[0].as_py())
-                                  for found in values.values()))
-        if token not in self.accepted:
-            self.accepted[token] = bool(
-                accepts(condition, pa.table(values))[0].as_py())
-        return [self.accepted[token]]
-
-
-def _condition_columns(node) -> tuple:
-    """The columns a node's precondition and alternative read, once each."""
-    conditions = (getattr(node, "precondition", None),
-                  getattr(node, "alternative", None))
-    return tuple(dict.fromkeys(
-        reference.column for condition in conditions if condition is not None
-        for reference in condition.references))
+        held = accepts(condition, pa.table(
+            {name: self.read(name, documents) for name in names}))
+        return pc.fill_null(held, False).to_numpy(zero_copy_only=False)
 
 
 def _producers(names, chain) -> dict:

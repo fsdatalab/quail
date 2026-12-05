@@ -12,6 +12,7 @@ from quail.execution.deduplicate import MODEL_NODES, deduplicate
 from quail.execution.finished import renumbered, report_outputs
 from quail.execution.metrics import NodeMetrics, NodeResult, RunResult
 from quail.execution.precondition import (
+    condition_columns,
     is_preconditioned,
     preconditioned,
     present_join_inputs,
@@ -254,10 +255,9 @@ def _answer_columns(node) -> tuple[str, ...]:
 def _gates_preconditions(pipeline, graph, context) -> bool:
     """Whether a pipeline asks each preconditioned member only where it holds.
 
-    The model must not ask a pass group's questions together, each
-    column a precondition or alternative reads must be its table's or an
-    earlier member's answer, and every term of a member's OR must run in
-    the pipeline.
+    The model must ask a document's questions one at a time, a member's
+    conditions must read only its table's columns and earlier members'
+    answers, and every term of a member's OR must run in the pipeline.
     """
     if not any(is_preconditioned(member) for member in pipeline):
         return True
@@ -265,24 +265,20 @@ def _gates_preconditions(pipeline, graph, context) -> bool:
         return False
     inside = {member.node_id for member in pipeline}
     elsewhere = {getattr(node, "disjunction", None) for node in graph.nodes
-                 if node.node_id not in inside}
-    answered = set()
+                 if node.node_id not in inside} - {None}
+    held = set()
     for member in pipeline:
-        disjunction = getattr(member, "disjunction", None)
-        if disjunction is not None and disjunction in elsewhere:
+        if getattr(member, "disjunction", None) in elsewhere:
             return False
-        conditions = [condition for condition in (
-            getattr(member, "precondition", None),
-            getattr(member, "alternative", None)) if condition is not None]
-        if conditions:
+        read = condition_columns(member)
+        if read:
             alias = (member.alias if isinstance(member, AiFilter)
                      else member.spec.aliases[0])
             columns = context.sources.get(columns_key(alias))
-            held = answered | set(() if columns is None else columns.column_names)
-            if any(reference.column not in held for condition in conditions
-                   for reference in condition.references):
+            if not set(read) <= held | set(
+                    () if columns is None else columns.column_names):
                 return False
-        answered.update(_answer_columns(member))
+        held.update(_answer_columns(member))
     return True
 
 

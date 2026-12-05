@@ -271,6 +271,15 @@ def is_preconditioned(node) -> bool:
                for name in ("precondition", "alternative", "disjunction"))
 
 
+def condition_columns(node) -> tuple:
+    """Return the columns a node's precondition and alternative read, once each."""
+    conditions = (getattr(node, "precondition", None),
+                  getattr(node, "alternative", None))
+    return tuple(dict.fromkeys(
+        reference.column for condition in conditions if condition is not None
+        for reference in condition.references))
+
+
 def _document_alias(node) -> str | None:
     """Return the alias whose one document the node asks about, if it has one."""
     if isinstance(node, AiFilter):
