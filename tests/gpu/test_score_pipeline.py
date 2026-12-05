@@ -44,7 +44,7 @@ def _sql(names) -> str:
 def _run(session, names):
     """Return the scores by review id, the fresh tokens, and the model seconds."""
     result = session.sql(_sql(names)).run()
-    rows = {row["id"]: row for row in result.rows.to_pylist()}
+    rows = {next(iter(row.values())): row for row in result.collect().to_pylist()}
     fresh = sum(found.get("fresh_tokens", 0)
                 for found in result.report["node_metrics"].values())
     return rows, fresh, result.report["wall_s"]

@@ -291,26 +291,25 @@ class ScoreOperator(ColumnOperator, SingleNodeOperator):
             [len(documents[document_id]) for document_id in self.ids],
             dtype=np.int64)
         pipeline = state.loaded_model.pipeline
-        frame, cue = ((list(tail[:-1]), [tail[-1]]) if pipeline.mask == "causal"
-                      else ([], list(tail)))
+        question = list(tail)
         self.draw_tokens = 0
         self.extended = 0
         readout = score_readout(state)
         if spec.draws > 1 and pipeline.canvas_ids:
-            self._draw(state, frame, cue, readout)
+            self._draw(state, question, readout)
             return
-        self.read_tokens = len(cue)
+        self.read_tokens = len(question)
         scores = self.scores
 
         def keep(anchor, row):
             scores[anchor] = float(row[0])
             return True
 
-        self.stages = [Stage(suffixes=[cue], readout=readout, frame=frame,
+        self.stages = [Stage(suffixes=[question], readout=readout,
                              decide=keep, single=True,
                              label=f"score {spec.name}")]
 
-    def _draw(self, state, frame, cue, readout) -> None:
+    def _draw(self, state, question, readout) -> None:
         """Score with reproducible diffusion draws.
 
         A low-entropy first answer uses one draw. Other documents run the
@@ -342,13 +341,13 @@ class ScoreOperator(ColumnOperator, SingleNodeOperator):
             scores[anchor] = (first[anchor] + float(np.sum(row))) / spec.draws
             return True
 
-        self.read_tokens = len(cue) + width
+        self.read_tokens = len(question) + width
         self.draw_tokens = more * self.read_tokens
         self.stages = [
-            Stage(suffixes=[cue], readout=readout, frame=frame,
+            Stage(suffixes=[question], readout=readout,
                   decide=settle, single=True, label=f"score {spec.name}",
                   canvas=lambda anchor: canvas(anchor, 0), canvas_rows=width),
-            Stage(suffixes=[cue] * more, readout=readout, frame=frame,
+            Stage(suffixes=[question] * more, readout=readout,
                   decide=average,
                   requests=lambda key: (None if np.isnan(scores[position[key[1]]])
                                         else Stage.SKIP),
@@ -371,7 +370,7 @@ class ScoreOperator(ColumnOperator, SingleNodeOperator):
     def _question_tokens(self) -> int:
         """Tokens asked after the answered documents, draws included."""
         return (int(self._answered().sum())
-                * (self.frame_tokens + self.read_tokens)
+                * self.read_tokens
                 + self.extended * self.draw_tokens)
 
     def take_finished(self):
