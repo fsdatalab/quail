@@ -4,9 +4,10 @@ import type { QueryCostItem } from "../types";
 interface Props {
   costs: QueryCostItem[];
   kvBackend: string;
+  source?: string;
 }
 
-export const QueryCostBar: React.FC<Props> = ({ costs, kvBackend }) => {
+export const QueryCostBar: React.FC<Props> = ({ costs, kvBackend, source }) => {
   const totalWall = costs.reduce((acc, c) => acc + c.wall_s, 0);
   const totalUsd = costs.reduce((acc, c) => acc + c.usd_per_query, 0);
   const totalHits = costs.reduce((acc, c) => acc + c.ai_cache_hits, 0);
@@ -21,7 +22,13 @@ export const QueryCostBar: React.FC<Props> = ({ costs, kvBackend }) => {
         {totalUsd.toFixed(4)}
       </div>
       <div>
-        Storage backend: <code>{kvBackend}</code> · Source: <code>nebius/SWE-rebench-openhands-trajectories</code>
+        Storage backend: <code>{kvBackend}</code>
+        {source ? (
+          <>
+            {" "}
+            · Source: <code>{source}</code>
+          </>
+        ) : null}
       </div>
     </footer>
   );

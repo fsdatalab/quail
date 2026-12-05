@@ -168,7 +168,7 @@ export const EfficiencyScatterPlot: React.FC<Props> = ({
         <div className="card-title-block">
           <h2 className="card-title">Outcome vs. Token Cost ({count.toLocaleString()} rollouts)</h2>
           <p className="card-subtitle">
-            Each dot is one real GitHub issue rollout. Click any dot to open its full transcript and git diff.
+            Each dot is one rollout. Click a dot to open the transcript.
           </p>
         </div>
         <button

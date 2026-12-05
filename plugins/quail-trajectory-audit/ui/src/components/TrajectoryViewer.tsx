@@ -19,6 +19,10 @@ const LABEL_TEXT: Record<string, string> = {
   stuck_in_loop: "Stuck in repeated tool loop",
   max_iterations_exhausted: "Hit 100-iteration limit without finishing",
   infra_timeout: "LLM API timeout / service unavailable",
+  partial_verifier_pass: "Verifier passed some checks and failed the required artifact",
+  verifier_failed: "Verifier tests failed",
+  infra_invalid: "Harness or environment was invalid",
+  resolved: "Passed",
 };
 
 function highlightEvidence(text: string, snippet: string): React.ReactNode {
@@ -225,6 +229,7 @@ export const TrajectoryViewer: React.FC<Props> = ({
                     <>
                       <button
                         className="btn-sm"
+                        data-testid="agree-label"
                         style={{ borderColor: "#16a34a", color: "#15803d" }}
                         onClick={async () => {
                           await onSubmitLabel(currentFinding.query_id, trajectory.trajectory_id, "positive");
@@ -262,6 +267,35 @@ export const TrajectoryViewer: React.FC<Props> = ({
                   <div style={{ width: "100%", fontSize: 12, color: "#15803d", fontWeight: 600 }}>
                     {feedbackNote}
                   </div>
+                )}
+              </div>
+            )}
+
+            {!currentFinding && onSubmitLabel && (
+              <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+                <button
+                  className="btn-sm"
+                  data-testid="agree-label"
+                  style={{ borderColor: "#16a34a", color: "#15803d" }}
+                  onClick={async () => {
+                    await onSubmitLabel("R3", trajectory.trajectory_id, "positive");
+                    setFeedbackNote("Saved: Agreed (True Positive)");
+                  }}
+                >
+                  ✓ Agree
+                </button>
+                <button
+                  className="btn-sm"
+                  style={{ borderColor: "#dc2626", color: "#dc2626" }}
+                  onClick={async () => {
+                    await onSubmitLabel("R3", trajectory.trajectory_id, "negative");
+                    setFeedbackNote("Saved: Disagreed (False Positive)");
+                  }}
+                >
+                  ✗ False Alarm
+                </button>
+                {feedbackNote && (
+                  <span style={{ fontSize: 12, color: "#15803d", fontWeight: 600 }}>{feedbackNote}</span>
                 )}
               </div>
             )}

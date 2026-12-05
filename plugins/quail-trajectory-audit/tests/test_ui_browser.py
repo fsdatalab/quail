@@ -89,12 +89,13 @@ async def _run_browser_checks(url: str, debug_port: int) -> dict:
         seq += 1
 
         ready = False
+        text = ""
         for _ in range(80):
             seq += 1
             text = await _eval_js(
                 ws, seq, "document.body ? document.body.innerText : ''"
             )
-            if "Quail Audit" in str(text) and "All Rollouts" in str(text):
+            if "Quail Audit" in str(text) and "Triage" in str(text):
                 ready = True
                 break
             await asyncio.sleep(0.05)
@@ -106,15 +107,12 @@ async def _run_browser_checks(url: str, debug_port: int) -> dict:
             ws,
             seq,
             """(() => {
-                const toggle = document.querySelector('[data-testid="toggle-sql-btn"]');
-                if (toggle) toggle.click();
-                const presets = Array.from(document.querySelectorAll('.preset-pill')).map(b => b.textContent.trim());
+                const tabs = Array.from(document.querySelectorAll('[data-testid="audit-tabs"] .tab-btn')).map(b => b.textContent.trim());
                 return {
-                    hasListPane: Boolean(document.querySelector('[data-testid="rollout-list-pane"]')),
-                    hasInspectorPane: Boolean(document.querySelector('[data-testid="trace-inspector-pane"]')),
-                    hasSqlDrawer: Boolean(document.querySelector('[data-testid="quail-sql-drawer"]')),
-                    rowCount: document.querySelectorAll('[data-testid="rollout-row"]').length,
-                    presets,
+                    hasShell: Boolean(document.querySelector('[data-testid="audit-shell"]')),
+                    hasFailures: Boolean(document.querySelector('[data-testid="failure-modes"]')),
+                    tabs,
+                    openButtons: document.querySelectorAll('[data-testid="open-sample-trace"]').length,
                 };
             })()""",
         )
@@ -125,15 +123,11 @@ async def _run_browser_checks(url: str, debug_port: int) -> dict:
             ws,
             seq,
             """(async () => {
-                const failPreset = Array.from(document.querySelectorAll('.preset-pill'))
-                    .find(b => b.textContent.toLowerCase().includes('fail'));
-                if (failPreset) failPreset.click();
-                await new Promise(r => setTimeout(r, 80));
-                const row = document.querySelector('[data-testid="rollout-row"]');
-                if (!row) return false;
-                row.click();
+                const openBtn = document.querySelector('[data-testid="open-sample-trace"]');
+                if (!openBtn) return false;
+                openBtn.click();
                 for (let i = 0; i < 40; i++) {
-                    if (document.querySelector('[data-step]')) {
+                    if (document.querySelector('[data-testid="trajectory-viewer"] [data-step]')) {
                         return true;
                     }
                     await new Promise(r => setTimeout(r, 25));
@@ -148,8 +142,7 @@ async def _run_browser_checks(url: str, debug_port: int) -> dict:
             ws,
             seq,
             """(async () => {
-                const agreeBtn = Array.from(document.querySelectorAll('[data-testid="inline-audit-bar"] button'))
-                    .find(b => b.textContent.trim().includes('Agree'));
+                const agreeBtn = document.querySelector('[data-testid="agree-label"]');
                 if (agreeBtn) agreeBtn.click();
                 await new Promise(r => setTimeout(r, 200));
             })()""",
@@ -199,10 +192,10 @@ def test_dashboard_ui_renders_and_interacts_in_headless_chrome(tmp_path: Path) -
             result = asyncio.run(
                 _run_browser_checks(f"http://127.0.0.1:{port}/", debug_port)
             )
-            assert result["summary"]["hasListPane"]
-            assert result["summary"]["hasInspectorPane"]
-            assert result["summary"]["rowCount"] > 0
-            assert len(result["summary"]["presets"]) >= 3
+            assert result["summary"]["hasShell"]
+            assert result["summary"]["hasFailures"]
+            assert "Triage" in result["summary"]["tabs"]
+            assert result["summary"]["openButtons"] > 0
             assert result["opened_viewer"]
             assert result["tti_ms"] < 3000.0
             assert result["trace_open_ms"] < 1500.0
@@ -211,7 +204,7 @@ def test_dashboard_ui_renders_and_interacts_in_headless_chrome(tmp_path: Path) -
             print(
                 f"Headless Chrome E2E: TTI={result['tti_ms']}ms, "
                 f"trace_open={result['trace_open_ms']}ms, "
-                f"rows={result['summary']['rowCount']}, "
+                f"modes={result['summary']['openButtons']}, "
                 f"persisted_labels={len(labels)}"
             )
         finally:

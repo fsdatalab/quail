@@ -104,7 +104,7 @@ export const TriageQueueTable: React.FC<Props> = ({
         <table className="data-table">
           <thead>
             <tr>
-              <th>GitHub Issue / Rollout</th>
+              <th>Task</th>
               <th>Step</th>
               <th>What Happened</th>
               <th>Cost</th>
@@ -115,6 +115,8 @@ export const TriageQueueTable: React.FC<Props> = ({
             {rows.map((row, i) => {
               const tid = String(row.trajectory_id ?? row.traj_b ?? "");
               const taskLabel = String(row.task_id ?? tid);
+              const quote = String(row.finding_quote ?? row.summary ?? "");
+              const happened = String(row.finding_label ?? row.error_type ?? row.stop_reason ?? "");
               return (
                 <tr
                   key={`${tid}-${i}`}
@@ -137,26 +139,20 @@ export const TriageQueueTable: React.FC<Props> = ({
                     <span className="meta-pill">
                       {tab === "flips"
                         ? `${row.ckpt_a} → ${row.ckpt_b}`
-                        : `step ${String(row.checkpoint_step ?? "—")}`}
+                        : row.finding_step != null && row.finding_step !== ""
+                          ? `#${String(row.finding_step)}`
+                          : `${String(row.num_steps ?? "—")} turns`}
                     </span>
                   </td>
                   <td>
                     {tab === "errors" && (
                       <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                        <span
-                          className={`badge ${
-                            row.error_type === "api_timeout" || row.error_type === "service_unavailable"
-                              ? "info"
-                              : row.error_type === "stuck_in_loop"
-                              ? "warn"
-                              : "danger"
-                          }`}
-                        >
-                          {String(row.error_type ?? row.stop_reason)}
-                        </span>
-                        <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                          {String(row.summary ?? "").slice(0, 65)}
-                        </span>
+                        <span className="badge danger">{happened.replace(/_/g, " ")}</span>
+                        {quote && (
+                          <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                            {quote.slice(0, 90)}
+                          </span>
+                        )}
                       </div>
                     )}
                     {tab === "flips" && (

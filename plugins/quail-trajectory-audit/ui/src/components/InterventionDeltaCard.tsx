@@ -9,7 +9,7 @@ export const InterventionDeltaCard: React.FC<Props> = ({ scoreboard }) => {
     <div className="card" data-testid="intervention-delta-card">
       <div className="card-header">
         <div className="card-title-block">
-          <h2 className="card-title">Checkpoint-to-Checkpoint Scoreboard (Step 1,000 → Step 4,000)</h2>
+          <h2 className="card-title">Checkpoint scoreboard</h2>
           <p className="card-subtitle">
             Net change between the earliest and latest checkpoints on resolve rate, response length, loop frequency, and matched issue flips.
           </p>

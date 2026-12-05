@@ -1,95 +1,78 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FisheyeTraceView } from "./components/FisheyeTraceView";
-import { UnifiedDiffView } from "./components/TrajectoryViewer";
+import {
+  CheckpointDiffViewer,
+  EfficiencyScatterPlot,
+  InfraBurstTimeline,
+  InterventionDeltaCard,
+  JudgeCalibrationWidget,
+  LoopDiagnosticsPanel,
+  OpenDiscoveryClusterView,
+  PlateauAlertBanner,
+  QueryCostBar,
+  RootCauseMatrix,
+  StageBudgetChart,
+  SyncedMetricStrip,
+  TrajectoryViewer,
+  TriageQueueTable,
+} from "./components";
 import type {
   CalibrationSummary,
   DashboardBundle,
   FindingItem,
   RolloutIndexRow,
-  SqlPreset,
   TrajectoryRecord,
 } from "./types";
 
 type StaticDatasetId = "tbench" | "swerebench";
+type AuditTab = "overview" | "triage" | "diagnostics" | "diff" | "calibration";
 
 const DATASETS: Record<
   StaticDatasetId,
-  { label: string; bundleUrl: string; tracePrefix: string; defaultPreset: string; storageKey: string }
+  { label: string; bundleUrl: string; tracePrefix: string; storageKey: string }
 > = {
   tbench: {
     label: "Terminal-Bench 2.1",
     bundleUrl: "/tbench-bundle.json",
     tracePrefix: "/tbench-traces",
-    defaultPreset: "failed",
     storageKey: "quail_audit_labels_tbench_v1",
   },
   swerebench: {
     label: "SWE-rebench",
     bundleUrl: "/sample-bundle.json",
     tracePrefix: "/traces",
-    defaultPreset: "passed_own_tests_failed_eval",
     storageKey: "quail_audit_explorer_labels_v2",
   },
 };
 
-const FINDING_META: Record<string, { label: string; tone: string; color: string }> = {
-  resolved: { label: "Passed", tone: "ok", color: "#15803d" },
-  partial_verifier_pass: {
-    label: "Partial verifier pass",
-    tone: "",
-    color: "#64748b",
-  },
-  verifier_failed: {
-    label: "Failed verifier tests",
-    tone: "",
-    color: "#475569",
-  },
-  infra_invalid: {
-    label: "Infra / harness invalid",
-    tone: "",
-    color: "#94a3b8",
-  },
-  passed_own_tests_failed_eval: {
-    label: "Passed own tests, failed eval",
-    tone: "",
-    color: "#64748b",
-  },
-  stuck_in_loop: { label: "Command / wait loop", tone: "", color: "#94a3b8" },
-  max_iterations_exhausted: { label: "Hit 100-turn limit", tone: "", color: "#cbd5e1" },
-  infra_timeout: { label: "API / infra timeout", tone: "", color: "#e2e8f0" },
-  wrong_patch: { label: "Wrong patch", tone: "", color: "#475569" },
+const LABEL_COPY: Record<string, { title: string; bucket: string }> = {
+  partial_verifier_pass: { title: "Partial verifier pass", bucket: "data_env_verifier" },
+  verifier_failed: { title: "Failed verifier tests", bucket: "data_env_verifier" },
+  passed_own_tests_failed_eval: { title: "Passed own tests, failed eval", bucket: "data_env_verifier" },
+  stuck_in_loop: { title: "Command / wait loop", bucket: "policy_prompt_tool" },
+  max_iterations_exhausted: { title: "Hit turn limit", bucket: "training_capability" },
+  infra_invalid: { title: "Infra / harness invalid", bucket: "infrastructure" },
+  infra_timeout: { title: "API / infra timeout", bucket: "infrastructure" },
+  wrong_patch: { title: "Wrong patch", bucket: "training_capability" },
 };
 
-const FALLBACK_PRESETS: SqlPreset[] = [
-  {
-    id: "all",
-    label: "All Rollouts",
-    description: "All rollouts in the current warehouse.",
-    sql: "SELECT trajectory_id, task_id, reward, stop_reason, num_steps, total_tokens FROM trajectories;",
-  },
-  {
-    id: "failed",
-    label: "Failed Rollouts",
-    description: "Rollouts with reward < 0.5.",
-    sql: "SELECT trajectory_id, task_id, stop_reason, error_type FROM trajectories WHERE reward < 0.5;",
-  },
-  {
-    id: "paired",
-    label: "FAIL vs PASS Same Issue",
-    description: "Issues with both a failing and passing rollout.",
-    sql: "SELECT a.task_id, a.trajectory_id AS fail_id, b.trajectory_id AS pass_id FROM trajectories a JOIN trajectories b ON a.task_id = b.task_id WHERE a.reward = 0 AND b.reward = 1;",
-  },
-];
+function labelTitle(label: string): string {
+  return LABEL_COPY[label]?.title ?? label.replace(/_/g, " ");
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
 
 function computeLocalCalibration(
   findings: FindingItem[],
   labels: CalibrationSummary["labels"]
 ): CalibrationSummary {
   const pred = new Map<string, number>();
-  for (const f of findings) {
-    if (f.label && f.label !== "resolved") {
-      pred.set(f.trajectory_id, 0.9);
-    }
+  for (const finding of findings) {
+    if (finding.label && finding.label !== "resolved") pred.set(finding.trajectory_id, 0.9);
   }
   let tp = 0;
   let fp = 0;
@@ -129,29 +112,19 @@ function computeLocalCalibration(
   };
 }
 
-function buildRolloutsFallback(bundle: DashboardBundle): RolloutIndexRow[] {
+function buildRollouts(bundle: DashboardBundle): RolloutIndexRow[] {
   if (bundle.rollouts && bundle.rollouts.length > 0) return bundle.rollouts;
   const sp = bundle.triage.scatter_points;
   const findingByTid = new Map<string, FindingItem>();
-  for (const f of bundle.root_cause.findings) {
-    if (!findingByTid.has(f.trajectory_id)) findingByTid.set(f.trajectory_id, f);
-  }
-  const siblingByTid = new Map<string, { id: string; reward: number }>();
-  for (const p of bundle.checkpoint_diff.pairs) {
-    const a = String(p.traj_a ?? "");
-    const b = String(p.traj_b ?? "");
-    if (a && b) {
-      siblingByTid.set(a, { id: b, reward: Number(p.reward_b ?? 1) });
-      siblingByTid.set(b, { id: a, reward: Number(p.reward_a ?? 0) });
-    }
+  for (const finding of bundle.root_cause.findings) {
+    if (!findingByTid.has(finding.trajectory_id)) findingByTid.set(finding.trajectory_id, finding);
   }
   const n = sp.trajectory_id?.length ?? 0;
   const rows: RolloutIndexRow[] = [];
   for (let i = 0; i < n; i++) {
     const tid = sp.trajectory_id[i];
     const reward = sp.reward[i] ?? 0;
-    const f = findingByTid.get(tid);
-    const sib = siblingByTid.get(tid);
+    const finding = findingByTid.get(tid);
     rows.push({
       trajectory_id: tid,
       task_id: sp.task_id?.[i] ?? tid,
@@ -168,40 +141,100 @@ function buildRolloutsFallback(bundle: DashboardBundle): RolloutIndexRow[] {
       top_repeated_count: 0,
       has_patch: false,
       patch_lines: 0,
-      finding_label: f?.label ?? (reward >= 0.5 ? "resolved" : "wrong_patch"),
-      finding_query_id: f?.query_id ?? (reward < 0.5 ? "S5" : ""),
-      finding_step: f?.step_number ?? null,
-      finding_quote: f?.span_text ?? "",
-      sibling_trajectory_id: sib?.id ?? null,
-      sibling_reward: sib?.reward ?? null,
+      finding_label: finding?.label ?? (reward >= 0.5 ? "resolved" : "wrong_patch"),
+      finding_query_id: finding?.query_id ?? "",
+      finding_step: finding?.step_number ?? null,
+      finding_quote: finding?.span_text ?? "",
+      sibling_trajectory_id: null,
+      sibling_reward: null,
     });
   }
   return rows;
 }
 
+function withDerivedAudit(bundle: DashboardBundle): DashboardBundle {
+  const rollouts = buildRollouts(bundle);
+  const findings = bundle.root_cause.findings;
+  let matrix = bundle.root_cause.matrix;
+  if (matrix.length === 0) {
+    const groups = new Map<string, { count: number; quote: string; tid: string }>();
+    const quoteByTid = new Map(findings.map((finding) => [finding.trajectory_id, finding.span_text]));
+    const source = rollouts
+      .filter((row) => row.reward < 0.5 && row.finding_label && row.finding_label !== "resolved")
+      .map((row) => ({
+        label: row.finding_label,
+        quote: row.finding_quote || quoteByTid.get(row.trajectory_id) || "",
+        tid: row.trajectory_id,
+      }));
+    for (const item of source) {
+      const existing = groups.get(item.label) ?? { count: 0, quote: item.quote, tid: item.tid };
+      existing.count += 1;
+      if (!existing.quote && item.quote) {
+        existing.quote = item.quote;
+        existing.tid = item.tid;
+      }
+      groups.set(item.label, existing);
+    }
+    matrix = Array.from(groups.entries())
+      .map(([label, group]) => ({
+        behavior: labelTitle(label),
+        bucket: LABEL_COPY[label]?.bucket ?? "training_capability",
+        count: group.count,
+        sample_quote: group.quote,
+        sample_trajectory_id: group.tid,
+      }))
+      .sort((a, b) => b.count - a.count);
+  }
+
+  let clusters = bundle.discovery.clusters;
+  if (clusters.length === 0) {
+    const byLabel = new Map<string, string[]>();
+    for (const row of rollouts) {
+      if (row.reward >= 0.5 || row.finding_label === "resolved") continue;
+      const list = byLabel.get(row.finding_label) ?? [];
+      list.push(row.trajectory_id);
+      byLabel.set(row.finding_label, list);
+    }
+    clusters = Array.from(byLabel.entries())
+      .map(([label, ids]) => ({ label: labelTitle(label), count: ids.length, trajectory_ids: ids.slice(0, 8) }))
+      .sort((a, b) => b.count - a.count);
+  }
+
+  let toolLoops = bundle.loops.tool_loops;
+  if (toolLoops.length === 0) {
+    toolLoops = rollouts
+      .filter((row) => row.top_repeated_count >= 3 && row.top_repeated_sig)
+      .map((row) => ({
+        trajectory_id: row.trajectory_id,
+        task_id: row.task_id,
+        command_signature: row.top_repeated_sig,
+        repeat_count: row.top_repeated_count,
+        loop_kind: "repeated_command",
+      }));
+  }
+
+  return {
+    ...bundle,
+    rollouts,
+    root_cause: { ...bundle.root_cause, matrix },
+    discovery: { clusters },
+    loops: { ...bundle.loops, tool_loops: toolLoops },
+  };
+}
+
 export const App: React.FC = () => {
   const [bundle, setBundle] = useState<DashboardBundle | null>(null);
-  const [sampleMode, setSampleMode] = useState<boolean>(false);
+  const [sampleMode, setSampleMode] = useState(false);
   const [datasetId, setDatasetId] = useState<StaticDatasetId>("tbench");
-  const [error, setError] = useState<string>("");
-
-  const [activePresetId, setActivePresetId] = useState<string>("failed");
-  const [showSql, setShowSql] = useState<boolean>(false);
-  const [searchQuery, setSearchQuery] = useState<string>("");
-  const [sortBy, setSortBy] = useState<"default" | "steps_desc" | "tokens_desc" | "steps_asc">("default");
-
-  const [selectedTid, setSelectedTid] = useState<string | null>(null);
-  const [inspectorTab, setInspectorTab] = useState<"transcript" | "patch" | "compare">("transcript");
-  const [compareMode, setCompareMode] = useState<"steps" | "patch">("steps");
-  const [jumpTargetStep, setJumpTargetStep] = useState<number | null>(null);
-
-  const [trace, setTrace] = useState<TrajectoryRecord | null>(null);
-  const [siblingTrace, setSiblingTrace] = useState<TrajectoryRecord | null>(null);
-  const [loadingTrace, setLoadingTrace] = useState<boolean>(false);
-  const [busyLabel, setBusyLabel] = useState<boolean>(false);
-
+  const [error, setError] = useState("");
+  const [activeTab, setActiveTab] = useState<AuditTab>("overview");
+  const [stepRange, setStepRange] = useState<[number, number] | null>(null);
+  const [openTrace, setOpenTrace] = useState<TrajectoryRecord | null>(null);
+  const [traceLoading, setTraceLoading] = useState(false);
+  const [selectedPair, setSelectedPair] = useState<[string, string] | null>(null);
+  const [showQueries, setShowQueries] = useState(false);
   const traceCacheRef = useRef<Map<string, TrajectoryRecord>>(new Map());
-  const liveCheckedRef = useRef<boolean>(false);
+  const liveCheckedRef = useRef(false);
 
   const loadStaticDataset = useCallback(async (id: StaticDatasetId) => {
     const cfg = DATASETS[id];
@@ -217,7 +250,7 @@ export const App: React.FC = () => {
     } catch {
       // Ignore storage read errors
     }
-    return { data, cfg };
+    return data;
   }, []);
 
   useEffect(() => {
@@ -233,25 +266,21 @@ export const App: React.FC = () => {
             if (!cancelled) {
               setBundle(data);
               setSampleMode(false);
-              setActivePresetId(data.sql_presets?.[0]?.id ?? "all");
             }
             return;
           }
         } catch {
-          // Static hosting falls back to bundled real datasets
+          // Static hosting falls back to bundled datasets
         }
       }
       try {
-        const { data, cfg } = await loadStaticDataset(datasetId);
+        const data = await loadStaticDataset(datasetId);
         if (!cancelled) {
           setBundle(data);
           setSampleMode(true);
-          setSelectedTid(null);
-          setTrace(null);
-          setSiblingTrace(null);
-          setSearchQuery("");
-          setInspectorTab("transcript");
-          setActivePresetId(cfg.defaultPreset);
+          setOpenTrace(null);
+          setSelectedPair(null);
+          setActiveTab("overview");
         }
       } catch (err) {
         if (!cancelled) setError(String(err));
@@ -262,6 +291,8 @@ export const App: React.FC = () => {
       cancelled = true;
     };
   }, [datasetId, loadStaticDataset]);
+
+  const audit = useMemo(() => (bundle ? withDerivedAudit(bundle) : null), [bundle]);
 
   const fetchTrajectory = useCallback(
     async (trajectoryId: string): Promise<TrajectoryRecord | null> => {
@@ -295,205 +326,106 @@ export const App: React.FC = () => {
     [sampleMode, datasetId]
   );
 
-  const allRollouts = useMemo(() => (bundle ? buildRolloutsFallback(bundle) : []), [bundle]);
-  const presets = useMemo(
-    () => (bundle?.sql_presets && bundle.sql_presets.length > 0 ? bundle.sql_presets : FALLBACK_PRESETS),
-    [bundle]
-  );
-
-  const labelByTraj = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const rec of bundle?.calibration.labels ?? []) {
-      map.set(rec.trajectory_id, rec.human_label);
-    }
-    return map;
-  }, [bundle?.calibration.labels]);
-
-  const matchesPreset = useCallback((row: RolloutIndexRow, presetId: string): boolean => {
-    if (presetId === "all") return true;
-    if (presetId === "failed") return row.reward < 0.5;
-    if (presetId === "resolved") return row.reward >= 0.5;
-    if (presetId === "paired") return Boolean(row.sibling_trajectory_id) && row.reward < 0.5;
-    if (presetId === "stuck_in_loop") return row.finding_label === "stuck_in_loop" || row.has_tool_loop;
-    return row.finding_label === presetId;
-  }, []);
-
-  const countForPreset = useCallback(
-    (presetId: string): number => allRollouts.filter((r) => matchesPreset(r, presetId)).length,
-    [allRollouts, matchesPreset]
-  );
-
-  const filteredRollouts = useMemo(() => {
-    let rows = allRollouts.filter((r) => matchesPreset(r, activePresetId));
-    if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      rows = rows.filter((r) =>
-        `${r.task_id} ${r.repo} ${r.trajectory_id} ${r.finding_label} ${r.finding_quote} ${r.top_repeated_sig}`
-          .toLowerCase()
-          .includes(q)
-      );
-    }
-    const copy = [...rows];
-    if (sortBy === "steps_desc") copy.sort((a, b) => b.num_steps - a.num_steps);
-    else if (sortBy === "steps_asc") copy.sort((a, b) => a.num_steps - b.num_steps);
-    else if (sortBy === "tokens_desc") copy.sort((a, b) => b.total_tokens - a.total_tokens);
-    return copy;
-  }, [allRollouts, activePresetId, matchesPreset, searchQuery, sortBy]);
-
-  useEffect(() => {
-    if (filteredRollouts.length === 0) {
-      setSelectedTid(null);
-      return;
-    }
-    if (!selectedTid || !filteredRollouts.some((r) => r.trajectory_id === selectedTid)) {
-      setSelectedTid(filteredRollouts[0].trajectory_id);
-    }
-  }, [filteredRollouts, selectedTid]);
-
-  const selectedRow = useMemo(
-    () => filteredRollouts.find((r) => r.trajectory_id === selectedTid) ?? null,
-    [filteredRollouts, selectedTid]
-  );
-
-  useEffect(() => {
-    if (!selectedRow) {
-      setTrace(null);
-      setSiblingTrace(null);
-      return;
-    }
-    let alive = true;
-    setLoadingTrace(true);
-    setJumpTargetStep(null);
-    if (activePresetId === "paired" && selectedRow.sibling_trajectory_id) {
-      setInspectorTab("compare");
-    } else if (inspectorTab === "compare" && !selectedRow.sibling_trajectory_id) {
-      setInspectorTab("transcript");
-    }
-    const loadMain = fetchTrajectory(selectedRow.trajectory_id);
-    const loadSib = selectedRow.sibling_trajectory_id
-      ? fetchTrajectory(selectedRow.sibling_trajectory_id)
-      : Promise.resolve(null);
-    Promise.all([loadMain, loadSib]).then(([mainRec, sibRec]) => {
-      if (!alive) return;
-      setTrace(mainRec);
-      setSiblingTrace(sibRec);
-      setLoadingTrace(false);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [selectedRow?.trajectory_id, selectedRow?.sibling_trajectory_id, fetchTrajectory]);
-
-  const handleVote = useCallback(
-    async (verdict: "positive" | "negative") => {
-      if (!selectedRow) return;
-      const queryId = selectedRow.finding_query_id || "S5";
-      const tid = selectedRow.trajectory_id;
-      setBusyLabel(true);
-      try {
-        if (!sampleMode) {
-          const res = await fetch("/api/labels", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              query_id: queryId,
-              item_id: `${queryId}:${tid}`,
-              trajectory_id: tid,
-              human_label: verdict,
-            }),
-          });
-          if (res.ok) {
-            const updated = (await res.json()) as CalibrationSummary;
-            setBundle((prev) => (prev ? { ...prev, calibration: updated } : prev));
-          }
-          return;
-        }
-        const storageKey = DATASETS[datasetId].storageKey;
-        setBundle((prev) => {
-          if (!prev) return prev;
-          const itemId = `${queryId}:${tid}`;
-          const existing = prev.calibration.labels.filter((l) => l.trajectory_id !== tid);
-          const nextLabels = [
-            ...existing,
-            {
-              item_id: itemId,
-              query_id: queryId,
-              trajectory_id: tid,
-              human_label: verdict,
-              notes: "",
-              labeled_at: new Date().toISOString(),
-            },
-          ];
-          try {
-            window.localStorage.setItem(storageKey, JSON.stringify(nextLabels));
-          } catch {
-            // Ignore storage write errors
-          }
-          return {
-            ...prev,
-            calibration: computeLocalCalibration(prev.root_cause.findings, nextLabels),
-          };
-        });
-      } finally {
-        setBusyLabel(false);
-      }
+  const openTrajectory = useCallback(
+    async (trajectoryId: string) => {
+      setTraceLoading(true);
+      setOpenTrace(null);
+      const rec = await fetchTrajectory(trajectoryId);
+      setOpenTrace(rec);
+      setTraceLoading(false);
     },
-    [selectedRow, sampleMode, datasetId]
+    [fetchTrajectory]
   );
 
-  // Keyboard navigation for fast trace review
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (filteredRollouts.length === 0) return;
-      const idx = filteredRollouts.findIndex((r) => r.trajectory_id === selectedTid);
-      if (e.key === "ArrowDown" || e.key === "j") {
-        e.preventDefault();
-        const next = filteredRollouts[Math.min(filteredRollouts.length - 1, Math.max(0, idx + 1))];
-        if (next) setSelectedTid(next.trajectory_id);
-      } else if (e.key === "ArrowUp" || e.key === "k") {
-        e.preventDefault();
-        const prev = filteredRollouts[Math.max(0, idx - 1)];
-        if (prev) setSelectedTid(prev.trajectory_id);
+  const handleSubmitLabel = useCallback(
+    async (queryId: string, trajectoryId: string, humanLabel: "positive" | "negative") => {
+      if (!sampleMode) {
+        const res = await fetch("/api/labels", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query_id: queryId,
+            item_id: `${queryId}:${trajectoryId}`,
+            trajectory_id: trajectoryId,
+            human_label: humanLabel,
+          }),
+        });
+        if (res.ok) {
+          const updated = (await res.json()) as CalibrationSummary;
+          setBundle((prev) => (prev ? { ...prev, calibration: updated } : prev));
+        }
+        return;
       }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [filteredRollouts, selectedTid]);
+      const storageKey = DATASETS[datasetId].storageKey;
+      setBundle((prev) => {
+        if (!prev) return prev;
+        const existing = prev.calibration.labels.filter((label) => label.trajectory_id !== trajectoryId);
+        const nextLabels = [
+          ...existing,
+          {
+            item_id: `${queryId}:${trajectoryId}`,
+            query_id: queryId,
+            trajectory_id: trajectoryId,
+            human_label: humanLabel,
+            notes: "",
+            labeled_at: new Date().toISOString(),
+          },
+        ];
+        try {
+          window.localStorage.setItem(storageKey, JSON.stringify(nextLabels));
+        } catch {
+          // Ignore storage write errors
+        }
+        return {
+          ...prev,
+          calibration: computeLocalCalibration(prev.root_cause.findings, nextLabels),
+        };
+      });
+    },
+    [sampleMode, datasetId]
+  );
 
-  const jumpToStep = (stepNumber: number) => {
-    setInspectorTab("transcript");
-    setJumpTargetStep(stepNumber);
-  };
+  if (error) return <div className="app-shell">Failed to load audit bundle: {error}</div>;
+  if (!audit) return <div className="app-shell">Loading audit…</div>;
 
-  if (error) {
-    return <div style={{ padding: 24 }}>Failed to load audit bundle: {error}</div>;
+  const rollouts = audit.rollouts ?? [];
+  const passed = rollouts.filter((row) => row.reward >= 0.5);
+  const failed = rollouts.filter((row) => row.reward < 0.5);
+  const passRate = rollouts.length > 0 ? (passed.length / rollouts.length) * 100 : 0;
+  const loopCount = rollouts.filter((row) => row.has_tool_loop || row.finding_label === "stuck_in_loop").length;
+  const passTokens = median(passed.map((row) => row.total_tokens).filter((n) => n > 0));
+  const failTokens = median(failed.map((row) => row.total_tokens).filter((n) => n > 0));
+  const hasTrainingCurve = audit.monitoring.timeseries.length > 0;
+  const hasPairs = audit.checkpoint_diff.pairs.length > 0;
+  const modes = new Map<string, { count: number; quote: string; tid: string }>();
+  for (const row of failed) {
+    const key = row.finding_label || "wrong_patch";
+    const existing = modes.get(key) ?? { count: 0, quote: row.finding_quote, tid: row.trajectory_id };
+    existing.count += 1;
+    if (!existing.quote && row.finding_quote) {
+      existing.quote = row.finding_quote;
+      existing.tid = row.trajectory_id;
+    }
+    modes.set(key, existing);
   }
-  if (!bundle) {
-    return <div style={{ padding: 24, color: "var(--muted)" }}>Loading traces…</div>;
-  }
-
-  const activePreset = presets.find((p) => p.id === activePresetId) ?? presets[0];
-  const resolvedCount = allRollouts.filter((r) => r.reward >= 0.5).length;
-  const passRate = allRollouts.length > 0 ? (resolvedCount / allRollouts.length) * 100 : 0;
-
-  const currentVerdict = selectedRow ? labelByTraj.get(selectedRow.trajectory_id) : undefined;
-  const selectedMeta = selectedRow ? FINDING_META[selectedRow.finding_label] : undefined;
-  const isVerifierReport = Boolean(trace?.model_patch?.startsWith("--- Terminal-Bench"));
+  const modeRows = Array.from(modes.entries()).sort((a, b) => b[1].count - a[1].count);
+  const tabs: Array<{ id: AuditTab; label: string }> = [
+    { id: "overview", label: "Overview" },
+    { id: "triage", label: "Triage" },
+    { id: "diagnostics", label: "Causes" },
+    ...(hasPairs ? [{ id: "diff" as const, label: "Compare" }] : []),
+    { id: "calibration", label: "Calibrate" },
+  ];
 
   return (
-    <div className="workspace-shell">
-      <header className="topbar">
-        <div className="topbar-left">
-          <div className="topbar-brand">
+    <div className="app-shell" data-testid="audit-shell">
+      <header className="top-bar">
+        <div className="title-row">
+          <div className="title-main">
             <h1>Quail Audit</h1>
-          </div>
-          {sampleMode && (
-            <>
-              <div className="topbar-divider" />
+            {sampleMode && (
               <div className="dataset-switch" data-testid="dataset-switch">
-                {(["tbench", "swerebench"] as StaticDatasetId[]).map((id) => (
+                {(Object.keys(DATASETS) as StaticDatasetId[]).map((id) => (
                   <button
                     key={id}
                     className={`dataset-btn ${datasetId === id ? "active" : ""}`}
@@ -503,292 +435,245 @@ export const App: React.FC = () => {
                   </button>
                 ))}
               </div>
-            </>
-          )}
-          <div className="topbar-divider" />
-          <div className="preset-tabs" role="tablist">
-            {presets.map((preset) => (
-              <button
-                key={preset.id}
-                className={`preset-pill ${activePresetId === preset.id ? "active" : ""}`}
-                onClick={() => setActivePresetId(preset.id)}
-              >
-                <span>{preset.label}</span>
-                <span className="preset-count">{countForPreset(preset.id)}</span>
-              </button>
-            ))}
+            )}
+            <span className="meta-pill accent">{audit.meta.run_id}</span>
+          </div>
+          <div className="subtitle-row">
+            <span>
+              {audit.meta.num_trajectories.toLocaleString()} rollouts · {audit.meta.num_steps.toLocaleString()} turns
+              {passRate > 0 ? ` · ${passRate.toFixed(0)}% passed` : ""}
+            </span>
           </div>
         </div>
-
-        <div className="topbar-right">
-          <span className="stat-inline">
-            <span className="legend-dot" style={{ background: "#15803d", marginRight: 0 }} />
-            <strong>{resolvedCount}</strong>/{allRollouts.length} ({passRate.toFixed(0)}%)
-          </span>
-          <span className="stat-inline" data-testid="calibration-counter">
-            <strong>{bundle.calibration.num_labeled}</strong> audited
-          </span>
-          <button
-            className={`btn-sm ${showSql ? "is-active" : ""}`}
-            onClick={() => setShowSql((v) => !v)}
-            data-testid="toggle-sql-btn"
-          >
-            {showSql ? "Hide SQL" : "SQL"}
-          </button>
-        </div>
+        <nav className="tab-strip" data-testid="audit-tabs">
+          {tabs.map((tab) => (
+            <button
+              key={tab.id}
+              className={`tab-btn ${activeTab === tab.id ? "active" : ""}`}
+              onClick={() => setActiveTab(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </nav>
       </header>
 
-      {showSql && activePreset && (
-        <div className="sql-drawer" data-testid="quail-sql-drawer">
-          <div className="sql-drawer-head">
-            <span>
-              <strong>Quail SQL</strong> · {activePreset.description}
-            </span>
-            <span>
-              {filteredRollouts.length} matching · {bundle.kv_backend}
-            </span>
-          </div>
-          <pre>{activePreset.sql}</pre>
-        </div>
-      )}
-
-      <main className="split-workspace">
-        <aside className="list-pane" data-testid="rollout-list-pane">
-          <div className="list-controls">
-            <input
-              className="search-input"
-              type="text"
-              placeholder={datasetId === "tbench" ? "Filter task…" : "Filter repo or issue…"}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            <select
-              className="sort-select"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-            >
-              <option value="default">Default</option>
-              <option value="steps_desc">Most turns</option>
-              <option value="tokens_desc">Most tokens</option>
-              <option value="steps_asc">Fewest turns</option>
-            </select>
-          </div>
-
-          <div className="rollout-list">
-            {filteredRollouts.map((row) => {
-              const meta = FINDING_META[row.finding_label];
-              const isSel = row.trajectory_id === selectedTid;
-              const verdict = labelByTraj.get(row.trajectory_id);
-              const showFindingLine =
-                activePresetId === "all" || activePresetId === "failed" || activePresetId === "paired";
-              return (
-                <button
-                  key={row.trajectory_id}
-                  className={`rollout-row ${isSel ? "selected" : ""}`}
-                  data-testid="rollout-row"
-                  onClick={() => setSelectedTid(row.trajectory_id)}
-                >
-                  <div className="rollout-row-top">
-                    <span className="rollout-task">{row.task_id}</span>
-                    <span className={`status-text ${row.reward >= 0.5 ? "ok" : "danger"}`}>
-                      {row.reward >= 0.5 ? "PASS" : "FAIL"}
-                    </span>
-                  </div>
-                  {showFindingLine && (
-                    <div className="rollout-row-finding">
-                      {meta?.label ?? row.finding_label}
-                      {row.repo && row.repo.includes("tests") ? ` · ${row.repo}` : ""}
-                    </div>
-                  )}
-                  <div className="rollout-row-meta">
-                    <span>
-                      {row.num_steps > 0 ? `${row.num_steps}t · ` : ""}
-                      {(row.total_tokens / 1000).toFixed(1)}k tok
-                      {row.has_tool_loop && row.top_repeated_count >= 3
-                        ? ` · loop ×${row.top_repeated_count}`
-                        : ""}
-                    </span>
-                    <span style={{ display: "inline-flex", gap: 6 }}>
-                      {verdict && (
-                        <span className={`status-text ${verdict === "positive" ? "ok" : "danger"}`}>
-                          {verdict === "positive" ? "✓" : "✗"}
-                        </span>
-                      )}
-                      {row.sibling_trajectory_id && (
-                        <span className="status-text accent">↔ pair</span>
-                      )}
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
-            {filteredRollouts.length === 0 && (
-              <div style={{ padding: 20, color: "var(--muted)", textAlign: "center" }}>
-                No rollouts match.
+      {activeTab === "overview" && (
+        <>
+          <div className="card" data-testid="failure-modes">
+            <div className="card-header">
+              <div className="card-title-block">
+                <h2 className="card-title">What failed</h2>
+                <p className="card-subtitle">
+                  Pass rate and the failure modes in the cohort. Open a trace from the mode that should be fixed first.
+                </p>
               </div>
-            )}
+            </div>
+            <div className="kpi-strip" style={{ marginBottom: 14 }}>
+              <div className="kpi-box">
+                <div className="kpi-label">Pass rate</div>
+                <div className="kpi-val" style={{ color: "#15803d" }}>
+                  {passRate.toFixed(0)}%
+                </div>
+                <div className="kpi-sub">
+                  {passed.length} of {rollouts.length} passed
+                </div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Failures</div>
+                <div className="kpi-val" style={{ color: "#dc2626" }}>
+                  {failed.length}
+                </div>
+                <div className="kpi-sub">{modeRows.length} distinct modes</div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Repeated commands</div>
+                <div className="kpi-val" style={{ color: "#d97706" }}>
+                  {loopCount}
+                </div>
+                <div className="kpi-sub">Rollouts with a repeated tool call</div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Median tokens</div>
+                <div className="kpi-val">{failTokens > 0 ? `${(failTokens / 1000).toFixed(1)}k` : "—"}</div>
+                <div className="kpi-sub">
+                  Failures
+                  {passTokens > 0 ? ` · passes ${(passTokens / 1000).toFixed(1)}k` : ""}
+                </div>
+              </div>
+            </div>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Failure mode</th>
+                  <th>Count</th>
+                  <th>Evidence</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {modeRows.map(([label, group]) => (
+                  <tr key={label} className="clickable" onClick={() => void openTrajectory(group.tid)}>
+                    <td style={{ fontWeight: 600 }}>{labelTitle(label)}</td>
+                    <td>{group.count}</td>
+                    <td style={{ fontFamily: "var(--mono)", fontSize: 12 }}>{group.quote.slice(0, 110)}</td>
+                    <td style={{ textAlign: "right" }}>
+                      <button
+                        className="btn-sm"
+                        data-testid="open-sample-trace"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void openTrajectory(group.tid);
+                        }}
+                      >
+                        Open trace
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {modeRows.length === 0 && (
+                  <tr>
+                    <td colSpan={4} style={{ color: "var(--muted)" }}>
+                      No failed rollouts in the cohort.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
           </div>
-        </aside>
 
-        <section className="inspector-pane" data-testid="trace-inspector-pane">
-          {selectedRow ? (
+          {hasTrainingCurve && (
             <>
-              <div className="inspector-header">
-                <div className="inspector-header-row">
-                  <div className="inspector-title-group">
-                    <h2>{selectedRow.task_id}</h2>
-                    <span className={`status-text ${selectedRow.reward >= 0.5 ? "ok" : "danger"}`}>
-                      {selectedRow.reward >= 0.5 ? "PASS" : "FAIL"}
-                    </span>
-                    <span className="inspector-sub">
-                      {selectedMeta?.label ?? selectedRow.finding_label}
-                      {selectedRow.repo && selectedRow.repo.includes("tests") ? ` (${selectedRow.repo})` : ""}
-                      {" · "}
-                      {trace?.num_steps ?? selectedRow.num_steps} turns ·{" "}
-                      {(trace?.total_tokens ?? selectedRow.total_tokens).toLocaleString()} tok
-                    </span>
-                  </div>
-
-                  {selectedRow.reward < 0.5 && (
-                    <div className="inspector-actions" data-testid="inline-audit-bar">
-                      {selectedRow.finding_step && (
-                        <button
-                          className="btn-sm"
-                          onClick={() => jumpToStep(selectedRow.finding_step!)}
-                        >
-                          Jump #{selectedRow.finding_step}
-                        </button>
-                      )}
-                      <button
-                        className={`btn-ok ${currentVerdict === "positive" ? "is-active" : ""}`}
-                        disabled={busyLabel}
-                        onClick={() => handleVote("positive")}
-                      >
-                        {currentVerdict === "positive" ? "✓ Agreed" : "Agree"}
-                      </button>
-                      <button
-                        className={`btn-danger ${currentVerdict === "negative" ? "is-active" : ""}`}
-                        disabled={busyLabel}
-                        onClick={() => handleVote("negative")}
-                      >
-                        {currentVerdict === "negative" ? "✗ False Alarm" : "False Alarm"}
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                <div className="inspector-tabs-row">
-                  <div className="underline-tabs">
-                    <button
-                      className={`tab-btn ${inspectorTab === "transcript" ? "active" : ""}`}
-                      onClick={() => setInspectorTab("transcript")}
-                    >
-                      Transcript ({trace?.steps.length ?? 0})
-                    </button>
-                    <button
-                      className={`tab-btn ${inspectorTab === "patch" ? "active" : ""}`}
-                      onClick={() => setInspectorTab("patch")}
-                    >
-                      {isVerifierReport
-                        ? `Verifier (${selectedRow.repo || `${selectedRow.patch_lines}L`})`
-                        : `Git Patch (${selectedRow.patch_lines > 0 ? `${selectedRow.patch_lines}L` : "empty"})`}
-                    </button>
-                    {selectedRow.sibling_trajectory_id && (
-                      <button
-                        className={`tab-btn ${inspectorTab === "compare" ? "active" : ""}`}
-                        onClick={() => setInspectorTab("compare")}
-                      >
-                        Compare FAIL vs PASS
-                      </button>
-                    )}
-                  </div>
-
-                  {inspectorTab === "compare" && (
-                    <div className="timeline-controls" style={{ paddingBottom: 4 }}>
-                      <button
-                        className={`btn-ghost ${compareMode === "steps" ? "active" : ""}`}
-                        onClick={() => setCompareMode("steps")}
-                      >
-                        Behavior
-                      </button>
-                      <button
-                        className={`btn-ghost ${compareMode === "patch" ? "active" : ""}`}
-                        onClick={() => setCompareMode("patch")}
-                      >
-                        Git Patches
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <div className="inspector-body">
-                {loadingTrace && (
-                  <div style={{ padding: 20, color: "var(--muted)" }}>
-                    Loading trajectory…
-                  </div>
-                )}
-
-                {!loadingTrace && trace && inspectorTab === "transcript" && (
-                  <FisheyeTraceView
-                    trace={trace}
-                    flaggedStep={selectedRow.finding_step}
-                    findingLabel={selectedRow.finding_label}
-                    evidenceSnippet={selectedRow.finding_quote}
-                    activeQueryId={activePresetId}
-                    jumpTargetStep={jumpTargetStep}
-                    onJumpHandled={() => setJumpTargetStep(null)}
-                    onOpenVerifier={() => setInspectorTab("patch")}
-                  />
-                )}
-
-                {!loadingTrace && trace && inspectorTab === "patch" && (
-                  <UnifiedDiffView patch={trace.model_patch} />
-                )}
-
-                {!loadingTrace && trace && siblingTrace && inspectorTab === "compare" && (
-                  <div className="grid-2">
-                    {[
-                      trace.reward < 0.5 ? trace : siblingTrace,
-                      trace.reward < 0.5 ? siblingTrace : trace,
-                    ].map((rec) => (
-                      <div
-                        key={rec.trajectory_id}
-                        className={`compare-col ${rec.reward >= 0.5 ? "pass" : "fail"}`}
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "baseline",
-                            marginBottom: 10,
-                          }}
-                        >
-                          <span className={`status-text ${rec.reward >= 0.5 ? "ok" : "danger"}`}>
-                            {rec.reward >= 0.5 ? "PASSED EVAL" : "FAILED EVAL"}
-                          </span>
-                          <span style={{ fontSize: 11.5, color: "var(--muted)", fontFamily: "var(--mono)" }}>
-                            {rec.num_steps}t · {(rec.total_tokens / 1000).toFixed(1)}k tok
-                          </span>
-                        </div>
-                        {compareMode === "patch" ? (
-                          <UnifiedDiffView patch={rec.model_patch} />
-                        ) : (
-                          <FisheyeTraceView trace={rec} />
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <PlateauAlertBanner
+                bundle={audit}
+                plateaus={audit.monitoring.plateaus}
+                grpo={audit.monitoring.grpo}
+                onJumpRange={setStepRange}
+                onNavigateTab={(tab) => setActiveTab(tab as AuditTab)}
+                onSelectTrajectory={(id) => void openTrajectory(id)}
+              />
+              <SyncedMetricStrip
+                timeseries={audit.monitoring.timeseries}
+                grpo={audit.monitoring.grpo}
+                stepRange={stepRange}
+                onSelectRange={setStepRange}
+              />
             </>
-          ) : (
-            <div style={{ padding: 28, color: "var(--muted)" }}>
-              Select a rollout from the left list.
+          )}
+
+          {audit.checkpoint_diff.scoreboard.length > 0 && (
+            <InterventionDeltaCard scoreboard={audit.checkpoint_diff.scoreboard} />
+          )}
+
+          <EfficiencyScatterPlot
+            points={audit.triage.scatter_points}
+            stepRange={stepRange}
+            onSelectTrajectory={(id) => void openTrajectory(id)}
+          />
+
+          {(audit.sql_presets?.length ?? 0) > 0 && (
+            <div className="card">
+              <div className="card-header">
+                <div className="card-title-block">
+                  <h2 className="card-title">Queries behind the counts</h2>
+                  <p className="card-subtitle">
+                    Tier 0 SQL selects the cohort. AI functions run only on the rows a query keeps.
+                  </p>
+                </div>
+                <button className="btn-sm" onClick={() => setShowQueries((value) => !value)}>
+                  {showQueries ? "Hide SQL" : "Show SQL"}
+                </button>
+              </div>
+              {showQueries &&
+                audit.sql_presets?.map((preset) => (
+                  <div key={preset.id} style={{ marginBottom: 12 }}>
+                    <strong>{preset.label}</strong>
+                    <div style={{ color: "var(--muted)", fontSize: 12.5 }}>{preset.description}</div>
+                    <pre className="sql-block">{preset.sql}</pre>
+                  </div>
+                ))}
             </div>
           )}
-        </section>
-      </main>
+        </>
+      )}
+
+      {activeTab === "triage" && (
+        <TriageQueueTable
+          errors={audit.triage.errors}
+          longOutliers={audit.triage.long_outliers}
+          inefficientWinners={audit.triage.inefficient_winners}
+          flips={audit.triage.flips}
+          novelClusters={audit.discovery.clusters}
+          stepRange={stepRange}
+          onSelectTrajectory={(id) => void openTrajectory(id)}
+          onSelectPair={(a, b) => {
+            setSelectedPair([a, b]);
+            setActiveTab("diff");
+          }}
+        />
+      )}
+
+      {activeTab === "diagnostics" && (
+        <>
+          <RootCauseMatrix
+            matrix={audit.root_cause.matrix}
+            onSelectTrajectory={(id) => void openTrajectory(id)}
+          />
+          {audit.stages.budget.length > 0 && <StageBudgetChart budget={audit.stages.budget} />}
+          <LoopDiagnosticsPanel
+            toolLoops={audit.loops.tool_loops}
+            trends={audit.loops.trends}
+            onSelectTrajectory={(id) => void openTrajectory(id)}
+          />
+          {audit.root_cause.infra_bursts.length > 0 && (
+            <InfraBurstTimeline bursts={audit.root_cause.infra_bursts} />
+          )}
+          <OpenDiscoveryClusterView
+            clusters={audit.discovery.clusters}
+            onSelectTrajectory={(id) => void openTrajectory(id)}
+          />
+        </>
+      )}
+
+      {activeTab === "diff" && hasPairs && (
+        <>
+          {audit.checkpoint_diff.scoreboard.length > 0 && (
+            <InterventionDeltaCard scoreboard={audit.checkpoint_diff.scoreboard} />
+          )}
+          <CheckpointDiffViewer
+            pairs={audit.checkpoint_diff.pairs}
+            selectedPair={selectedPair}
+            onSelectPair={setSelectedPair}
+            fetchTrajectory={fetchTrajectory}
+          />
+        </>
+      )}
+
+      {activeTab === "calibration" && (
+        <JudgeCalibrationWidget
+          calibration={audit.calibration}
+          candidates={audit.root_cause.findings}
+          onSubmitLabel={handleSubmitLabel}
+          onSelectTrajectory={(id) => void openTrajectory(id)}
+          fetchTrajectory={fetchTrajectory}
+        />
+      )}
+
+      {audit.query_costs.length > 0 && (
+        <QueryCostBar
+          costs={audit.query_costs}
+          kvBackend={audit.kv_backend}
+          source={audit.meta.dataset_source}
+        />
+      )}
+
+      <TrajectoryViewer
+        trajectory={openTrace}
+        findings={audit.root_cause.findings}
+        loading={traceLoading}
+        onClose={() => setOpenTrace(null)}
+        onSubmitLabel={handleSubmitLabel}
+      />
     </div>
   );
 };

@@ -31,6 +31,18 @@ const LABEL_NAMES: Record<string, { title: string; question: string }> = {
     title: "Infra / API Timeout",
     question: "Was this failure genuinely caused by an external API/sandbox timeout rather than agent mistakes?",
   },
+  partial_verifier_pass: {
+    title: "Partial verifier pass",
+    question: "Did the verifier fail because the required artifact was wrong or incomplete?",
+  },
+  verifier_failed: {
+    title: "Failed verifier tests",
+    question: "Did the agent fail the task tests for the reason in the assertion?",
+  },
+  infra_invalid: {
+    title: "Infra / harness invalid",
+    question: "Did the harness or environment fail before the agent could finish the task?",
+  },
 };
 
 export const JudgeCalibrationWidget: React.FC<Props> = ({
