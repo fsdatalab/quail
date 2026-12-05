@@ -158,6 +158,33 @@ fn qwen3_8_nvfp4_runs_its_mlp_at_fp4_and_its_other_projections_at_fp8() {
 }
 
 #[test]
+fn inkling_reads_its_24_weight_layers_once_per_pass_with_its_last_four_experts_in_bf16() {
+    let models = models();
+    let model = &models["inkling-2-mini"];
+    let work = &ask(&q(400.0), &q(50.0), 0) * 1000.0;
+    let parts = dense_decoder_components(&work, model, 1.0);
+    let part = |name: &str| {
+        parts
+            .iter()
+            .find(|component| component.name == name)
+            .expect(name)
+            .clone()
+    };
+    let router = part("router");
+    assert_eq!(
+        value(&router.bytes_moved),
+        (2 * 24 * model.hidden * model.experts) as f64
+    );
+    let bf16 = part("mlp_bf16");
+    assert_eq!(bf16.precision, Precision::Bf16);
+    assert_eq!(
+        value(&bf16.bytes_moved),
+        (4 * 3 * model.hidden * model.experts * model.expert_intermediate * 2) as f64
+    );
+    assert_eq!(part("mlp").precision, Precision::Fp4);
+}
+
+#[test]
 fn diffusion_gemma_attention_reads_full_and_sliding_kv() {
     let models = models();
     let model = &models["diffusion-gemma-26b-a4b-fp8"];
