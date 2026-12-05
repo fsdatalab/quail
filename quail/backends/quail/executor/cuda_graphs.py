@@ -346,12 +346,8 @@ class PiecewiseGraphs:
             if buffers.sliding_writes is not None:
                 buffers.sliding_writes.copy(None)
             num_pieces = len(self.pipeline.layers) + 1
-            capture_context = getattr(
-                self.pipeline, "graph_capture_context", None)
-            from contextlib import nullcontext
             with (torch.cuda.stream(stream), torch.inference_mode(),
-                  self.pipeline.forward_context(buffers.num_tokens),
-                  nullcontext() if capture_context is None else capture_context()):
+                  self.pipeline.forward_context(buffers.num_tokens)):
                 for index in range(num_pieces):
                     buffers.piece(self.pipeline, index, copy_tail=copy_tail)
                 graphs = []

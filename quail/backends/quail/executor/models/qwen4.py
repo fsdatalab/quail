@@ -12,7 +12,7 @@ streams into the output hidden state for the LM head.
 from __future__ import annotations
 
 import math
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 
 from quail.backends.quail.executor.attention import Engine
 from quail.backends.quail.executor.gdn import (
@@ -55,7 +55,6 @@ from quail.backends.quail.executor.moe import init_moe_workspace
 from quail.common.budgets import kernel_index_cap
 
 _HC_TRITON_UP_MIN_ROWS = 512
-_H100_GRAPH_TRITON_MOE_MAX_ROWS = 4096
 _B200_SHARED_OVERLAP_MIN_ROWS = 8192
 _H100_GROUPED_QSA_MAX_SEQ_LEN = 65536
 
@@ -329,15 +328,12 @@ class Qwen4Pipeline(ModelPipeline):
         self.gdn_fused_weights = {}
         self.shared_fused_weights = {}
         self._is_blackwell = False
-        self._in_graph_capture = False
         self._graph_ple_prefetched = {}
         self._detect_device_arch()
         self._fuse_qkv_index_weights()
         self._fuse_shared_expert_weights()
         if self._is_blackwell:
             self._fuse_gdn_in_weights()
-        else:
-            self._configure_hopper_graph_moe()
         if spec.experts:
             init_moe_workspace()
             self.warm_tokens += (4096, 8192, 16384)
@@ -363,40 +359,6 @@ class Qwen4Pipeline(ModelPipeline):
         if weight is not None and weight.is_cuda:
             cap = torch.cuda.get_device_capability(weight.device)
             self._is_blackwell = cap[0] >= 10
-
-    def _configure_hopper_graph_moe(self) -> None:
-        pipeline = self
-        for layer in self.layers:
-            moe_experts = getattr(layer.mlp, "experts", None)
-            routed = getattr(moe_experts, "routed_experts", None)
-            method = getattr(routed, "quant_method", None)
-            kernel = getattr(method, "moe_kernel", None)
-            experts = getattr(kernel, "fused_experts", None)
-            if (
-                experts is not None
-                and type(experts).__name__ == "TritonOrDeepGemmExperts"
-                and hasattr(experts, "fallback_experts")
-                and hasattr(experts, "_select_experts_impl")
-                and not getattr(experts, "_quail_hopper_graph_dispatch", False)
-            ):
-                original_select = experts._select_experts_impl
-
-                def _select(
-                    hidden_states,
-                    w1,
-                    w2,
-                    _orig=original_select,
-                    _fallback=experts.fallback_experts,
-                ):
-                    if (
-                        pipeline._in_graph_capture
-                        and hidden_states.shape[0] <= _H100_GRAPH_TRITON_MOE_MAX_ROWS
-                    ):
-                        return _fallback
-                    return _orig(hidden_states, w1, w2)
-
-                experts._select_experts_impl = _select
-                experts._quail_hopper_graph_dispatch = True
 
     def _fuse_shared_expert_weights(self) -> None:
         import torch
@@ -1693,16 +1655,6 @@ class Qwen4Pipeline(ModelPipeline):
             self.final_mixer, final_hidden, final_block, final_inj
         )
         return sample_hidden
-
-    @contextmanager
-    def graph_capture_context(self):
-        """Mark capture scope so Hopper graphs select TritonExperts at M <= 4096."""
-        previous = self._in_graph_capture
-        self._in_graph_capture = True
-        try:
-            yield
-        finally:
-            self._in_graph_capture = previous
 
     def prepare_graph_chunk(self, chunk) -> None:
         """Prepare PLE/QSA state and launch PLE UVA prefetch before graph replay."""
