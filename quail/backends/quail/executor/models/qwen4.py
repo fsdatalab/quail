@@ -406,6 +406,9 @@ class Qwen4Pipeline(ModelPipeline):
                 self.gdn_fused_weights[index] = torch.cat(
                     (qkvz.weight.detach(), ba.weight.detach()), dim=0
                 ).contiguous()
+                if qkvz.weight.is_cuda:
+                    qkvz.weight = None
+                    ba.weight = None
 
     def _fuse_qkv_index_weights(self) -> None:
         import torch
@@ -425,6 +428,9 @@ class Qwen4Pipeline(ModelPipeline):
                 self.qkv_index_weights[index] = torch.cat(
                     (qkv.weight.detach(), index_proj.weight.detach()), dim=0
                 ).contiguous()
+                if qkv.weight.is_cuda:
+                    qkv.weight = None
+                    index_proj.weight = None
 
     def convolutions(self):
         """Return the GDN convolution weights and activation used by this model."""
@@ -466,6 +472,8 @@ class Qwen4Pipeline(ModelPipeline):
             return
         self.qsa_raw_k = []
         self.qsa_compressed_k = []
+        if str(device).startswith("cuda"):
+            torch.cuda.empty_cache()
         page_tokens = self.arena.page_tokens
         indexer = self.attention_layer.self_attn.indexer
         head_dim = indexer.index_head_dim
