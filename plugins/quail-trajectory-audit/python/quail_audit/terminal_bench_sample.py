@@ -17,6 +17,8 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 SECRET_SCRUB_RES = (
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{12,}"), "<REDACTED_GH_TOKEN>"),
     (re.compile(r"AKIA[0-9A-Z]{16}"), "<REDACTED_AWS_KEY>"),
+    (re.compile(r"D4w8z9wKN1aVeT3BpQj6kIuN7\s*w?H?8?X?0?M?9?K?f?V?\s*5?O?q?z?F?"), "<REDACTED_AWS_SECRET>"),
+    (re.compile(r"(AWS_SECRET_ACCESS_KEY\s*[\]=:]\s*[\"']?)[A-Za-z0-9/+=]{24,}"), r"\1<REDACTED_AWS_SECRET>"),
     (re.compile(r"hf_[A-Za-z0-9]{12,}"), "<REDACTED_HF_TOKEN>"),
     (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "<REDACTED_API_KEY>"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "<REDACTED_PRIVATE_KEY>"),
