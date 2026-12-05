@@ -495,6 +495,20 @@ impl PhysicalNode {
         }
     }
 
+    pub fn is_preconditioned(&self) -> bool {
+        self.precondition().is_some()
+            || self.alternative().is_some()
+            || matches!(self, PhysicalNode::AiFilter(node) if node.attributes.disjunction.is_some())
+    }
+
+    pub fn asked_rows(&self) -> AskedRows {
+        let short_circuit = match self {
+            PhysicalNode::AiFilter(node) => node.attributes.short_circuit,
+            _ => false,
+        };
+        AskedRows::new(self.precondition(), self.alternative(), short_circuit)
+    }
+
     pub fn answer(&self) -> Option<&String> {
         match self {
             PhysicalNode::AiFilter(node) => node.attributes.answer.as_ref(),
@@ -810,7 +824,14 @@ pub fn resident_inputs(nodes: &[PhysicalNode], pipelines: &Pipelines) -> BTreeSe
             continue;
         };
         if members[0] != index {
-            resident.insert(node.id().to_string());
+            let asked = node.asked_rows();
+            if members
+                .iter()
+                .take_while(|member| **member != index)
+                .any(|member| nodes[*member].asked_rows().reads_rows_of(&asked))
+            {
+                resident.insert(node.id().to_string());
+            }
             continue;
         }
         let alias = node.document_aliases()[0].clone();

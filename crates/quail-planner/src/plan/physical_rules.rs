@@ -184,6 +184,9 @@ fn set_pass_groups(
         if !seen.insert(pipeline) {
             continue;
         }
+        let gated = pipelines.members[pipeline]
+            .iter()
+            .any(|member| nodes[*member].is_preconditioned());
         for chain in chains(nodes, &pipelines.members[pipeline]) {
             let alias = nodes[chain[0]].document_aliases()[0].clone();
             let summary = AliasStats::summarize(context.lengths(&alias)?, model.sliding_window);
@@ -207,19 +210,23 @@ fn set_pass_groups(
                 .iter()
                 .map(|member| pass_question_tokens(&nodes[*member], state_tail))
                 .collect();
-            let chosen = choose_pass_groups(
-                &questions,
-                &kept,
-                rows[0],
-                state + summary.mean(),
-                state as i64 + summary.maximum,
-                model,
-                &context.device,
-                chunk,
-                model.set_size as usize,
-                header,
-            )
-            .map_err(CompileError::new)?;
+            let chosen = if gated {
+                (0..chain.len()).collect()
+            } else {
+                choose_pass_groups(
+                    &questions,
+                    &kept,
+                    rows[0],
+                    state + summary.mean(),
+                    state as i64 + summary.maximum,
+                    model,
+                    &context.device,
+                    chunk,
+                    model.set_size as usize,
+                    header,
+                )
+                .map_err(CompileError::new)?
+            };
             for (member, group) in chain.iter().zip(&chosen) {
                 groups.insert(nodes[*member].id().to_string(), first + *group as i64);
             }

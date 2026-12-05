@@ -240,6 +240,30 @@ tagged_struct! {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AskedRows {
+    precondition: Option<ValueExpression>,
+    skipped: Option<ValueExpression>,
+}
+
+impl AskedRows {
+    pub fn new(
+        precondition: Option<&ValueExpression>,
+        alternative: Option<&ValueExpression>,
+        short_circuit: bool,
+    ) -> Self {
+        AskedRows {
+            precondition: precondition.cloned(),
+            skipped: alternative.filter(|_| short_circuit).cloned(),
+        }
+    }
+
+    pub fn reads_rows_of(&self, later: &AskedRows) -> bool {
+        self.skipped.is_none()
+            && (self.precondition.is_none() || self.precondition == later.precondition)
+    }
+}
+
 tagged_struct! {
     Equality(EqualityFields, EqualityTagged) = "quail.common.expressions.Equality" | "quail.logical.expressions.Equality" {
         left: ValueExpression,

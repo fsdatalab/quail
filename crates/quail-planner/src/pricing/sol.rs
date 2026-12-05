@@ -844,14 +844,13 @@ impl<'a, 'c> Estimate<'a, 'c> {
                 }
                 reached = Some(found);
             }
-            let mut previous: Option<usize> = None;
             for (place, index) in ordered.iter().enumerate() {
                 if let Some(reached) = &reached {
                     rows = reached[place].clone();
                 }
                 let step = &steps[*index];
-                let first = previous.is_none_or(|previous| !resident_after(&steps[previous], step));
-                previous = Some(*index);
+                let first =
+                    !resident_after(ordered[..place].iter().map(|index| &steps[*index]), step);
                 let (passed, stage_work, asked) = match &step.key {
                     StepKey::Position(position) => {
                         let predicate = &predicates[*position];
