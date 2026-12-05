@@ -1,0 +1,52 @@
+name = "qwen4-35b-a3b-fp8"
+params = 2_767_000_000
+layers = 40
+hidden = 2048
+num_q_heads = 16
+num_kv_heads = 2
+d_head = 256
+ffn_width = 512
+experts = 256
+experts_active = 8
+expert_intermediate = 512
+w_bytes = 1.0
+hf_name = "Qwen/Qwen4-35B-A3B-FP8"
+revision = "4d35041fcd017a5608bd83bb65388757919d029c"
+# BF16 K+V (2.0) plus QSA raw/compressed indexer cache (0.3125).
+kv_bytes = 2.3125
+# Measured GPU-resident weights on H100 with the 20.5 GB PLE N-gram table pinned in host RAM.
+w_mem_bytes = 39_317_257_216
+vocab = 248_320
+tied_head = false
+weight_precision = "fp8"
+arch = "qwen4"
+layer_kinds = [
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+]
+max_num_seqs = 512
+chunk_cap_tokens = 32_768
+moe_backend = "triton"
+vision_tower = true
+vision_mem_bytes = 2_450_000_000
+image_patch_pixels = 16
+image_merge = 2
+image_min_pixels = 65_536
+image_max_pixels = 16_777_216
+attn_output_gate = true
+gdn_key_heads = 16
+gdn_value_heads = 32
+gdn_key_dim = 128
+gdn_value_dim = 128
+conv_width = 4
+turn_prefix = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are an expert at text analysis<|im_end|>\n<|im_start|>user\n"
+turn_suffix = "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+prompt_format = "qwen4-chat-text-analysis-v1"
