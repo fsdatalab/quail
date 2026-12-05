@@ -55,6 +55,7 @@ from quail.common.budgets import kernel_index_cap
 
 _HC_TRITON_UP_MIN_ROWS = 512
 _H100_TRITON_MOE_MAX_ROWS = 4096
+_B200_SHARED_OVERLAP_MIN_ROWS = 8192
 
 
 def _gemma_norm_cpu(x, weight, eps: float):
@@ -341,6 +342,8 @@ class Qwen4Pipeline(ModelPipeline):
         self.ple_ngram_context = {}
         self._ple_conv_weights = {}
         self._ple_stream = None
+        self._shared_stream = None
+        self._shared_events = None
         self._qsa_pages = -1
         self.qsa_raw_k = []
         self.qsa_compressed_k = []
@@ -1422,6 +1425,29 @@ class Qwen4Pipeline(ModelPipeline):
 
     def _moe(self, mlp, x):
         if hasattr(mlp, "shared_expert") and mlp.shared_expert is not None:
+            if (
+                x.is_cuda
+                and self._is_blackwell
+                and x.shape[0] >= _B200_SHARED_OVERLAP_MIN_ROWS
+            ):
+                import torch
+
+                if self._shared_stream is None:
+                    self._shared_stream = torch.cuda.Stream(device=x.device)
+                    self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
+                main = torch.cuda.current_stream(x.device)
+                ready_in, ready_out = self._shared_events
+                ready_in.record(main)
+                with torch.cuda.stream(self._shared_stream):
+                    ready_in.wait(self._shared_stream)
+                    x.record_stream(self._shared_stream)
+                    shared, shared_gate = self._run_shared_expert(mlp, x)
+                    ready_out.record(self._shared_stream)
+                routed = mlp.experts(hidden_states=x, router_logits=x)
+                ready_out.wait(main)
+                shared.record_stream(main)
+                shared_gate.record_stream(main)
+                return GatedSharedMoEOutput(routed, shared, shared_gate)
             shared, shared_gate = self._run_shared_expert(mlp, x)
             routed = mlp.experts(hidden_states=x, router_logits=x)
             return GatedSharedMoEOutput(routed, shared, shared_gate)
