@@ -619,6 +619,28 @@ rows 5
     assert "filter → classify over r" in _chains(caplog)
 
 
+def test_a_pipeline_prices_the_documents_no_earlier_guard_read(session):
+    def estimate(guard):
+        return session.sql(
+            f"SELECT r.id, CASE WHEN r.long THEN {TONE} END AS t, "
+            f"CASE WHEN {guard} THEN AI_MAP(r.body, 'Summarize.') END AS s "
+            "FROM reviews r").plan().estimated_seconds
+
+    assert estimate("NOT r.long") > estimate("r.long")
+
+
+def test_set_attention_plans_guarded_ai_filters_in_passes_of_their_own():
+    session = quail.Session(EngineConfig(model="d1-2b-bf16", device="h100-sxm"),
+                            tokenizer=TOKENIZER)
+    session.register("reviews",
+                     quail.DocumentProvider.from_table(REVIEWS, id_col="id"))
+    physical = session.sql(
+        f"SELECT r.id, CASE WHEN r.long THEN {KIND} END AS k, "
+        f"CASE WHEN NOT r.long THEN {LONG} END AS l FROM reviews r").explain()
+    session.close()
+    assert "Passes on r: [ai_filter:r] -> [ai_filter:r:1]" in physical
+
+
 def test_set_attention_asks_guarded_ai_filters_in_passes_of_their_own(caplog):
     caplog.set_level("INFO", logger="quail")
     config = EngineConfig(model="d1-2b-bf16", device="h100-sxm")

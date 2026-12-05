@@ -9,7 +9,7 @@ use crate::cost::sol::{speed_of_light, unrounded_seconds};
 use crate::cost::statistics::AliasStats;
 use crate::cost::work::Quantity;
 use crate::cost::work::{Work, ask, scan};
-use crate::physical::{FilterPredicate, Prompt, ValueExpression};
+use crate::physical::{AskedRows, FilterPredicate, Prompt, ValueExpression};
 
 use crate::context::PlanningContext;
 use crate::error::CompileError;
@@ -45,6 +45,7 @@ pub struct TableStep {
     pub document_head: Vec<i64>,
     pub reads: Vec<String>,
     pub answer: Option<String>,
+    pub asked: AskedRows,
 }
 
 impl TableStep {
@@ -65,6 +66,11 @@ impl TableStep {
             document_head,
             reads: precondition_reads(predicate.precondition.iter().chain(&predicate.alternative)),
             answer: predicate.answer.clone(),
+            asked: AskedRows::new(
+                predicate.precondition.as_ref(),
+                predicate.alternative.as_ref(),
+                predicate.short_circuit,
+            ),
         }
     }
 
@@ -87,8 +93,14 @@ impl TableStep {
     }
 }
 
-pub fn resident_after(previous: &TableStep, step: &TableStep) -> bool {
-    previous.document_head == step.document_head
+pub fn resident_after<'a>(
+    earlier: impl DoubleEndedIterator<Item = &'a TableStep>,
+    step: &TableStep,
+) -> bool {
+    earlier
+        .rev()
+        .take_while(|before| before.document_head == step.document_head)
+        .any(|before| before.asked.reads_rows_of(&step.asked))
 }
 
 pub fn column_step_kind(kind: &str) -> &'static str {
@@ -217,6 +229,7 @@ pub fn table_steps(
             document_head: head(&call.prompt)?,
             reads: precondition_reads(&column.precondition),
             answer: Some(column.name.clone()),
+            asked: AskedRows::new(column.precondition.as_ref(), None, false),
         });
     }
     Ok(steps)
@@ -395,8 +408,9 @@ fn searched_order(
             {
                 0.0
             }
-            Some(previous) => {
-                let fresh = !resident_after(&steps[previous], step);
+            Some(_) => {
+                let fresh =
+                    !resident_after(reached.ordered.iter().map(|index| &steps[*index]), step);
                 cost(index, if asked > 0.0 { asked } else { 1.0 }, fresh)?
             }
         };
@@ -1076,7 +1090,6 @@ pub fn filter_works(
         let prefix = Quantity::Scalar(statistics.pre as f64 + stats.mean_document_tokens());
         let mut flow = RowFlow::new(stats.num_documents as f64);
         let mut total = Work::default();
-        let mut previous: Option<&TableStep> = None;
         let steps = step_orders
             .iter()
             .find(|(owner, _)| owner == alias)
@@ -1092,7 +1105,7 @@ pub fn filter_works(
                     model.canvas_tokens,
                 )?;
                 let question = Quantity::Scalar(question as f64);
-                let resident = previous.is_some_and(|before| resident_after(before, step));
+                let resident = resident_after(steps[..index].iter(), step);
                 let operation = if resident {
                     ask(&prefix, &question, model.sliding_window)
                 } else {
@@ -1103,7 +1116,6 @@ pub fn filter_works(
                 total = &total + &(&operation * asked);
             }
             step.pass(&mut flow, &steps[index + 1..]);
-            previous = Some(step);
         }
         works.push((alias.clone(), total));
     }
