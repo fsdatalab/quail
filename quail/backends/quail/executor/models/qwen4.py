@@ -314,7 +314,12 @@ class Qwen4Pipeline(ModelPipeline):
         ]
         self.qsa_slots = {index: slot for slot, index in enumerate(qsa_layers)}
         self.qkv_index_weights = {}
+        self.gdn_fused_weights = {}
+        self._is_blackwell = False
+        self._detect_device_arch()
         self._fuse_qkv_index_weights()
+        if self._is_blackwell:
+            self._fuse_gdn_in_weights()
         if spec.experts:
             init_moe_workspace()
             self.warm_tokens += (4096, 8192, 16384)
@@ -324,9 +329,38 @@ class Qwen4Pipeline(ModelPipeline):
         self.ple_conv_state = {}
         self.ple_ngram_context = {}
         self._ple_stream = None
+        self._shared_stream = None
+        self._shared_events = None
         self._qsa_pages = -1
         self.qsa_raw_k = []
         self.qsa_compressed_k = []
+
+    def _detect_device_arch(self) -> None:
+        import torch
+
+        weight = getattr(self.embed, "weight", None)
+        if weight is not None and weight.is_cuda:
+            cap = torch.cuda.get_device_capability(weight.device)
+            self._is_blackwell = cap[0] >= 10
+
+    def _fuse_gdn_in_weights(self) -> None:
+        import torch
+
+        for index in self.gdn_slots:
+            mixer = self.layers[index].linear_attn
+            qkvz = mixer.in_proj_qkvz
+            ba = mixer.in_proj_ba
+            if (
+                hasattr(qkvz, "weight")
+                and hasattr(ba, "weight")
+                and qkvz.weight.dtype == torch.bfloat16
+                and ba.weight.dtype == torch.bfloat16
+                and getattr(qkvz, "bias", None) is None
+                and getattr(ba, "bias", None) is None
+            ):
+                self.gdn_fused_weights[index] = torch.cat(
+                    (qkvz.weight.detach(), ba.weight.detach()), dim=0
+                ).contiguous()
 
     def _fuse_qkv_index_weights(self) -> None:
         import torch
@@ -453,7 +487,8 @@ class Qwen4Pipeline(ModelPipeline):
         if xn.is_cuda:
             w_up = hc.input_mix_weight_up.weight
             if (
-                xn.shape[0] >= _HC_TRITON_UP_MIN_ROWS
+                not self._is_blackwell
+                and xn.shape[0] >= _HC_TRITON_UP_MIN_ROWS
                 and hc.num_streams == 4
                 and w_up.dtype == xn.dtype
                 and w_up.shape[1] % 32 == 0
@@ -503,7 +538,9 @@ class Qwen4Pipeline(ModelPipeline):
             block = block.unsqueeze(-2)
         return (res + block).flatten(-2).to(hidden.dtype)
 
-    def _hc_combine_and_mix(self, hc, hidden, block_output, injection):
+    def _hc_combine_and_mix(
+        self, hc, hidden, block_output, injection, *, inplace: bool = False
+    ):
         if hidden.is_cuda:
             hidden, xn = hc_combine_norm(
                 hidden,
@@ -512,6 +549,7 @@ class Qwen4Pipeline(ModelPipeline):
                 hc.hc_norm.weight,
                 hc.rms_norm_eps,
                 hc.num_streams,
+                inplace=inplace,
             )
         else:
             hidden = self._hc_combine(hc, hidden, block_output, injection)
@@ -667,8 +705,18 @@ class Qwen4Pipeline(ModelPipeline):
         return gated
 
     def _gdn(self, index: int, mixer, x, phases):
-        mixed = self._linear(x, mixer.in_proj_qkvz)
-        beta_alpha = self._linear(x, mixer.in_proj_ba)
+        fused_w = self.gdn_fused_weights.get(index)
+        if fused_w is not None:
+            import torch.nn.functional as F
+
+            combined = F.linear(x, fused_w)
+            mixed, beta_alpha = combined.split(
+                [mixer.conv_dim + mixer.value_dim, 2 * self.spec.gdn_value_heads],
+                dim=-1,
+            )
+        else:
+            mixed = self._linear(x, mixer.in_proj_qkvz)
+            beta_alpha = self._linear(x, mixer.in_proj_ba)
         qkv, z = mixed.split([mixer.conv_dim, mixer.value_dim], dim=-1)
         b, a = beta_alpha.chunk(2, dim=-1)
         conv_weight = mixer.conv1d.weight
@@ -813,6 +861,206 @@ class Qwen4Pipeline(ModelPipeline):
                 out[r] = torch.einsum("hk,khd->hd", weights, v_sel.float()).to(q3.dtype)
         return (out.reshape(rows, -1) * torch.sigmoid(gate)).to(q3.dtype)
 
+    def _qsa_split_plan(self, unified, budget_limit: int, device):
+        import numpy as np
+        import torch
+
+        cu_q_host = unified.get("cu_q_host")
+        used_host = unified.get("used_host")
+        if cu_q_host is None or used_host is None:
+            return None
+        num_seqs = len(used_host)
+        dense_parts, sparse_parts = [], []
+        dense_cu, sparse_cu = [0], [0]
+        dense_used, dense_seqs, sparse_seqs, sparse_t2r = [], [], [], []
+        for req in range(num_seqs):
+            q_start = int(cu_q_host[req])
+            q_end = int(cu_q_host[req + 1])
+            q_len = q_end - q_start
+            seen = int(used_host[req])
+            start_position = seen - q_len
+            dense_len = max(0, min(q_len, budget_limit - start_position))
+            if dense_len > 0:
+                dense_parts.append(
+                    np.arange(q_start, q_start + dense_len, dtype=np.int64)
+                )
+                dense_cu.append(dense_cu[-1] + dense_len)
+                dense_used.append(start_position + dense_len)
+                dense_seqs.append(req)
+            sparse_len = q_len - dense_len
+            if sparse_len > 0:
+                sparse_parts.append(
+                    np.arange(q_start + dense_len, q_end, dtype=np.int64)
+                )
+                sparse_cu.append(sparse_cu[-1] + sparse_len)
+                sparse_seqs.append(req)
+                sparse_t2r.extend([len(sparse_seqs) - 1] * sparse_len)
+        if not dense_parts:
+            return None
+        dense_rows = torch.from_numpy(np.concatenate(dense_parts)).to(device)
+        dense_seq_t = torch.tensor(dense_seqs, dtype=torch.long, device=device)
+        plan = dict(
+            dense_rows=dense_rows,
+            dense_cu_q=torch.tensor(dense_cu, dtype=torch.int32, device=device),
+            dense_max_q=max(b - a for a, b in zip(dense_cu, dense_cu[1:])),
+            dense_used=torch.tensor(dense_used, dtype=torch.int32, device=device),
+            dense_max_used=max(dense_used),
+            dense_table=unified["table"].index_select(0, dense_seq_t),
+            sparse_rows=None,
+        )
+        if sparse_parts:
+            sparse_rows = torch.from_numpy(np.concatenate(sparse_parts)).to(device)
+            sparse_seq_t = torch.tensor(sparse_seqs, dtype=torch.long, device=device)
+            plan.update(
+                sparse_rows=sparse_rows,
+                sparse_cu_q=torch.tensor(sparse_cu, dtype=torch.int32, device=device),
+                sparse_max_q=max(b - a for a, b in zip(sparse_cu, sparse_cu[1:])),
+                sparse_table=unified["table"].index_select(0, sparse_seq_t),
+                sparse_token_to_req=torch.tensor(
+                    sparse_t2r, dtype=torch.int32, device=device
+                ),
+            )
+        return plan
+
+    def _qsa_sparse_cuda(
+        self,
+        attn,
+        q3,
+        k3,
+        v3,
+        gate,
+        index_q_raw,
+        positions,
+        positions_1d,
+        comp_cache,
+        meta,
+        unified,
+        max_seq_len: int,
+    ):
+        import torch
+
+        rows = q3.shape[0]
+        indexer = attn.indexer
+        budget_limit = indexer.token_topk + indexer.compress_ratio - 1
+        self.engine.write_kv(k3, v3, meta)
+        kp, vp = self.arena.paged_kv(meta["layer"])
+        if "_qsa_split" not in meta:
+            meta["_qsa_split"] = self._qsa_split_plan(
+                unified, budget_limit, q3.device
+            )
+        split = meta["_qsa_split"]
+        if split is not None:
+            out = torch.empty_like(q3)
+            dense_rows = split["dense_rows"]
+            dense_out = self.engine._paged(
+                q3.index_select(0, dense_rows),
+                kp,
+                vp,
+                split["dense_cu_q"],
+                split["dense_max_q"],
+                split["dense_used"],
+                split["dense_max_used"],
+                split["dense_table"],
+                causal=True,
+                softmax_scale=attn.scaling,
+            )
+            dense_gated = sigmoid_gate(
+                dense_out.reshape(dense_rows.numel(), -1).contiguous(),
+                gate.index_select(0, dense_rows),
+            ).view(dense_rows.numel(), attn.num_heads, attn.head_dim)
+            out.index_copy_(0, dense_rows, dense_gated)
+            sparse_rows = split["sparse_rows"]
+            if sparse_rows is not None:
+                sparse_positions = (
+                    positions.index_select(1, sparse_rows)
+                    if positions.ndim == 2
+                    else positions.index_select(0, sparse_rows)
+                )
+                sparse_positions_1d = positions_1d.index_select(0, sparse_rows)
+                q_index = qsa_index_q_norm_rope(
+                    index_q_raw.index_select(0, sparse_rows),
+                    sparse_positions,
+                    indexer.q_layernorm.weight,
+                    attn.rotary_emb,
+                    indexer.q_layernorm.variance_epsilon,
+                    out_dtype=comp_cache.dtype,
+                )
+                visible = (
+                    sparse_positions_1d.to(torch.int32) + 1
+                ) // indexer.compress_ratio
+                block_indices = qsa_select_blocks(
+                    q_index,
+                    comp_cache,
+                    split["sparse_table"],
+                    split["sparse_cu_q"],
+                    visible,
+                    max_query_len=split["sparse_max_q"],
+                    max_seq_len=max_seq_len,
+                    block_topk=indexer.block_topk,
+                    compress_ratio=indexer.compress_ratio,
+                )
+                sparse_out = qsa_sparse_paged_attention(
+                    q3.index_select(0, sparse_rows),
+                    kp,
+                    vp,
+                    block_indices,
+                    sparse_positions_1d,
+                    split["sparse_table"],
+                    split["sparse_token_to_req"],
+                    gate=gate.index_select(0, sparse_rows),
+                    compress_ratio=indexer.compress_ratio,
+                    softmax_scale=attn.scaling,
+                )
+                out.index_copy_(0, sparse_rows, sparse_out)
+            meta["layer"] += 1
+            return out.reshape(rows, -1)
+
+        q_index = qsa_index_q_norm_rope(
+            index_q_raw,
+            positions,
+            indexer.q_layernorm.weight,
+            attn.rotary_emb,
+            indexer.q_layernorm.variance_epsilon,
+            out_dtype=comp_cache.dtype,
+        )
+        visible = (positions_1d.to(torch.int32) + 1) // indexer.compress_ratio
+        block_indices = qsa_select_blocks(
+            q_index,
+            comp_cache,
+            unified["table"],
+            unified["cu_q"],
+            visible,
+            max_query_len=int(unified["max_q"]),
+            max_seq_len=max_seq_len,
+            block_topk=indexer.block_topk,
+            compress_ratio=indexer.compress_ratio,
+        )
+        cu_q = unified["cu_q"]
+        token_to_req = meta.get("_qsa_token_to_req")
+        if token_to_req is None:
+            lengths = cu_q[1:] - cu_q[:-1]
+            token_to_req = torch.repeat_interleave(
+                torch.arange(
+                    lengths.numel(), dtype=torch.int32, device=q3.device
+                ),
+                lengths,
+            )
+            meta["_qsa_token_to_req"] = token_to_req
+        gated = qsa_sparse_paged_attention(
+            q3,
+            kp,
+            vp,
+            block_indices,
+            positions_1d,
+            unified["table"],
+            token_to_req,
+            gate=gate,
+            compress_ratio=indexer.compress_ratio,
+            softmax_scale=attn.scaling,
+        ).reshape(rows, -1)
+        meta["layer"] += 1
+        return gated
+
     def _qsa(self, index: int, attn, x, positions, chunk):
         import torch
 
@@ -896,53 +1144,20 @@ class Qwen4Pipeline(ModelPipeline):
                 out = self.engine.attention_unified(q3, k3, v3, meta)
                 gated = sigmoid_gate(out.contiguous(), gate)
                 return self._linear(gated, attn.o_proj)
-            self.engine.write_kv(k3, v3, meta)
-            kp, vp = self.arena.paged_kv(meta["layer"])
-            q_index = qsa_index_q_norm_rope(
+            gated = self._qsa_sparse_cuda(
+                attn,
+                q3,
+                k3,
+                v3,
+                gate,
                 index_q_raw,
                 positions,
-                indexer.q_layernorm.weight,
-                attn.rotary_emb,
-                indexer.q_layernorm.variance_epsilon,
-                out_dtype=comp_cache.dtype,
-            )
-            positions_1d = chunk.positions
-            visible = (positions_1d.to(torch.int32) + 1) // indexer.compress_ratio
-            block_indices = qsa_select_blocks(
-                q_index,
+                chunk.positions,
                 comp_cache,
-                unified["table"],
-                unified["cu_q"],
-                visible,
-                max_query_len=int(unified["max_q"]),
-                max_seq_len=max_used,
-                block_topk=indexer.block_topk,
-                compress_ratio=indexer.compress_ratio,
+                meta,
+                unified,
+                max_used,
             )
-            cu_q = unified["cu_q"]
-            token_to_req = meta.get("_qsa_token_to_req")
-            if token_to_req is None:
-                lengths = cu_q[1:] - cu_q[:-1]
-                token_to_req = torch.repeat_interleave(
-                    torch.arange(
-                        lengths.numel(), dtype=torch.int32, device=q3.device
-                    ),
-                    lengths,
-                )
-                meta["_qsa_token_to_req"] = token_to_req
-            gated = qsa_sparse_paged_attention(
-                q3,
-                kp,
-                vp,
-                block_indices,
-                positions_1d,
-                unified["table"],
-                token_to_req,
-                gate=gate,
-                compress_ratio=indexer.compress_ratio,
-                softmax_scale=attn.scaling,
-            ).reshape(rows, -1)
-            meta["layer"] += 1
             return self._linear(gated, attn.o_proj)
 
         block_indices = self._qsa_update_and_select_cpu(
@@ -958,16 +1173,39 @@ class Qwen4Pipeline(ModelPipeline):
         meta["layer"] += 1
         return self._linear(gated, attn.o_proj)
 
+    def _run_shared_expert(self, mlp, x):
+        gate_up = self._linear(x, mlp.shared_expert.gate_up_proj)
+        act = (
+            silu_mul(gate_up)
+            if gate_up.is_cuda
+            else mlp.shared_expert.act_fn(gate_up)
+        )
+        shared = self._linear(act, mlp.shared_expert.down_proj)
+        shared_gate = self._linear(x, mlp.shared_expert_gate)
+        return shared, shared_gate
+
     def _moe(self, mlp, x):
         if hasattr(mlp, "shared_expert") and mlp.shared_expert is not None:
-            gate_up = self._linear(x, mlp.shared_expert.gate_up_proj)
-            act = (
-                silu_mul(gate_up)
-                if gate_up.is_cuda
-                else mlp.shared_expert.act_fn(gate_up)
-            )
-            shared = self._linear(act, mlp.shared_expert.down_proj)
-            shared_gate = self._linear(x, mlp.shared_expert_gate)
+            if x.is_cuda:
+                import torch
+
+                if self._shared_stream is None:
+                    self._shared_stream = torch.cuda.Stream(device=x.device)
+                    self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
+                main = torch.cuda.current_stream(x.device)
+                ready_in, ready_out = self._shared_events
+                ready_in.record(main)
+                with torch.cuda.stream(self._shared_stream):
+                    ready_in.wait(self._shared_stream)
+                    x.record_stream(self._shared_stream)
+                    shared, shared_gate = self._run_shared_expert(mlp, x)
+                    ready_out.record(self._shared_stream)
+                routed = mlp.experts(hidden_states=x, router_logits=x)
+                ready_out.wait(main)
+                shared.record_stream(main)
+                shared_gate.record_stream(main)
+                return GatedSharedMoEOutput(routed, shared, shared_gate)
+            shared, shared_gate = self._run_shared_expert(mlp, x)
             routed = mlp.experts(hidden_states=x, router_logits=x)
             return GatedSharedMoEOutput(routed, shared, shared_gate)
         return mlp(x)
@@ -1027,7 +1265,7 @@ class Qwen4Pipeline(ModelPipeline):
                 hidden = self._run_ple(index, hidden, prefetched, phases)
             if block_output is not None:
                 hidden, x, injection = self._hc_combine_and_mix(
-                    attn_hc, hidden, block_output, injection
+                    attn_hc, hidden, block_output, injection, inplace=True
                 )
             else:
                 hidden, x, injection = self._hc_mix(attn_hc, hidden)
@@ -1037,7 +1275,11 @@ class Qwen4Pipeline(ModelPipeline):
             else:
                 attn_out = self._qsa(index, layer.self_attn, x, positions, chunk)
             hidden, x, injection = self._hc_combine_and_mix(
-                layer.mlp_hyper_connection, hidden, attn_out, injection
+                layer.mlp_hyper_connection,
+                hidden,
+                attn_out,
+                injection,
+                inplace=True,
             )
             block_output = self._moe(layer.mlp, x)
         final = chunk.final_indices

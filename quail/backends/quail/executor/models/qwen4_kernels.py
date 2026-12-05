@@ -937,43 +937,6 @@ def _kernels() -> dict:
                 mask=store_mask,
             )
 
-    @triton.jit
-    def qsa_selected_len(
-        position, BLOCK_TOPK: tl.constexpr, COMPRESS_RATIO: tl.constexpr
-    ):
-        seq_len = tl.maximum(position.to(tl.int32) + 1, 0)
-        complete_blocks = tl.minimum(seq_len // COMPRESS_RATIO, BLOCK_TOPK)
-        tail = seq_len % COMPRESS_RATIO
-        return complete_blocks * COMPRESS_RATIO + tail
-
-    @triton.jit
-    def qsa_selected_tokens(
-        block_ids_row_ptr,
-        position,
-        columns,
-        BLOCK_TOPK: tl.constexpr,
-        COMPRESS_RATIO: tl.constexpr,
-    ):
-        seq_len = tl.maximum(position.to(tl.int32) + 1, 0)
-        visible = seq_len // COMPRESS_RATIO
-        expanded = tl.minimum(visible, BLOCK_TOPK) * COMPRESS_RATIO
-        tail_start = visible * COMPRESS_RATIO
-        tail_len = seq_len - tail_start
-        is_expanded = columns < expanded
-        block = tl.load(
-            block_ids_row_ptr + tl.minimum(columns // COMPRESS_RATIO, BLOCK_TOPK - 1),
-            mask=is_expanded,
-            other=-1,
-        )
-        tail_offset = columns - expanded
-        is_tail = (columns >= expanded) & (tail_offset < tail_len)
-        token = tl.where(
-            is_expanded,
-            block * COMPRESS_RATIO + columns % COMPRESS_RATIO,
-            tail_start + tail_offset,
-        )
-        return tl.where((is_expanded | is_tail) & (token >= 0), token, -1)
-
     @triton.jit(do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"])
     def qsa_sparse_paged_gqa_splitk_kernel(
         q_ptr,
@@ -1005,7 +968,6 @@ def _kernels() -> dict:
         num_rows,
         num_cache_blocks,
         num_requests,
-        TOPK: tl.constexpr,
         BLOCK_TOPK: tl.constexpr,
         COMPRESS_RATIO: tl.constexpr,
         PAGE_SIZE: tl.constexpr,
@@ -1014,9 +976,9 @@ def _kernels() -> dict:
         HEAD_DIM: tl.constexpr,
         NUM_QUERY_HEADS: tl.constexpr,
         NUM_SPLITS: tl.constexpr,
-        NUM_TILES: tl.constexpr,
         BLOCK_M: tl.constexpr,
-        BLOCK_N: tl.constexpr,
+        BLOCKS_PER_TILE: tl.constexpr,
+        NUM_STAGES: tl.constexpr,
         HAS_GATE: tl.constexpr,
         PDL: tl.constexpr,
     ):
@@ -1027,11 +989,12 @@ def _kernels() -> dict:
             tl.extra.cuda.gdc_wait()
         request = tl.load(token_to_req_ptr + row)
         safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
-        position = tl.load(positions_ptr + row)
-        valid_len = qsa_selected_len(position, BLOCK_TOPK, COMPRESS_RATIO)
+        position = tl.load(positions_ptr + row).to(tl.int32)
+        seq_len = tl.maximum(position + 1, 0)
+        visible_blocks = seq_len // COMPRESS_RATIO
+        num_sel_blocks = tl.minimum(visible_blocks, BLOCK_TOPK)
         head_offsets = tl.arange(0, BLOCK_M)
         dim_offsets = tl.arange(0, HEAD_DIM)
-        column_offsets = tl.arange(0, BLOCK_N)
         first_head = kv_head * GROUP_SIZE
         query = tl.load(
             q_ptr
@@ -1045,38 +1008,50 @@ def _kernels() -> dict:
         normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
         accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
         score_scale = softmax_scale * 1.4426950408889634
-        tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_len, TOPK), BLOCK_N))
-        for tile in range(split_id, tile_end, NUM_SPLITS):
-            columns = tile * BLOCK_N + column_offsets
-            selected_token = qsa_selected_tokens(
-                indices_ptr + row * stride_indices_row,
-                position,
-                columns,
-                BLOCK_TOPK,
-                COMPRESS_RATIO,
-            )
-            safe_token = tl.maximum(selected_token, 0)
-            valid = (request >= 0) & (request < num_requests) & (selected_token >= 0)
-            selected_page = safe_token // PAGE_SIZE
-            page_offset = safe_token % PAGE_SIZE
-            valid &= selected_page < PAGE_TABLE_WIDTH
+        blk_offs = tl.arange(0, BLOCKS_PER_TILE)
+        sub_offs = tl.arange(0, COMPRESS_RATIO)
+        tile_end = tl.cdiv(num_sel_blocks, BLOCKS_PER_TILE)
+        req_table_base = block_table_ptr + safe_request.to(tl.int64) * stride_table_req
+        index_row_base = indices_ptr + row * stride_indices_row
+        PAGE_BLOCKS: tl.constexpr = PAGE_SIZE // COMPRESS_RATIO
+        TILE_TOKENS: tl.constexpr = BLOCKS_PER_TILE * COMPRESS_RATIO
+        req_valid = (request >= 0) & (request < num_requests)
+        for tile in tl.range(split_id, tile_end, NUM_SPLITS, num_stages=NUM_STAGES):
+            b_position = tile * BLOCKS_PER_TILE + blk_offs
+            b_valid = req_valid & (b_position < num_sel_blocks)
+            blk_id = tl.load(index_row_base + b_position, mask=b_valid, other=-1)
+            b_valid &= blk_id >= 0
+            safe_blk = tl.maximum(blk_id, 0)
+            logical_page = safe_blk // PAGE_BLOCKS
+            page_blk_off = (safe_blk % PAGE_BLOCKS) * COMPRESS_RATIO
+            b_valid &= logical_page < PAGE_TABLE_WIDTH
             physical_page = tl.load(
-                block_table_ptr
-                + safe_request.to(tl.int64) * stride_table_req
-                + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
-                mask=valid,
+                req_table_base + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=b_valid,
                 other=-1,
             )
-            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            b_valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
             safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+            token_page = tl.reshape(
+                tl.broadcast_to(safe_page[:, None], (BLOCKS_PER_TILE, COMPRESS_RATIO)),
+                (TILE_TOKENS,),
+            )
+            token_off = tl.reshape(
+                page_blk_off[:, None] + sub_offs[None, :], (TILE_TOKENS,)
+            )
+            valid = tl.reshape(
+                tl.broadcast_to(b_valid[:, None], (BLOCKS_PER_TILE, COMPRESS_RATIO)),
+                (TILE_TOKENS,),
+            )
             key_tile = tl.load(
                 k_cache_ptr
-                + safe_page[None, :] * stride_k_block
-                + page_offset[None, :] * stride_k_token
+                + token_page[None, :] * stride_k_block
+                + token_off[None, :] * stride_k_token
                 + kv_head * stride_k_head
                 + dim_offsets[:, None],
                 mask=valid[None, :],
                 other=0.0,
+                eviction_policy="evict_first",
             )
             scores = tl.dot(query, key_tile, out_dtype=tl.float32) * score_scale
             scores = tl.where(valid[None, :], scores, -float("inf"))
@@ -1088,15 +1063,63 @@ def _kernels() -> dict:
             )
             value_tile = tl.load(
                 v_cache_ptr
-                + safe_page[:, None] * stride_v_block
-                + page_offset[:, None] * stride_v_token
+                + token_page[:, None] * stride_v_block
+                + token_off[:, None] * stride_v_token
                 + kv_head * stride_v_head
                 + dim_offsets[None, :],
                 mask=valid[:, None],
                 other=0.0,
+                eviction_policy="evict_first",
             )
             accumulator = accumulator * alpha[:, None] + tl.dot(
                 weights.to(value_tile.dtype), value_tile, out_dtype=tl.float32
+            )
+            normalizer = normalizer * alpha + tl.sum(weights, axis=1)
+            max_value = new_max
+        tail_start = visible_blocks * COMPRESS_RATIO
+        tail_len = seq_len - tail_start
+        if split_id == 0 and tail_len > 0:
+            t_offs = tl.arange(0, 16)
+            t_valid = req_valid & (t_offs < tail_len)
+            t_token = tail_start + t_offs
+            t_page_l = t_token // PAGE_SIZE
+            t_page_off = t_token % PAGE_SIZE
+            t_valid &= t_page_l < PAGE_TABLE_WIDTH
+            t_phys = tl.load(
+                req_table_base + tl.minimum(t_page_l, PAGE_TABLE_WIDTH - 1),
+                mask=t_valid,
+                other=-1,
+            )
+            t_valid &= (t_phys >= 0) & (t_phys < num_cache_blocks)
+            t_safe = tl.maximum(t_phys, 0).to(tl.int64)
+            k_tail = tl.load(
+                k_cache_ptr
+                + t_safe[None, :] * stride_k_block
+                + t_page_off[None, :] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[:, None],
+                mask=t_valid[None, :],
+                other=0.0,
+            )
+            scores = tl.dot(query, k_tail, out_dtype=tl.float32) * score_scale
+            scores = tl.where(t_valid[None, :], scores, -float("inf"))
+            tile_max = tl.max(scores, axis=1)
+            new_max = tl.maximum(max_value, tile_max)
+            alpha = tl.math.exp2(max_value - new_max)
+            weights = tl.where(
+                t_valid[None, :], tl.math.exp2(scores - new_max[:, None]), 0.0
+            )
+            v_tail = tl.load(
+                v_cache_ptr
+                + t_safe[:, None] * stride_v_block
+                + t_page_off[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :],
+                mask=t_valid[:, None],
+                other=0.0,
+            )
+            accumulator = accumulator * alpha[:, None] + tl.dot(
+                weights.to(v_tail.dtype), v_tail, out_dtype=tl.float32
             )
             normalizer = normalizer * alpha + tl.sum(weights, axis=1)
             max_value = new_max
@@ -1383,7 +1406,12 @@ def hc_up_gate_mix_triton(lowrank, xn, w_up, num_streams: int = 4):
     out = xn.new_empty((rows, hidden))
     if rows == 0:
         return out
-    block_m, block_cols, block_k = 64, 128, 32
+    use_wide_k = rank % 64 == 0 and rows >= 1024
+    block_m = 128 if use_wide_k else 64
+    block_cols = 128
+    block_k = 64 if use_wide_k else 32
+    warps = 8 if use_wide_k else 4
+    stages = 3 if use_wide_k else 4
     grid = (
         ((rows + block_m - 1) // block_m) * (xn.shape[1] // block_cols),
     )
@@ -1398,6 +1426,11 @@ def hc_up_gate_mix_triton(lowrank, xn, w_up, num_streams: int = 4):
             hidden,
             rank,
             num_streams,
+            block_m,
+            block_cols,
+            block_k,
+            warps,
+            stages,
         ),
         kwargs=dict(
             stride_lowrank_m=lowrank.stride(0),
@@ -1412,8 +1445,8 @@ def hc_up_gate_mix_triton(lowrank, xn, w_up, num_streams: int = 4):
             BLOCK_M=block_m,
             BLOCK_N=block_cols,
             BLOCK_K=block_k,
-            num_warps=4,
-            num_stages=4,
+            num_warps=warps,
+            num_stages=stages,
         ),
     )
     return out
@@ -1462,13 +1495,20 @@ def hc_combine(residual, block_output, injection_logits, num_streams: int):
 
 
 def hc_combine_norm(
-    residual, block_output, injection_logits, norm_weight, eps: float, num_streams: int
+    residual,
+    block_output,
+    injection_logits,
+    norm_weight,
+    eps: float,
+    num_streams: int,
+    *,
+    inplace: bool = False,
 ):
     """Fuse HC residual combine (with optional gated shared MoE) and Gemma norm."""
     routed, shared, shared_gate, stride_shared = _split_block_output(block_output)
     rows, width = residual.shape
     hc_dim = width // num_streams
-    out = residual.new_empty(residual.shape)
+    out = residual if inplace else residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
     if rows == 0:
         return out, y
@@ -2037,6 +2077,26 @@ def qsa_select_blocks(
     return block_indices
 
 
+def _qsa_split_config(base_programs: int, max_tiles: int) -> tuple[int, int, int, int]:
+    """Return (blocks_per_tile, num_splits, num_warps, num_stages) for SM90/SM100."""
+    blocks_per_tile = 8
+    num_warps = 2
+    num_stages = 2
+    if base_programs > 512:
+        target_splits = 1
+    elif base_programs <= 32:
+        target_splits = 64
+    elif base_programs <= 64:
+        target_splits = 16
+    elif base_programs <= 256:
+        target_splits = 8
+    else:
+        target_splits = 4
+    num_splits = min(target_splits, max(1, max_tiles))
+    num_splits = 1 << (num_splits.bit_length() - 1)
+    return blocks_per_tile, num_splits, num_warps, num_stages
+
+
 def qsa_sparse_paged_attention(
     q,
     k_cache,
@@ -2058,7 +2118,6 @@ def qsa_sparse_paged_attention(
     num_blocks, page_size, num_kv_heads, _ = k_cache.shape
     group_size = num_q_heads // num_kv_heads
     block_topk = block_indices.shape[1]
-    topk = block_topk * compress_ratio + compress_ratio - 1
     scale = head_dim**-0.5 if softmax_scale is None else softmax_scale
     out = (
         output
@@ -2068,9 +2127,9 @@ def qsa_sparse_paged_attention(
     if rows == 0:
         return out
     block_m = max(16, 1 << (group_size - 1).bit_length())
-    block_cols = 32
-    num_tiles = (topk + block_cols - 1) // block_cols
-    num_splits = 1 if rows * num_kv_heads >= 256 else 4
+    blocks_per_tile, num_splits, num_warps, num_stages = _qsa_split_config(
+        rows * num_kv_heads, (block_topk + 7) // 8
+    )
     has_gate = gate is not None
     gate_3d = gate.view(rows, num_q_heads, head_dim) if has_gate else out
     pdl = pdl_enabled(q.device, rows)
@@ -2124,7 +2183,6 @@ def qsa_sparse_paged_attention(
             block_table.shape[0],
         ),
         key=(
-            topk,
             block_topk,
             compress_ratio,
             page_size,
@@ -2133,14 +2191,14 @@ def qsa_sparse_paged_attention(
             head_dim,
             num_q_heads,
             num_splits,
-            num_tiles,
             block_m,
-            block_cols,
+            blocks_per_tile,
+            num_stages,
+            num_warps,
             has_gate,
             pdl,
         ),
         kwargs=dict(
-            TOPK=topk,
             BLOCK_TOPK=block_topk,
             COMPRESS_RATIO=compress_ratio,
             PAGE_SIZE=page_size,
@@ -2149,12 +2207,12 @@ def qsa_sparse_paged_attention(
             HEAD_DIM=head_dim,
             NUM_QUERY_HEADS=num_q_heads,
             NUM_SPLITS=num_splits,
-            NUM_TILES=num_tiles,
             BLOCK_M=block_m,
-            BLOCK_N=block_cols,
+            BLOCKS_PER_TILE=blocks_per_tile,
+            NUM_STAGES=num_stages,
             HAS_GATE=has_gate,
             PDL=pdl,
-            num_warps=4,
+            num_warps=num_warps,
             launch_pdl=pdl,
         ),
     )

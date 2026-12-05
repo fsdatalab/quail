@@ -34,7 +34,7 @@ layer_kinds = [
 ]
 max_num_seqs = 512
 chunk_cap_tokens = 32_768
-moe_backend = "triton"
+moe_backend = "deep_gemm"
 vision_tower = true
 vision_mem_bytes = 2_450_000_000
 image_patch_pixels = 16
