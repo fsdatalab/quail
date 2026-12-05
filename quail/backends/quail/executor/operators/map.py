@@ -198,7 +198,9 @@ class MapOperator(ColumnOperator, ModelOperator):
     def column_values(self, index, positions) -> tuple:
         tokens = self.decoder.answers(self.first + index, self._slots(index, positions))
         tokenizer = self.state.loaded_model.tokenizer
-        texts = [text.strip() for text in tokenizer.decode_batch(tokens)]
+        asked = self.asked[index][np.asarray(positions, dtype=np.int64)]
+        texts = [text.strip() if ask else None
+                 for text, ask in zip(tokenizer.decode_batch(tokens), asked)]
         return (pa.array(texts, pa.string()),)
 
     def answered_positions(self, q):
@@ -342,8 +344,9 @@ class AnswerBranches(MapOperator):
 def branch_operators(operators):
     """Coalesce adjacent answer operators without crossing dependent conditions."""
     combined = []
-    for answers, group in groupby(operators,
-                                  lambda operator: isinstance(operator, MapOperator)):
+    for answers, group in groupby(
+            operators, lambda operator: isinstance(operator, MapOperator)
+            and operator.precondition_gate is None):
         members = list(group)
         combined.extend([AnswerBranches(members)] if answers and len(members) > 1
                         else members)

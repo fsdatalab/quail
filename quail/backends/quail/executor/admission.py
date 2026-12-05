@@ -507,6 +507,7 @@ class JoinAdmission:
         self._starts.append(start)
         j = self.dependencies.get(a, (None, start))[1]
         lazy = None
+        skipped = False
         if partners is None:
             lists = [None] * k
             cums = [None] * k
@@ -515,10 +516,12 @@ class JoinAdmission:
             lists = [None] * k
             cums = [None] * k
             first = None if a in self.dependencies else partners(j)
-            if first is SKIP:
-                raise ValueError(
-                    f"anchor {a}: the first stage cannot be skipped")
-            if first is DROP:
+            while first is SKIP and j + 1 < k:
+                j += 1
+                first = partners(j)
+            self._starts[a] = j
+            skipped = first is SKIP
+            if first is DROP or skipped:
                 first = []
             lists[j], cums[j] = self._partner_list(a, j, first)
         else:
@@ -559,12 +562,13 @@ class JoinAdmission:
         self._carried.append(carried)
         self._stage.append(-1)
         self._next.append(0)
-        self._true.append([False] * k)
+        self._true.append([stage < j or skipped for stage in range(k)])
         if self.num_partners(a, j) == 0:
             self._first.append(0)
             self._stage[a] = _DONE
+            self.survivors += int(skipped)
             self._settled.append(Settlement(
-                "finished" if k == 1 else "dropped", a, False))
+                "finished" if k == 1 or skipped else "dropped", a, skipped))
             self.borrowing.skip(a)
             return a
         first = self.frame_rows[j] + self._suffix(a, j, 0)

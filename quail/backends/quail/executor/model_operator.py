@@ -96,6 +96,7 @@ class ModelOperator(ABC):
     nodes: Sequence = ()
     tested_columns: tuple = ()
     combine: ClassVar[bool] = False
+    precondition_gate = None
     appended_tokens = 0
     frame_tokens = 0
     attention = None
@@ -291,6 +292,26 @@ def _prepare(gates, prepare):
     return prepared
 
 
+def _guard(stage, gates) -> None:
+    """Ask a stage's requests only of the documents every gate lets through.
+
+    The first gate that drops or skips a document decides for it.
+    """
+    asked = stage.suffixes if stage.own_suffixes else stage.requests
+
+    def guarded(key):
+        for condition in gates:
+            verdict = condition.gate(key)
+            if verdict is not None:
+                return verdict
+        return None if asked is None else asked(key)
+
+    if stage.own_suffixes:
+        stage.suffixes = guarded
+    else:
+        stage.requests = guarded
+
+
 def gated_stages(operators, gate=None) -> list:
     """Combine operator stages and attach conditions to the stages after them.
 
@@ -321,25 +342,20 @@ def gated_stages(operators, gate=None) -> list:
             dependencies.extend(operator.answer_dependencies)
             continue
         first = operator.stages[0]
-        gates = tuple(pending) + ((gate,) if gate is not None and stages else ())
-        if pending:
+        precondition = operator.precondition_gate
+        own = () if precondition is None else (precondition,)
+        gates = (tuple(pending) + ((gate,) if gate is not None and stages else ())
+                 + own)
+        dependencies.extend(precondition.answer_dependencies if own else ())
+        if pending or own:
             first.answer_dependencies = tuple(dict.fromkeys(dependencies))
             dependencies = []
         if gates:
-            asked = first.suffixes if first.own_suffixes else first.requests
-
-            def guarded(key, gates=gates, asked=asked):
-                for condition in gates:
-                    if condition.gate(key) is Stage.DROP:
-                        return Stage.DROP
-                return None if asked is None else asked(key)
-
-            if first.own_suffixes:
-                first.suffixes = guarded
-            else:
-                first.requests = guarded
+            _guard(first, gates)
             first.prepare = _prepare(gates, first.prepare)
             pending = []
+        for later in operator.stages[1:] if own else ():
+            _guard(later, own)
         stages.extend(operator.stages)
     if pending and stages:
         def finish(key, gates=tuple(pending)):

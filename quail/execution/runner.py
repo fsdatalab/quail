@@ -7,17 +7,24 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Protocol
 
+from quail.common.pairs import columns_key
 from quail.execution.deduplicate import MODEL_NODES, deduplicate
 from quail.execution.finished import renumbered, report_outputs
 from quail.execution.metrics import NodeMetrics, NodeResult, RunResult
 from quail.execution.precondition import (
+    condition_columns,
+    is_preconditioned,
     preconditioned,
     present_join_inputs,
     reads_null_documents,
 )
 from quail.execution.rows import Rows
 from quail.physical import (
+    AiClassify,
+    AiExtract,
     AiFilter,
+    AiMap,
+    AiSaeFeatures,
     ExecutionLocation,
     PhysicalGraph,
     PhysicalNode,
@@ -123,8 +130,9 @@ class GenericRunner:
         completed = tuple(dict.fromkeys(ref.node_id for ref in (initial_outputs or ())))
         pipelines = graph.pipelines(completed) if context.run_pipeline else {}
         for pipeline in list(pipelines.values()):
-            if len(pipeline) > 1 and any(
-                    reads_null_documents(member, context) for member in pipeline):
+            if len(pipeline) > 1 and (any(
+                    reads_null_documents(member, context) for member in pipeline)
+                    or not _gates_preconditions(pipeline, graph, context)):
                 for member in pipeline:
                     if isinstance(member, MODEL_NODES):
                         pipelines[member.node_id] = (member,)
@@ -152,7 +160,9 @@ class GenericRunner:
                 for member in pipeline:
                     inputs[member.node_id] = present_join_inputs(
                         member, inputs[member.node_id], context)
-                precondition = preconditioned(
+                gated = len(pipeline) > 1 and any(
+                    is_preconditioned(member) for member in pipeline)
+                precondition = None if gated else preconditioned(
                     node,
                     inputs[node.node_id],
                     context,
@@ -161,7 +171,8 @@ class GenericRunner:
                 )
                 if precondition is not None:
                     inputs[node.node_id] = precondition.inputs(inputs[node.node_id])
-                deduplicated = deduplicate(graph, pipeline, inputs, context)
+                deduplicated = None if gated else deduplicate(
+                    graph, pipeline, inputs, context)
                 started = time.perf_counter()
                 with _renumbered(precondition, deduplicated):
                     results = context.run_pipeline(
@@ -173,6 +184,9 @@ class GenericRunner:
                 if precondition is not None:
                     expanded = precondition.expanded(results[node.node_id])
                     results = {**results, node.node_id: expanded}
+                if gated:
+                    results = _with_unasked_rows(pipeline, inputs, results, values,
+                                                 context)
                 for index, member in enumerate(pipeline):
                     record(member, results[member.node_id],
                            started if index == 0 else None)
@@ -227,6 +241,68 @@ class GenericRunner:
         for node in graph.topological_nodes():
             metrics = metrics + node_results[node.node_id].metrics
         return RunResult(values[root], node_results, metrics)
+
+
+def _answer_columns(node) -> tuple[str, ...]:
+    """The answer columns a model node computes that a later precondition can read."""
+    if isinstance(node, AiFilter):
+        return () if node.answer is None else (node.answer,)
+    if isinstance(node, (AiClassify, AiExtract, AiMap, AiSaeFeatures)):
+        return tuple(node.spec.output_columns[len(node.spec.aliases):])
+    return ()
+
+
+def _gates_preconditions(pipeline, graph, context) -> bool:
+    """Whether a pipeline asks each preconditioned member only where it holds.
+
+    The model must ask a document's questions one at a time, a member's
+    conditions must read only its table's columns and earlier members'
+    answers, and every term of a member's OR must run in the pipeline.
+    """
+    if not any(is_preconditioned(member) for member in pipeline):
+        return True
+    if not context.model_execution.gates_preconditions:
+        return False
+    inside = {member.node_id for member in pipeline}
+    elsewhere = {getattr(node, "disjunction", None) for node in graph.nodes
+                 if node.node_id not in inside} - {None}
+    held = set()
+    for member in pipeline:
+        if getattr(member, "disjunction", None) in elsewhere:
+            return False
+        read = condition_columns(member)
+        if read:
+            alias = (member.alias if isinstance(member, AiFilter)
+                     else member.spec.aliases[0])
+            columns = context.sources.get(columns_key(alias))
+            if not set(read) <= held | set(
+                    () if columns is None else columns.column_names):
+                return False
+        held.update(_answer_columns(member))
+    return True
+
+
+def _with_unasked_rows(pipeline, inputs, results, values, context) -> dict:
+    """Give each preconditioned member's unasked rows a NULL answer, in order.
+
+    A member reads the rows of the members before it, so each precondition
+    is evaluated over the rows its member read.
+    """
+    results = dict(results)
+    for member in pipeline:
+        if not is_preconditioned(member):
+            continue
+        read = {port.name: (results[port.source.node_id].outputs[port.source.port]
+                            if port.source.node_id in results
+                            else inputs[member.node_id][port.name])
+                for port in member.inputs}
+        answers = _answers({**values, **{
+            (node_id, port): value for node_id, result in results.items()
+            for port, value in result.outputs.items()}})
+        precondition = preconditioned(member, read, context, runtime_answers=True,
+                                      answers=answers)
+        results[member.node_id] = precondition.expanded(results[member.node_id])
+    return results
 
 
 def _without_early_stops(ordered, pipelines) -> dict:
