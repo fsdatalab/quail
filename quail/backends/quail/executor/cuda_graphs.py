@@ -94,7 +94,9 @@ class PiecewiseBuffers:
         if storage is not None and storage.num_tokens < num_tokens:
             raise ValueError("storage must hold at least num_tokens rows")
         if storage is None:
-            width = pipeline.final_norm.weight.numel()
+            final_norm = getattr(pipeline, "final_norm", None)
+            width = (final_norm.weight.numel() if final_norm is not None
+                     else pipeline.spec.hidden)
             ids = torch.zeros(num_tokens, dtype=torch.int64, device=device)
             residual = torch.zeros((num_tokens, width), dtype=torch.bfloat16,
                                    device=device)
@@ -183,6 +185,9 @@ class CapturedPieces:
         previous = chunk.meta.get("kv_written")
         chunk.meta["kv_written"] = True
         try:
+            prepare = getattr(pipeline, "prepare_graph_chunk", None)
+            if prepare is not None:
+                prepare(chunk)
             with pipeline.forward_context(self.buffers.num_tokens):
                 graphs[0].replay()
                 for index, graph in enumerate(graphs[1:]):
@@ -341,8 +346,12 @@ class PiecewiseGraphs:
             if buffers.sliding_writes is not None:
                 buffers.sliding_writes.copy(None)
             num_pieces = len(self.pipeline.layers) + 1
+            capture_context = getattr(
+                self.pipeline, "graph_capture_context", None)
+            from contextlib import nullcontext
             with (torch.cuda.stream(stream), torch.inference_mode(),
-                  self.pipeline.forward_context(buffers.num_tokens)):
+                  self.pipeline.forward_context(buffers.num_tokens),
+                  nullcontext() if capture_context is None else capture_context()):
                 for index in range(num_pieces):
                     buffers.piece(self.pipeline, index, copy_tail=copy_tail)
                 graphs = []
