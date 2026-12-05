@@ -678,18 +678,22 @@ fn join_spec(
     Ok((spec, filters))
 }
 
+fn pair_calls(projected: &[(&ModelCall, String)]) -> Vec<Vec<String>> {
+    projected
+        .iter()
+        .filter(|(call, _)| matches!(call.kind.as_str(), "score" | "label"))
+        .map(|(call, _)| call_aliases(call))
+        .filter(|read| read.len() == 2)
+        .collect()
+}
+
 pub(super) fn key_joins(
     equalities: &[(String, Vec<Equality>)],
     join_filters: &[(String, Vec<Expr>)],
     projected: &[(&ModelCall, String)],
     binder: &mut Binder,
 ) -> Result<Vec<KeyJoin>, CompileError> {
-    let pairs: Vec<Vec<String>> = projected
-        .iter()
-        .filter(|(call, _)| call.kind == "score")
-        .map(|(call, _)| call_aliases(call))
-        .filter(|read| read.len() == 2)
-        .collect();
+    let pairs = pair_calls(projected);
     let mut joined: Vec<&String> = Vec::new();
     for alias in equalities
         .iter()
@@ -770,11 +774,6 @@ pub(super) fn check_joins(
     joins: &[&JoinSpec],
     projected: &[(&ModelCall, String)],
 ) -> Result<(), CompileError> {
-    let scores: Vec<&ModelCall> = projected
-        .iter()
-        .filter(|(call, _)| call.kind == "score")
-        .map(|(call, _)| *call)
-        .collect();
     let mut predicates: Vec<BTreeSet<String>> = joins
         .iter()
         .filter(|join| join.semantics == "full")
@@ -785,11 +784,9 @@ pub(super) fn check_joins(
         })
         .collect();
     predicates.extend(
-        scores
-            .iter()
-            .map(|score| call_aliases(score))
-            .filter(|aliases| aliases.len() > 1)
-            .map(|aliases| aliases.into_iter().collect()),
+        pair_calls(projected)
+            .into_iter()
+            .map(|read| read.into_iter().collect()),
     );
     let (root, joined) = (&tables[0], &tables[1..]);
     let uncovered: Vec<String> = joined

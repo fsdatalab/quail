@@ -260,9 +260,9 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         let emitted = (|| -> Result<_, CompileError> {
             let ports = self.emit_documents(ports)?;
             let (mut ports, joins) = self.emit_joins(ports)?;
-            self.emit_join_answers(&joins)?;
+            let classified = self.emit_join_answers(&ports, &joins)?;
             self.emit_after_joins(&mut ports)?;
-            let score_pairs = self.emit_pair_scores(&ports, &joins)?;
+            let score_pairs = self.emit_pair_scores(&ports, &joins)?.or(classified);
             Ok((ports, joins, score_pairs))
         })();
         let (ports, joins, score_pairs) = match emitted {
@@ -1171,8 +1171,13 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         Ok((ports, joins))
     }
 
-    fn emit_join_answers(&mut self, joins: &JoinPorts) -> Result<(), CompileError> {
+    fn emit_join_answers(
+        &mut self,
+        ports: &BTreeMap<String, PortRef>,
+        joins: &JoinPorts,
+    ) -> Result<Option<PortRef>, CompileError> {
         let context = self.context;
+        let mut classified = None;
         for (call, _) in label_calls(self.operators) {
             let aliases = call_aliases(&call);
             if aliases.len() != 2 {
@@ -1190,24 +1195,48 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                     break;
                 }
             }
-            let (anchor, stage) = stage.expect("a classification of joined rows without its join");
+            let anchor = match &stage {
+                Some((anchor, _)) => anchor.clone(),
+                None => aliases[0].clone(),
+            };
             let partner = aliases
                 .iter()
                 .find(|alias| **alias != anchor)
                 .expect("a partner")
                 .clone();
             let table = classify_statistics(context, &anchor, &[])?;
-            let position = stage.written_position;
-            let join = &self.operators.joins[position];
+            let position = match &stage {
+                Some((_, stage)) => Some(stage.written_position),
+                None => self.operators.key_join_position(&aliases),
+            };
             let expected = &self.order.expected_rows;
-            let pairs = effective_selectivity(join.selectivity)
-                * context
-                    .pair_fractions
-                    .get(&position)
-                    .copied()
+            let kept = match &stage {
+                Some((_, stage)) => {
+                    effective_selectivity(self.operators.joins[stage.written_position].selectivity)
+                }
+                None => 1.0,
+            };
+            let pairs = kept
+                * position
+                    .and_then(|found| context.pair_fractions.get(&found).copied())
                     .unwrap_or(1.0)
                 * expected[&anchor]
                 * expected[&partner];
+            let inputs = match &stage {
+                Some((_, stage)) => vec![port_of(
+                    &joins.node_ids[&stage.written_position],
+                    format!("join_answers:{}", stage.written_position),
+                )],
+                None => {
+                    let mut inputs = vec![ports[&anchor].clone(), ports[&partner].clone()];
+                    inputs.extend(
+                        position
+                            .into_iter()
+                            .flat_map(|found| self.pair_inputs(found)),
+                    );
+                    inputs
+                }
+            };
             let name = self
                 .label_names
                 .iter()
@@ -1224,19 +1253,14 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                 context.tokenizer,
             )?;
             let index = self.count_of("quail.ai_classify");
-            let node = classify_node(
-                &format!("ai-classify:{index}"),
-                &[port_of(
-                    &joins.node_ids[&position],
-                    format!("join_answers:{position}"),
-                )],
-                spec,
-                context.model.name.clone(),
-                None,
-            );
+            let node_id = format!("ai-classify:{index}");
+            let node = classify_node(&node_id, &inputs, spec, context.model.name.clone(), None);
+            if stage.is_none() {
+                classified = Some(port_of(&node_id, node.rows_port()));
+            }
             self.nodes.push(node);
         }
-        Ok(())
+        Ok(classified)
     }
 
     fn emit_after_joins(
@@ -1479,7 +1503,11 @@ pub fn joined_classification_refusal(nodes: &[PhysicalNode]) -> Option<Refusal> 
         let Some(spec) = &classify.attributes.spec else {
             continue;
         };
-        if spec.aliases.len() != 2 {
+        let joined = node
+            .inputs()
+            .iter()
+            .any(|input| input.source.port.starts_with("join_answers:"));
+        if spec.aliases.len() != 2 || !joined {
             continue;
         }
         let in_pipeline = pipelines.get(node.id()).is_some_and(|members| {

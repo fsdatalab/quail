@@ -445,10 +445,10 @@ impl PhysicalNode {
                 if matches!(previous, PhysicalNode::AiJoin(_)) {
                     return self.classifies_join(previous);
                 }
-                node.attributes
-                    .spec
-                    .as_ref()
-                    .is_some_and(|spec| spec.aliases.len() != 2)
+                !node
+                    .inputs
+                    .iter()
+                    .any(|input| input.source.port.starts_with("join_answers:"))
                     && self.document_head() == first.document_head()
             }
             PhysicalNode::AiExtract(node) => {
