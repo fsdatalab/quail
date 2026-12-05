@@ -243,10 +243,17 @@ def _format_verifier_report(ctrf: dict[str, Any] | None, res: dict[str, Any]) ->
                 if msg:
                     lines.append(f"@@ {msg}")
                 if trace:
-                    for tline in trace.splitlines()[:14]:
+                    tlines = trace.splitlines()
+                    # Keep the assertion / E AssertionError tail where pytest prints the actual failure
+                    tail = tlines[-18:] if len(tlines) > 18 else tlines
+                    for tline in tail:
                         lines.append(f"-   {tline}")
                 if not first_fail:
-                    first_fail = f"{name}: {msg or 'failed'}"[:180]
+                    e_line = next(
+                        (l.strip() for l in trace.splitlines() if l.strip().startswith("E ")),
+                        "",
+                    )
+                    first_fail = f"{name}: {e_line or msg or 'failed'}"[:180]
     exc = res.get("exception_info")
     if exc:
         lines.append("@@ Harness Exception")
@@ -444,12 +451,14 @@ def _parse_trial(
     for i in range(1, len(cmd_sigs)):
         if cmd_sigs[i] == cmd_sigs[i - 1] and cmd_sigs[i] != "finish":
             cur_consec += 1
-            if cur_consec > max_consec:
+            is_wait = cmd_sigs[i].startswith("wait_poll:")
+            thresh = 8 if is_wait else 3
+            if cur_consec >= thresh and cur_consec > max_consec:
                 max_consec = cur_consec
                 top_consec_sig = cmd_sigs[i]
         else:
             cur_consec = 1
-    has_loop = max_consec >= 3
+    has_loop = bool(top_consec_sig)
 
     verifier_report, v_passed, v_total, first_fail = _format_verifier_report(ctrf, res)
     pred_partial: float | None = (v_passed / v_total) if v_total > 0 else None
