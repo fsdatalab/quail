@@ -445,12 +445,31 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                         StepKey::Name(_) => unreachable!("an ask has a position"),
                     })
                     .collect();
-                port = if self.scoring.is_some() {
-                    self.emit_scores(alias, &positions, expected_rows, port)?
-                } else {
-                    let followed = *run.last().expect("a step") != steps.len() - 1;
-                    self.emit_filter(alias, &positions, &asked, port, followed)?
-                };
+                let followed = *run.last().expect("a step") != steps.len() - 1
+                    || (scores_pending && self.projects_score(alias));
+                let scored: Vec<bool> = positions
+                    .iter()
+                    .map(|position| is_score(&self.filters_of(alias)[*position].expression))
+                    .collect();
+                let mut start = 0;
+                while start < positions.len() {
+                    let end = (start..positions.len())
+                        .find(|index| scored[*index] != scored[start])
+                        .unwrap_or(positions.len());
+                    port = if scored[start] {
+                        self.emit_scores(alias, &positions[start..end], asked[start], port)?
+                    } else {
+                        let followed = followed || end < positions.len();
+                        self.emit_filter(
+                            alias,
+                            &positions[start..end],
+                            &asked[start..end],
+                            port,
+                            followed,
+                        )?
+                    };
+                    start = end;
+                }
             } else {
                 let columns: Vec<SemanticColumn> = run
                     .iter()
@@ -697,6 +716,14 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
             },
         )));
         port_of(&node_id, rows_port)
+    }
+
+    fn projects_score(&self, alias: &str) -> bool {
+        self.scoring.as_ref().is_some_and(|scoring| {
+            scoring.projected.iter().any(|(_, call)| {
+                call_aliases(call) == [alias.to_string()] && !self.scored(&call.prompt)
+            })
+        })
     }
 
     fn scored(&self, prompt: &Prompt) -> bool {

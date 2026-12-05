@@ -9,8 +9,9 @@ operators, the questions the model answered, and the rows
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from helpers.oracle import Oracle, finish
 from helpers.planning import compile_sql, read_operators
-from helpers.sessions import TOKENIZER
+from helpers.sessions import CONFIG, TOKENIZER
 from helpers.transcript import Transcripts, assert_transcript
 
 import quail
@@ -315,3 +316,86 @@ def test_a_pair_score_returns_no_rows_when_an_input_is_empty(left, right, chosen
         node, candidates.array(), [], priors, fresh_tokens=0))
     assert result.outputs[node.rows_port].to_pydict() == {
         "l": [], "r": [], "score": []}
+
+
+SCORED_REVIEWS = {"r": pa.table({
+    "id": [f"r{index}" for index in range(4)],
+    "body": [f"review {index} " + "word " * (8 + index) for index in range(4)]})}
+KEPT = ("r0", "r2", "r3")
+TONE = "AI.SCORE(PROMPT('Tone? {0}', r.body))"
+HUMOR = "AI.SCORE(PROMPT('Humor? {0}', r.body))"
+LONG = "AI.IF(PROMPT('Long? {0}', r.body))"
+
+
+def _scored_review(kind, prompt, rows):
+    (row,) = rows
+    if kind == "filter":
+        return row in KEPT
+    # eighths: a float32, as the executor reads a score, holds them
+    return (int(row[1:]) + (4 if prompt.startswith("Humor") else 0)) / 8
+
+
+def test_scores_and_a_filter_of_one_table_ask_only_the_kept_documents():
+    with Transcripts(SCORED_REVIEWS, _scored_review) as runs:
+        assert_transcript("\n".join(runs.query(sql, columns=True) for sql in (
+            f"SELECT r.id, {TONE} AS tone, {HUMOR} AS humor FROM r WHERE {LONG}",
+            f"SELECT r.id, {TONE} AS tone FROM r WHERE {LONG} AND {HUMOR} >= 0.75",
+        )), """\
+--- SELECT r.id, AI.SCORE(PROMPT('Tone? {0}', r.body)) AS tone, AI.SCORE(PROMPT('Humor?
+    {0}', r.body)) AS humor FROM r WHERE AI.IF(PROMPT('Long? {0}', r.body)) ---
+plan
+  humor = ai_score('Humor? {0}', r.body)
+  tone = ai_score('Tone? {0}', r.body)
+  __quail_answer_1 = ai_filter('Long? {0}', r.body), inline_predicate: __quail_answer_1,
+      returns: []
+asked 10 of 10
+  'Long? {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 TRUE
+  'Tone? {0}': r0 0.0, r2 0.25, r3 0.375
+  'Humor? {0}': r0 0.5, r2 0.75, r3 0.875
+columns r.id string, tone double, humor double
+rows 3
+  r0, 0.0, 0.5
+  r2, 0.25, 0.75
+  r3, 0.375, 0.875
+
+--- SELECT r.id, AI.SCORE(PROMPT('Tone? {0}', r.body)) AS tone FROM r WHERE
+    AI.IF(PROMPT('Long? {0}', r.body)) AND AI.SCORE(PROMPT('Humor? {0}', r.body)) >=
+    0.75 ---
+plan
+  tone = ai_score('Tone? {0}', r.body)
+  __quail_answer_2 = ai_score('Humor? {0}', r.body), inline_predicate: __quail_answer_2
+      >= Float64(0.75), returns: []
+  __quail_answer_1 = ai_filter('Long? {0}', r.body), inline_predicate: __quail_answer_1,
+      returns: []
+asked 9 of 9
+  'Long? {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 TRUE
+  'Humor? {0}': r0 0.5, r2 0.75, r3 0.875
+  'Tone? {0}': r2 0.25, r3 0.375
+columns r.id string, tone double
+rows 2
+  r2, 0.25
+  r3, 0.375
+""")
+
+
+def test_a_second_score_after_a_filter_computes_only_its_question():
+    tone = f"SELECT r.id, {TONE} AS tone FROM r WHERE {LONG}"
+    both = f"SELECT r.id, {TONE} AS tone, {HUMOR} AS humor FROM r WHERE {LONG}"
+    session = quail.Session(CONFIG, tokenizer=TOKENIZER)
+    session.register("r", DocumentProvider.from_table(
+        SCORED_REVIEWS["r"], id_col="id"))
+    oracle = Oracle(truth=lambda kind, prompt, texts: _scored_review(
+        kind, prompt, (f"r{texts[0].split()[1]}",)))
+
+    def fresh_tokens(sql):
+        metrics = finish(session.sql(sql), oracle).report["node_metrics"]
+        return sum(found.get("fresh_tokens", 0) for found in metrics.values())
+
+    query = session.sql(both)
+    assert ("Pipeline on r: ai_filter:r -> ai-score:0 -> ai-score:1"
+            in query.explain())
+    (humor,) = [node for node in query.plan().nodes
+                if isinstance(node, AiScore) and node.spec.name == "humor"]
+    question = len(humor.spec.prompt_token_parts[1])
+    assert fresh_tokens(both) - fresh_tokens(tone) == len(KEPT) * question
+    session.close()

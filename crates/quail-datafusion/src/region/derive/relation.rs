@@ -777,7 +777,7 @@ pub(super) fn check_calls(
                 .map(|_| true),
         )
         .collect();
-    if scores.contains(&true) && scores.contains(&false) {
+    if !joins.is_empty() && scores.contains(&true) && scores.contains(&false) {
         return unsupported("Scores and generative model calls must run in separate regions.");
     }
     Ok(())

@@ -102,7 +102,7 @@ fn sae_features_refusal(found: &Operators, model: &ModelSpec, scored: bool) -> O
     None
 }
 
-fn score_refusal(found: &Operators) -> Option<Refusal> {
+fn score_refusal(found: &Operators, model: &ModelSpec) -> Option<Refusal> {
     let constraint = "unsupported_score_query";
     let projected = score_projections(found);
     let mut prompts: Vec<&Prompt> = Vec::new();
@@ -134,7 +134,7 @@ fn score_refusal(found: &Operators) -> Option<Refusal> {
         .iter()
         .all(|(_, predicates)| predicates.iter().all(|p| is_score(&p.expression)))
         && found.joins.iter().all(|join| is_score(&join.predicate));
-    if !all_scores {
+    if !all_scores && (!found.joins.is_empty() || model.role == "reranker") {
         return Some(refusal(
             "AI.SCORE cannot be mixed with generative AI predicates",
             constraint,
@@ -348,7 +348,7 @@ pub fn validate_query(
     {
         return Ok(Some(refused));
     }
-    if scored && let Some(refused) = score_refusal(found) {
+    if scored && let Some(refused) = score_refusal(found, model) {
         return Ok(Some(refused));
     }
     let labels = label_calls(found);

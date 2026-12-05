@@ -1,11 +1,13 @@
-"""AI.SCORE over its candidate rows, apart from a pipeline.
+"""AI.SCORE over its candidate rows, alone or in a pipeline.
 
-A score reads documents of one table, or pairs of two. Its rows come
-from its inputs: one table's documents, a cross product of two, or the
-pairs a hash join chose. The prompt layout follows the rows: pairs
+A score reads documents of one table, or pairs of two. Alone, its rows
+come from its inputs: one table's documents, a cross product of two, or
+the pairs a hash join chose. The prompt layout follows the rows: pairs
 share each anchor document's KV across its partners, and documents of
 one table share the prompt head, or each document's whole pages
-through the prefix tree.
+through the prefix tree. In a pipeline, a score of one table asks its
+question after each document's KV, as a filter does, so the operators
+before and after it read the same KV.
 """
 
 from dataclasses import dataclass, replace
@@ -15,7 +17,10 @@ import pyarrow as pa
 from pyarrow import compute as pc
 
 from quail.backends.quail.executor.model_operator import (
+    ColumnOperator,
     SingleNodeOperator,
+    join_prior_rows,
+    prior_inputs,
     shared_prefix_tree,
 )
 from quail.backends.quail.executor.readout import AsyncScores
@@ -248,15 +253,18 @@ class ScoreOperator(SingleNodeOperator):
         node = nodes[0]
         if node.spec is None:
             raise ValueError("AI.SCORE needs a score specification")
+        if len(region.nodes) > 1:
+            return ChainedScoreOperator(region, node, chain)
         rows, priors = candidate_rows(node, region.node_inputs(node))
         return cls(region.query, node, rows, priors, region.documents)
 
     @classmethod
     def alone(cls, region, operators, table, settings):
         """A score reads no limit; it skips the rows the region's hint drops."""
-        (operator,) = operators
-        return replace(settings, label=f"score {operator.node.spec.name}",
-                       limit=None, attention=None, skip=operator.skip)
+        skip = operators[0].skip if len(operators) == 1 else None
+        names = ", ".join(operator.node.spec.name for operator in operators)
+        return replace(settings, label=f"score {names}", limit=None,
+                       attention=None, skip=skip)
 
     def __init__(self, state, node, rows: ScoreRows, priors, documents):
         spec = node.spec
@@ -492,6 +500,10 @@ class ScoreOperator(SingleNodeOperator):
         sink = answer_sink()
         if sink is not None:
             sink(scored_batch(self.node, rows, values))
+        return self._finished(rows, values)
+
+    def _finished(self, rows, values) -> list:
+        """The finished-row tables of newly scored rows."""
         return finished_scores(self.node, rows, values)
 
     def read_answers(self, every) -> int:
@@ -516,6 +528,108 @@ class ScoreOperator(SingleNodeOperator):
             fresh_tokens=fresh_tokens, cached_tokens=self._total() - fresh_tokens,
             borrowed_tokens=stats.get("borrowed_tokens", 0),
             pack_s=stats.get("pack_s", 0.0), gpu_s=gpu_s, chunks=chunks)
+
+
+class ChainedScoreOperator(ColumnOperator, ScoreOperator):
+    """AI.SCORE of one table in a pipeline, over the chain's documents.
+
+    Each document the operator before it keeps gets the score's
+    question after its KV, so no document token is computed again.
+    The score keeps every document it answers, and a condition after it
+    reads its column.
+
+    Args:
+        region: The RegionExecution running the chain.
+        node: The AiScore.
+        chain: The operators before it, in order.
+
+    Raises:
+        ValueError: The score reads two tables, or its prompt has no
+            question after the document.
+    """
+
+    skip = None
+
+    def __init__(self, region, node, chain):
+        spec = node.spec
+        if len(spec.aliases) != 1:
+            raise ValueError("a pipeline scores the documents of one table")
+        head, tail = spec.prompt_token_parts
+        if not tail:
+            raise ValueError("AI.SCORE needs a question after the document")
+        state = region.query
+        self.state = state
+        self.node = node
+        self.ids = region.document_ids()
+        self.priors, self.prior_tables = prior_inputs(
+            node, chain, region.node_inputs(node))
+        self.rows = np.asarray(self.ids, dtype=np.int32).reshape(-1, 1)
+        self.scores = np.full(len(self.rows), np.nan, dtype=np.float32)
+        self.skipped = np.zeros(len(self.rows), dtype=bool)
+        self.sent = np.zeros(len(self.rows), dtype=bool)
+        self.finished = []
+        self.order = self.offsets = None
+        self.total = 0
+        documents = region.documents[spec.aliases[0]]
+        self.document_tokens = len(head) + np.asarray(
+            [len(documents[document_id]) for document_id in self.ids],
+            dtype=np.int64)
+        scores = self.scores
+
+        def keep(anchor, row):
+            scores[anchor] = float(row[0])
+            return True
+
+        causal = state.loaded_model.pipeline.mask == "causal"
+        frame, self.cue = ((list(tail[:-1]), [tail[-1]]) if causal
+                           else ([], list(tail)))
+        self.stages = [Stage(suffixes=[self.cue], readout=score_readout(state),
+                             frame=frame, decide=keep, single=True,
+                             label=f"score {spec.name}")]
+
+    def layout(self, region):
+        return None
+
+    def column_values(self, index, positions) -> tuple:
+        return (pa.array(self.scores[np.asarray(positions, dtype=np.int64)],
+                         pa.float64()),)
+
+    def _answered(self) -> np.ndarray:
+        return ~self.skipped & ~np.isnan(self.scores)
+
+    def _finished(self, rows, values) -> list:
+        """The newly scored rows, with the columns of the rows the score reads.
+
+        A score whose rows carry the columns of an operator before it in
+        the chain reports its rows with its result instead.
+        """
+        if self.priors or not len(rows) or finished_rows() is None:
+            return []
+        scored = join_prior_rows(scored_rows(self.node, rows, values),
+                                 self.node.spec.aliases[0], (), self.prior_tables)
+        return [finished_table(self.node.node_id, self.node.rows_port,
+                               scored.table())]
+
+    def read_answers(self, every) -> int:
+        """Send the scores not yet sent; return the tokens asked after documents."""
+        super().read_answers(every)
+        return int(self._answered().sum()) * (len(self.cue) + self.frame_tokens)
+
+    def result(self, fresh_tokens, gpu_s, chunks, stats) -> NodeResult:
+        """The scored rows, with the columns of the rows the score reads."""
+        asked = self._answered()
+        total = int(self.document_tokens[asked].sum()) + int(asked.sum()) * (
+            len(self.cue) + self.frame_tokens)
+        found = scored_result(
+            self.node, self.rows[asked], self.scores[asked], {},
+            fresh_tokens=fresh_tokens,
+            cached_tokens=max(0, total - fresh_tokens),
+            borrowed_tokens=stats.get("borrowed_tokens", 0),
+            pack_s=stats.get("pack_s", 0.0), gpu_s=gpu_s, chunks=chunks)
+        port = self.node.rows_port
+        rows = join_prior_rows(found.outputs[port], self.node.spec.aliases[0],
+                               self.priors, self.prior_tables)
+        return NodeResult({port: rows}, found.metrics)
 
 
 def _table(prefixes, keys, tree=None):

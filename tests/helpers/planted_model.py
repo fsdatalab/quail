@@ -173,7 +173,7 @@ class PlantedModel:
         after = tuple(tokens[self.prefix_tokens[key]:])
         frame = False
         for node in self.asking.values():
-            if isinstance(node, AiScore) or alias != node.document_aliases[0]:
+            if not node.document_aliases or alias != node.document_aliases[0]:
                 continue
             head = self._head(node)
             if after[:len(head)] == head and self._asked(
@@ -222,6 +222,11 @@ class PlantedModel:
             self._bit(row, self._planted(
                 node, (document, *partners),
                 lambda: oracle._join_answer(node, document, partners)))
+        elif isinstance(node, AiScore):
+            if rest:
+                return False
+            row[self.yes] = self._planted(node, (document,), lambda:
+                                          oracle.score(spec, (document,)))
         elif isinstance(node, AiClassify) and spec.partner is not None:
             partners = self._documents(rest, [(spec.partner, ())],
                                        tuple(spec.prompt_token_parts[1]))
