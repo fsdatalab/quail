@@ -396,8 +396,8 @@ class Qwen4Pipeline(ModelPipeline):
             qkvz = mixer.in_proj_qkvz
             ba = mixer.in_proj_ba
             if (
-                hasattr(qkvz, "weight")
-                and hasattr(ba, "weight")
+                getattr(qkvz, "weight", None) is not None
+                and getattr(ba, "weight", None) is not None
                 and qkvz.weight.dtype == torch.bfloat16
                 and ba.weight.dtype == torch.bfloat16
                 and getattr(qkvz, "bias", None) is None
@@ -418,8 +418,8 @@ class Qwen4Pipeline(ModelPipeline):
             qkv = attn.qkv_proj
             index_proj = attn.indexer.index_qk_proj
             if (
-                hasattr(qkv, "weight")
-                and hasattr(index_proj, "weight")
+                getattr(qkv, "weight", None) is not None
+                and getattr(index_proj, "weight", None) is not None
                 and qkv.weight.dtype == torch.bfloat16
                 and index_proj.weight.dtype == torch.bfloat16
                 and getattr(qkv, "bias", None) is None
