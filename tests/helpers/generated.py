@@ -70,7 +70,7 @@ AI = {
     "IF": lambda key, expr: f"AI.IF(PROMPT('q{key}: {{0}}', {expr}))",
     "CL": lambda key, expr:
         f"AI.CLASSIFY(PROMPT('q{key}: {{0}}', {expr}), ['a', 'b', 'c'])",
-    "SC": lambda key, expr: f"AI.SCORE(PROMPT('q{key}: {{0}}', {expr}))",
+    "SC": lambda key, expr: f"AI.SCORE(PROMPT('q{key}: rate {{0}}', {expr}))",
     "MP": lambda key, expr: f"AI.MAP({expr}, 'q{key}: name it', 16)",
     "EX": lambda key, expr:
         f"AI.EXTRACT({expr}, {{'f{key}': 'q{key}: which'}})['f{key}']",

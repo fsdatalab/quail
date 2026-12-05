@@ -355,10 +355,9 @@ def _check_a_top_k_over_a_score_skips_rows(where):
     assert _scored_rows(every) == 12, where
     # r03 may still score above r01's 0.3; once r00, r02, and r04 hold
     # 1.0, a later review can only tie at 1.0 with a larger id, which the
-    # top 3 does not take. The model reads reviews that share a prefix
-    # together, r00, r10, r11, then r01 to r04; and it reads r05, whose
-    # pass was packed before r04's score was read
-    assert hinted.calls == [("score", [[0], [10], [11], [1], [2], [3], [4], [5]])], \
+    # top 3 does not take. The model reads r00 to r04 in table order, and
+    # r05, whose pass was packed before r04's score was read
+    assert hinted.calls == [("score", [[0], [1], [2], [3], [4], [5]])], \
         where
     context.session.close()
     whole.session.close()

@@ -333,14 +333,14 @@ class PipelinedScoreOperator(ColumnOperator, SingleNodeOperator):
         return asked * (len(self.stages[0].suffixes[0]) + self.frame_tokens
                         + self.canvas_tokens)
 
-    def result(self, tokens, gpu_s, chunks, stats) -> NodeResult:
+    def result(self, fresh_tokens, gpu_s, chunks, stats) -> NodeResult:
         positions = np.flatnonzero(~np.isnan(self.scores))
         ids = np.asarray(self.ids, dtype=np.int32)[positions]
         total = sum(self.prompt_tokens + len(self.documents[document])
                     for document in ids)
         found = scored_result(
             self.node, ids.reshape(-1, 1), self.scores[positions], {},
-            fresh_tokens=tokens, cached_tokens=max(0, total - tokens),
+            fresh_tokens=fresh_tokens, cached_tokens=max(0, total - fresh_tokens),
             borrowed_tokens=stats.get("borrowed_tokens", 0),
             pack_s=stats.get("pack_s", 0.0), gpu_s=gpu_s, chunks=chunks)
         port = self.node.rows_port
