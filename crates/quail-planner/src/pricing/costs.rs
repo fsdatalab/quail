@@ -59,8 +59,14 @@ fn column_work(
     }
     if column.call.kind == "score" {
         let chunk = chunk_budget(&context.model, &context.device);
-        let (_, cost) = score_statistics(&column.call.prompt, context, chunk, None)?;
-        return Ok(Some(cost.estimate(rows, None).0));
+        let (parts, cost) = score_statistics(&column.call.prompt, context, chunk, None)?;
+        if !resident {
+            return Ok(Some(cost.estimate(rows, None).0));
+        }
+        let question = parts[1].len() as i64 + context.model.canvas_tokens;
+        let mean_tokens = parts[0].len() as f64 + cost.mean_tokens;
+        let asked = filter_work(question, mean_tokens, &context.model, false);
+        return Ok(Some(&asked * rows));
     }
     let values = match column_spec(context, column, rows, resident)? {
         ColumnSpec::Extract(spec) => spec.estimated_work,
