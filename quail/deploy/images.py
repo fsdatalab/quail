@@ -17,6 +17,7 @@ CUDA_BASE = "nvidia/cuda:13.0.1-devel-ubuntu24.04"
 CACHE_ENV = {
     "QUAIL_CACHE_DIR": "/root/.cache/kernels",
     "FLASHINFER_WORKSPACE_BASE": "/root/.cache/kernels",
+    "FLASHINFER_CUBIN_DIR": "/opt/flashinfer-cubins",
     "VLLM_CACHE_ROOT": "/root/.cache/kernels/vllm",
     "VLLM_LOGGING_LEVEL": "WARNING",
     "VLLM_USE_FLASHINFER_SAMPLER": "0",
@@ -56,6 +57,32 @@ module-name = "_quail_native"
 SPEC_DATA = Path(__file__).resolve().parents[1] / "specs" / "data"
 
 FORWARDED_ENV = ("QUAIL_GDN_PREFILL",)
+
+FLASHINFER_CUBIN_SCRIPT_TEXT = """\
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from flashinfer import artifacts
+
+bmm = artifacts.ArtifactPath.TRTLLM_GEN_BMM
+base = artifacts.FLASHINFER_CUBINS_REPOSITORY
+root = Path(artifacts.FLASHINFER_CUBIN_DIR)
+headers = artifacts.get_available_header_files(artifacts.safe_urljoin(base, bmm))
+cubins = [
+    c for c in artifacts.get_available_cubin_files(artifacts.safe_urljoin(base, bmm))
+    if "E4m3E4m3" in c and "sm100" in c and "E2m1" not in c and "Mx" not in c
+]
+names = [bmm + "checksums.txt", *(bmm + f for f in headers), *(bmm + f for f in cubins)]
+def fetch(name):
+    dst = root / name
+    if dst.is_file():
+        return True
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    return artifacts.download_file(artifacts.safe_urljoin(base, name), str(dst))
+with ThreadPoolExecutor(32) as pool:
+    ok = list(pool.map(fetch, names))
+assert all(ok), f"failed {ok.count(False)} of {len(ok)} cubin downloads"
+print(f"baked {len(ok)} FlashInfer SM100 FP8 MoE artifacts into {root}")
+"""
 
 
 def _cuda_base() -> modal.Image:
@@ -170,6 +197,12 @@ def gpu_image(*local_dirs: tuple[str, str],
             install into a folder outside the project's environment.
     """
     image = (_cuda_base().uv_sync(groups=["dev"], uv_version=UV_VERSION)
+             .run_commands(
+                 "FLASHINFER_WORKSPACE_BASE=/tmp/fi-ws python - <<'EOF'\n"
+                 + FLASHINFER_CUBIN_SCRIPT_TEXT
+                 + "EOF",
+                 "rm -rf /tmp/fi-ws /root/.cache/kernels",
+             )
              .add_local_dir(VLLM_PLUGIN_DIR, "/opt/quail-vllm-plugin", copy=True)
              .uv_pip_install("/opt/quail-vllm-plugin", uv_version=UV_VERSION))
     image = _with_native_planner(image)
