@@ -37,6 +37,7 @@ from quail.backends.quail.executor.models.qwen4_kernels import (
     ple_gate,
     ple_lookup_uva,
     ple_ngram_ids,
+    qsa_flashinfer_primts_prefill,
     qsa_index_q_norm_rope,
     qsa_select_blocks,
     qsa_sparse_paged_attention,
@@ -334,6 +335,7 @@ class Qwen4Pipeline(ModelPipeline):
         self._qsa_pages = -1
         self.qsa_raw_k = []
         self.qsa_compressed_k = []
+        self._qsa_primts_workspace = {}
 
     def _detect_device_arch(self) -> None:
         import torch
@@ -911,16 +913,85 @@ class Qwen4Pipeline(ModelPipeline):
         if sparse_parts:
             sparse_rows = torch.from_numpy(np.concatenate(sparse_parts)).to(device)
             sparse_seq_t = torch.tensor(sparse_seqs, dtype=torch.long, device=device)
+            sparse_cu_cpu = torch.tensor(sparse_cu, dtype=torch.int32)
+            sparse_used = [int(used_host[req]) for req in sparse_seqs]
             plan.update(
                 sparse_rows=sparse_rows,
-                sparse_cu_q=torch.tensor(sparse_cu, dtype=torch.int32, device=device),
+                sparse_cu_q=sparse_cu_cpu.to(device),
+                sparse_cu_q_cpu=sparse_cu_cpu,
                 sparse_max_q=max(b - a for a, b in zip(sparse_cu, sparse_cu[1:])),
+                sparse_used=torch.tensor(
+                    sparse_used, dtype=torch.int32, device=device
+                ),
                 sparse_table=unified["table"].index_select(0, sparse_seq_t),
                 sparse_token_to_req=torch.tensor(
                     sparse_t2r, dtype=torch.int32, device=device
                 ),
             )
         return plan
+
+    def _qsa_sparse_attention_cuda(
+        self,
+        q3,
+        kp,
+        vp,
+        block_indices,
+        positions_1d,
+        block_table,
+        token_to_req,
+        *,
+        gate,
+        cu_q_cpu,
+        seq_lens,
+        max_query_len: int,
+        max_seq_len: int,
+        compress_ratio: int,
+        softmax_scale: float,
+        meta,
+        cache_key: str,
+    ):
+        if self._is_blackwell and max_query_len > 1:
+            from flashinfer.attention.prims_ts import (
+                make_q_token_kv_block_sparse_qo_indptr,
+            )
+
+            qo_indptr = meta.get(cache_key)
+            if qo_indptr is None:
+                qo_indptr = make_q_token_kv_block_sparse_qo_indptr(
+                    cu_q_cpu,
+                    q3.shape[0],
+                    group_size=8,
+                    device="cpu",
+                ).to(q3.device, non_blocking=True)
+                meta[cache_key] = qo_indptr
+            return qsa_flashinfer_primts_prefill(
+                q3,
+                kp,
+                vp,
+                block_indices,
+                positions_1d,
+                block_table,
+                token_to_req,
+                qo_indptr,
+                seq_lens,
+                gate=gate,
+                compress_ratio=compress_ratio,
+                max_seq_len=max_seq_len,
+                softmax_scale=softmax_scale,
+                workspace_cache=self._qsa_primts_workspace,
+            )
+        return qsa_sparse_paged_attention(
+            q3,
+            kp,
+            vp,
+            block_indices,
+            positions_1d,
+            block_table,
+            token_to_req,
+            gate=gate,
+            compress_ratio=compress_ratio,
+            softmax_scale=softmax_scale,
+        )
 
     def _qsa_sparse_cuda(
         self,
@@ -999,7 +1070,7 @@ class Qwen4Pipeline(ModelPipeline):
                     block_topk=indexer.block_topk,
                     compress_ratio=indexer.compress_ratio,
                 )
-                sparse_out = qsa_sparse_paged_attention(
+                sparse_out = self._qsa_sparse_attention_cuda(
                     q3.index_select(0, sparse_rows),
                     kp,
                     vp,
@@ -1008,8 +1079,14 @@ class Qwen4Pipeline(ModelPipeline):
                     split["sparse_table"],
                     split["sparse_token_to_req"],
                     gate=gate.index_select(0, sparse_rows),
+                    cu_q_cpu=split["sparse_cu_q_cpu"],
+                    seq_lens=split["sparse_used"],
+                    max_query_len=split["sparse_max_q"],
+                    max_seq_len=max_seq_len,
                     compress_ratio=indexer.compress_ratio,
                     softmax_scale=attn.scaling,
+                    meta=meta,
+                    cache_key="_qsa_split_qo_indptr",
                 )
                 out.index_copy_(0, sparse_rows, sparse_out)
             meta["layer"] += 1
@@ -1046,7 +1123,13 @@ class Qwen4Pipeline(ModelPipeline):
                 lengths,
             )
             meta["_qsa_token_to_req"] = token_to_req
-        gated = qsa_sparse_paged_attention(
+        cu_q_host = unified.get("cu_q_host")
+        cu_q_cpu = (
+            torch.as_tensor(cu_q_host, dtype=torch.int32)
+            if cu_q_host is not None
+            else cu_q.cpu()
+        )
+        gated = self._qsa_sparse_attention_cuda(
             q3,
             kp,
             vp,
@@ -1055,8 +1138,14 @@ class Qwen4Pipeline(ModelPipeline):
             unified["table"],
             token_to_req,
             gate=gate,
+            cu_q_cpu=cu_q_cpu,
+            seq_lens=unified["used"],
+            max_query_len=int(unified["max_q"]),
+            max_seq_len=max_seq_len,
             compress_ratio=indexer.compress_ratio,
             softmax_scale=attn.scaling,
+            meta=meta,
+            cache_key="_qsa_full_qo_indptr",
         ).reshape(rows, -1)
         meta["layer"] += 1
         return gated

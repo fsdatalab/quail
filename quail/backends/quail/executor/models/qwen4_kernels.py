@@ -1237,6 +1237,37 @@ def _kernels() -> dict:
         )
 
     @triton.jit
+    def zero_partial_tail_kernel(
+        k_ptr,
+        v_ptr,
+        block_table_ptr,
+        seq_lens_ptr,
+        stride_block,
+        stride_token,
+        stride_head,
+        stride_table,
+        PAGE_SIZE: tl.constexpr,
+        NUM_KV_HEADS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        KV_BLOCK: tl.constexpr,
+    ):
+        req = tl.program_id(0)
+        seq_len = tl.load(seq_lens_ptr + req).to(tl.int64)
+        block_end = (seq_len + KV_BLOCK - 1) // KV_BLOCK * KV_BLOCK
+        cols = tl.arange(0, HEAD_DIM)
+        zeros = tl.zeros([HEAD_DIM], dtype=k_ptr.dtype.element_ty)
+        for step in tl.static_range(KV_BLOCK - 1):
+            position = seq_len + step
+            if position < block_end:
+                page = tl.load(
+                    block_table_ptr + req * stride_table + position // PAGE_SIZE
+                ).to(tl.int64)
+                base = page * stride_block + (position % PAGE_SIZE) * stride_token
+                for head in tl.static_range(NUM_KV_HEADS):
+                    tl.store(k_ptr + base + head * stride_head + cols, zeros)
+                    tl.store(v_ptr + base + head * stride_head + cols, zeros)
+
+    @triton.jit
     def store_qat_row(dst, x, HEAD_DIM: tl.constexpr):
         groups = tl.reshape(x, (HEAD_DIM // 16, 16))
         abs_x = tl.abs(groups)
@@ -1314,6 +1345,7 @@ def _kernels() -> dict:
         qsa_mqa_paged_prefill=qsa_mqa_paged_prefill_kernel,
         qsa_sparse_paged_gqa_splitk=qsa_sparse_paged_gqa_splitk_kernel,
         qsa_sparse_paged_gqa_reduce=qsa_sparse_paged_gqa_reduce_kernel,
+        zero_partial_tail=zero_partial_tail_kernel,
         store_nvfp4=store_nvfp4_kernel,
     )
     return _KERNELS
@@ -2241,6 +2273,122 @@ def qsa_sparse_paged_attention(
                 launch_pdl=pdl,
             ),
         )
+    return out
+
+
+def qsa_flashinfer_primts_prefill(
+    q,
+    k_cache,
+    v_cache,
+    block_indices,
+    positions,
+    block_table,
+    token_to_req,
+    qo_indptr,
+    seq_lens,
+    *,
+    gate=None,
+    compress_ratio: int = 4,
+    max_seq_len: int,
+    softmax_scale: float | None = None,
+    workspace_cache: dict,
+    group_size: int = 8,
+):
+    """Run FlashInfer 0.7.6 PrimTS grouped-query block-sparse prefill on SM100."""
+    import torch
+    from flashinfer.attention.prims_ts import (
+        QTokenKvBlockSparsePagedTSWrapper,
+        get_q_token_kv_block_sparse_workspace_size,
+    )
+
+    from quail.backends.quail.executor.models.qwen3_5_kernels import sigmoid_gate
+
+    rows, num_q_heads, head_dim = q.shape
+    _, page_size, num_kv_heads, _ = k_cache.shape
+    out = torch.empty((rows, num_q_heads, head_dim), dtype=q.dtype, device=q.device)
+    if rows == 0:
+        return out
+    launch_triton(
+        _kernels()["zero_partial_tail"],
+        (seq_lens.numel(),),
+        (
+            k_cache,
+            v_cache,
+            block_table,
+            seq_lens,
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(2),
+            block_table.stride(0),
+        ),
+        key=(page_size, num_kv_heads, head_dim, compress_ratio),
+        kwargs=dict(
+            PAGE_SIZE=page_size,
+            NUM_KV_HEADS=num_kv_heads,
+            HEAD_DIM=head_dim,
+            KV_BLOCK=compress_ratio,
+            num_warps=4,
+        ),
+    )
+    k_hnd = k_cache.transpose(1, 2)
+    v_hnd = v_cache.transpose(1, 2)
+    aligned_max_kv = min(
+        block_table.shape[1] * page_size,
+        ((max_seq_len + page_size - 1) // page_size) * page_size,
+    )
+    needed = get_q_token_kv_block_sparse_workspace_size(
+        q,
+        k_hnd,
+        block_table,
+        block_topk=block_indices.shape[1],
+        max_seq_len_kv=aligned_max_kv,
+        qo_indptr=qo_indptr,
+        group_size=group_size,
+        kv_block_size=compress_ratio,
+        split_kv=False,
+        out_dtype=out.dtype,
+    )
+    needed = ((needed + 255) // 256) * 256
+    buf = workspace_cache.get("buf")
+    if buf is None or buf.numel() < needed:
+        buf = torch.empty(needed, dtype=torch.uint8, device=q.device)
+        workspace_cache["buf"] = buf
+    workspace = buf[:needed]
+    scale = head_dim**-0.5 if softmax_scale is None else softmax_scale
+    positions_1d = positions[0] if positions.ndim == 2 else positions
+    wrapper = QTokenKvBlockSparsePagedTSWrapper()
+    wrapper.plan(
+        qo_indptr.numel() - 1,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        compress_ratio,
+        page_size,
+        block_indices.shape[1],
+        aligned_max_kv,
+        device=q.device,
+        workspace_buffer=workspace,
+        group_size=group_size,
+        packed_query=True,
+        split_kv=False,
+        q_dtype=q.dtype,
+        kv_dtype=k_hnd.dtype,
+        out_dtype=out.dtype,
+    )
+    wrapper.run(
+        q,
+        (k_hnd, v_hnd),
+        block_table,
+        block_indices,
+        token_to_req,
+        positions_1d,
+        qo_indptr=qo_indptr,
+        sm_scale=scale,
+        v_scale=1.0,
+        out=out,
+    )
+    if gate is not None:
+        sigmoid_gate(out.reshape(rows, -1), gate)
     return out
 
 
