@@ -64,7 +64,7 @@ impl Binder {
         let mut names: Vec<(ModelCall, String)> = Vec::new();
         let mut computed: ComputedBy = BTreeMap::new();
         for found in &self.answers {
-            if !["label", "extract", "features", "map"].contains(&found.kind) {
+            if !["label", "extract", "features", "map", "score"].contains(&found.kind) {
                 continue;
             }
             for (call, name) in &found.calls {

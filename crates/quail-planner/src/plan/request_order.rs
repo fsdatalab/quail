@@ -101,7 +101,6 @@ pub fn request_order(
         let costs = prepare_filter_costs(
             predicates,
             pre as f64 + stats[alias].mean_document_tokens(),
-            chunk,
             context,
         )?;
         let steps: Vec<TableStep> = (predicates.iter().zip(costs).enumerate())

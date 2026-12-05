@@ -158,7 +158,7 @@ impl Relation {
         let mut asked: Vec<(usize, &AiNode)> = walk
             .ids()
             .filter_map(|id| match &walk.get(id).kind {
-                Kind::Ai(node) if !node.is_column() => Some((id, *node)),
+                Kind::Ai(node) if !walk.is_column(node) => Some((id, *node)),
                 _ => None,
             })
             .collect();
@@ -205,7 +205,7 @@ impl Relation {
                     predicates.push(pred);
                 }
             }
-            if node.is_column()
+            if walk.is_column(node)
                 && let Some(inline_predicate) = node.inline_predicate()
             {
                 terms.extend(split_conjunction(&inline_predicate).into_iter().cloned());
@@ -511,7 +511,7 @@ fn bind_answers(
             fields: Vec::new(),
         };
         let returned_score = node.function() == "ai_score" && !node.returned_fields().is_empty();
-        if node.is_predicate() && !returned_score {
+        if node.is_predicate() && !returned_score && !walk.is_column(node) {
             let tables: Vec<String> = walk.call_tables(&node.call()).into_iter().collect();
             if node.function() != "ai_filter"
                 || node.inline_predicate().is_some()
@@ -528,6 +528,9 @@ fn bind_answers(
         if node.function() == "ai_score" {
             found.kind = "score";
             found.calls = vec![(binder.bind_ai_value(&call)?, name)];
+            if let [alias] = call_aliases(&found.calls[0].0).as_slice() {
+                found.alias = Some(alias.clone());
+            }
             binder.add_answer(found);
             continue;
         }
@@ -773,11 +776,11 @@ pub(super) fn check_calls(
         .chain(
             projected
                 .iter()
-                .filter(|(call, _)| call.kind == "score")
+                .filter(|(call, _)| call.kind == "score" && call_aliases(call).len() == 2)
                 .map(|_| true),
         )
         .collect();
-    if scores.contains(&true) && scores.contains(&false) {
+    if !joins.is_empty() && scores.contains(&true) && scores.contains(&false) {
         return unsupported("Scores and generative model calls must run in separate regions.");
     }
     Ok(())

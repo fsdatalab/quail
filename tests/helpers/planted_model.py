@@ -40,6 +40,8 @@ from quail.physical import (
 STOP = 0
 # a token the model does not choose
 UNLIKELY = -100.0
+# a false answer's score, above every planted AI.SCORE value
+SURE = 2.0
 # the share of probability a classification gives the planted label
 LABEL_SHARE = 0.8
 # the arena's pages and tokens per page, and the features a row keeps
@@ -171,15 +173,21 @@ class PlantedModel:
             return self._score(row, node, tokens)
         alias, document = _alias(key[0]), int(key[1])
         after = tuple(tokens[self.prefix_tokens[key]:])
-        frame = False
-        for node in self.asking.values():
-            if isinstance(node, AiScore) or alias != node.document_aliases[0]:
+        frame = answered = False
+        # a score with a filter's prompt reads the same row; the score writes last
+        for node in sorted(self.asking.values(),
+                           key=lambda node: isinstance(node, AiScore)):
+            if not node.document_aliases or alias != node.document_aliases[0]:
+                continue
+            if answered and not isinstance(node, AiScore):
                 continue
             head = self._head(node)
             if after[:len(head)] == head and self._asked(
                     row, node, document, after[len(head):]):
-                return None
+                answered = True
             frame = frame or head[:len(after)] == after
+        if answered:
+            return None
         if not frame:
             raise KeyError(f"no operator of {alias!r} asks {self._text(after)!r}")
         # a frame's own row: nothing reads it
@@ -222,6 +230,11 @@ class PlantedModel:
             self._bit(row, self._planted(
                 node, (document, *partners),
                 lambda: oracle._join_answer(node, document, partners)))
+        elif isinstance(node, AiScore):
+            if rest:
+                return False
+            row[self.yes] = self._planted(node, (document,), lambda:
+                                          oracle.score(spec, (document,)))
         elif isinstance(node, AiClassify) and spec.partner is not None:
             partners = self._documents(rest, [(spec.partner, ())],
                                        tuple(spec.prompt_token_parts[1]))
@@ -290,7 +303,7 @@ class PlantedModel:
         return None
 
     def _bit(self, row, answer) -> None:
-        row[self.yes if answer else self.no] = 0.0
+        row[self.yes if answer else self.no] = 0.0 if answer else SURE
 
     def _score(self, row, node, tokens) -> None:
         """Write a score's value as the yes token's score.

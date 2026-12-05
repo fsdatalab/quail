@@ -116,6 +116,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
         matches!(&self.walk.get(id).kind, Kind::Ai(node)
             if node.is_predicate()
                 && !node.is_join()
+                && !self.walk.is_column(node)
                 && self.walk.call_tables(&node.call()).len() < 2)
     }
 
@@ -153,7 +154,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
         for id in self.walk.ids() {
             if let Kind::Ai(node) = &self.walk.get(id).kind
                 && node.precondition().is_some()
-                && (node.function() == "ai_score" || node.is_join())
+                && (node.is_join() || (node.function() == "ai_score" && !self.walk.is_column(node)))
             {
                 return None;
             }
@@ -165,7 +166,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
                         ..self.binder.scan(alias)
                     });
                 }
-                Kind::Ai(node) if !node.is_column() => {
+                Kind::Ai(node) if !self.walk.is_column(node) => {
                     if !self.is_table_filter(id) {
                         self.place_join(id)?;
                     } else if !self.walk.get(id).parent.is_some_and(|parent| {
@@ -175,7 +176,8 @@ impl<'w, 'a> Assembly<'w, 'a> {
                         self.place_filters(id)?;
                     }
                 }
-                Kind::Ai(node) if node.function() == "ai_score" => {}
+                Kind::Ai(node)
+                    if node.function() == "ai_score" && self.call_tables(id).len() != 1 => {}
                 Kind::Ai(node) => self.place_column(id, node)?,
                 _ => {}
             }
@@ -259,9 +261,8 @@ impl<'w, 'a> Assembly<'w, 'a> {
     }
 
     fn bound_columns(&mut self, node: &AiNode) -> Option<(&'static str, Vec<(ModelCall, String)>)> {
-        let kind = node.column_kind()?;
         let found = self.binder.answer(node.answer())?;
-        Some((kind, found.calls.clone()))
+        Some((found.kind, found.calls.clone()))
     }
 
     fn bound_precondition(&mut self, node: &AiNode) -> Option<Option<ValueExpression>> {
@@ -340,6 +341,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
             "label" => &mut self.found.classifies,
             "extract" => &mut self.found.extracts,
             "map" => &mut self.found.maps,
+            "score" => &mut self.found.scores,
             _ => &mut self.found.sae_features,
         }
     }
@@ -349,6 +351,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
             "label" => &self.found.classifies,
             "extract" => &self.found.extracts,
             "map" => &self.found.maps,
+            "score" => &self.found.scores,
             _ => &self.found.sae_features,
         };
         &list[position]
