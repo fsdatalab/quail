@@ -1316,11 +1316,27 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         for (_, call) in projected {
             let aliases = call_aliases(&call);
             if aliases.len() == 2 && !self.scored(&call.prompt) {
-                let position = self.operators.key_join_position(&aliases);
-                let pair_inputs = position.map_or(Vec::new(), |found| self.pair_inputs(found));
+                let asked = self.operators.joins.iter().position(|join| {
+                    join.semantics == "full"
+                        && call_aliases(asked_call(&join.predicate))
+                            .iter()
+                            .collect::<BTreeSet<_>>()
+                            == aliases.iter().collect()
+                });
+                let position = asked.or_else(|| self.operators.key_join_position(&aliases));
+                let pair_inputs = match asked {
+                    Some(found) => vec![port_of(
+                        &joins.node_ids[&found],
+                        format!("join_answers:{found}"),
+                    )],
+                    None => position.map_or(Vec::new(), |found| self.pair_inputs(found)),
+                };
                 let pair_fraction = position
                     .and_then(|found| self.context.pair_fractions.get(&found).copied())
-                    .unwrap_or(1.0);
+                    .unwrap_or(1.0)
+                    * asked.map_or(1.0, |found| {
+                        effective_selectivity(self.operators.joins[found].selectivity)
+                    });
                 score_pairs = Some(self.emit_score_pair(
                     &call.prompt,
                     position.unwrap_or(0),

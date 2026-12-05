@@ -829,19 +829,12 @@ pub(super) fn check_joins(
 pub(super) fn check_calls(
     filters: &ByAlias<FilterPredicate>,
     joins: &[&JoinSpec],
-    projected: &[(&ModelCall, String)],
 ) -> Result<(), CompileError> {
     let scores: Vec<bool> = filters
         .iter()
         .flat_map(|(_, predicates)| predicates.iter().map(|found| &found.expression))
         .chain(joins.iter().map(|join| &join.predicate))
         .map(|asked| asked_call(asked).kind == "score")
-        .chain(
-            projected
-                .iter()
-                .filter(|(call, _)| call.kind == "score" && call_aliases(call).len() == 2)
-                .map(|_| true),
-        )
         .collect();
     if !joins.is_empty() && scores.contains(&true) && scores.contains(&false) {
         return unsupported("Scores and generative model calls must run in separate regions.");

@@ -53,7 +53,9 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
             partners = _input_partners(region, node, ids)
             plan = ClassifyStages(region.query, spec, len(ids),
                                   lambda key: position[key[1]], partners=partners)
-            return cls(node, ids, plan)
+            operator = cls(node, ids, plan)
+            operator.attention = "tree"
+            return operator
         stage = next(stage for stage in join.nodes
                      if set(spec.aliases) == {stage.anchor, *stage.partners})
         partner_ids = [int(entry[0]) if isinstance(entry, (tuple, list))

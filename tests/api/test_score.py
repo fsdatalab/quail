@@ -400,6 +400,79 @@ rows 3
             assert text.count("ModelRegionExec") <= 1
 
 
+def _related_animal(kind, prompt, rows):
+    if kind == "label":
+        return "close" if (int(rows[0][1:]) + int(rows[1][1:])) % 2 == 0 else "far"
+    if kind == "score":
+        return 0.125 * (int(rows[0][1:]) + int(rows[1][1:]) % 4 + 1)
+    if len(rows) == 1:
+        return rows[0] != "l1"
+    return (int(rows[0][1:]) + int(rows[1][1:])) % 3 != 0
+
+
+def test_a_pair_score_beside_an_ai_join_or_a_pair_classification_runs_in_one_region():
+    tables = {alias: pa.table({
+        "id": [f"{alias}{index}" for index in range(count)],
+        "k": [index % 2 for index in range(count)],
+        "body": [f"{alias} animal {index}" for index in range(count)]})
+        for alias, count in (("l", 3), ("r", 4))}
+    score = "AI.SCORE(PROMPT('Same animal? {0} {1}', l.body, r.body))"
+    related = "AI.IF(PROMPT('Related? {0} {1}', l.body, r.body))"
+    kin = ("AI.CLASSIFY(PROMPT('Kinship of {0} and {1}', l.body, r.body), "
+           "['close', 'far'])")
+    furry = "AI.IF(PROMPT('Furry? {0}', l.body))"
+    queries = (
+        f"SELECT l.id AS left_id, r.id AS right_id, {score} AS score "
+        f"FROM l JOIN r ON l.k = r.k AND {related} WHERE {furry}",
+        f"SELECT l.id AS left_id, r.id AS right_id, {kin} AS kin, {score} AS score "
+        f"FROM l JOIN r ON l.k = r.k WHERE {furry}",
+    )
+    with Transcripts(tables, _related_animal) as runs:
+        assert_transcript("\n".join(
+            runs.query(sql, dialect="bq") for sql in queries), """\
+--- SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(PROMPT('Same animal? {0} {1}',
+    l.body, r.body)) AS score FROM l JOIN r ON l.k = r.k AND AI.IF(PROMPT('Related? {0}
+    {1}', l.body, r.body)) WHERE AI.IF(PROMPT('Furry? {0}', l.body)) ---
+plan
+  score = ai_score('Same animal? {0} {1}', l.body, r.body)
+  __quail_answer_1 = ai_filter('Related? {0} {1}', l.body, r.body), inline_predicate:
+      __quail_answer_1, returns: []
+  __quail_answer_2 = ai_filter('Furry? {0}', l.body), inline_predicate:
+      __quail_answer_2, returns: []
+asked 10 of 14
+  'Furry? {0}': l0 TRUE, l1 FALSE, l2 TRUE
+  'Related? {0} {1}': l0+r0 FALSE, l0+r2 TRUE, l2+r0 TRUE, l2+r2 TRUE
+  'Same animal? {0} {1}': l0+r2 0.375, l2+r0 0.375, l2+r2 0.625
+rows 3
+  l0, r2, 0.375
+  l2, r0, 0.375
+  l2, r2, 0.625
+
+--- SELECT l.id AS left_id, r.id AS right_id, AI.CLASSIFY(PROMPT('Kinship of {0} and
+    {1}', l.body, r.body), ['close', 'far']) AS kin, AI.SCORE(PROMPT('Same animal? {0}
+    {1}', l.body, r.body)) AS score FROM l JOIN r ON l.k = r.k WHERE
+    AI.IF(PROMPT('Furry? {0}', l.body)) ---
+plan
+  score = ai_score('Same animal? {0} {1}', l.body, r.body)
+  kin = ai_classify('Kinship of {0} and {1}', l.body, r.body, make_array('close',
+      'far'))
+  __quail_answer_1 = ai_filter('Furry? {0}', l.body), inline_predicate:
+      __quail_answer_1, returns: []
+asked 11 of 14
+  'Furry? {0}': l0 TRUE, l1 FALSE, l2 TRUE
+  'Kinship of {0} and {1}': l0+r0 'close', l0+r2 'close', l2+r0 'close', l2+r2 'close'
+  'Same animal? {0} {1}': l0+r0 0.125, l0+r2 0.375, l2+r0 0.375, l2+r2 0.625
+rows 4
+  l0, r0, 'close', 0.125
+  l0, r2, 'close', 0.375
+  l2, r0, 'close', 0.375
+  l2, r2, 'close', 0.625
+""")
+        for sql in queries:
+            assert runs.session.sql(
+                sql, dialect="bq").explain().count("ModelRegionExec") <= 1
+
+
 SCORED_REVIEWS = {"r": pa.table({
     "id": [f"r{index}" for index in range(4)],
     "body": [f"review {index} " + "word " * (8 + index) for index in range(4)]})}

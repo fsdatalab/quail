@@ -116,7 +116,7 @@ class PhysicalResponse:
                 from error
 
 
-def _join_answers_table(value: Mapping[str, Any]) -> pa.Table:
+def join_answers_table(value: Mapping[str, Any]) -> pa.Table:
     """Build the join answer table without visiting pairs in Python.
 
     A join can hold tens of millions of pairs. Python visits the
@@ -161,7 +161,7 @@ def output_table(node, port: OutputPort, value: Any) -> pa.Table:
     if port.name.startswith("rows:"):
         return rows_of(value, port.name.split(":", 1)[1]).table()
     if port.value_type is ValueType.JOIN_ANSWERS:
-        return _join_answers_table(value)
+        return join_answers_table(value)
     raise TypeError(
         f"physical output {node.node_id}.{port.name} must be an Arrow table"
     )

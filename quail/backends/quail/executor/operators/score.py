@@ -39,7 +39,9 @@ from quail.execution.finished import (
 )
 from quail.execution.ids import id_positions
 from quail.execution.metrics import NodeMetrics, NodeResult
+from quail.execution.result import true_answer_rows
 from quail.execution.rows import rows_of
+from quail.execution.types import join_answers_table
 from quail.physical import ClassifySpec, ValueType
 from quail.progress import answer_sink
 from quail.specs.base import CANVAS_ENTROPY_NATS, CANVAS_SEED
@@ -342,13 +344,16 @@ class PairScoreOperator(SingleNodeOperator):
     KV: every right document, or the partners a hash join chose. It
     reads the left documents the operator before it keeps, or its own
     input when it is first, so a filter of the left table shares each
-    document's KV with it.
+    document's KV with it. Partners branch from the document under tree
+    attention, as a join's partners do.
 
     Args:
         region: The RegionExecution running the chain.
         node: The AiScore.
         chain: The operators before it, in order.
     """
+
+    attention = "tree"
 
     @classmethod
     def alone(cls, region, operators, table, settings):
@@ -373,6 +378,8 @@ class PairScoreOperator(SingleNodeOperator):
         for port in node.inputs:
             if port.value_type is ValueType.PAIRS:
                 pairs = inputs[port.name]
+            elif port.value_type is ValueType.JOIN_ANSWERS:
+                pairs = true_answer_rows(join_answers_table(inputs[port.name]))
             elif port.name in inputs and port.source.port.startswith("rows:"):
                 alias = port.source.port.split(":", 1)[1]
                 self.prior_tables[alias] = rows_of(inputs[port.name], alias)

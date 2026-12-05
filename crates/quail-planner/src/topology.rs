@@ -438,7 +438,27 @@ impl PhysicalNode {
         mine == theirs
     }
 
+    fn asks_partners(&self) -> bool {
+        match self {
+            PhysicalNode::AiJoin(_) => true,
+            PhysicalNode::AiScore(_) | PhysicalNode::AiClassify(_) => {
+                self.spec_aliases().len() == 2
+            }
+            PhysicalNode::AiFilter(node) => node.attributes.attention == "tree",
+            _ => false,
+        }
+    }
+
+    fn scores_one_table(&self) -> bool {
+        matches!(self, PhysicalNode::AiScore(_)) && self.spec_aliases().len() == 1
+    }
+
     pub fn can_follow(&self, previous: &PhysicalNode, first: &PhysicalNode) -> bool {
+        if (self.scores_one_table() && (previous.asks_partners() || first.asks_partners()))
+            || (self.asks_partners() && previous.scores_one_table() && previous.id() != first.id())
+        {
+            return false;
+        }
         match self {
             PhysicalNode::Filter(_) => true,
             PhysicalNode::AiClassify(node) => {

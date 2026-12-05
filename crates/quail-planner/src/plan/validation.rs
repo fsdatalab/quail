@@ -139,7 +139,8 @@ fn score_refusal(found: &Operators, model: &ModelSpec) -> Option<Refusal> {
         || projected
             .iter()
             .any(|(_, call)| call_aliases(call).len() == 2);
-    if !all_scores && ((pairs && !found.joins.is_empty()) || model.role == "reranker") {
+    let score_joins = found.joins.iter().any(|join| is_score(&join.predicate));
+    if !all_scores && (score_joins || model.role == "reranker") {
         return Some(refusal(
             "AI.SCORE cannot be mixed with generative AI predicates",
             constraint,
@@ -148,23 +149,13 @@ fn score_refusal(found: &Operators, model: &ModelSpec) -> Option<Refusal> {
     if !pairs {
         return None;
     }
-    if found.joins.iter().any(|join| join.semantics != "full") {
+    if score_joins && found.joins.iter().any(|join| join.semantics != "full") {
         return Some(refusal("AI.SCORE supports full joins only", constraint));
-    }
-    if label_calls(found)
-        .iter()
-        .any(|(call, _)| call_aliases(call).len() != 1)
-    {
-        return Some(refusal(
-            "AI.CLASSIFY over a document pair needs its AI join pipeline on one GPU; AI.SCORE \
-             plans cannot execute that classification",
-            "joined_classify_pipeline",
-        ));
     }
     if columns_above_joins(found)
         .iter()
         .any(|(_, kind)| kind == "label")
-        && !found.joins.is_empty()
+        && score_joins
     {
         return Some(refusal(
             "classification after a score join is unsupported",
@@ -175,6 +166,7 @@ fn score_refusal(found: &Operators, model: &ModelSpec) -> Option<Refusal> {
     for prompt in found
         .joins
         .iter()
+        .filter(|join| is_score(&join.predicate))
         .map(|join| asked_call(&join.predicate).prompt.as_ref())
         .chain(
             projected
@@ -194,9 +186,10 @@ fn score_refusal(found: &Operators, model: &ModelSpec) -> Option<Refusal> {
         ));
     }
     if found.joins.iter().any(|join| {
-        join.anchor
-            .as_ref()
-            .is_some_and(|anchor| *anchor != prompt_aliases(&asked_call(&join.predicate).prompt)[0])
+        is_score(&join.predicate)
+            && join.anchor.as_ref().is_some_and(|anchor| {
+                *anchor != prompt_aliases(&asked_call(&join.predicate).prompt)[0]
+            })
     }) {
         return Some(refusal(
             "AI.SCORE anchors on its first prompt document",

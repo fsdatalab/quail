@@ -49,7 +49,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
         let specs: Vec<&JoinSpec> = joins.values().collect();
         let key_joins = key_joins(&equalities, &join_filters, &projected, binder)?;
         check_joins(&tables, &specs, &projected)?;
-        check_calls(&filters, &specs, &projected)?;
+        check_calls(&filters, &specs)?;
         let (names, computed) = binder.column_operators();
         let mut terms: Vec<Term> = conditions
             .drain(..)
@@ -281,7 +281,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
 
     fn place_column(&mut self, id: usize, node: &AiNode) -> Option<()> {
         let read: Vec<String> = self.call_tables(id).into_iter().collect();
-        let is_column = |kind: &Kind| matches!(kind, Kind::Ai(found) if found.is_column());
+        let is_column = |kind: &Kind| matches!(kind, Kind::Ai(found) if found.is_column() && found.function() != "ai_score");
         if read.len() == 2 {
             let continues = |id: usize| {
                 self.walk.get(id).parent.is_some_and(|parent| {
