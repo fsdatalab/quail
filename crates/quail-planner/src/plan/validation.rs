@@ -30,6 +30,7 @@ pub fn has_score(found: &Operators) -> bool {
         .iter()
         .any(|(_, predicates)| predicates.iter().any(|p| is_score(&p.expression)))
         || found.joins.iter().any(|join| is_score(&join.predicate))
+        || !found.scores.is_empty()
         || found
             .projections
             .iter()
@@ -134,11 +135,18 @@ fn score_refusal(found: &Operators, model: &ModelSpec) -> Option<Refusal> {
         .iter()
         .all(|(_, predicates)| predicates.iter().all(|p| is_score(&p.expression)))
         && found.joins.iter().all(|join| is_score(&join.predicate));
-    if !all_scores && (!found.joins.is_empty() || model.role == "reranker") {
+    let pairs = found.joins.iter().any(|join| is_score(&join.predicate))
+        || projected
+            .iter()
+            .any(|(_, call)| call_aliases(call).len() == 2);
+    if !all_scores && ((pairs && !found.joins.is_empty()) || model.role == "reranker") {
         return Some(refusal(
             "AI.SCORE cannot be mixed with generative AI predicates",
             constraint,
         ));
+    }
+    if !pairs {
+        return None;
     }
     if found.joins.iter().any(|join| join.semantics != "full") {
         return Some(refusal("AI.SCORE supports full joins only", constraint));

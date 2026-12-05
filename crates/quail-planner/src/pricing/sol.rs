@@ -101,6 +101,13 @@ fn refuse_unpriced(found: &Operators) -> Result<(), CompileError> {
             }
         }
     }
+    if let Some(column) = found.scores.first() {
+        return not_priced(format!(
+            "the speed of light estimate does not price the score column {}; it prices \
+             AI.CLASSIFY, AI.EXTRACT, AI.SAE_FEATURES, and AI.MAP columns",
+            repr_str(&column.name)
+        ));
+    }
     for (_, tests) in &found.column_filters {
         for test in tests {
             if test.call.kind == "features" {
@@ -813,7 +820,6 @@ impl<'a, 'c> Estimate<'a, 'c> {
                 &asks,
                 &StepPricing::Estimate {
                     mean_tokens: self.pre as f64 + mean,
-                    chunk: self.chunk,
                 },
                 self.context,
             )?;

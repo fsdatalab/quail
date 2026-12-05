@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
 
-use crate::budgets::parallel_copies;
+use crate::budgets::{chunk_budget, parallel_copies};
 use crate::cost::joins::PricedJoin;
-use crate::cost::score::ScoreCost;
 use crate::cost::work::Work;
 use crate::cost::work::filter_work;
-use crate::physical::{Equality, FilterPredicate, Prompt};
+use crate::physical::{Equality, FilterPredicate};
 
 use crate::context::PlanningContext;
 use crate::error::{CompileError, compile_error};
@@ -20,7 +19,6 @@ use crate::prompts::lowering::LoweredPrompt;
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepCost {
     PerDocument(Box<Work>),
-    Score(Box<ScoreCost>),
     Column {
         column: Box<SemanticColumn>,
         resident: bool,
@@ -31,7 +29,6 @@ impl StepCost {
     pub fn work(&self, context: &PlanningContext, rows: f64) -> Result<Option<Work>, CompileError> {
         let work = match self {
             StepCost::PerDocument(work) => return Ok(Some(&**work * rows)),
-            StepCost::Score(cost) => cost.estimate(rows, None).0,
             StepCost::Column { column, resident } => {
                 match column_work(context, column, *resident, rows)? {
                     Some(work) => work,
@@ -60,6 +57,11 @@ fn column_work(
             rows,
         );
     }
+    if column.call.kind == "score" {
+        let chunk = chunk_budget(&context.model, &context.device);
+        let (_, cost) = score_statistics(&column.call.prompt, context, chunk, None)?;
+        return Ok(Some(cost.estimate(rows, None).0));
+    }
     let values = match column_spec(context, column, rows, resident)? {
         ColumnSpec::Extract(spec) => spec.estimated_work,
         ColumnSpec::Map(spec) => spec.estimated_work,
@@ -73,7 +75,6 @@ pub struct PredicateCost {
     pub selectivity: f64,
     pub first: StepCost,
     pub later: StepCost,
-    pub reuse_key: Option<Prompt>,
 }
 
 pub fn question_tokens(lowered: &LoweredPrompt, canvas: i64) -> Result<i64, CompileError> {
@@ -86,33 +87,24 @@ pub fn question_tokens(lowered: &LoweredPrompt, canvas: i64) -> Result<i64, Comp
 pub fn prepare_filter_costs(
     predicates: &[FilterPredicate],
     mean_tokens: f64,
-    chunk_tokens: i64,
     context: &PlanningContext,
 ) -> Result<Vec<PredicateCost>, CompileError> {
     let model = &context.model;
     let mut prepared = Vec::new();
     for predicate in predicates {
         let call = asked_call(&predicate.expression);
-        let (first, later, reuse_key) = if call.kind == "score" {
-            let (_, cost) =
-                score_statistics(&call.prompt, context, chunk_tokens, Some(mean_tokens))?;
-            let curve = StepCost::Score(Box::new(cost));
-            (curve.clone(), curve, Some((*call.prompt).clone()))
-        } else {
-            let question = question_tokens(&context.lowered(&call.prompt)?, model.canvas_tokens)?;
-            let asked = crate::operators::predicate_asked_fraction(predicate);
-            let cost = |fresh: bool| {
-                StepCost::PerDocument(Box::new(
-                    &filter_work(question, mean_tokens, model, fresh) * asked,
-                ))
-            };
-            (cost(true), cost(false), None)
+        let question = question_tokens(&context.lowered(&call.prompt)?, model.canvas_tokens)?;
+        let asked = crate::operators::predicate_asked_fraction(predicate);
+        let cost = |fresh: bool| {
+            StepCost::PerDocument(Box::new(
+                &filter_work(question, mean_tokens, model, fresh) * asked,
+            ))
         };
+        let (first, later) = (cost(true), cost(false));
         prepared.push(PredicateCost {
             selectivity: crate::pricing::statistics::row_selectivity(predicate),
             first,
             later,
-            reuse_key,
         });
     }
     Ok(prepared)

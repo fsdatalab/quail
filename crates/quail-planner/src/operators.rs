@@ -150,6 +150,8 @@ pub struct Operators {
     pub extracts: Vec<SemanticColumn>,
     pub sae_features: Vec<SemanticColumn>,
     pub maps: Vec<SemanticColumn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scores: Vec<SemanticColumn>,
     pub column_filters: Vec<(String, Vec<ColumnTest>)>,
     pub projection: Projection,
     pub fetch: Option<i64>,
@@ -185,6 +187,7 @@ impl Operators {
             .chain(&self.extracts)
             .chain(&self.sae_features)
             .chain(&self.maps)
+            .chain(&self.scores)
     }
 }
 

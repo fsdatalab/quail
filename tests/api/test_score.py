@@ -111,10 +111,12 @@ def test_score_plan_shape_query_text_and_round_trip(catalog):
     # the test reads the score as its one column, swapped to its left
     assert join.predicate.test.text == "{0} < 0.8"
     assert [arg.alias for arg in join.predicate.call["prompt"].args] == ["q", "d"]
-    ((alias, (predicate,)),) = found.filters
+    # a score of one table is a column operator, and its test a column test
+    assert not found.filters
+    (score,) = found.scores
+    ((alias, (test,)),) = found.column_filters
     assert alias == "d"
-    expression = predicate.expression
-    assert expression.test.text == "{0} >= 0.5"
+    assert str(test.condition) == f"d.{score.name} >= 0.5"
 
 
 def test_scores_and_labels_keep_their_types_and_the_columns_before_them():
@@ -150,8 +152,8 @@ plan
   s = ai_score('Refund? {0}', d.body)
   topic = ai_classify('Topic {0}', d.body, make_array('refund', 'praise'))
 asked 4 of 4
-  'Refund? {0}': d1 0.125, d2 0.25
   'Topic {0}': d1 'refund', d2 'praise'
+  'Refund? {0}': d1 0.125, d2 0.25
 columns d.id string, s double, topic string
 rows 2
   d1, 0.125, 'refund'
@@ -191,8 +193,8 @@ plan
   s = ai_score('Refund? {0}', d.body)
   topic = ai_classify('Topic {0}', d.body, make_array('refund', 'praise'))
 asked 4 of 4
-  'Refund? {0}': d1 0.125, d2 0.25
   'Topic {0}': d1 'refund', d2 'praise'
+  'Refund? {0}': d1 0.125, d2 0.25
 columns d.id string, topic string, s double
 rows 2
   d1, 'refund', 0.125
@@ -350,8 +352,8 @@ plan
       returns: []
 asked 10 of 10
   'Long? {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 TRUE
-  'Tone? {0}': r0 0.0, r2 0.25, r3 0.375
   'Humor? {0}': r0 0.5, r2 0.75, r3 0.875
+  'Tone? {0}': r0 0.0, r2 0.25, r3 0.375
 columns r.id string, tone double, humor double
 rows 3
   r0, 0.0, 0.5
@@ -367,9 +369,9 @@ plan
       >= Float64(0.75), returns: []
   __quail_answer_1 = ai_filter('Long? {0}', r.body), inline_predicate: __quail_answer_1,
       returns: []
-asked 9 of 9
-  'Long? {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 TRUE
-  'Humor? {0}': r0 0.5, r2 0.75, r3 0.875
+asked 8 of 9
+  'Humor? {0}': r0 0.5, r1 0.625, r2 0.75, r3 0.875
+  'Long? {0}': r2 TRUE, r3 TRUE
   'Tone? {0}': r2 0.25, r3 0.375
 columns r.id string, tone double
 rows 2
@@ -398,4 +400,102 @@ def test_a_second_score_after_a_filter_computes_only_its_question():
                 if isinstance(node, AiScore) and node.spec.name == "humor"]
     question = len(humor.spec.prompt_token_parts[1])
     assert fresh_tokens(both) - fresh_tokens(tone) == len(KEPT) * question
+    session.close()
+
+
+TOPICS = {**SCORED_REVIEWS, "q": pa.table({
+    "id": ["q0", "q1"], "body": ["topic zero", "topic one"]})}
+MATCH = "AI.IF(PROMPT('About {0}? {1}', q.body, r.body))"
+
+
+def _matched_review(kind, prompt, rows):
+    # the run with every pushdown off asks a pair as a filter of two rows
+    if len(rows) == 2:
+        return (int(rows[0][1:]) + int(rows[1][1:])) % 2 == 0
+    return _scored_review(kind, prompt, rows)
+
+
+def test_a_score_runs_in_the_region_and_pipeline_of_the_operators_beside_it():
+    queries = (
+        f"SELECT r.id FROM r WHERE {HUMOR} >= 0.75 OR {LONG}",
+        f"SELECT q.id, r.id, {TONE} AS tone FROM q JOIN r ON {MATCH}",
+        f"SELECT q.id, r.id FROM q JOIN r ON {MATCH} WHERE {HUMOR} >= 0.75",
+        f"SELECT d.id FROM (SELECT r.id, r.body, {TONE} AS tone FROM r) d "
+        "WHERE d.tone >= 0.25 AND AI.IF(PROMPT('Long? {0}', d.body))",
+    )
+    with Transcripts(TOPICS, _matched_review) as runs:
+        assert_transcript("\n".join(runs.query(sql) for sql in queries), """\
+--- SELECT r.id FROM r WHERE AI.SCORE(PROMPT('Humor? {0}', r.body)) >= 0.75 OR
+    AI.IF(PROMPT('Long? {0}', r.body)) ---
+plan
+  __quail_answer_1 = ai_score('Humor? {0}', r.body), precondition: NOT __quail_answer_2
+      IS TRUE
+  __quail_answer_2 = ai_filter('Long? {0}', r.body)
+asked 5 of 8
+  'Long? {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 TRUE
+  'Humor? {0}': r1 0.625
+rows 3
+  r0
+  r2
+  r3
+
+--- SELECT q.id, r.id, AI.SCORE(PROMPT('Tone? {0}', r.body)) AS tone FROM q JOIN r ON
+    AI.IF(PROMPT('About {0}? {1}', q.body, r.body)) ---
+plan
+  __quail_answer_1 = ai_filter('About {0}? {1}', q.body, r.body), inline_predicate:
+      __quail_answer_1, returns: []
+  tone = ai_score('Tone? {0}', r.body)
+asked 12 of 12
+  'About {0}? {1}': q0+r0 TRUE, q0+r1 FALSE, q0+r2 TRUE, q0+r3 FALSE, q1+r0 FALSE, q1+r1
+      TRUE, q1+r2 FALSE, q1+r3 TRUE
+  'Tone? {0}': r0 0.0, r1 0.125, r2 0.25, r3 0.375
+rows 4
+  q0, r0, 0.0
+  q0, r2, 0.25
+  q1, r1, 0.125
+  q1, r3, 0.375
+
+--- SELECT q.id, r.id FROM q JOIN r ON AI.IF(PROMPT('About {0}? {1}', q.body, r.body))
+    WHERE AI.SCORE(PROMPT('Humor? {0}', r.body)) >= 0.75 ---
+plan
+  __quail_answer_1 = ai_filter('About {0}? {1}', q.body, r.body), inline_predicate:
+      __quail_answer_1, returns: []
+  __quail_answer_2 = ai_score('Humor? {0}', r.body), inline_predicate: __quail_answer_2
+      >= Float64(0.75), returns: []
+asked 8 of 12
+  'Humor? {0}': r0 0.5, r1 0.625, r2 0.75, r3 0.875
+  'About {0}? {1}': r2+q0 TRUE, r2+q1 FALSE, r3+q0 FALSE, r3+q1 TRUE
+rows 2
+  q0, r2
+  q1, r3
+
+--- SELECT d.id FROM (SELECT r.id, r.body, AI.SCORE(PROMPT('Tone? {0}', r.body)) AS tone
+    FROM r) d WHERE d.tone >= 0.25 AND AI.IF(PROMPT('Long? {0}', d.body)) ---
+plan
+  __quail_answer_1 = ai_filter('Long? {0}', d.body), inline_predicate: __quail_answer_1,
+      returns: []
+  tone = ai_score('Tone? {0}', r.body), inline_predicate: tone >= Float64(0.25),
+      returns: []
+asked 6 of 6
+  'Tone? {0}': r0 0.0, r1 0.125, r2 0.25, r3 0.375
+  'Long? {0}': r2 TRUE, r3 TRUE
+rows 2
+  r2
+  r3
+""")
+    session = quail.Session(CONFIG, tokenizer=TOKENIZER)
+    for name, table in TOPICS.items():
+        session.register(name, DocumentProvider.from_table(table, id_col="id"))
+    # the first score reads an earlier answer, and the second join anchors on q
+    pipelines = (
+        None,
+        None,
+        "Pipeline on r: ai-score:0 -> filter:r:0 -> ai_join:r",
+        "Pipeline on r: ai-score:0 -> filter:r:1 -> ai_filter:r",
+    )
+    for sql, pipeline in zip(queries, pipelines):
+        explained = session.sql(sql).explain()
+        assert explained.count("ModelRegionExec") <= 1, sql
+        assert "model region 2" not in explained, sql
+        assert pipeline is None or pipeline in explained, sql
     session.close()

@@ -510,10 +510,14 @@ fn merged_aliases(plan: &LogicalPlan) -> Vec<String> {
     });
     let mut merged = Vec::new();
     let _ = plan.apply(|node| {
-        let LogicalPlan::Join(join) = node else {
-            return Ok(TreeNodeRecursion::Continue);
+        let (sides, asked): (Vec<&LogicalPlan>, bool) = match node {
+            LogicalPlan::Join(join) => (vec![join.left.as_ref(), join.right.as_ref()], false),
+            _ => match as_node::<AiNode>(node) {
+                Some(found) if !found.is_join() => (found.inputs(), true),
+                _ => return Ok(TreeNodeRecursion::Continue),
+            },
         };
-        for side in [join.left.as_ref(), join.right.as_ref()] {
+        for side in sides {
             let LogicalPlan::SubqueryAlias(alias) = side else {
                 continue;
             };
@@ -528,11 +532,13 @@ fn merged_aliases(plan: &LogicalPlan) -> Vec<String> {
                 ),
                 other => (other, false),
             };
+            let mut asks = false;
             loop {
                 base = match base {
                     LogicalPlan::Filter(filter) => filter.input.as_ref(),
                     LogicalPlan::Extension(_) => match as_node::<AiNode>(base) {
                         Some(node) => {
+                            asks = true;
                             calls_model |= !node.is_predicate() || node.is_join();
                             node.inputs()[0]
                         }
@@ -549,9 +555,11 @@ fn merged_aliases(plan: &LogicalPlan) -> Vec<String> {
                     }
                     matches!(scanned, LogicalPlan::TableScan(_))
                 }
+                LogicalPlan::TableScan(_) => asked,
                 _ => false,
             };
-            if is_table && readers.get(&name).copied().unwrap_or(0) <= 1 && !calls_model {
+            let merges = if asked { asks } else { !calls_model };
+            if is_table && readers.get(&name).copied().unwrap_or(0) <= 1 && merges {
                 merged.push(alias.alias.table().to_string());
                 if name != alias.alias.table() {
                     merged.push(name);

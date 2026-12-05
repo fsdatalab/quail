@@ -108,7 +108,12 @@ pub fn answer_columns(found: &Operators) -> Vec<AnswerColumn> {
         put(column.name.clone(), call, true);
         put(format!("{}{SPAN_SUFFIX}", column.name), call, false);
     }
-    for column in found.sae_features.iter().chain(&found.maps) {
+    for column in found
+        .sae_features
+        .iter()
+        .chain(&found.maps)
+        .chain(&found.scores)
+    {
         put(column.name.clone(), &column.call, true);
     }
     for column in &found.projection.columns {
