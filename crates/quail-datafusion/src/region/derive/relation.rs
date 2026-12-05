@@ -12,6 +12,7 @@ use quail_planner::error::{CompileError, compile_error};
 use quail_planner::expressions::{
     asked_call, call_aliases, column_alias_of, equality_text, repr_list, repr_str,
 };
+use quail_planner::operators::KeyJoin;
 use quail_planner::physical::{Asked, Equality, FilterPredicate, ModelCall, ValueExpression};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -677,9 +678,94 @@ fn join_spec(
     Ok((spec, filters))
 }
 
-pub(super) fn check_joins(
+pub(super) fn key_joins(
     equalities: &[(String, Vec<Equality>)],
     join_filters: &[(String, Vec<Expr>)],
+    projected: &[(&ModelCall, String)],
+    binder: &mut Binder,
+) -> Result<Vec<KeyJoin>, CompileError> {
+    let pairs: Vec<Vec<String>> = projected
+        .iter()
+        .filter(|(call, _)| call.kind == "score")
+        .map(|(call, _)| call_aliases(call))
+        .filter(|read| read.len() == 2)
+        .collect();
+    let mut joined: Vec<&String> = Vec::new();
+    for alias in equalities
+        .iter()
+        .map(|(alias, _)| alias)
+        .chain(join_filters.iter().map(|(alias, _)| alias))
+    {
+        if !joined.contains(&alias) {
+            joined.push(alias);
+        }
+    }
+    let mut found = Vec::new();
+    for alias in joined {
+        let on = equalities
+            .iter()
+            .find(|(found, _)| found == alias)
+            .map(|(_, conditions)| conditions.clone())
+            .unwrap_or_default();
+        let terms = join_filters
+            .iter()
+            .find(|(found, _)| found == alias)
+            .map(|(_, terms)| terms.clone())
+            .unwrap_or_default();
+        let reads = |read: &Vec<String>| {
+            read.contains(alias)
+                && on.iter().all(|condition| {
+                    [&condition.left, &condition.right]
+                        .iter()
+                        .all(|side| read.contains(&column_alias_of(side)))
+                })
+                && terms.iter().all(|term| {
+                    term.column_refs().iter().all(|column| {
+                        column
+                            .relation
+                            .as_ref()
+                            .is_some_and(|table| read.contains(&table.to_string()))
+                    })
+                })
+        };
+        let Some(read) = pairs.iter().find(|read| reads(read)) else {
+            let first = match (on.first(), terms.first()) {
+                (Some(condition), _) => equality_text(condition),
+                (None, Some(term)) => term.to_string(),
+                (None, None) => String::new(),
+            };
+            return unsupported(&format!(
+                "JOIN {alias} ON {first} has no AI predicate over its pairs."
+            ));
+        };
+        let on = on
+            .into_iter()
+            .map(|condition| {
+                if column_alias_of(&condition.left) == read[0] {
+                    condition
+                } else {
+                    Equality {
+                        left: condition.right,
+                        right: condition.left,
+                    }
+                }
+            })
+            .collect();
+        let filter = match conjunction(terms) {
+            Some(filter) => Some(binder.bind_condition(&negated_inward(filter, false))?),
+            None => None,
+        };
+        found.push(KeyJoin {
+            left: read[0].clone(),
+            right: read[1].clone(),
+            on,
+            filter,
+        });
+    }
+    Ok(found)
+}
+
+pub(super) fn check_joins(
     tables: &[String],
     joins: &[&JoinSpec],
     projected: &[(&ModelCall, String)],
@@ -689,26 +775,6 @@ pub(super) fn check_joins(
         .filter(|(call, _)| call.kind == "score")
         .map(|(call, _)| *call)
         .collect();
-    if let Some((alias, conditions)) = equalities.first() {
-        let first = equality_text(&conditions[0]);
-        if scores
-            .iter()
-            .any(|score| call_aliases(score).contains(alias))
-        {
-            return unsupported(
-                "DataFusion must join the rows before this projected pair score is computed.",
-            );
-        }
-        return unsupported(&format!(
-            "JOIN {alias} ON {first} has no AI predicate over its pairs."
-        ));
-    }
-    if let Some((alias, terms)) = join_filters.first() {
-        return unsupported(&format!(
-            "JOIN {alias} ON {} has no AI predicate over its pairs.",
-            terms[0]
-        ));
-    }
     let mut predicates: Vec<BTreeSet<String>> = joins
         .iter()
         .filter(|join| join.semantics == "full")

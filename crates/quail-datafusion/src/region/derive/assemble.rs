@@ -1,6 +1,6 @@
 use super::binding::{Binder, check_labels, unsupported};
 use super::placement::{PlacedConditions, Term};
-use super::relation::{JoinSpec, Relation, check_calls, check_joins};
+use super::relation::{JoinSpec, Relation, check_calls, check_joins, key_joins};
 use super::walk::{Kind, Walk};
 use super::{ByAlias, lookup, note, push};
 use crate::ai::AiNode;
@@ -47,7 +47,8 @@ impl<'w, 'a> Assembly<'w, 'a> {
             .filter_map(|column| Some((aliased_call(column, &[])?, column_name(column, true))))
             .collect();
         let specs: Vec<&JoinSpec> = joins.values().collect();
-        check_joins(&equalities, &join_filters, &tables, &specs, &projected)?;
+        let key_joins = key_joins(&equalities, &join_filters, &projected, binder)?;
+        check_joins(&tables, &specs, &projected)?;
         check_calls(&filters, &specs, &projected)?;
         let (names, computed) = binder.column_operators();
         let mut terms: Vec<Term> = conditions
@@ -75,7 +76,10 @@ impl<'w, 'a> Assembly<'w, 'a> {
             filters,
             joins,
             conditions,
-            found: Operators::default(),
+            found: Operators {
+                key_joins,
+                ..Operators::default()
+            },
             placed: Vec::new(),
             noted: Vec::new(),
         })
@@ -386,18 +390,10 @@ pub(super) fn set_scan_columns(found: &mut Operators) {
         .flatten()
         .collect();
     let mut valued: Vec<ColumnRef> = selected.clone();
-    valued.extend(
-        read.joins
-            .iter()
-            .flat_map(|join| &join.on)
-            .flat_map(equality_refs),
-    );
-    valued.extend(
-        read.joins
-            .iter()
-            .filter_map(|join| join.filter.as_ref())
-            .flat_map(column_references),
-    );
+    for join in read.hash_joins() {
+        valued.extend(join.on.iter().flat_map(equality_refs));
+        valued.extend(join.filter.into_iter().flat_map(column_references));
+    }
     valued.extend(
         read.scans
             .iter()
@@ -414,6 +410,10 @@ pub(super) fn set_scan_columns(found: &mut Operators) {
     let mut needed: Vec<ColumnRef> = selected;
     for join in read.joins.iter().rev() {
         needed.extend(asked_refs(&join.predicate));
+        needed.extend(join.on.iter().flat_map(equality_refs));
+        needed.extend(join.filter.iter().flat_map(column_references));
+    }
+    for join in &read.key_joins {
         needed.extend(join.on.iter().flat_map(equality_refs));
         needed.extend(join.filter.iter().flat_map(column_references));
     }

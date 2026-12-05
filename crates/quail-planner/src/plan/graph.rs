@@ -86,15 +86,12 @@ pub fn hash_join_nodes(
     scan_ports: &BTreeMap<String, PortRef>,
 ) -> Vec<PhysicalNode> {
     let mut nodes = Vec::new();
-    for (position, join) in found.joins.iter().enumerate() {
-        let conditions = &join.on;
-        let (left, right) = match (conditions.first(), &join.filter) {
-            (Some(first), _) => (argument_alias(&first.left), argument_alias(&first.right)),
-            (None, Some(_)) => match call_aliases(asked_call(&join.predicate)).as_slice() {
-                [left, right] => (left.clone(), right.clone()),
-                _ => continue,
-            },
-            (None, None) => continue,
+    for (position, join) in found.hash_joins().into_iter().enumerate() {
+        let conditions = join.on;
+        let (left, right) = match (conditions.first(), join.filter, join.aliases.as_slice()) {
+            (Some(first), _, _) => (argument_alias(&first.left), argument_alias(&first.right)),
+            (None, Some(_), [left, right]) => (left.clone(), right.clone()),
+            _ => continue,
         };
         let on: Vec<(ValueExpression, ValueExpression)> = conditions
             .iter()
@@ -113,7 +110,7 @@ pub fn hash_join_nodes(
                 left: left.clone(),
                 right: right.clone(),
                 on,
-                filter: join.filter.clone(),
+                filter: join.filter.cloned(),
                 written_position: position as i64,
                 pair_fraction: pair_fractions.get(&position).copied().unwrap_or(1.0),
             },
@@ -1293,8 +1290,20 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
             None => Vec::new(),
         };
         for (_, call) in projected {
-            if call_aliases(&call).len() == 2 && !self.scored(&call.prompt) {
-                score_pairs = Some(self.emit_score_pair(&call.prompt, 0, 1.0, &[], ports)?);
+            let aliases = call_aliases(&call);
+            if aliases.len() == 2 && !self.scored(&call.prompt) {
+                let position = self.operators.key_join_position(&aliases);
+                let pair_inputs = position.map_or(Vec::new(), |found| self.pair_inputs(found));
+                let pair_fraction = position
+                    .and_then(|found| self.context.pair_fractions.get(&found).copied())
+                    .unwrap_or(1.0);
+                score_pairs = Some(self.emit_score_pair(
+                    &call.prompt,
+                    position.unwrap_or(0),
+                    pair_fraction,
+                    &pair_inputs,
+                    ports,
+                )?);
             }
         }
         Ok(score_pairs)

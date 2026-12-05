@@ -346,6 +346,60 @@ rows 4
             sql, dialect="bq").explain()
 
 
+def test_a_pair_score_over_a_key_join_asks_only_the_joined_pairs_a_filter_keeps():
+    tables = {alias: pa.table({
+        "id": [f"{alias}{index}" for index in range(count)],
+        "k": [index % 2 for index in range(count)],
+        "body": [f"{alias} animal {index}" for index in range(count)]})
+        for alias, count in (("l", 3), ("r", 4))}
+    score = "AI.SCORE(PROMPT('Same animal? {0} {1}', l.body, r.body))"
+    furry = "AI.IF(PROMPT('Furry? {0}', l.body))"
+    queries = (
+        f"SELECT l.id AS left_id, r.id AS right_id, {score} AS score "
+        f"FROM l JOIN r ON l.k = r.k WHERE {furry}",
+        f"SELECT l.id AS left_id, r.id AS right_id, {score} AS score "
+        f"FROM l JOIN r ON l.k = r.k AND CONCAT(l.id, r.id) <> 'l0r0' WHERE {furry}",
+    )
+    with Transcripts(tables, _same_animal) as runs:
+        assert_transcript("\n".join(
+            runs.query(sql, dialect="bq") for sql in queries), """\
+--- SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(PROMPT('Same animal? {0} {1}',
+    l.body, r.body)) AS score FROM l JOIN r ON l.k = r.k WHERE AI.IF(PROMPT('Furry?
+    {0}', l.body)) ---
+plan
+  score = ai_score('Same animal? {0} {1}', l.body, r.body)
+  __quail_answer_1 = ai_filter('Furry? {0}', l.body), inline_predicate:
+      __quail_answer_1, returns: []
+asked 7 of 10
+  'Furry? {0}': l0 TRUE, l1 FALSE, l2 TRUE
+  'Same animal? {0} {1}': l0+r0 0.125, l0+r2 0.625, l2+r0 0.375, l2+r2 0.875
+rows 4
+  l0, r0, 0.125
+  l0, r2, 0.625
+  l2, r0, 0.375
+  l2, r2, 0.875
+
+--- SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(PROMPT('Same animal? {0} {1}',
+    l.body, r.body)) AS score FROM l JOIN r ON l.k = r.k AND CONCAT(l.id, r.id) <>
+    'l0r0' WHERE AI.IF(PROMPT('Furry? {0}', l.body)) ---
+plan
+  score = ai_score('Same animal? {0} {1}', l.body, r.body)
+  __quail_answer_1 = ai_filter('Furry? {0}', l.body), inline_predicate:
+      __quail_answer_1, returns: []
+asked 6 of 8
+  'Furry? {0}': l0 TRUE, l1 FALSE, l2 TRUE
+  'Same animal? {0} {1}': l0+r2 0.625, l2+r0 0.375, l2+r2 0.875
+rows 3
+  l0, r2, 0.625
+  l2, r0, 0.375
+  l2, r2, 0.875
+""")
+        for sql in queries:
+            text = runs.session.sql(sql, dialect="bq").explain()
+            assert "ai_filter:l -> ai-score:0" in text
+            assert text.count("ModelRegionExec") <= 1
+
+
 SCORED_REVIEWS = {"r": pa.table({
     "id": [f"r{index}" for index in range(4)],
     "body": [f"review {index} " + "word " * (8 + index) for index in range(4)]})}

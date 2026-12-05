@@ -15,8 +15,8 @@ pub fn region_facts(found: &Operators) -> Result<Value, crate::error::CompileErr
             columns.push(column.to_string());
         }
     };
-    for join in &found.joins {
-        for condition in &join.on {
+    for join in found.hash_joins() {
+        for condition in join.on {
             for reference in column_references(&condition.left)
                 .into_iter()
                 .chain(column_references(&condition.right))
@@ -24,7 +24,7 @@ pub fn region_facts(found: &Operators) -> Result<Value, crate::error::CompileErr
                 add(&reference.alias, &reference.column);
             }
         }
-        for reference in join.filter.iter().flat_map(column_references) {
+        for reference in join.filter.into_iter().flat_map(column_references) {
             add(&reference.alias, &reference.column);
         }
     }
