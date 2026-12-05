@@ -15,7 +15,11 @@ import math
 from contextlib import ExitStack
 
 from quail.backends.quail.executor.attention import Engine
-from quail.backends.quail.executor.gdn import gdn_core
+from quail.backends.quail.executor.gdn import (
+    _pool_delta_rule,
+    gdn_core,
+    gdn_prefill_backend,
+)
 from quail.backends.quail.executor.models.base import ModelPipeline
 from quail.backends.quail.executor.models.qwen3_5_kernels import (
     fp8_linear,
@@ -27,6 +31,9 @@ from quail.backends.quail.executor.models.qwen3_5_kernels import (
 )
 from quail.backends.quail.executor.models.qwen4_kernels import (
     GatedSharedMoEOutput,
+    gdn_fused_gather_conv_prep,
+    gdn_scatter_gated_norm,
+    gdn_suffix1_readonly,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
@@ -47,6 +54,7 @@ from quail.backends.quail.executor.moe import init_moe_workspace
 from quail.common.budgets import kernel_index_cap
 
 _HC_TRITON_UP_MIN_ROWS = 512
+_B200_SHARED_OVERLAP_MIN_ROWS = 8192
 
 
 def _gemma_norm_cpu(x, weight, eps: float):
@@ -329,6 +337,7 @@ class Qwen4Pipeline(ModelPipeline):
         self._ple_state_slots = -1
         self.ple_conv_state = {}
         self.ple_ngram_context = {}
+        self._ple_conv_weights = {}
         self._ple_stream = None
         self._shared_stream = None
         self._shared_events = None
@@ -336,6 +345,7 @@ class Qwen4Pipeline(ModelPipeline):
         self.qsa_raw_k = []
         self.qsa_compressed_k = []
         self._qsa_primts_workspace = {}
+        self._qsa_select_workspace = {}
 
     def _detect_device_arch(self) -> None:
         import torch
@@ -353,8 +363,8 @@ class Qwen4Pipeline(ModelPipeline):
             qkvz = mixer.in_proj_qkvz
             ba = mixer.in_proj_ba
             if (
-                hasattr(qkvz, "weight")
-                and hasattr(ba, "weight")
+                getattr(qkvz, "weight", None) is not None
+                and getattr(ba, "weight", None) is not None
                 and qkvz.weight.dtype == torch.bfloat16
                 and ba.weight.dtype == torch.bfloat16
                 and getattr(qkvz, "bias", None) is None
@@ -363,6 +373,9 @@ class Qwen4Pipeline(ModelPipeline):
                 self.gdn_fused_weights[index] = torch.cat(
                     (qkvz.weight.detach(), ba.weight.detach()), dim=0
                 ).contiguous()
+                if qkvz.weight.is_cuda:
+                    qkvz.weight = None
+                    ba.weight = None
 
     def _fuse_qkv_index_weights(self) -> None:
         import torch
@@ -372,8 +385,8 @@ class Qwen4Pipeline(ModelPipeline):
             qkv = attn.qkv_proj
             index_proj = attn.indexer.index_qk_proj
             if (
-                hasattr(qkv, "weight")
-                and hasattr(index_proj, "weight")
+                getattr(qkv, "weight", None) is not None
+                and getattr(index_proj, "weight", None) is not None
                 and qkv.weight.dtype == torch.bfloat16
                 and index_proj.weight.dtype == torch.bfloat16
                 and getattr(qkv, "bias", None) is None
@@ -382,6 +395,9 @@ class Qwen4Pipeline(ModelPipeline):
                 self.qkv_index_weights[index] = torch.cat(
                     (qkv.weight.detach(), index_proj.weight.detach()), dim=0
                 ).contiguous()
+                if qkv.weight.is_cuda:
+                    qkv.weight = None
+                    index_proj.weight = None
 
     def convolutions(self):
         """Return the GDN convolution weights and activation used by this model."""
@@ -421,6 +437,10 @@ class Qwen4Pipeline(ModelPipeline):
         num_pages = self.arena.num_pages
         if self._qsa_pages == num_pages and self.qsa_raw_k:
             return
+        self.qsa_raw_k = []
+        self.qsa_compressed_k = []
+        if str(device).startswith("cuda"):
+            torch.cuda.empty_cache()
         page_tokens = self.arena.page_tokens
         indexer = self.attention_layer.self_attn.indexer
         head_dim = indexer.index_head_dim
@@ -552,6 +572,7 @@ class Qwen4Pipeline(ModelPipeline):
                 hc.rms_norm_eps,
                 hc.num_streams,
                 inplace=inplace,
+                num_warps=4 if self._is_blackwell else 8,
             )
         else:
             hidden = self._hc_combine(hc, hidden, block_output, injection)
@@ -670,7 +691,10 @@ class Qwen4Pipeline(ModelPipeline):
                 ple.norm_conv.weight,
                 ple.norm_key.variance_epsilon,
             )
-            conv_weight = ple.conv1d.weight.squeeze(1).contiguous()
+            conv_weight = self._ple_conv_weights.get(index)
+            if conv_weight is None:
+                conv_weight = ple.conv1d.weight.squeeze(1).contiguous()
+                self._ple_conv_weights[index] = conv_weight
             conv_state = self.ple_conv_state[index]
             for phase in phases:
                 ple_conv_phase(
@@ -722,20 +746,118 @@ class Qwen4Pipeline(ModelPipeline):
         qkv, z = mixed.split([mixer.conv_dim, mixer.value_dim], dim=-1)
         b, a = beta_alpha.chunk(2, dim=-1)
         conv_weight = mixer.conv1d.weight
+        conv_w2d = conv_weight.view(conv_weight.shape[0], conv_weight.shape[2])
+        slot = self.gdn_slots[index]
+        if (
+            qkv.is_cuda
+            and mixer.conv1d.bias is None
+            and mixer.A_log is not None
+            and mixer.dt_bias is not None
+            and self.spec.gdn_key_dim == 128
+            and hasattr(mixer.norm, "weight")
+            and getattr(mixer.norm, "activation", "sigmoid") == "sigmoid"
+            and gdn_prefill_backend() == "flashinfer"
+        ):
+            active = [phase for phase in phases if phase is not None]
+            if active and all(
+                (
+                    phase.read_slots is None
+                    and (phase.write_slots is None or phase.unique_writes)
+                )
+                or (
+                    phase.read_slots is not None
+                    and phase.write_slots is None
+                    and phase.output
+                    and all(length == 1 for length in phase.lengths)
+                )
+                for phase in active
+            ):
+                import torch
+
+                rows = qkv.shape[0]
+                width = self.spec.gdn_value_heads * self.spec.gdn_value_dim
+                covered = sum(phase.rows.numel() for phase in active if phase.output)
+                gated = (torch.empty if covered == rows else torch.zeros)(
+                    (rows, width), dtype=qkv.dtype, device=qkv.device
+                )
+                conv_pool = (
+                    self.arena.conv_state[:, slot]
+                    if self.arena.conv_state is not None
+                    else None
+                )
+                gdn_pool = (
+                    self.arena.gdn_state[:, slot]
+                    if self.arena.gdn_state is not None
+                    else None
+                )
+                for phase in active:
+                    if phase.read_slots is None:
+                        q, k, v, g_val, beta_val = gdn_fused_gather_conv_prep(
+                            qkv,
+                            a,
+                            b,
+                            phase,
+                            conv_w2d,
+                            mixer.A_log,
+                            mixer.dt_bias,
+                            num_k_heads=self.spec.gdn_key_heads,
+                            num_v_heads=self.spec.gdn_value_heads,
+                            head_k_dim=self.spec.gdn_key_dim,
+                            head_v_dim=self.spec.gdn_value_dim,
+                            conv_state_pool=conv_pool,
+                        )
+                        core = _pool_delta_rule(
+                            self.spec,
+                            q,
+                            k,
+                            v,
+                            g_val,
+                            beta_val,
+                            self.arena,
+                            phase,
+                            slot,
+                        )
+                        if phase.output:
+                            row_arg = None if phase.contiguous_from_zero else phase.rows
+                            gdn_scatter_gated_norm(
+                                core,
+                                row_arg,
+                                z,
+                                mixer.norm.weight,
+                                mixer.norm.eps,
+                                gated,
+                            )
+                    else:
+                        gdn_suffix1_readonly(
+                            qkv,
+                            a,
+                            b,
+                            phase,
+                            conv_w2d,
+                            conv_pool,
+                            mixer.A_log,
+                            mixer.dt_bias,
+                            gdn_pool,
+                            z,
+                            mixer.norm.weight,
+                            gated,
+                            num_k_heads=self.spec.gdn_key_heads,
+                            num_v_heads=self.spec.gdn_value_heads,
+                            head_k_dim=self.spec.gdn_key_dim,
+                            head_v_dim=self.spec.gdn_value_dim,
+                            eps=mixer.norm.eps,
+                        )
+                return self._linear(gated, mixer.out_proj)
         tensors = {
             "qkv": qkv,
             "b": b,
             "a": a,
-            "conv_weight": conv_weight.view(
-                conv_weight.shape[0], conv_weight.shape[2]
-            ),
+            "conv_weight": conv_w2d,
             "conv_bias": mixer.conv1d.bias,
             "A_log": mixer.A_log,
             "dt_bias": mixer.dt_bias,
         }
-        core = gdn_core(
-            self.spec, tensors, phases, self.arena, self.gdn_slots[index]
-        )
+        core = gdn_core(self.spec, tensors, phases, self.arena, slot)
         if core.is_cuda and hasattr(mixer.norm, "weight"):
             activation = getattr(mixer.norm, "activation", "sigmoid")
             gated = gdn_gated_norm(
@@ -955,15 +1077,17 @@ class Qwen4Pipeline(ModelPipeline):
                 make_q_token_kv_block_sparse_qo_indptr,
             )
 
-            qo_indptr = meta.get(cache_key)
+            group_size = 16 if max_query_len >= 16 else 8
+            key = f"{cache_key}_{group_size}"
+            qo_indptr = meta.get(key)
             if qo_indptr is None:
                 qo_indptr = make_q_token_kv_block_sparse_qo_indptr(
                     cu_q_cpu,
                     q3.shape[0],
-                    group_size=8,
+                    group_size=group_size,
                     device="cpu",
                 ).to(q3.device, non_blocking=True)
-                meta[cache_key] = qo_indptr
+                meta[key] = qo_indptr
             return qsa_flashinfer_primts_prefill(
                 q3,
                 kp,
@@ -979,6 +1103,8 @@ class Qwen4Pipeline(ModelPipeline):
                 max_seq_len=max_seq_len,
                 softmax_scale=softmax_scale,
                 workspace_cache=self._qsa_primts_workspace,
+                meta=meta,
+                group_size=group_size,
             )
         return qsa_sparse_paged_attention(
             q3,
@@ -1069,6 +1195,7 @@ class Qwen4Pipeline(ModelPipeline):
                     max_seq_len=max_seq_len,
                     block_topk=indexer.block_topk,
                     compress_ratio=indexer.compress_ratio,
+                    workspace_cache=self._qsa_select_workspace,
                 )
                 sparse_out = self._qsa_sparse_attention_cuda(
                     q3.index_select(0, sparse_rows),
@@ -1111,6 +1238,7 @@ class Qwen4Pipeline(ModelPipeline):
             max_seq_len=max_seq_len,
             block_topk=indexer.block_topk,
             compress_ratio=indexer.compress_ratio,
+            workspace_cache=self._qsa_select_workspace,
         )
         cu_q = unified["cu_q"]
         token_to_req = meta.get("_qsa_token_to_req")
@@ -1215,7 +1343,7 @@ class Qwen4Pipeline(ModelPipeline):
             raw_cache = self.qsa_raw_k[slot]
             comp_cache = self.qsa_compressed_k[slot]
             qsa_update_indexer_cache(
-                index_k_raw.contiguous(),
+                index_k_raw,
                 positions,
                 raw_cache,
                 comp_cache.view(-1, indexer.index_head_dim),
@@ -1275,7 +1403,11 @@ class Qwen4Pipeline(ModelPipeline):
 
     def _moe(self, mlp, x):
         if hasattr(mlp, "shared_expert") and mlp.shared_expert is not None:
-            if x.is_cuda:
+            if (
+                x.is_cuda
+                and self._is_blackwell
+                and x.shape[0] >= _B200_SHARED_OVERLAP_MIN_ROWS
+            ):
                 import torch
 
                 if self._shared_stream is None:
