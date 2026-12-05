@@ -445,12 +445,8 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                         StepKey::Name(_) => unreachable!("an ask has a position"),
                     })
                     .collect();
-                port = if self.scoring.is_some() {
-                    self.emit_scores(alias, &positions, expected_rows, port)?
-                } else {
-                    let followed = *run.last().expect("a step") != steps.len() - 1;
-                    self.emit_filter(alias, &positions, &asked, port, followed)?
-                };
+                let followed = *run.last().expect("a step") != steps.len() - 1;
+                port = self.emit_asks(alias, &positions, &asked, expected_rows, port, followed)?;
             } else {
                 let columns: Vec<SemanticColumn> = run
                     .iter()
@@ -490,6 +486,40 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
             .find(|(found, _)| found == alias)
             .map(|(_, predicates)| predicates.as_slice())
             .unwrap_or(&[])
+    }
+
+    fn emit_asks(
+        &mut self,
+        alias: &str,
+        positions: &[usize],
+        asked: &[f64],
+        expected_rows: f64,
+        port: PortRef,
+        followed: bool,
+    ) -> Result<PortRef, CompileError> {
+        let scored: Vec<bool> = positions
+            .iter()
+            .map(|position| is_score(&self.filters_of(alias)[*position].expression))
+            .collect();
+        let (mut port, mut expected_rows, mut start) = (port, expected_rows, 0);
+        while start < positions.len() {
+            let end = (start..positions.len())
+                .find(|index| scored[*index] != scored[start])
+                .unwrap_or(positions.len());
+            let run = &positions[start..end];
+            port = if scored[start] {
+                self.emit_scores(alias, run, expected_rows, port)?
+            } else {
+                let followed = followed || end < positions.len();
+                self.emit_filter(alias, run, &asked[start..end], port, followed)?
+            };
+            for position in run {
+                expected_rows *=
+                    effective_selectivity(self.filters_of(alias)[*position].selectivity);
+            }
+            start = end;
+        }
+        Ok(port)
     }
 
     fn emit_filter(

@@ -1,11 +1,11 @@
-"""AI.SCORE over its candidate rows, apart from a pipeline.
+"""AI.SCORE over one table's documents in a pipeline, or over pairs alone.
 
-A score reads documents of one table, or pairs of two. Its rows come
-from its inputs: one table's documents, a cross product of two, or the
-pairs a hash join chose. The prompt layout follows the rows: pairs
-share each anchor document's KV across its partners, and documents of
-one table share the prompt head, or each document's whole pages
-through the prefix tree.
+A score of one table runs as AI.IF does: it asks its question after
+each document of the pipeline's table and reads the TRUE probability,
+so the scores and filters of one pipeline compute each document's KV
+once. A score of pairs, or a score with several diffusion draws, runs
+alone in its own prompt layout: pairs share each anchor document's KV
+across its partners, and draws share each document's KV.
 """
 
 from dataclasses import dataclass, replace
@@ -15,11 +15,14 @@ import pyarrow as pa
 from pyarrow import compute as pc
 
 from quail.backends.quail.executor.model_operator import (
+    ColumnOperator,
     SingleNodeOperator,
+    join_prior_rows,
+    prior_inputs,
     shared_prefix_tree,
 )
 from quail.backends.quail.executor.readout import AsyncScores
-from quail.backends.quail.executor.stages import Stage
+from quail.backends.quail.executor.stages import Stage, filter_stages
 from quail.backends.quail.reranker import (
     classify_outputs,
     probability_column,
@@ -232,8 +235,122 @@ def score_readout(state) -> AsyncScores:
     return async_scores
 
 
+class PipelinedScoreOperator(ColumnOperator, SingleNodeOperator):
+    """AI.SCORE of one table's documents, asked after each document as AI.IF asks.
+
+    Args:
+        node: The AiScore.
+        ids: The document ids of the pipeline's table.
+        readout: The score readout.
+        documents: The tokenized documents of the score's table.
+        canvas_tokens: The pipeline's default canvas length.
+        frames: Whether the question's shared preamble stays in KV.
+    """
+
+    def __init__(self, node, ids, readout, documents, canvas_tokens=0,
+                 frames=True):
+        head, tail = node.spec.prompt_token_parts
+        if not tail:
+            raise ValueError("AI.SCORE needs a question after the document")
+        self.node = node
+        self.ids = ids
+        self.question = list(tail)
+        self.canvas_tokens = canvas_tokens
+        self.frames = frames
+        self.scores = np.full(len(ids), np.nan, dtype=np.float32)
+        self.sent = np.zeros(len(ids), dtype=bool)
+        self.finished = []
+        self.priors, self.prior_tables = [], []
+        self.prompt_tokens = len(head) + len(tail)
+        self.documents = documents
+        (stage,) = filter_stages([self.question], readout, frames)
+        self.stages = [self._asked(stage)]
+
+    @classmethod
+    def build(cls, region, nodes, chain):
+        node, query = nodes[0], region.query
+        pipeline = query.loaded_model.pipeline
+        found = cls(node, region.document_ids(), score_readout(query),
+                    region.documents[node.spec.aliases[0]],
+                    len(pipeline.canvas_ids), frames=pipeline.mask == "causal")
+        found.priors, found.prior_tables = prior_inputs(
+            node, chain, region.node_inputs(node))
+        return found
+
+    @classmethod
+    def alone(cls, region, operators, table, settings):
+        """Scores read no limit."""
+        return replace(settings, label=f"score ({len(operators)} questions)",
+                       limit=None)
+
+    @staticmethod
+    def prepare_group(operators):
+        """Keep the question preamble consecutive scores share in KV once."""
+        stages = filter_stages([operator.question for operator in operators],
+                               operators[0].stages[0].readout, operators[0].frames)
+        for operator, stage in zip(operators, stages):
+            operator.stages = [operator._asked(stage)]
+
+    def _asked(self, stage) -> Stage:
+        """The stage that stores each document's score and keeps the document."""
+        scores = self.scores
+
+        def keep(document, row):
+            scores[document] = float(row[0])
+            return True
+
+        return replace(stage, decide=keep, label=f"score {self.node.spec.name}")
+
+    def column_values(self, index, positions) -> tuple:
+        return (pa.array(self.scores[positions], pa.float64()),)
+
+    def settle(self, document, survived, row):
+        self.finished.append(document)
+
+    def _send(self, positions) -> list:
+        """Send scored positions not yet sent; return their rows and scores."""
+        positions = [position for position in positions
+                     if not self.sent[position] and not np.isnan(self.scores[position])]
+        if not positions:
+            return []
+        self.sent[positions] = True
+        rows = np.asarray(self.ids, dtype=np.int32)[positions].reshape(-1, 1)
+        values = self.scores[positions].tolist()
+        sink = answer_sink()
+        if sink is not None:
+            sink(scored_batch(self.node, rows, values))
+        return finished_scores(self.node, rows, values)
+
+    def take_finished(self):
+        """Send newly scored documents to the answer sink; return their rows."""
+        finished, self.finished = self.finished, []
+        return self._send(sorted(set(finished)))
+
+    def read_answers(self, every) -> int:
+        """Send the scores not yet sent; return the tokens asked after documents."""
+        self._send(range(len(self.ids)))
+        asked = int(np.count_nonzero(~np.isnan(self.scores)))
+        return asked * (len(self.stages[0].suffixes[0]) + self.frame_tokens
+                        + self.canvas_tokens)
+
+    def result(self, tokens, gpu_s, chunks, stats) -> NodeResult:
+        positions = np.flatnonzero(~np.isnan(self.scores))
+        ids = np.asarray(self.ids, dtype=np.int32)[positions]
+        total = sum(self.prompt_tokens + len(self.documents[document])
+                    for document in ids)
+        found = scored_result(
+            self.node, ids.reshape(-1, 1), self.scores[positions], {},
+            fresh_tokens=tokens, cached_tokens=max(0, total - tokens),
+            borrowed_tokens=stats.get("borrowed_tokens", 0),
+            pack_s=stats.get("pack_s", 0.0), gpu_s=gpu_s, chunks=chunks)
+        port = self.node.rows_port
+        rows = join_prior_rows(found.outputs[port], self.node.spec.aliases[0],
+                               self.priors, self.prior_tables)
+        return NodeResult({port: rows}, found.metrics)
+
+
 class ScoreOperator(SingleNodeOperator):
-    """AI.SCORE over its candidate rows, with the prompt layout they need.
+    """AI.SCORE of pairs, or of one table with several draws, in its own layout.
 
     Args:
         state: The query's GPU state.
@@ -248,6 +365,8 @@ class ScoreOperator(SingleNodeOperator):
         node = nodes[0]
         if node.spec is None:
             raise ValueError("AI.SCORE needs a score specification")
+        if node.document_aliases:
+            return PipelinedScoreOperator.build(region, nodes, chain)
         rows, priors = candidate_rows(node, region.node_inputs(node))
         return cls(region.query, node, rows, priors, region.documents)
 
@@ -287,14 +406,8 @@ class ScoreOperator(SingleNodeOperator):
             return
         if len(parts) != len(spec.aliases) + 1:
             raise ValueError("AI.SCORE needs tokenized prompt parts")
-        if (len(spec.aliases) == 1 and spec.draws > 1
-                and state.loaded_model.pipeline.canvas_ids):
+        if len(spec.aliases) == 1:
             self._drawn(documents)
-        elif len(spec.aliases) == 1 and (
-                state.loaded_model.pipeline.mask != "causal"
-                or spec.share_prefixes
-                or (self.skip is not None and parts[1])):
-            self._shared(documents)
         else:
             self._grouped(documents)
 
@@ -305,45 +418,28 @@ class ScoreOperator(SingleNodeOperator):
         return [("score", self.node.spec.name, index) for index in range(len(prefixes))]
 
     def _grouped(self, documents) -> None:
-        """Ask each anchor's rows after one shared prefix.
-
-        A score of one table asks every document after the prompt head;
-        a score of pairs asks each left document's partners after the
-        left document.
-        """
+        """Ask each left document's partners after the left document."""
         spec = self.node.spec
         parts = spec.prompt_token_parts
         rows = self.rows
-        if len(spec.aliases) == 1:
-            prefixes = [parts[0]]
-            suffixes = [concat_tokens(documents[spec.aliases[0]][document_id],
-                                      parts[1])
-                        for document_id in rows[:, 0]]
-            partners = None
-            self.order = np.arange(len(rows))
-            self.offsets = np.array([0, len(rows)])
-            self.total = len(rows) * len(parts[0]) + sum(map(len, suffixes))
-        else:
-            left, right = spec.aliases
-            anchors, anchor_index = np.unique(rows[:, 0], return_inverse=True)
-            candidates, candidate_index = np.unique(rows[:, 1], return_inverse=True)
-            prefixes = [concat_tokens(parts[0], documents[left][document_id],
-                                      parts[1])
-                        for document_id in anchors]
-            suffixes = [concat_tokens(documents[right][document_id], parts[2])
-                        for document_id in candidates]
-            self.order = order = np.argsort(anchor_index, kind="stable")
-            self.offsets = offsets = np.concatenate(
-                ([0], np.cumsum(np.bincount(anchor_index))))
-            partners = [candidate_index[order[start:end]]
-                        for start, end in zip(offsets[:-1], offsets[1:])]
-            prefix_lengths = np.asarray([len(prefix) for prefix in prefixes])
-            suffix_lengths = np.asarray([len(suffix) for suffix in suffixes])
-            self.total = int(prefix_lengths[anchor_index].sum()
-                             + suffix_lengths[candidate_index].sum())
+        left, right = spec.aliases
+        anchors, anchor_index = np.unique(rows[:, 0], return_inverse=True)
+        candidates, candidate_index = np.unique(rows[:, 1], return_inverse=True)
+        prefixes = [concat_tokens(parts[0], documents[left][document_id], parts[1])
+                    for document_id in anchors]
+        suffixes = [concat_tokens(documents[right][document_id], parts[2])
+                    for document_id in candidates]
+        self.order = order = np.argsort(anchor_index, kind="stable")
+        self.offsets = offsets = np.concatenate(
+            ([0], np.cumsum(np.bincount(anchor_index))))
+        partners = [candidate_index[order[start:end]]
+                    for start, end in zip(offsets[:-1], offsets[1:])]
+        prefix_lengths = np.asarray([len(prefix) for prefix in prefixes])
+        suffix_lengths = np.asarray([len(suffix) for suffix in suffixes])
+        self.total = int(prefix_lengths[anchor_index].sum()
+                         + suffix_lengths[candidate_index].sum())
         self.stages = [Stage(suffixes=suffixes, readout=score_readout(self.state),
-                             requests=(None if partners is None else
-                                       lambda key: partners[key[2]]))]
+                             requests=lambda key: partners[key[2]])]
         self.table = _table(prefixes, self._keys(prefixes))
 
     def _positions(self, anchor) -> np.ndarray:
@@ -351,43 +447,6 @@ class ScoreOperator(SingleNodeOperator):
         if self.order is None:
             return np.asarray([anchor])
         return self.order[self.offsets[anchor]:self.offsets[anchor + 1]]
-
-    def _shared(self, documents) -> None:
-        """Score documents that borrow the KV pages of shared prefixes.
-
-        Each document's prompt head and tokens are its prefix; a
-        document whose prefix shares whole pages with another's reads
-        those pages instead of computing them. The prompt tail follows
-        each document, its last token read for the score.
-
-        Raises:
-            ValueError: The prompt has no tokens after the document.
-        """
-        spec = self.node.spec
-        (alias,) = spec.aliases
-        head, tail = spec.prompt_token_parts
-        if not tail:
-            raise ValueError("AI.SCORE needs a question after the document")
-        document_ids = self.rows[:, 0]
-        scores = self.scores
-
-        def keep(anchor, row):
-            scores[anchor] = float(row[0])
-            return True
-
-        prefixes = DocumentPrefixes(head, documents[alias], document_ids)
-        causal = self.state.loaded_model.pipeline.mask == "causal"
-        frame, cue = ((list(tail[:-1]), [tail[-1]]) if causal
-                      else ([], list(tail)))
-        self.stages = [Stage(suffixes=[cue], readout=score_readout(self.state),
-                             frame=frame, decide=keep, single=True,
-                             label=f"score {spec.name}")]
-        self.total = sum(len(head) + len(documents[alias][document_id]) + len(tail)
-                         for document_id in document_ids)
-        tree = (shared_prefix_tree(spec.name, prefixes,
-                                   self.state.loaded_model.arena)
-                if causal else None)
-        self.table = _table(prefixes, self._keys(prefixes), tree)
 
     def _drawn(self, documents) -> None:
         """Score documents with reproducible diffusion draws.

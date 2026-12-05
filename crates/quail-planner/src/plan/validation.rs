@@ -134,9 +134,13 @@ fn score_refusal(found: &Operators) -> Option<Refusal> {
         .iter()
         .all(|(_, predicates)| predicates.iter().all(|p| is_score(&p.expression)))
         && found.joins.iter().all(|join| is_score(&join.predicate));
-    if !all_scores {
+    let one_table = found.joins.is_empty()
+        && prompts
+            .iter()
+            .all(|prompt| prompt_aliases(prompt).len() == 1);
+    if !all_scores && !one_table {
         return Some(refusal(
-            "AI.SCORE cannot be mixed with generative AI predicates",
+            "AI.SCORE over a pair cannot be mixed with generative AI predicates",
             constraint,
         ));
     }

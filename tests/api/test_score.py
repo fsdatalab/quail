@@ -315,3 +315,109 @@ def test_a_pair_score_returns_no_rows_when_an_input_is_empty(left, right, chosen
         node, candidates.array(), [], priors, fresh_tokens=0))
     assert result.outputs[node.rows_port].to_pydict() == {
         "l": [], "r": [], "score": []}
+
+
+REVIEWS = {"reviews": pa.table({
+    "id": ["r0", "r1", "r2", "r3"],
+    "body": [" ".join([text] * 40) for text in
+             ("great acting", "dull plot", "great score", "weak acting")]})}
+QUESTIONS = ("Acting?", "Plot?", "Music?", "Overall?")
+
+
+def _planted(kind, prompt, rows):
+    if kind == "filter":
+        return "great" in REVIEWS["reviews"]["body"][int(rows[0][1:])].as_py()
+    return (QUESTIONS.index(prompt.split(" ")[0]) + 1 + int(rows[0][1:])) / 16
+
+
+def _pipelined(runs, sql) -> list:
+    """Each model node's pipeline members, as node type names, for the plan."""
+    plans = runs.session.sql(sql).plan()
+    shown = []
+    for plan in plans if isinstance(plans, tuple) else (plans,):
+        pipelines = plan.graph.pipelines()
+        for node in plan.nodes:
+            members = pipelines.get(node.node_id)
+            if members and members[0].node_id == node.node_id:
+                shown.append([member.type_name for member in members])
+    return shown
+
+
+def test_scores_over_one_table_run_as_one_pipeline_that_reads_each_document_once():
+    sql = ("SELECT r.id, " + ", ".join(
+        f"AI.SCORE(PROMPT('{question} {{0}}', r.body)) AS s{index}"
+        for index, question in enumerate(QUESTIONS)) + " FROM reviews r")
+    with Transcripts(REVIEWS, _planted) as runs:
+        assert _pipelined(runs, sql) == [["quail.ai_score"] * 4]
+        result = runs.result(sql)
+        fresh = sorted(metrics.fresh_tokens for metrics in result.node_metrics.values()
+                       if metrics.evaluated_documents)
+        documents = sum(len(runs.session.tokenizer(body)) for body
+                        in REVIEWS["reviews"]["body"].to_pylist())
+        assert fresh[-1] > documents > sum(fresh[:-1])
+        assert_transcript(runs.query(sql, columns=True), """\
+--- SELECT r.id, AI.SCORE(PROMPT('Acting? {0}', r.body)) AS s0, AI.SCORE(PROMPT('Plot?
+    {0}', r.body)) AS s1, AI.SCORE(PROMPT('Music? {0}', r.body)) AS s2,
+    AI.SCORE(PROMPT('Overall? {0}', r.body)) AS s3 FROM reviews r ---
+plan
+  s3 = ai_score('Overall? {0}', r.body)
+  s2 = ai_score('Music? {0}', r.body)
+  s1 = ai_score('Plot? {0}', r.body)
+  s0 = ai_score('Acting? {0}', r.body)
+asked 16 of 16
+  'Acting? {0}': r0 0.0625, r1 0.125, r2 0.1875, r3 0.25
+  'Plot? {0}': r0 0.125, r1 0.1875, r2 0.25, r3 0.3125
+  'Music? {0}': r0 0.1875, r1 0.25, r2 0.3125, r3 0.375
+  'Overall? {0}': r0 0.25, r1 0.3125, r2 0.375, r3 0.4375
+columns r.id string, s0 double, s1 double, s2 double, s3 double
+rows 4
+  r0, 0.0625, 0.125, 0.1875, 0.25
+  r1, 0.125, 0.1875, 0.25, 0.3125
+  r2, 0.1875, 0.25, 0.3125, 0.375
+  r3, 0.25, 0.3125, 0.375, 0.4375
+""")
+
+
+def test_a_filter_and_a_score_over_one_table_share_one_pipeline():
+    score = "AI.SCORE(PROMPT('Acting? {0}', r.body))"
+    queries = [
+        f"SELECT r.id, {score} AS s FROM reviews r "
+        "WHERE AI_FILTER(PROMPT('Is {0} positive?', r.body))",
+        f"SELECT r.id FROM reviews r WHERE {score} >= 0.15 "
+        "AND AI_FILTER(PROMPT('Is {0} positive?', r.body))",
+    ]
+    with Transcripts(REVIEWS, _planted) as runs:
+        assert [_pipelined(runs, sql) for sql in queries] == [
+            [["quail.ai_filter", "quail.ai_score"]],
+            [["quail.ai_filter", "quail.ai_score", "quail.filter"]],
+        ]
+        assert_transcript("\n".join(runs.query(sql, columns=True)
+                                     for sql in queries), """\
+--- SELECT r.id, AI.SCORE(PROMPT('Acting? {0}', r.body)) AS s FROM reviews r WHERE
+    AI_FILTER(PROMPT('Is {0} positive?', r.body)) ---
+plan
+  s = ai_score('Acting? {0}', r.body)
+  __quail_answer_1 = ai_filter('Is {0} positive?', r.body), inline_predicate:
+      __quail_answer_1, returns: []
+asked 6 of 6
+  'Is {0} positive?': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE
+  'Acting? {0}': r0 0.0625, r2 0.1875
+columns r.id string, s double
+rows 2
+  r0, 0.0625
+  r2, 0.1875
+
+--- SELECT r.id FROM reviews r WHERE AI.SCORE(PROMPT('Acting? {0}', r.body)) >= 0.15 AND
+    AI_FILTER(PROMPT('Is {0} positive?', r.body)) ---
+plan
+  __quail_answer_2 = ai_filter('Is {0} positive?', r.body), inline_predicate:
+      __quail_answer_2, returns: []
+  __quail_answer_1 = ai_score('Acting? {0}', r.body), inline_predicate: __quail_answer_1
+      >= Float64(0.15), returns: []
+asked 6 of 6
+  'Is {0} positive?': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE
+  'Acting? {0}': r0 0.0625, r2 0.1875
+columns r.id string
+rows 1
+  r2
+""")

@@ -765,20 +765,23 @@ pub(super) fn check_calls(
     joins: &[&JoinSpec],
     projected: &[(&ModelCall, String)],
 ) -> Result<(), CompileError> {
+    let pair_score = |call: &ModelCall| call.kind == "score" && call_aliases(call).len() > 1;
     let scores: Vec<bool> = filters
         .iter()
         .flat_map(|(_, predicates)| predicates.iter().map(|found| &found.expression))
         .chain(joins.iter().map(|join| &join.predicate))
-        .map(|asked| asked_call(asked).kind == "score")
+        .map(asked_call)
+        .filter(|call| call.kind != "score" || pair_score(call))
+        .map(|call| call.kind == "score")
         .chain(
             projected
                 .iter()
-                .filter(|(call, _)| call.kind == "score")
+                .filter(|(call, _)| pair_score(call))
                 .map(|_| true),
         )
         .collect();
     if scores.contains(&true) && scores.contains(&false) {
-        return unsupported("Scores and generative model calls must run in separate regions.");
+        return unsupported("Pair scores and generative model calls must run in separate regions.");
     }
     Ok(())
 }

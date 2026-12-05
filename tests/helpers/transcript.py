@@ -247,6 +247,13 @@ class Transcripts:
                 if part in self._ids]
         return set.intersection(*held) if held else set()
 
+    def result(self, sql: str, dialect: str = "snowflake"):
+        """Run a query on the oracle model and return its QueryResult."""
+        self._prompts = re.findall(r"'((?:[^']|'')*)'", sql)
+        oracle = self._oracles[id(self._optimized)]
+        return self.session.sql(sql, dialect=dialect).run(
+            physical_executor=oracle_executor(oracle))
+
     def query(self, sql: str, dialect: str = "snowflake",
               ordered: bool = False, columns: bool = False) -> str:
         """Run a query and return its transcript.
