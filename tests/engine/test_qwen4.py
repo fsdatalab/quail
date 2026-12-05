@@ -9,7 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 from quail.backends.quail.backend import QuailBackend
-from quail.backends.quail.executor.cuda_graphs import PiecewiseGraphs
+from quail.backends.quail.executor.cuda_graphs import (
+    PiecewiseBuffers,
+    PiecewiseGraphs,
+)
 from quail.backends.quail.executor.gdn import GdnPhase
 from quail.backends.quail.executor.model_loading import engine_args, is_qwen4
 from quail.backends.quail.executor.models import qwen4
@@ -36,7 +39,11 @@ def test_qwen4_spec_is_registered_and_accepted_by_quail_on_h100_and_b200():
     vllm_support = stock_vllm_backend().supports(QWEN4_35B_A3B_FP8, H100_SXM, 1)
     assert not vllm_support.supported
     assert "qwen4" in vllm_support.reason
-    assert PiecewiseGraphs.for_specs(None, QWEN4_35B_A3B_FP8, H100_SXM) is None
+    graphs = PiecewiseGraphs.for_specs(None, QWEN4_35B_A3B_FP8, H100_SXM)
+    assert graphs is not None
+    assert graphs.token_buckets[0] == 1
+    assert graphs.token_buckets[-1] == 4_096
+    assert budgets.graph_memory_bytes(QWEN4_35B_A3B_FP8, H100_SXM) > 0
     budget = budgets.chunk_budget(QWEN4_35B_A3B_FP8, H100_SXM)
     full_pages, sliding_pages = budgets.arena_pages(
         QWEN4_35B_A3B_FP8, H100_SXM, budget
@@ -203,6 +210,7 @@ class _FakeArena:
         self.page_tokens = page_tokens
         self.num_state_slots = num_state_slots
         self.sliding_layers = frozenset()
+        self.has_sliding = False
         self.k = [
             torch.zeros(
                 num_pages * page_tokens, KV_HEADS, HEAD_DIM, dtype=torch.bfloat16
@@ -223,15 +231,19 @@ class _FakeArena:
 
 
 class _FakeEngine:
-    def __init__(self, arena, **_kwargs):
+    def __init__(self, arena, **kwargs):
         self.torch = torch
         self.arena = arena
+        self.num_kv_heads = kwargs.get("num_kv_heads", KV_HEADS)
+        self.head_dim = kwargs.get("head_dim", HEAD_DIM)
 
-    def write_kv(self, k3, v3, meta):
+    def write_kv(self, k3, v3, meta, *, copy_tail=True):
+        if meta.get("kv_written", False):
+            return
         layer = meta["layer"]
         u = meta["unified"]
         tail_src, tail_dst = u.get("tail_src"), u.get("tail_dst")
-        if tail_src is not None and tail_src.numel() > 0:
+        if copy_tail and tail_src is not None and tail_src.numel() > 0:
             live_t = tail_dst >= 0
             ts, td = tail_src[live_t], tail_dst[live_t]
             self.arena.k[layer][td] = self.arena.k[layer][ts]
@@ -956,3 +968,89 @@ def test_qwen4_pipeline_matches_reference_for_short_long_and_chunked_suffix(
     )
     actual_both = pipe2.forward_chunk(both_chunk)
     torch.testing.assert_close(actual_both[0], expected_1, rtol=1e-2, atol=1e-2)
+
+
+def test_qwen4_piecewise_pieces_and_mixers_match_eager_with_padding(monkeypatch):
+    monkeypatch.setattr(qwen4, "gdn_core", _fake_gdn_core)
+    model = _build_synthetic_model()
+    spec = ModelSpec(
+        name="synthetic-qwen4",
+        params=1_000,
+        layers=4,
+        hidden=HIDDEN,
+        num_q_heads=Q_HEADS,
+        num_kv_heads=KV_HEADS,
+        d_head=HEAD_DIM,
+        ffn_width=HIDDEN,
+        w_bytes=2.0,
+        arch="qwen4",
+        layer_kinds=(
+            "gated_delta_net",
+            "gated_delta_net",
+            "gated_delta_net",
+            "full_attention",
+        ),
+        gdn_key_heads=GDN_KEY_HEADS,
+        gdn_value_heads=GDN_VALUE_HEADS,
+        gdn_key_dim=GDN_DIM,
+        gdn_value_dim=GDN_DIM,
+        attn_output_gate=True,
+        conv_width=4,
+    )
+    tokens = [4, 9, 2, 11, 6, 0, 15, 8, 3, 19, 1, 13, 7, 22, 5, 10, 17, 2]
+    seq_len = len(tokens)
+    num_pages = (seq_len + PAGE_TOKENS - 1) // PAGE_TOKENS + 2
+    rows = torch.arange(seq_len, dtype=torch.long)
+    page_ids = list(range((seq_len + PAGE_TOKENS - 1) // PAGE_TOKENS))
+
+    def make_chunk():
+        phase = GdnPhase(
+            rows=rows,
+            cu_seqlens=torch.tensor([0, seq_len], dtype=torch.int32),
+            lengths=(seq_len,),
+            read_slots=None,
+            write_slots=torch.tensor([0], dtype=torch.long),
+            contiguous_from_zero=True,
+        )
+        return SimpleNamespace(
+            input_ids=torch.tensor(tokens, dtype=torch.long),
+            positions=rows,
+            tokens=seq_len,
+            final_indices=rows,
+            attention_mode="unified",
+            meta={
+                "layer": 0,
+                "gdn": [phase],
+                "unified": {
+                    "src": rows,
+                    "dst": rows,
+                    "tail_src": None,
+                    "tail_dst": None,
+                    "cu_q": torch.tensor([0, seq_len], dtype=torch.int32),
+                    "max_q": seq_len,
+                    "table": torch.tensor([page_ids], dtype=torch.int32),
+                    "used": torch.tensor([seq_len], dtype=torch.int32),
+                    "max_used": seq_len,
+                    "causal": True,
+                },
+            },
+        )
+
+    arena_eager = _FakeArena(4, num_pages, PAGE_TOKENS, num_state_slots=4)
+    pipe_eager = Qwen4Pipeline(model, arena_eager, spec=spec, engine_class=_FakeEngine)
+    with torch.inference_mode():
+        eager_out = pipe_eager.forward_chunk(make_chunk())
+
+        arena_pw = _FakeArena(4, num_pages, PAGE_TOKENS, num_state_slots=4)
+        pipe_pw = Qwen4Pipeline(model, arena_pw, spec=spec, engine_class=_FakeEngine)
+        chunk_pw = make_chunk()
+        buffers = PiecewiseBuffers(pipe_pw, seq_len + 6, device="cpu")
+        buffers.copy(chunk_pw)
+        chunk_pw.meta["kv_written"] = True
+        pipe_pw.prepare_graph_chunk(chunk_pw)
+        buffers.piece(pipe_pw, 0)
+        for index in range(len(pipe_pw.layers)):
+            buffers.mixer(pipe_pw, index, chunk_pw)
+            buffers.piece(pipe_pw, index + 1)
+        pw_out = buffers.output.index_select(0, chunk_pw.final_indices)
+    torch.testing.assert_close(pw_out, eager_out, rtol=1e-2, atol=1e-2)

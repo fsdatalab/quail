@@ -12,7 +12,7 @@ streams into the output hidden state for the LM head.
 from __future__ import annotations
 
 import math
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 from quail.backends.quail.executor.attention import Engine
 from quail.backends.quail.executor.gdn import (
@@ -20,7 +20,7 @@ from quail.backends.quail.executor.gdn import (
     gdn_core,
     gdn_prefill_backend,
 )
-from quail.backends.quail.executor.models.base import ModelPipeline
+from quail.backends.quail.executor.models.base import ModelPipeline, overlaid_rows
 from quail.backends.quail.executor.models.qwen3_5_kernels import (
     fp8_linear,
     gdn_gated_norm,
@@ -45,6 +45,7 @@ from quail.backends.quail.executor.models.qwen4_kernels import (
     ple_lookup_uva,
     ple_ngram_ids,
     qsa_flashinfer_primts_prefill,
+    qsa_grouped_sparse_paged_attention,
     qsa_index_q_norm_rope,
     qsa_select_blocks,
     qsa_sparse_paged_attention,
@@ -54,7 +55,9 @@ from quail.backends.quail.executor.moe import init_moe_workspace
 from quail.common.budgets import kernel_index_cap
 
 _HC_TRITON_UP_MIN_ROWS = 512
+_H100_GRAPH_TRITON_MOE_MAX_ROWS = 4096
 _B200_SHARED_OVERLAP_MIN_ROWS = 8192
+_H100_GROUPED_QSA_MAX_SEQ_LEN = 65536
 
 
 def _gemma_norm_cpu(x, weight, eps: float):
@@ -324,11 +327,17 @@ class Qwen4Pipeline(ModelPipeline):
         self.qsa_slots = {index: slot for slot, index in enumerate(qsa_layers)}
         self.qkv_index_weights = {}
         self.gdn_fused_weights = {}
+        self.shared_fused_weights = {}
         self._is_blackwell = False
+        self._in_graph_capture = False
+        self._graph_ple_prefetched = {}
         self._detect_device_arch()
         self._fuse_qkv_index_weights()
+        self._fuse_shared_expert_weights()
         if self._is_blackwell:
             self._fuse_gdn_in_weights()
+        else:
+            self._configure_hopper_graph_moe()
         if spec.experts:
             init_moe_workspace()
             self.warm_tokens += (4096, 8192, 16384)
@@ -354,6 +363,78 @@ class Qwen4Pipeline(ModelPipeline):
         if weight is not None and weight.is_cuda:
             cap = torch.cuda.get_device_capability(weight.device)
             self._is_blackwell = cap[0] >= 10
+
+    def _configure_hopper_graph_moe(self) -> None:
+        pipeline = self
+        for layer in self.layers:
+            moe_experts = getattr(layer.mlp, "experts", None)
+            routed = getattr(moe_experts, "routed_experts", None)
+            method = getattr(routed, "quant_method", None)
+            kernel = getattr(method, "moe_kernel", None)
+            experts = getattr(kernel, "fused_experts", None)
+            if (
+                experts is not None
+                and type(experts).__name__ == "TritonOrDeepGemmExperts"
+                and hasattr(experts, "fallback_experts")
+                and hasattr(experts, "_select_experts_impl")
+                and not getattr(experts, "_quail_hopper_graph_dispatch", False)
+            ):
+                original_select = experts._select_experts_impl
+
+                def _select(
+                    hidden_states,
+                    w1,
+                    w2,
+                    _orig=original_select,
+                    _fallback=experts.fallback_experts,
+                ):
+                    if (
+                        pipeline._in_graph_capture
+                        and hidden_states.shape[0] <= _H100_GRAPH_TRITON_MOE_MAX_ROWS
+                    ):
+                        return _fallback
+                    return _orig(hidden_states, w1, w2)
+
+                experts._select_experts_impl = _select
+                experts._quail_hopper_graph_dispatch = True
+
+    def _fuse_shared_expert_weights(self) -> None:
+        import torch
+
+        for index, layer in enumerate(self.layers):
+            mlp = layer.mlp
+            shared = getattr(mlp, "shared_expert", None)
+            gate = getattr(mlp, "shared_expert_gate", None)
+            if shared is None or gate is None:
+                continue
+            gu = getattr(shared, "gate_up_proj", None)
+            if (
+                getattr(gu, "weight", None) is not None
+                and getattr(gate, "weight", None) is not None
+                and gu.weight.is_cuda
+                and gu.weight.dtype == torch.bfloat16
+                and gate.weight.dtype == torch.bfloat16
+                and getattr(gu, "bias", None) is None
+                and getattr(gate, "bias", None) is None
+            ):
+                gu_rows = gu.weight.shape[0]
+                gate_rows = gate.weight.shape[0]
+                pad_rows = (-(gu_rows + gate_rows)) % 16
+                parts = [gu.weight.detach(), gate.weight.detach()]
+                if pad_rows:
+                    parts.append(
+                        torch.zeros(
+                            (pad_rows, gu.weight.shape[1]),
+                            dtype=gu.weight.dtype,
+                            device=gu.weight.device,
+                        )
+                    )
+                self.shared_fused_weights[index] = (
+                    torch.cat(parts, dim=0).contiguous(),
+                    gu_rows,
+                )
+                gu.weight = None
+                gate.weight = None
 
     def _fuse_gdn_in_weights(self) -> None:
         import torch
@@ -730,7 +811,7 @@ class Qwen4Pipeline(ModelPipeline):
             )
         return gated
 
-    def _gdn(self, index: int, mixer, x, phases):
+    def _gdn_project(self, index: int, mixer, x):
         fused_w = self.gdn_fused_weights.get(index)
         if fused_w is not None:
             import torch.nn.functional as F
@@ -745,6 +826,9 @@ class Qwen4Pipeline(ModelPipeline):
             beta_alpha = self._linear(x, mixer.in_proj_ba)
         qkv, z = mixed.split([mixer.conv_dim, mixer.value_dim], dim=-1)
         b, a = beta_alpha.chunk(2, dim=-1)
+        return qkv, z, b, a
+
+    def _gdn_mix(self, index: int, mixer, qkv, z, b, a, phases, *, output=None):
         conv_weight = mixer.conv1d.weight
         conv_w2d = conv_weight.view(conv_weight.shape[0], conv_weight.shape[2])
         slot = self.gdn_slots[index]
@@ -767,8 +851,6 @@ class Qwen4Pipeline(ModelPipeline):
                 or (
                     phase.read_slots is not None
                     and phase.write_slots is None
-                    and phase.output
-                    and all(length == 1 for length in phase.lengths)
                 )
                 for phase in active
             ):
@@ -777,9 +859,12 @@ class Qwen4Pipeline(ModelPipeline):
                 rows = qkv.shape[0]
                 width = self.spec.gdn_value_heads * self.spec.gdn_value_dim
                 covered = sum(phase.rows.numel() for phase in active if phase.output)
-                gated = (torch.empty if covered == rows else torch.zeros)(
-                    (rows, width), dtype=qkv.dtype, device=qkv.device
-                )
+                if output is not None:
+                    gated = output if covered == rows else output.zero_()
+                else:
+                    gated = (torch.empty if covered == rows else torch.zeros)(
+                        (rows, width), dtype=qkv.dtype, device=qkv.device
+                    )
                 conv_pool = (
                     self.arena.conv_state[:, slot]
                     if self.arena.conv_state is not None
@@ -791,7 +876,32 @@ class Qwen4Pipeline(ModelPipeline):
                     else None
                 )
                 for phase in active:
-                    if phase.read_slots is None:
+                    if (
+                        phase.read_slots is not None
+                        and phase.write_slots is None
+                        and phase.output
+                        and all(length == 1 for length in phase.lengths)
+                    ):
+                        gdn_suffix1_readonly(
+                            qkv,
+                            a,
+                            b,
+                            phase,
+                            conv_w2d,
+                            conv_pool,
+                            mixer.A_log,
+                            mixer.dt_bias,
+                            gdn_pool,
+                            z,
+                            mixer.norm.weight,
+                            gated,
+                            num_k_heads=self.spec.gdn_key_heads,
+                            num_v_heads=self.spec.gdn_value_heads,
+                            head_k_dim=self.spec.gdn_key_dim,
+                            head_v_dim=self.spec.gdn_value_dim,
+                            eps=mixer.norm.eps,
+                        )
+                    else:
                         q, k, v, g_val, beta_val = gdn_fused_gather_conv_prep(
                             qkv,
                             a,
@@ -827,27 +937,7 @@ class Qwen4Pipeline(ModelPipeline):
                                 mixer.norm.eps,
                                 gated,
                             )
-                    else:
-                        gdn_suffix1_readonly(
-                            qkv,
-                            a,
-                            b,
-                            phase,
-                            conv_w2d,
-                            conv_pool,
-                            mixer.A_log,
-                            mixer.dt_bias,
-                            gdn_pool,
-                            z,
-                            mixer.norm.weight,
-                            gated,
-                            num_k_heads=self.spec.gdn_key_heads,
-                            num_v_heads=self.spec.gdn_value_heads,
-                            head_k_dim=self.spec.gdn_key_dim,
-                            head_v_dim=self.spec.gdn_value_dim,
-                            eps=mixer.norm.eps,
-                        )
-                return self._linear(gated, mixer.out_proj)
+                return gated
         tensors = {
             "qkv": qkv,
             "b": b,
@@ -863,10 +953,23 @@ class Qwen4Pipeline(ModelPipeline):
             gated = gdn_gated_norm(
                 core, z, mixer.norm.weight, mixer.norm.eps, activation=activation
             )
-            return self._linear(gated, mixer.out_proj)
+            if output is not None:
+                output.copy_(gated)
+                return output
+            return gated
         rows, heads, width = core.shape
-        gated = mixer.norm(core.reshape(-1, width), z.reshape(-1, width))
-        return self._linear(gated.reshape(rows, heads * width), mixer.out_proj)
+        gated = mixer.norm(core.reshape(-1, width), z.reshape(-1, width)).reshape(
+            rows, heads * width
+        )
+        if output is not None:
+            output.copy_(gated)
+            return output
+        return gated
+
+    def _gdn(self, index: int, mixer, x, phases):
+        qkv, z, b, a = self._gdn_project(index, mixer, x)
+        gated = self._gdn_mix(index, mixer, qkv, z, b, a, phases)
+        return self._linear(gated, mixer.out_proj)
 
     def _qsa_update_and_select_cpu(
         self,
@@ -1106,6 +1209,28 @@ class Qwen4Pipeline(ModelPipeline):
                 meta=meta,
                 group_size=group_size,
             )
+        if (
+            not self._is_blackwell
+            and max_query_len >= 4
+            and max_seq_len <= _H100_GROUPED_QSA_MAX_SEQ_LEN
+        ):
+            return qsa_grouped_sparse_paged_attention(
+                q3,
+                kp,
+                vp,
+                block_indices,
+                positions_1d,
+                block_table,
+                cu_q_cpu,
+                gate=gate,
+                compress_ratio=compress_ratio,
+                max_seq_len=max_seq_len,
+                softmax_scale=softmax_scale,
+                workspace_cache=self._qsa_select_workspace,
+                meta=meta,
+                cache_key=f"{cache_key}_h100_g8",
+                group_size=8,
+            )
         return qsa_sparse_paged_attention(
             q3,
             kp,
@@ -1278,9 +1403,7 @@ class Qwen4Pipeline(ModelPipeline):
         meta["layer"] += 1
         return gated
 
-    def _qsa(self, index: int, attn, x, positions, chunk):
-        import torch
-
+    def _qsa_project(self, index: int, attn, x, positions, *, targets=None):
         rows = x.shape[0]
         indexer = attn.indexer
         qkv_width = attn.q_size * 2 + attn.kv_size * 2
@@ -1301,7 +1424,9 @@ class Qwen4Pipeline(ModelPipeline):
             and hasattr(attn.rotary_emb, "cos_sin_cache")
             and getattr(attn.rotary_emb, "is_neox_style", True)
         ):
-            q, k, v, gate = qkv_gemma_norm_rope_gate(qkv, positions, attn)
+            q, k, v, gate = qkv_gemma_norm_rope_gate(
+                qkv, positions, attn, **(targets or {})
+            )
         else:
             q_gate, k, v = qkv.split(
                 [attn.q_size * 2, attn.kv_size, attn.kv_size], dim=-1
@@ -1314,6 +1439,37 @@ class Qwen4Pipeline(ModelPipeline):
             )
             v = v.contiguous()
             gate = gate.reshape(rows, -1)
+            if targets:
+                targets["q_out"].copy_(q)
+                targets["k_out"].copy_(k)
+                targets["v_out"].copy_(v)
+                targets["gate_out"].copy_(gate)
+                q, k, v, gate = (
+                    targets["q_out"],
+                    targets["k_out"],
+                    targets["v_out"],
+                    targets["gate_out"],
+                )
+        return q, k, v, gate, index_qk
+
+    def _qsa_mix(
+        self,
+        index: int,
+        attn,
+        q,
+        k,
+        v,
+        gate,
+        index_qk,
+        positions,
+        chunk,
+        *,
+        output=None,
+    ):
+        import torch
+
+        rows = q.shape[0]
+        indexer = attn.indexer
         q3 = q.view(rows, attn.num_heads, attn.head_dim)
         k3 = k.view(rows, attn.num_kv_heads, attn.head_dim)
         v3 = v.view(rows, attn.num_kv_heads, attn.head_dim)
@@ -1326,7 +1482,10 @@ class Qwen4Pipeline(ModelPipeline):
                 if out.is_cuda
                 else (out * torch.sigmoid(gate)).to(out.dtype)
             )
-            return self._linear(gated, attn.o_proj)
+            if output is not None:
+                output.copy_(gated)
+                return output
+            return gated
 
         index_q_raw, index_k_raw = index_qk.split(
             [
@@ -1360,37 +1519,60 @@ class Qwen4Pipeline(ModelPipeline):
             if max_used <= indexer.token_topk + indexer.compress_ratio - 1:
                 out = self.engine.attention_unified(q3, k3, v3, meta)
                 gated = sigmoid_gate(out.contiguous(), gate)
-                return self._linear(gated, attn.o_proj)
-            gated = self._qsa_sparse_cuda(
-                attn,
-                q3,
-                k3,
-                v3,
-                gate,
-                index_q_raw,
-                positions,
-                chunk.positions,
-                comp_cache,
-                meta,
-                unified,
-                max_used,
-            )
-            return self._linear(gated, attn.o_proj)
+            else:
+                gated = self._qsa_sparse_cuda(
+                    attn,
+                    q3,
+                    k3,
+                    v3,
+                    gate,
+                    index_q_raw,
+                    positions,
+                    chunk.positions,
+                    comp_cache,
+                    meta,
+                    unified,
+                    max_used,
+                )
+            if output is not None:
+                output.copy_(gated)
+                return output
+            return gated
 
         block_indices = self._qsa_update_and_select_cpu(
             index, attn, index_q_raw, index_k_raw, positions, unified
         )
         if block_indices is None:
             out = self.engine.attention_unified(q3, k3, v3, meta)
-            return self._linear((out * torch.sigmoid(gate)).to(out.dtype), attn.o_proj)
-        self.engine.write_kv(k3, v3, meta)
-        gated = self._qsa_sparse_attention_cpu(
-            meta["layer"], attn, q3, block_indices, chunk.positions, unified, gate
-        )
-        meta["layer"] += 1
+            gated = (out * torch.sigmoid(gate)).to(out.dtype)
+        else:
+            self.engine.write_kv(k3, v3, meta)
+            gated = self._qsa_sparse_attention_cpu(
+                meta["layer"], attn, q3, block_indices, chunk.positions, unified, gate
+            )
+            meta["layer"] += 1
+        if output is not None:
+            output.copy_(gated)
+            return output
+        return gated
+
+    def _qsa(self, index: int, attn, x, positions, chunk):
+        q, k, v, gate, index_qk = self._qsa_project(index, attn, x, positions)
+        gated = self._qsa_mix(index, attn, q, k, v, gate, index_qk, positions, chunk)
         return self._linear(gated, attn.o_proj)
 
-    def _run_shared_expert(self, mlp, x):
+    def _run_shared_expert(self, index: int, mlp, x):
+        fused = self.shared_fused_weights.get(index)
+        if fused is not None:
+            import torch.nn.functional as F
+
+            weight, gu_rows = fused
+            combined = F.linear(x, weight)
+            gate_up = combined[:, :gu_rows]
+            shared_gate = combined[:, gu_rows:gu_rows + 1]
+            act = silu_mul(gate_up)
+            shared = self._linear(act, mlp.shared_expert.down_proj)
+            return shared, shared_gate
         gate_up = self._linear(x, mlp.shared_expert.gate_up_proj)
         act = (
             silu_mul(gate_up)
@@ -1401,7 +1583,7 @@ class Qwen4Pipeline(ModelPipeline):
         shared_gate = self._linear(x, mlp.shared_expert_gate)
         return shared, shared_gate
 
-    def _moe(self, mlp, x):
+    def _moe(self, index: int, mlp, x):
         if hasattr(mlp, "shared_expert") and mlp.shared_expert is not None:
             if (
                 x.is_cuda
@@ -1419,14 +1601,14 @@ class Qwen4Pipeline(ModelPipeline):
                 with torch.cuda.stream(self._shared_stream):
                     ready_in.wait(self._shared_stream)
                     x.record_stream(self._shared_stream)
-                    shared, shared_gate = self._run_shared_expert(mlp, x)
+                    shared, shared_gate = self._run_shared_expert(index, mlp, x)
                     ready_out.record(self._shared_stream)
                 routed = mlp.experts(hidden_states=x, router_logits=x)
                 ready_out.wait(main)
                 shared.record_stream(main)
                 shared_gate.record_stream(main)
                 return GatedSharedMoEOutput(routed, shared, shared_gate)
-            shared, shared_gate = self._run_shared_expert(mlp, x)
+            shared, shared_gate = self._run_shared_expert(index, mlp, x)
             routed = mlp.experts(hidden_states=x, router_logits=x)
             return GatedSharedMoEOutput(routed, shared, shared_gate)
         return mlp(x)
@@ -1502,7 +1684,7 @@ class Qwen4Pipeline(ModelPipeline):
                 injection,
                 inplace=True,
             )
-            block_output = self._moe(layer.mlp, x)
+            block_output = self._moe(index, layer.mlp, x)
         final = chunk.final_indices
         final_hidden = hidden.index_select(0, final)
         final_block = _select_final_block(block_output, final)
@@ -1511,3 +1693,224 @@ class Qwen4Pipeline(ModelPipeline):
             self.final_mixer, final_hidden, final_block, final_inj
         )
         return sample_hidden
+
+    @contextmanager
+    def graph_capture_context(self):
+        """Mark capture scope so Hopper graphs select TritonExperts at M <= 4096."""
+        previous = self._in_graph_capture
+        self._in_graph_capture = True
+        try:
+            yield
+        finally:
+            self._in_graph_capture = previous
+
+    def prepare_graph_chunk(self, chunk) -> None:
+        """Prepare PLE/QSA state and launch PLE UVA prefetch before graph replay."""
+        phases = chunk.meta.get("gdn")
+        if phases is None:
+            raise ValueError(
+                "a Qwen4 chunk needs its Gated DeltaNet phases; the "
+                "arena has no checkpoint slots"
+            )
+        device = chunk.input_ids.device
+        self._ensure_ple_state(device)
+        self._ensure_qsa_cache(device)
+        self._graph_ple_prefetched = self._start_ple_prefetch(chunk.input_ids, phases)
+
+    def boundary(self, num_tokens, device) -> dict:
+        """Row-major tensors passed between captured pieces and eager mixers."""
+        import torch
+
+        spec = self.spec
+        attn = self.attention_layer.self_attn
+        indexer = attn.indexer
+        gdn = self.gdn_layer.linear_attn
+        q_width = attn.q_size
+        kv_width = attn.kv_size
+        index_width = (
+            indexer.index_num_heads + indexer.index_kv_heads
+        ) * indexer.index_head_dim
+        value_width = gdn.value_dim
+        hidden = torch.zeros(
+            (num_tokens, self.num_streams * spec.hidden),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        injection = torch.zeros(
+            (num_tokens, self.num_streams), dtype=torch.bfloat16, device=device
+        )
+        (gdn_gated,), (qsa_gated,) = overlaid_rows(
+            torch, num_tokens, device, [value_width], [q_width]
+        )
+        (qkv, z, b, a), (q, k, v, gate, index_qk) = overlaid_rows(
+            torch,
+            num_tokens,
+            device,
+            [
+                gdn.conv_dim,
+                value_width,
+                spec.gdn_value_heads,
+                spec.gdn_value_heads,
+            ],
+            [q_width, kv_width, kv_width, q_width, index_width],
+        )
+        return dict(
+            hidden=hidden,
+            injection=injection,
+            gdn_gated=gdn_gated,
+            qsa_gated=qsa_gated,
+            qkv=qkv,
+            z=z,
+            b=b,
+            a=a,
+            q=q,
+            k=k,
+            v=v,
+            gate=gate,
+            index_qk=index_qk,
+        )
+
+    def _project_mixer_into(self, index: int, layer, x, buffers) -> None:
+        if hasattr(layer, "linear_attn"):
+            qkv, z, b, a = self._gdn_project(index, layer.linear_attn, x)
+            buffers.qkv.copy_(qkv)
+            buffers.z.copy_(z)
+            buffers.b.copy_(b)
+            buffers.a.copy_(a)
+            return
+        targets = dict(
+            q_out=buffers.q,
+            k_out=buffers.k,
+            v_out=buffers.v,
+            gate_out=buffers.gate,
+        )
+        _, _, _, _, index_qk = self._qsa_project(
+            index, layer.self_attn, x, buffers.positions, targets=targets
+        )
+        buffers.index_qk.copy_(index_qk)
+        buffers.write_kv(self.engine, buffers.k, buffers.v, index)
+
+    def piece(self, index, buffers) -> None:
+        """Captured dense/HC/MoE work before layer index's token mixer."""
+        import torch
+
+        if index == 0:
+            embed = self.embed(buffers.ids)
+            buffers.hidden.copy_(torch.cat([embed] * self.num_streams, dim=-1))
+            layer = self.layers[0]
+            if 0 in self.ple_layers:
+                return
+            _, x, inj = self._hc_mix(layer.attn_hyper_connection, buffers.hidden)
+            buffers.injection.copy_(inj)
+            self._project_mixer_into(0, layer, x, buffers)
+            return
+
+        prev_index = index - 1
+        prev_layer = self.layers[prev_index]
+        if hasattr(prev_layer, "linear_attn"):
+            attn_out = self._linear(buffers.gdn_gated, prev_layer.linear_attn.out_proj)
+        else:
+            attn_out = self._linear(buffers.qsa_gated, prev_layer.self_attn.o_proj)
+        hidden, x, inj = self._hc_combine_and_mix(
+            prev_layer.mlp_hyper_connection,
+            buffers.hidden,
+            attn_out,
+            buffers.injection,
+            inplace=True,
+        )
+        block_output = self._moe(prev_index, prev_layer.mlp, x)
+        if index == len(self.layers):
+            _, sample_hidden, _ = self._hc_combine_and_mix(
+                self.final_mixer, hidden, block_output, inj
+            )
+            buffers.output.copy_(sample_hidden)
+            return
+
+        layer = self.layers[index]
+        if index in self.ple_layers:
+            combined = self._hc_combine(
+                layer.attn_hyper_connection, hidden, block_output, inj
+            )
+            if combined is not buffers.hidden:
+                buffers.hidden.copy_(combined)
+            return
+        hidden, x, inj = self._hc_combine_and_mix(
+            layer.attn_hyper_connection, hidden, block_output, inj, inplace=True
+        )
+        if hidden is not buffers.hidden:
+            buffers.hidden.copy_(hidden)
+        buffers.injection.copy_(inj)
+        self._project_mixer_into(index, layer, x, buffers)
+
+    def mixer(self, index, buffers, chunk) -> None:
+        """Run layer index's PLE/GDN/QSA mixer eagerly over real rows."""
+        n = chunk.tokens
+        layer = self.layers[index]
+        phases = chunk.meta["gdn"]
+        rotary = getattr(chunk, "rotary", None)
+        positions = chunk.positions if rotary is None else rotary
+        if index in self.ple_layers:
+            ple_hidden = self._run_ple(
+                index, buffers.hidden[:n], self._graph_ple_prefetched, phases
+            )
+            buffers.hidden[:n].copy_(ple_hidden)
+            _, x, inj = self._hc_mix(layer.attn_hyper_connection, buffers.hidden[:n])
+            buffers.injection[:n].copy_(inj)
+            if hasattr(layer, "linear_attn"):
+                qkv, z, b, a = self._gdn_project(index, layer.linear_attn, x)
+                self._gdn_mix(
+                    index,
+                    layer.linear_attn,
+                    qkv,
+                    z,
+                    b,
+                    a,
+                    phases,
+                    output=buffers.gdn_gated[:n],
+                )
+            else:
+                q, k, v, gate, index_qk = self._qsa_project(
+                    index, layer.self_attn, x, positions
+                )
+                prev_written = chunk.meta.get("kv_written")
+                chunk.meta["kv_written"] = False
+                try:
+                    self._qsa_mix(
+                        index,
+                        layer.self_attn,
+                        q,
+                        k,
+                        v,
+                        gate,
+                        index_qk,
+                        positions,
+                        chunk,
+                        output=buffers.qsa_gated[:n],
+                    )
+                finally:
+                    chunk.meta["kv_written"] = prev_written
+            return
+        if hasattr(layer, "linear_attn"):
+            self._gdn_mix(
+                index,
+                layer.linear_attn,
+                buffers.qkv[:n],
+                buffers.z[:n],
+                buffers.b[:n],
+                buffers.a[:n],
+                phases,
+                output=buffers.gdn_gated[:n],
+            )
+        else:
+            self._qsa_mix(
+                index,
+                layer.self_attn,
+                buffers.q[:n],
+                buffers.k[:n],
+                buffers.v[:n],
+                buffers.gate[:n],
+                buffers.index_qk[:n],
+                positions,
+                chunk,
+                output=buffers.qsa_gated[:n],
+            )
