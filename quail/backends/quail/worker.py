@@ -256,19 +256,20 @@ def model_tokenizer(spec, model_path: str = ""):
             Face repository at its pinned revision.
     """
     from quail.common.tokens import Tokenizer
-    from quail.specs.files import resolve_model_path
+    from quail.specs.files import resolve_model_path, tokenizer_file_in
 
     path = resolve_model_path(model_path or spec.hf_name,
                               None if model_path else spec.revision,
                               include_weights=False)
-    return Tokenizer(path, spec.turn_suffix)
+    return Tokenizer(tokenizer_file_in(path), spec.turn_suffix)
 
 
 def decision_offsets(spec, path) -> tuple[int, ...]:
     """The rows a decision readout reads, as distances before the last row."""
     from quail.common.tokens import Tokenizer, model_answers
+    from quail.specs.files import tokenizer_file_in
 
-    _, _, offsets = model_answers(spec, Tokenizer(path))
+    _, _, offsets = model_answers(spec, Tokenizer(tokenizer_file_in(path)))
     if len(offsets) != 3:
         raise ValueError(
             f"{spec.name}: the decision readout reads a no row, a yes row, "

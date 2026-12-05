@@ -265,6 +265,21 @@ def _null_pairs(node, inputs: dict, context) -> NullPairs | None:
     return NullPairs(node, present, pairs)
 
 
+def is_preconditioned(node) -> bool:
+    """Return whether a precondition, or an OR the node is a term of, picks its rows."""
+    return any(getattr(node, name, None) is not None
+               for name in ("precondition", "alternative", "disjunction"))
+
+
+def condition_columns(node) -> tuple:
+    """Return the columns a node's precondition and alternative read, once each."""
+    conditions = (getattr(node, "precondition", None),
+                  getattr(node, "alternative", None))
+    return tuple(dict.fromkeys(
+        reference.column for condition in conditions if condition is not None
+        for reference in condition.references))
+
+
 def _document_alias(node) -> str | None:
     """Return the alias whose one document the node asks about, if it has one."""
     if isinstance(node, AiFilter):

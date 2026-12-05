@@ -25,3 +25,15 @@ def resolve_model_path(model_name: str, revision: str | None = None, *,
         patterns.append("*.safetensors")
     return snapshot_download(repo_id=model_name, revision=revision or None,
                              allow_patterns=patterns)
+
+
+def tokenizer_file_in(directory: str | Path) -> str:
+    """Return the path of a checkpoint directory's ``tokenizer.json``."""
+    root = Path(directory)
+    direct = root / "tokenizer.json"
+    if direct.is_file():
+        return str(direct)
+    compat = root / "tokenizer-compat" / "tokenizer.json"
+    if compat.is_file():
+        return str(compat)
+    return str(direct)

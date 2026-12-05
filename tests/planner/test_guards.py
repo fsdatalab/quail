@@ -477,3 +477,175 @@ rows 5
   r6, 'b6'
   r7, 'b7'
 """)
+
+
+def _chains(caplog) -> list[str]:
+    """The chain labels the executor logged, one per GPU loop of either run."""
+    return [record.getMessage().split(" done:")[0].lstrip("✓ ")
+            for record in caplog.records if " done:" in record.getMessage()]
+
+
+def test_ai_filters_guarded_by_columns_share_one_pass(caplog):
+    caplog.set_level("INFO", logger="quail")
+    assert_transcript(_transcript(
+        f"SELECT r.id, CASE WHEN r.long THEN {KIND} END AS k, "
+        f"CASE WHEN NOT r.long THEN {LONG} END AS l FROM reviews r"), """\
+--- SELECT r.id, CASE WHEN r.long THEN AI_FILTER(PROMPT('kind: {0}', r.body)) END AS k,
+    CASE WHEN NOT r.long THEN AI_FILTER(PROMPT('long: {0}', r.body)) END AS l FROM
+    reviews r ---
+plan
+  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: NOT r.long IS DISTINCT
+      FROM Boolean(true) AND Boolean(NULL) IS NOT TRUE AND NOT r.long IS NOT DISTINCT
+      FROM Boolean(true) IS NOT FALSE
+  __quail_call_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS DISTINCT FROM
+      Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
+      Boolean(true) IS NOT FALSE
+asked 5 of 12
+  'kind: {0}': r0 TRUE, r3 FALSE, r5 FALSE
+  'long: {0}': r1 FALSE, r4 TRUE
+rows 6
+  r0, TRUE, NULL
+  r1, NULL, FALSE
+  r2, NULL, NULL
+  r3, FALSE, NULL
+  r4, NULL, TRUE
+  r5, FALSE, NULL
+""")
+    assert set(_chains(caplog)) == {"filter (2 predicates)"}
+
+
+def test_a_classification_and_a_map_guarded_by_an_ai_filter_share_its_pass(caplog):
+    caplog.set_level("INFO", logger="quail")
+    assert_transcript(_transcript(
+        f"SELECT r.id, CASE WHEN {KIND} THEN {TONE} END AS t, "
+        f"CASE WHEN NOT {KIND} THEN AI_MAP(r.body, 'Summarize.') END AS s "
+        "FROM reviews r"), """\
+--- SELECT r.id, CASE WHEN AI_FILTER(PROMPT('kind: {0}', r.body)) THEN
+    AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) END AS t, CASE WHEN NOT
+    AI_FILTER(PROMPT('kind: {0}', r.body)) THEN AI_MAP(r.body, 'Summarize.') END AS s
+    FROM reviews r ---
+plan
+  __quail_call_3 = ai_map(r.body, 'Summarize.'), precondition: __quail_call_1 IS FALSE
+  __quail_call_2 = ai_classify('tone: {0}', r.body, make_array('a', 'b')), precondition:
+      __quail_call_1 IS TRUE
+  __quail_call_1 = ai_filter('kind: {0}', r.body)
+asked 12 of 18
+  'kind: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
+  'tone: {0}': r0 'a', r2 'a', r4 'a'
+  'Summarize.': r1 'summary r1', r3 'summary r3', r5 'summary r5'
+rows 6
+  r0, 'a', NULL
+  r1, NULL, 'summary r1'
+  r2, 'a', NULL
+  r3, NULL, 'summary r3'
+  r4, 'a', NULL
+  r5, NULL, 'summary r5'
+""")
+    assert set(_chains(caplog)) == {"filter → classify → map over r"}
+
+
+def test_an_or_of_a_column_and_two_ai_filters_shares_one_pass(caplog):
+    caplog.set_level("INFO", logger="quail")
+    assert_transcript(_transcript(
+        f"SELECT r.id FROM reviews r WHERE r.long OR {KIND} OR {LONG}",
+        kind=("r4",), long=("r1",)), """\
+--- SELECT r.id FROM reviews r WHERE r.long OR AI_FILTER(PROMPT('kind: {0}', r.body)) OR
+    AI_FILTER(PROMPT('long: {0}', r.body)) ---
+plan
+  __quail_answer_2 = ai_filter('long: {0}', r.body), precondition: r.long IS NOT TRUE
+      AND __quail_answer_1 IS NOT TRUE, inline_predicate: r.long OR __quail_answer_1 OR
+      __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter('kind: {0}', r.body)
+asked 5 of 12
+  'long: {0}': r1 TRUE, r2 FALSE, r4 FALSE
+  'kind: {0}': r2 FALSE, r4 TRUE
+rows 5
+  r0
+  r1
+  r3
+  r4
+  r5
+""")
+    assert set(_chains(caplog)) == {"filter (2 predicates)"}
+
+
+def test_a_classification_after_an_or_of_two_ai_filters_shares_its_pass(caplog):
+    caplog.set_level("INFO", logger="quail")
+    assert_transcript(_transcript(
+        f"SELECT r.id, {TONE} AS t FROM reviews r WHERE {KIND} OR {LONG}",
+        kind=("r0", "r3"), long=("r2", "r3", "r4")), """\
+--- SELECT r.id, AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) AS t FROM reviews
+    r WHERE AI_FILTER(PROMPT('kind: {0}', r.body)) OR AI_FILTER(PROMPT('long: {0}',
+    r.body)) ---
+plan
+  t = ai_classify('tone: {0}', r.body, make_array('a', 'b'))
+  __quail_answer_2 = ai_filter('long: {0}', r.body), precondition: __quail_answer_1 IS
+      NOT TRUE, inline_predicate: __quail_answer_1 OR __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter('kind: {0}', r.body)
+asked 14 of 16
+  'kind: {0}': r0 TRUE, r1 FALSE, r2 FALSE, r3 TRUE, r4 FALSE, r5 FALSE
+  'tone: {0}': r0 'a', r2 'a', r3 'b', r4 'a'
+  'long: {0}': r1 FALSE, r2 TRUE, r4 TRUE, r5 FALSE
+rows 4
+  r0, 'a'
+  r2, 'a'
+  r3, 'b'
+  r4, 'a'
+""")
+    assert "filter ×2 → classify over r" in _chains(caplog)
+
+
+def test_a_classification_after_an_or_of_a_column_and_an_ai_filter_shares_its_pass(
+        caplog):
+    caplog.set_level("INFO", logger="quail")
+    assert_transcript(_transcript(
+        f"SELECT r.id, {TONE} AS t FROM reviews r WHERE r.long OR {KIND}"), """\
+--- SELECT r.id, AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) AS t FROM reviews
+    r WHERE r.long OR AI_FILTER(PROMPT('kind: {0}', r.body)) ---
+plan
+  t = ai_classify('tone: {0}', r.body, make_array('a', 'b'))
+  __quail_answer_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS NOT TRUE,
+      inline_predicate: r.long OR __quail_answer_1, returns: []
+asked 8 of 11
+  'tone: {0}': r0 'a', r2 'a', r3 'b', r4 'a', r5 'b'
+  'kind: {0}': r1 FALSE, r2 TRUE, r4 TRUE
+rows 5
+  r0, 'a'
+  r2, 'a'
+  r3, 'b'
+  r4, 'a'
+  r5, 'b'
+""")
+    assert "filter → classify over r" in _chains(caplog)
+
+
+def test_set_attention_asks_guarded_ai_filters_in_passes_of_their_own(caplog):
+    caplog.set_level("INFO", logger="quail")
+    config = EngineConfig(model="d1-2b-bf16", device="h100-sxm")
+    with Transcripts({"reviews": REVIEWS}, _answers(), config=config) as runs:
+        transcript = runs.query(
+            f"SELECT r.id, CASE WHEN r.long THEN {KIND} END AS k, "
+            f"CASE WHEN NOT r.long THEN {LONG} END AS l FROM reviews r")
+    assert_transcript(transcript, """\
+--- SELECT r.id, CASE WHEN r.long THEN AI_FILTER(PROMPT('kind: {0}', r.body)) END AS k,
+    CASE WHEN NOT r.long THEN AI_FILTER(PROMPT('long: {0}', r.body)) END AS l FROM
+    reviews r ---
+plan
+  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: NOT r.long IS DISTINCT
+      FROM Boolean(true) AND Boolean(NULL) IS NOT TRUE AND NOT r.long IS NOT DISTINCT
+      FROM Boolean(true) IS NOT FALSE
+  __quail_call_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS DISTINCT FROM
+      Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
+      Boolean(true) IS NOT FALSE
+asked 5 of 12
+  'kind: {0}': r0 TRUE, r3 FALSE, r5 FALSE
+  'long: {0}': r1 FALSE, r4 TRUE
+rows 6
+  r0, TRUE, NULL
+  r1, NULL, FALSE
+  r2, NULL, NULL
+  r3, FALSE, NULL
+  r4, NULL, TRUE
+  r5, FALSE, NULL
+""")
+    assert "filter (1 predicates)" in _chains(caplog)

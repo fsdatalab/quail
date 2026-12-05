@@ -33,6 +33,7 @@ QWEN3_5_27B_FP8 = MODELS["qwen3.5-27b-fp8"]
 QWEN3_6_35B_A3B_FP8 = MODELS["qwen3.6-35b-a3b-fp8"]
 QWEN3_8_27B_FP8 = MODELS["qwen3.8-27b-fp8"]
 QWEN3_8_27B_NVFP4 = MODELS["qwen3.8-27b-nvfp4"]
+QWEN4_35B_A3B_FP8 = MODELS["qwen4-35b-a3b-fp8"]
 QWEN3_RERANKER_0_6B_BF16 = MODELS["qwen3-reranker-0.6b-bf16"]
 QWEN3_RERANKER_4B_BF16 = MODELS["qwen3-reranker-4b-bf16"]
 LFM2_2_6B_BF16 = MODELS["lfm2-2.6b-bf16"]
@@ -76,7 +77,7 @@ __all__ = ["ACT_BYTES_PER_HIDDEN", "AnswerCanvas", "DeviceSpec", "LayerKind",
            "QWEN3_4B_FP8",
            "QWEN3_5_2B_SAE_BF16", "QWEN3_5_4B_BF16",
            "QWEN3_5_4B_FP8", "QWEN3_5_27B_FP8", "QWEN3_8_27B_FP8", "LFM2_2_6B_BF16",
-           "QWEN3_32B_FP8", "QWEN3_6_35B_A3B_FP8",
+           "QWEN3_32B_FP8", "QWEN3_6_35B_A3B_FP8", "QWEN4_35B_A3B_FP8",
            "QWEN3_RERANKER_0_6B_BF16",
            "QWEN3_RERANKER_4B_BF16", "DIFFUSION_GEMMA_26B_FP8",
            "DECISION_2_KAI_0_6B_BF16", "D1_2B_BF16", "D1_2B_FP8",

@@ -197,11 +197,11 @@ class Session:
     @property
     def tokenizer_file(self) -> str:
         """Return the path of the model's ``tokenizer.json``."""
-        from pathlib import Path
+        from quail.specs.files import tokenizer_file_in
 
         directory = self._tokenizer_directory or resolve_model_path(
             self.model.hf_name, self.model.revision, include_weights=False)
-        return str(Path(directory) / "tokenizer.json")
+        return tokenizer_file_in(directory)
 
     @property
     def planner(self):
@@ -224,7 +224,9 @@ class Session:
         find the word each label token starts.
         """
         if self._tokenizer is None:
+            from quail.specs.files import tokenizer_file_in
+
             directory = self._tokenizer_directory or resolve_model_path(
                 self.model.hf_name, self.model.revision, include_weights=False)
-            self._tokenizer = Tokenizer(directory)
+            self._tokenizer = Tokenizer(tokenizer_file_in(directory))
         return self._tokenizer
