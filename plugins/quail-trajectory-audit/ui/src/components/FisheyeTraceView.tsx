@@ -46,7 +46,7 @@ interface GoalNode {
   polarity: ActionPolarity;
   polarityLabel: string;
   title: string;
-  intentSummary: string;
+  subline: string;
   steps: ParsedStep[];
   children: ChildActionUnit[];
   startStepNum: number;
@@ -60,7 +60,6 @@ interface GoalNode {
   isFinishGoal: boolean;
   isFlaggedGoal: boolean;
   repoFiles: string[];
-  allFiles: string[];
   totalTokens: number;
 }
 
@@ -74,19 +73,28 @@ interface Props {
   onJumpHandled?: () => void;
 }
 
+function formatTok(n: number): string {
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`;
+}
+
 function shortPath(p: string): string {
   if (!p) return "";
-  const cleaned = p.replace(/^\/workspace\/[^/]+\//, "").replace(/^\/workspace\//, "");
+  let cleaned = p
+    .replace(/^\/workspace\/[^/]+\//, "")
+    .replace(/^\/workspace\//, "")
+    .replace(/^[^/]*__[^/]*\//, "")
+    .replace(/^\d+(?:\.\d+)*\//, "")
+    .replace(/^\.\//, "");
   const parts = cleaned.split("/").filter(Boolean);
-  if (parts.length <= 2) return cleaned;
-  return `…/${parts.slice(-2).join("/")}`;
+  if (parts.length <= 2) return parts.join("/");
+  return parts.slice(-2).join("/");
 }
 
 function isScratchFile(path: string): boolean {
   const base = path.split("/").pop()?.toLowerCase() ?? "";
   return (
     !path.includes("/") &&
-    /^(reproduce|debug|verify|understand|simple_|final_|exact_|comprehensive_|test_.*disambig|test_path|test_sentinel|test_pyarrow)/.test(
+    /^(reproduce|debug|verify|understand|simple_|final_|exact_|comprehensive_|edge_case_|original_issue_|test_.*disambig|test_path|test_sentinel|test_pyarrow)/.test(
       base
     )
   );
@@ -104,6 +112,22 @@ function stripCodeAndNoise(text: string): string {
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function stripCheerleading(text: string): string {
+  let out = text.trim();
+  for (let i = 0; i < 3; i++) {
+    const next = out
+      .replace(
+        /^(?:Perfect|Excellent|Great|Good|Fantastic|Awesome|Wonderful|Nice|Aha|Right|Okay|OK|Sure|Yes|Now|So|Alright)[!,.:]?\s+/i,
+        ""
+      )
+      .replace(/^(?:Final Summary|Summary of Changes Made|Problem Analysis|Problem Explanation|Requirements Verification)\s*[:\-–—]?\s*/i, "")
+      .trim();
+    if (next === out || next.length < 16) break;
+    out = next;
+  }
+  return out ? out.charAt(0).toUpperCase() + out.slice(1) : text;
 }
 
 function extractUserSummary(problemStatement?: string): { headline: string; preview: string; full: string } {
@@ -127,16 +151,17 @@ function extractUserSummary(problemStatement?: string): { headline: string; prev
     .map((l) => l.replace(/^#+\s*/, "").replace(/^[-*]\s*/, "").trim())
     .filter((l) => l.length > 8 && !l.startsWith("<") && !l.startsWith("```") && !l.startsWith("/workspace"));
   const cleaned = stripCodeAndNoise(core);
-  const headline = (lines[0] || cleaned.slice(0, 96)).slice(0, 100);
+  const headline = (lines[0] || cleaned.slice(0, 96)).slice(0, 110);
   const rest = lines.length > 1 ? stripCodeAndNoise(lines.slice(1).join(" ")) : cleaned;
   const previewSrc = rest.length > 20 ? rest : cleaned;
-  const preview = previewSrc.length > 220 ? previewSrc.slice(0, 219).trimEnd() + "…" : previewSrc;
+  const preview = previewSrc.length > 240 ? previewSrc.slice(0, 239).trimEnd() + "…" : previewSrc;
   return { headline, preview, full };
 }
 
 function extractFilesFromText(text: string): string[] {
-  const matches = text.match(/[A-Za-z0-9_/-]+\.(?:py|ts|tsx|js|rs|toml|yaml|yml|json|md)\b/g) || [];
-  return Array.from(new Set(matches.map(shortPath))).slice(0, 5);
+  const cleaned = text.replace(/\/workspace\/[^/\s]+\//g, "");
+  const matches = cleaned.match(/\b[A-Za-z_][A-Za-z0-9_/-]*\.(?:py|ts|tsx|js|rs|toml|yaml|yml|json|md)\b/g) || [];
+  return Array.from(new Set(matches.map(shortPath).filter(Boolean))).slice(0, 5);
 }
 
 function extractErrorType(output: string): string {
@@ -151,7 +176,7 @@ function summarizeCodeDiff(cmd: string): string {
   const [oldPart, newPart] = rest.split("\n+++ new\n");
   const delLines = oldPart ? oldPart.split("\n").length : 0;
   const addLines = newPart ? newPart.split("\n").length : 0;
-  return `+${addLines} / -${delLines} lines`;
+  return `+${addLines} / -${delLines}`;
 }
 
 function summarizeTestResult(output: string, isError: boolean): string {
@@ -161,11 +186,11 @@ function summarizeTestResult(output: string, isError: boolean): string {
     .split("\n")
     .find((l) => /AssertionError|SyntaxError|TypeError|AttributeError|ImportError|FAILED|Error:/.test(l));
   if (errLine) return errLine.trim().slice(0, 95);
-  return isError ? "Exited with error" : "Completed cleanly";
+  return isError ? "Exited with error" : "";
 }
 
-function firstSentence(text: string, maxChars = 115): string {
-  const clean = stripCodeAndNoise(text);
+function firstSentence(text: string, maxChars = 108): string {
+  const clean = stripCheerleading(stripCodeAndNoise(text));
   if (!clean) return "";
   const m = clean.match(/^(.{18,}?[.!?])(?:\s|$)/);
   const candidate = m ? m[1] : clean;
@@ -174,7 +199,12 @@ function firstSentence(text: string, maxChars = 115): string {
 
 function isContinuationFiller(intent: string): boolean {
   if (!intent) return true;
-  if (intent.length < 75 && /^(let me |let's |now let me |now,? let's |let me also |let's continue |let's check |let me check |let me look |let me see |let me find )/i.test(intent)) {
+  if (
+    intent.length < 75 &&
+    /^(let me |let's |now let me |now,? let's |let me also |let's continue |let's check |let me check |let me look |let me see |let me find )/i.test(
+      intent
+    )
+  ) {
     return true;
   }
   return false;
@@ -230,7 +260,7 @@ function parseSteps(steps: StepItem[]): ParsedStep[] {
         isFinish = true;
         polarity = "respond";
         actionHeadline = "Submitted final patch";
-        outcomeNote = rawCmd.replace(/^finish:\s*/i, "").slice(0, 160);
+        outcomeNote = stripCheerleading(stripCodeAndNoise(rawCmd.replace(/^finish:\s*/i, ""))).slice(0, 180);
         loopKey = "finish";
         loopActionLabel = "finish()";
       } else if (call.tool_name === "task_tracker") {
@@ -238,15 +268,15 @@ function parseSteps(steps: StepItem[]): ParsedStep[] {
         const isView = /"command"\s*:\s*"view"/.test(rawCmd);
         const isPlan = /"command"\s*:\s*"plan"/.test(rawCmd);
         if (isView) {
-          actionHeadline = 'Called task_tracker("view")';
+          actionHeadline = 'task_tracker("view")';
           loopKey = "task_tracker:view";
           loopActionLabel = 'task_tracker("view")';
         } else if (isPlan) {
-          actionHeadline = 'Updated task_tracker("plan")';
+          actionHeadline = 'task_tracker("plan")';
           loopKey = "task_tracker:plan";
           loopActionLabel = 'task_tracker("plan")';
         } else {
-          actionHeadline = "Called task_tracker";
+          actionHeadline = "task_tracker()";
           loopKey = `task_tracker:${rawCmd.slice(0, 40)}`;
           loopActionLabel = "task_tracker()";
         }
@@ -256,20 +286,20 @@ function parseSteps(steps: StepItem[]): ParsedStep[] {
           isScratchEdit = Boolean(f && isScratchFile(f));
           polarity = isScratchEdit ? "verify" : "mutate";
           const delta = summarizeCodeDiff(rawCmd);
-          actionHeadline = `Edited ${f || "file"}${delta ? ` (${delta})` : ""}`;
+          actionHeadline = `Edit ${f || "file"}${delta ? ` (${delta})` : ""}`;
           loopKey = `edit:${f}:${hasError ? errorType : "ok"}`;
           loopActionLabel = `edit ${f || "file"}`;
         } else if (rawCmd.startsWith("create")) {
           isEdit = true;
           isScratchEdit = Boolean(f && isScratchFile(f));
           polarity = isScratchEdit ? "verify" : "mutate";
-          actionHeadline = `Created ${f || "file"}`;
+          actionHeadline = `Create ${f || "file"}`;
           loopKey = `create:${f}`;
           loopActionLabel = `create ${f || "file"}`;
         } else {
           polarity = "inspect";
-          actionHeadline = actionHeadline || `Read ${f || "directory"}`;
           const rangeMatch = rawCmd.match(/lines\s*\[[^\]]+\]/i);
+          actionHeadline = actionHeadline || `Read ${f || "directory"}${rangeMatch ? ` ${rangeMatch[0]}` : ""}`;
           const rangeKey = rangeMatch ? rangeMatch[0] : "full";
           loopKey = hasError ? `view_err:${f}:${errorType || "err"}` : `view:${f}:${rangeKey}`;
           loopActionLabel = `read ${f || "file"}${rangeMatch ? ` ${rangeMatch[0]}` : ""}`;
@@ -281,37 +311,37 @@ function parseSteps(steps: StepItem[]): ParsedStep[] {
           isTest = true;
           polarity = "verify";
           outcomeNote = summarizeTestResult(call.output || "", Boolean(call.is_error));
-          actionHeadline = `Ran tests — ${call.is_error ? "FAILED" : "PASSED"}`;
+          const shortTest = firstLine.replace(/^python3?\s+-m\s+/, "").slice(0, 56);
+          actionHeadline = `${shortTest} — ${call.is_error ? "FAILED" : "PASSED"}`;
           const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
           loopKey = `test:${normCmd}:${call.is_error ? errorType || "fail" : "pass"}`;
-          loopActionLabel = firstLine.slice(0, 56);
+          loopActionLabel = shortTest;
         } else if (/^(?:grep|rg|find|ls|pwd|cat|head|tail|git\s+(?:log|show|status|diff))\b/.test(low)) {
           polarity = "inspect";
-          const shortCmd = firstLine.slice(0, 56) + (firstLine.length > 56 ? "…" : "");
-          actionHeadline = actionHeadline || `Searched: ${shortCmd}`;
+          const shortCmd = firstLine.slice(0, 58) + (firstLine.length > 58 ? "…" : "");
+          actionHeadline = actionHeadline || shortCmd;
           const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
           loopKey = `bash:${normCmd}:${call.is_error ? errorType || "err" : "ok"}`;
           loopActionLabel = shortCmd;
           if (call.is_error && call.output) outcomeNote = summarizeTestResult(call.output, true);
         } else if (/^python3?\s+/.test(low)) {
           polarity = "verify";
-          const shortCmd = firstLine.slice(0, 56) + (firstLine.length > 56 ? "…" : "");
-          actionHeadline = `Ran ${shortCmd}`;
+          const shortCmd = firstLine.slice(0, 58) + (firstLine.length > 58 ? "…" : "");
+          actionHeadline = shortCmd;
           const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
           loopKey = `py:${normCmd}:${call.is_error ? errorType || "err" : "ok"}`;
           loopActionLabel = shortCmd;
           if (call.is_error && call.output) outcomeNote = summarizeTestResult(call.output, true);
         } else {
           polarity = "mutate";
-          const shortCmd = firstLine.slice(0, 56) + (firstLine.length > 56 ? "…" : "");
-          actionHeadline = actionHeadline || `Ran shell: ${shortCmd}`;
+          const shortCmd = firstLine.slice(0, 58) + (firstLine.length > 58 ? "…" : "");
+          actionHeadline = actionHeadline || shortCmd;
           const normCmd = cmd.replace(/\s+/g, " ").slice(0, 96);
           loopKey = `bash:${normCmd}:${call.is_error ? errorType || "err" : "ok"}`;
           loopActionLabel = shortCmd;
           if (call.is_error && call.output) outcomeNote = summarizeTestResult(call.output, true);
         }
       } else {
-        // Domain-agnostic fallback for any non-coding agent (APIs, web, terminal, DB tools)
         const name = call.tool_name.toLowerCase();
         if (/get|list|search|find|read|check|verify|lookup|fetch|view/.test(name)) {
           polarity = "inspect";
@@ -359,11 +389,11 @@ function parseSteps(steps: StepItem[]): ParsedStep[] {
 }
 
 function polarityToLabel(p: ActionPolarity, hasLoop: boolean, hasEdit: boolean): string {
-  if (hasLoop) return "Stuck loop";
+  if (hasLoop) return "Loop";
   if (p === "respond") return "Submit";
-  if (p === "mutate" || hasEdit) return "Edit & fix";
-  if (p === "verify") return "Test & verify";
-  if (p === "inspect") return "Explore";
+  if (p === "mutate" || hasEdit) return "Edit";
+  if (p === "verify") return "Test";
+  if (p === "inspect") return "Read";
   return "Plan";
 }
 
@@ -397,11 +427,13 @@ function buildChildUnits(steps: ParsedStep[], flaggedStep?: number | null): Chil
 
     const noteParts: string[] = [];
     if (isStuckLoop && sameOutputCount > 0) {
-      noteParts.push(`Identical output returned on all ${grp.length} calls.`);
+      noteParts.push(`Identical output on all ${grp.length} calls.`);
     }
-    if (primary.outcomeNote) noteParts.push(primary.outcomeNote);
-    else if (primary.intentText && primary.intentText !== primary.actionHeadline) {
-      noteParts.push(firstSentence(primary.intentText, 130));
+    if (primary.outcomeNote) {
+      noteParts.push(primary.outcomeNote);
+    } else if (primary.intentText && primary.intentText !== primary.actionHeadline) {
+      const cleaned = firstSentence(primary.intentText, 125);
+      if (cleaned && cleaned !== headline) noteParts.push(cleaned);
     }
 
     return {
@@ -418,7 +450,6 @@ function buildChildUnits(steps: ParsedStep[], flaggedStep?: number | null): Chil
   });
 }
 
-// Universal Depth-2 Goal Segmentation: groups turns by agent intent + coarse polarity (Explore -> Mutate -> Verify -> Submit)
 function buildUniversalGoalTree(steps: ParsedStep[], flaggedStep?: number | null): GoalNode[] {
   if (steps.length === 0) return [];
 
@@ -435,36 +466,33 @@ function buildUniversalGoalTree(steps: ParsedStep[], flaggedStep?: number | null
     const prev = current.steps[current.steps.length - 1];
     const curLen = current.steps.length;
 
-    // 1. Silent tool calls ALWAYS belong to the parent Goal whose intent triggered them
     if (s.isSilent) {
       current.steps.push(s);
       if (s.isEdit && !s.isScratchEdit) current.polarity = "mutate";
       continue;
     }
 
-    // 2. Final submission opens its own crisp closing Goal
     if (s.isFinish) {
       buckets.push(current);
       current = { polarity: "respond", steps: [s] };
       continue;
     }
 
-    // 3. Consecutive identical calls (stuck loop in progress) stay inside the parent Goal
     if (s.loopKey === prev.loopKey) {
       current.steps.push(s);
       continue;
     }
 
-    // 4. Switching between Explore (inspect), Code Edit (mutate), and Verification (verify) starts a new Goal
     const realPolarityShift =
       (current.polarity === "inspect" && s.polarity === "mutate") ||
       (current.polarity === "mutate" && s.polarity === "verify" && curLen >= 2) ||
       (current.polarity === "verify" && s.polarity === "mutate") ||
       (current.polarity === "inspect" && s.polarity === "verify" && curLen >= 3) ||
       (current.polarity === "verify" && s.polarity === "inspect" && curLen >= 3) ||
-      (current.polarity !== "plan" && s.polarity === "plan" && s.step.tool_calls.some((c) => c.tool_name === "task_tracker"));
+      (current.polarity !== "plan" &&
+        s.polarity === "plan" &&
+        s.step.tool_calls.some((c) => c.tool_name === "task_tracker"));
 
-    // 5. Substantive reasoning pivot after >= 3 steps in the current Goal starts a new Goal
     const substantivePivot = s.isPivotIntent && !s.isFillerIntent && curLen >= 3;
 
     if (realPolarityShift || substantivePivot) {
@@ -479,7 +507,6 @@ function buildUniversalGoalTree(steps: ParsedStep[], flaggedStep?: number | null
   }
   if (current) buckets.push(current);
 
-  // Merge tiny 1-step preamble/plan buckets into their following Goal so we don't produce noisy 1-turn slivers
   const merged: { polarity: ActionPolarity; steps: ParsedStep[] }[] = [];
   for (let b = 0; b < buckets.length; b++) {
     const cur = buckets[b];
@@ -508,36 +535,43 @@ function buildUniversalGoalTree(steps: ParsedStep[], flaggedStep?: number | null
     const isFinishGoal = b.steps.some((s) => s.isFinish);
     const isFlaggedGoal = flaggedStep != null && b.steps.some((s) => s.step.step_number === flaggedStep);
     const repoFiles = Array.from(new Set(b.steps.flatMap((s) => s.repoFiles)));
-    const allFiles = Array.from(new Set(b.steps.flatMap((s) => s.touchedFiles)));
     const totalTokens = b.steps.reduce((acc, s) => acc + s.step.tokens, 0);
 
-    // Choose the most informative human-readable Goal title from the agent's own intent messages
+    // Choose a concrete, non-cheerleading title
     const intentCandidates = b.steps.filter((s) => !s.isSilent && s.intentText.length >= 16);
-    const pivotMsg = intentCandidates.find((s) => s.isPivotIntent) ?? intentCandidates.find((s) => !s.isFillerIntent) ?? intentCandidates[0];
-    let title = pivotMsg ? firstSentence(pivotMsg.intentText, 110) : "";
-    if (!title) {
+    const pivotMsg =
+      intentCandidates.find((s) => s.isPivotIntent) ??
+      intentCandidates.find((s) => !s.isFillerIntent) ??
+      intentCandidates[0];
+    let title = pivotMsg ? firstSentence(pivotMsg.intentText, 108) : "";
+    const isEmptyCheer =
+      !title ||
+      /^(everything is working|all tests are passing|the fix is working|the implementation is working|all existing tests)/i.test(
+        title
+      );
+    if (isEmptyCheer) {
       const loopChild = children.find((c) => c.isStuckLoop);
       if (loopChild) title = loopChild.headline;
-      else if (editCount > 0) title = `Edited ${repoFiles.slice(0, 2).join(", ") || "code"}`;
-      else if (testCount > 0) title = `Ran verification tests (${testCount}×)`;
+      else if (editCount > 0) title = `Edit ${repoFiles.slice(0, 2).join(", ") || "code"}`;
+      else if (testCount > 0) title = `Run tests (${repoFiles.slice(0, 2).join(", ") || `${testCount}×`})`;
+      else if (readCount > 0 && repoFiles.length > 0) title = `Inspect ${repoFiles.slice(0, 3).join(", ")}`;
       else title = b.steps[0].actionHeadline;
     }
 
-    // Build a concise 1–2 line intent arc (opening intent -> closing reaction if distinct)
-    const lastIntentStep = [...intentCandidates].reverse().find((s) => s !== pivotMsg && s.intentText.length >= 20);
-    const openingPart = pivotMsg ? firstSentence(pivotMsg.intentText, 160) : "";
-    const closingPart = lastIntentStep ? firstSentence(lastIntentStep.intentText, 120) : "";
-    const intentSummary =
-      closingPart && closingPart !== openingPart
-        ? `${openingPart} → ${closingPart}`
-        : openingPart || children.map((c) => c.headline).slice(0, 2).join(" · ");
+    // Secondary line ONLY when a distinct closing outcome exists (never repeat title!)
+    const lastIntentStep = [...intentCandidates].reverse().find((s) => s !== pivotMsg && s.intentText.length >= 24);
+    const closingPart = lastIntentStep ? firstSentence(lastIntentStep.intentText, 115) : "";
+    const subline =
+      closingPart && closingPart.slice(0, 28).toLowerCase() !== title.slice(0, 28).toLowerCase()
+        ? closingPart
+        : "";
 
     return {
       goalIndex,
       polarity: b.polarity,
       polarityLabel: polarityToLabel(b.polarity, hasStuckLoop, editCount > 0),
       title,
-      intentSummary,
+      subline,
       steps: b.steps,
       children,
       startStepNum: b.steps[0].step.step_number,
@@ -551,17 +585,13 @@ function buildUniversalGoalTree(steps: ParsedStep[], flaggedStep?: number | null
       isFinishGoal,
       isFlaggedGoal,
       repoFiles,
-      allFiles,
       totalTokens,
     };
   });
 }
 
 // Furnas (1986) Tree DOI: DOI_tree(x | y) = -d_tree(x, y) - d_tree(x, root)
-// Root (depth 0) -> UserTurn (depth 1) -> GoalNode (depth 2) -> ChildActionUnit (depth 3)
 function furnasGoalChildDoi(goalIdx: number, focusGoalIdx: number): number {
-  // Focused goal's children have d(child, focusChild) <= 2 and depth 3 -> DOI in {-3, -5}
-  // Sibling goal's children go up to UserTurn (depth 1) and back down -> d = 4, depth = 3 -> DOI = -7
   return goalIdx === focusGoalIdx ? -3 : -7;
 }
 
@@ -638,12 +668,6 @@ export const FisheyeTraceView: React.FC<Props> = ({
     return s;
   }, [goals]);
 
-  const stuckLoopCount = useMemo(
-    () => goals.reduce((acc, g) => acc + g.children.filter((c) => c.isStuckLoop).length, 0),
-    [goals]
-  );
-
-  // Pick initial focus (Goal, Child): stuck loop first when relevant, else flagged Goal, else final Goal
   const defaultFocus = useMemo(() => {
     if (goals.length === 0) return { goalIdx: 0, childIdx: 0 };
     const loopGoals = goals.filter((g) => g.hasStuckLoop);
@@ -695,7 +719,6 @@ export const FisheyeTraceView: React.FC<Props> = ({
     }
   }, [jumpTargetStep]);
 
-  // Cross-branch overlay: link up to 3 sibling Goals that edited or hit an error on a shared repo file
   const { sharedFileByGoal, linkedStepNums } = useMemo(() => {
     const focused = goals[focusGoalIdx];
     const map = new Map<number, string>();
@@ -724,123 +747,122 @@ export const FisheyeTraceView: React.FC<Props> = ({
     1;
 
   return (
-    <div data-testid="fisheye-trace-view">
-      {/* Calm Tree-DOI Controls */}
-      <div className="zoom-control-bar" data-testid="fisheye-zoom-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12, fontWeight: 500, color: "var(--muted)" }}>
-            Tree depth:
-          </span>
-          <div className="tab-strip">
+    <div className="trace-document" data-testid="fisheye-trace-view">
+      {/* Razor-thin timeline + inline depth controls (zero extra box!) */}
+      <div className="timeline-wrap">
+        <div className="timeline-meta" data-testid="fisheye-zoom-bar">
+          <div className="timeline-controls">
             <button
-              className={`tab-btn ${zoom === "overview" ? "active" : ""}`}
+              className={`btn-ghost ${zoom === "overview" ? "active" : ""}`}
               onClick={() => setZoom("overview")}
             >
               Focus branch
             </button>
             <button
-              className={`tab-btn ${zoom === "balanced" ? "active" : ""}`}
+              className={`btn-ghost ${zoom === "balanced" ? "active" : ""}`}
               onClick={() => setZoom("balanced")}
             >
-              Anomalies &amp; edits
+              Edits &amp; errors
             </button>
             <button
-              className={`tab-btn ${zoom === "full" ? "active" : ""}`}
+              className={`btn-ghost ${zoom === "full" ? "active" : ""}`}
               onClick={() => setZoom("full")}
             >
               Expand all ({parsedSteps.length})
             </button>
           </div>
-          {stuckLoopCount > 0 && (
-            <span className="badge danger" data-testid="loop-summary-pill">
-              {stuckLoopCount} stuck loop{stuckLoopCount === 1 ? "" : "s"}
+          <div className="timeline-legend">
+            <span>
+              <span className="legend-dot" style={{ background: "#2563eb" }} />
+              Focus #{focusedStepNum}
             </span>
-          )}
+            <span>
+              <span className="legend-dot" style={{ background: "#dc2626" }} />
+              Loop / Error
+            </span>
+            <span>
+              <span className="legend-dot" style={{ background: "#93c5fd" }} />
+              Same file
+            </span>
+          </div>
         </div>
-        <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-          <strong>{goals.length}</strong> goals · {parsedSteps.length} turns · focus #{focusedStepNum}
-        </span>
+        <StageTimelineRibbon
+          steps={trace.steps}
+          activeStep={focusedStepNum}
+          linkedSteps={linkedStepNums}
+          loopSteps={loopStepNums}
+          onJumpStep={jumpToStepNumber}
+        />
       </div>
 
-      {/* Interactive Timeline */}
-      <StageTimelineRibbon
-        steps={trace.steps}
-        activeStep={focusedStepNum}
-        linkedSteps={linkedStepNums}
-        loopSteps={loopStepNums}
-        onJumpStep={jumpToStepNumber}
-      />
+      {/* Depth 1: Flat Editorial USER Prompt */}
+      <section
+        className="user-section"
+        data-testid="user-message-card"
+        onClick={() => setExpandedUserMsg((v) => !v)}
+      >
+        <div className="user-section-head">
+          <div style={{ minWidth: 0 }}>
+            <span className="speaker-label">USER</span>
+            <span className="user-title">{userSummary.headline}</span>
+          </div>
+          <button
+            className="text-link-btn muted"
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpandedUserMsg((v) => !v);
+            }}
+          >
+            {expandedUserMsg ? "Collapse" : "Full prompt"}
+          </button>
+        </div>
+        {expandedUserMsg ? (
+          <div className="user-prompt-full" onClick={(e) => e.stopPropagation()}>
+            {userSummary.full}
+          </div>
+        ) : (
+          <div className="user-preview">{userSummary.preview}</div>
+        )}
+      </section>
 
-      {/* Depth 1: Prominent USER Message Root */}
-      <div className="trace-stream">
-        <div
-          className="user-message-card"
-          data-testid="user-message-card"
-          onClick={() => setExpandedUserMsg((v) => !v)}
-        >
-          <div className="fisheye-card-head">
-            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-              <span className="speaker-pill user-pill">USER</span>
-              <span className="turn-headline">{userSummary.headline}</span>
-            </div>
-            <button
-              className="btn-sm"
-              onClick={(e) => {
-                e.stopPropagation();
-                setExpandedUserMsg((v) => !v);
+      {/* Depth 2: Flat Hairline Goal Outline (Furnas Tree DOI) */}
+      <div className="goal-outline" data-testid="goal-tree-branch">
+        {goals.map((goal) => {
+          const isFocusGoal = goal.goalIndex === focusGoalIdx;
+          const childDoi = furnasGoalChildDoi(goal.goalIndex, focusGoalIdx);
+          const showChildren =
+            zoom === "full" ||
+            childDoi >= -5 ||
+            (zoom === "balanced" && (goal.hasStuckLoop || goal.errorCount > 0 || goal.editCount > 0));
+          const sharedFile = sharedFileByGoal.get(goal.goalIndex) ?? null;
+
+          return (
+            <GoalOutlineItem
+              key={goal.goalIndex}
+              goal={goal}
+              isFocusGoal={isFocusGoal}
+              focusChildIdx={isFocusGoal ? focusChildIdx : -1}
+              showChildren={showChildren}
+              sharedFile={sharedFile}
+              onSelectGoal={() => {
+                setFocusGoalIdx(goal.goalIndex);
+                const preferredChild =
+                  goal.children.find((c) => c.isStuckLoop || c.isFlagged || c.hasError)?.childIndex ?? 0;
+                setFocusChildIdx(preferredChild);
               }}
-            >
-              {expandedUserMsg ? "Collapse prompt" : "Read full prompt"}
-            </button>
-          </div>
-          <div className="fisheye-snippet" style={{ marginTop: 6 }}>
-            {expandedUserMsg ? (
-              <div className="user-prompt-full">{userSummary.full}</div>
-            ) : (
-              userSummary.preview
-            )}
-          </div>
-        </div>
-
-        {/* Depth 2: Universal Goal Nodes under the User Turn (Furnas Tree DOI) */}
-        <div className="goal-tree-branch" data-testid="goal-tree-branch">
-          {goals.map((goal) => {
-            const isFocusGoal = goal.goalIndex === focusGoalIdx;
-            const childDoi = furnasGoalChildDoi(goal.goalIndex, focusGoalIdx);
-            const showChildren =
-              zoom === "full" ||
-              childDoi >= -5 ||
-              (zoom === "balanced" && (goal.hasStuckLoop || goal.errorCount > 0 || goal.editCount > 0));
-            const sharedFile = sharedFileByGoal.get(goal.goalIndex) ?? null;
-
-            return (
-              <GoalBranchCard
-                key={goal.goalIndex}
-                goal={goal}
-                isFocusGoal={isFocusGoal}
-                focusChildIdx={isFocusGoal ? focusChildIdx : -1}
-                showChildren={showChildren}
-                sharedFile={sharedFile}
-                onSelectGoal={() => {
-                  setFocusGoalIdx(goal.goalIndex);
-                  const preferredChild =
-                    goal.children.find((c) => c.isStuckLoop || c.isFlagged || c.hasError)?.childIndex ?? 0;
-                  setFocusChildIdx(preferredChild);
-                }}
-                onSelectChild={(cIdx) => {
-                  setFocusGoalIdx(goal.goalIndex);
-                  setFocusChildIdx(cIdx);
-                }}
-              />
-            );
-          })}
-        </div>
+              onSelectChild={(cIdx) => {
+                setFocusGoalIdx(goal.goalIndex);
+                setFocusChildIdx(cIdx);
+              }}
+            />
+          );
+        })}
       </div>
     </div>
   );
 };
 
-const GoalBranchCard: React.FC<{
+const GoalOutlineItem: React.FC<{
   goal: GoalNode;
   isFocusGoal: boolean;
   focusChildIdx: number;
@@ -862,84 +884,69 @@ const GoalBranchCard: React.FC<{
     goal.startStepNum === goal.endStepNum
       ? `#${goal.startStepNum}`
       : `#${goal.startStepNum}–#${goal.endStepNum}`;
-  const roleTone = goal.hasStuckLoop
-    ? "danger"
-    : goal.isFinishGoal
-      ? "ok"
-      : "";
 
   const summaryBits: string[] = [];
   if (goal.readCount > 0) summaryBits.push(`${goal.readCount} read${goal.readCount === 1 ? "" : "s"}`);
   if (goal.editCount > 0) summaryBits.push(`${goal.editCount} edit${goal.editCount === 1 ? "" : "s"}`);
   if (goal.testCount > 0) summaryBits.push(`${goal.testCount} test${goal.testCount === 1 ? "" : "s"}`);
-  if (summaryBits.length === 0) {
-    summaryBits.push(`${goal.steps.length} turn${goal.steps.length === 1 ? "" : "s"}`);
-  }
+  if (summaryBits.length === 0) summaryBits.push(`${goal.steps.length}t`);
 
   return (
     <div
       data-testid={goal.hasStuckLoop ? "stuck-loop-goal" : "goal-card"}
       data-goal={goal.goalIndex}
       data-focused={isFocusGoal ? "true" : "false"}
-      className={`goal-card ${isFocusGoal ? "is-focus" : sharedFile ? "is-linked" : ""} ${
+      className={`goal-item ${isFocusGoal ? "is-focus" : sharedFile ? "is-linked" : ""} ${
         hasAnomaly ? "has-anomaly" : ""
       }`}
       onClick={() => {
         if (!isFocusGoal) onSelectGoal();
       }}
     >
-      <div className="fisheye-card-head">
-        <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-          <span className={`speaker-pill ${isFocusGoal ? "focus-pill" : ""}`}>
-            GOAL {goal.goalIndex + 1} · {stepSpan}
-          </span>
-          <span className={`badge ${roleTone}`}>{goal.polarityLabel}</span>
+      <div className="goal-row">
+        <div className="goal-row-main">
+          <span className="goal-chevron">{showChildren ? "▾" : "▸"}</span>
+          <span className="goal-range">{stepSpan}</span>
+          <span className="goal-title">{goal.title}</span>
+        </div>
+        <div className="goal-meta-right">
           {goal.hasStuckLoop && (
-            <span className="badge danger" data-testid="goal-loop-badge">
+            <span className="status-text danger" data-testid="goal-loop-badge">
               Loop ×{goal.maxLoopCount}
             </span>
           )}
           {!goal.hasStuckLoop && goal.errorCount > 0 && (
-            <span className="badge danger">
-              {goal.errorCount} error{goal.errorCount === 1 ? "" : "s"}
+            <span className="status-text danger">
+              {goal.errorCount} err
             </span>
           )}
+          {goal.isFinishGoal && <span className="status-text ok">Submit</span>}
           {sharedFile && (
-            <span className="badge info" data-testid="causal-link-badge">
-              Same file: {sharedFile}
+            <span className="status-text accent" data-testid="causal-link-badge">
+              {sharedFile}
             </span>
           )}
-        </div>
-        <span style={{ fontSize: 11, color: "var(--muted)", flexShrink: 0 }}>
-          {showChildren ? `${goal.children.length} steps open` : `Expand ${goal.steps.length} turns`}
-        </span>
-      </div>
-
-      <div className="turn-headline" style={{ marginTop: 6, whiteSpace: isFocusGoal ? "normal" : "nowrap" }}>
-        {goal.title}
-      </div>
-
-      {goal.intentSummary && goal.intentSummary !== goal.title && (
-        <div className="fisheye-snippet">{goal.intentSummary}</div>
-      )}
-
-      {!showChildren && (
-        <div className="goal-summary-row">
           <span>{summaryBits.join(" · ")}</span>
-          {goal.repoFiles.length > 0 && (
-            <span>· {goal.repoFiles.slice(0, 3).join(", ")}</span>
-          )}
-          <span>· {goal.totalTokens} tok</span>
+          <span>{formatTok(goal.totalTokens)} tok</span>
+        </div>
+      </div>
+
+      {/* Collapsed Goal shows concise files or outcome subline without ever duplicating the title */}
+      {!showChildren && (goal.subline || goal.repoFiles.length > 0) && (
+        <div className="goal-subline">
+          {goal.subline || goal.repoFiles.slice(0, 3).join(", ")}
         </div>
       )}
 
-      {/* Depth 3: Child Tool Calls & Compressed Loop Units */}
+      {/* Depth 3: Flat Indented Child Timeline (collapse single-child leaf cleanly without duplicating #step) */}
       {showChildren && (
-        <div className="goal-children" onClick={(e) => e.stopPropagation()}>
+        <div className="child-list" onClick={(e) => e.stopPropagation()}>
           {goal.children.map((child) => (
-            <ChildActionRow
+            <ChildTimelineRow
               key={child.primary.step.step_id}
               child={child}
+              goalTitle={goal.title}
+              isSingleChild={goal.children.length === 1}
               isFocus={isFocusGoal && child.childIndex === focusChildIdx}
               onFocus={() => onSelectChild(child.childIndex)}
             />
@@ -950,11 +957,13 @@ const GoalBranchCard: React.FC<{
   );
 };
 
-const ChildActionRow: React.FC<{
+const ChildTimelineRow: React.FC<{
   child: ChildActionUnit;
+  goalTitle: string;
+  isSingleChild: boolean;
   isFocus: boolean;
   onFocus: () => void;
-}> = ({ child, isFocus, onFocus }) => {
+}> = ({ child, goalTitle, isSingleChild, isFocus, onFocus }) => {
   const [showRawCode, setShowRawCode] = useState(false);
   const [showFullProse, setShowFullProse] = useState(false);
   const [expandLoopTurns, setExpandLoopTurns] = useState(false);
@@ -972,131 +981,156 @@ const ChildActionRow: React.FC<{
     }
   }, [isFocus]);
 
+  // Avoid echoing the parent Goal title verbatim (e.g. "I successfully..." vs "I have successfully...")
+  const norm = (s: string) => s.toLowerCase().replace(/\b(i have|i've|i)\b/g, "").replace(/[^a-z0-9]/g, "").slice(0, 26);
+  const distinctNote = note && norm(note) !== norm(goalTitle) ? note : "";
+
+  if (isSingleChild && !isRange) {
+    return (
+      <div
+        data-testid={isStuckLoop ? "stuck-loop-card" : "child-action-card"}
+        data-step={primary.step.step_number}
+        data-focused={isFocus ? "true" : "false"}
+        style={{ padding: "2px 0 2px 4px" }}
+      >
+        {(showFullProse ? primary.intentText : distinctNote) && (
+          <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5, marginBottom: 6 }}>
+            {showFullProse ? primary.intentText : distinctNote}
+          </div>
+        )}
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <span style={{ fontSize: 11.5, color: "var(--muted)", fontFamily: "var(--mono)" }}>
+            {headline}
+          </span>
+          {primary.intentText.length > 130 && (
+            <button className="text-link-btn muted" onClick={() => setShowFullProse((v) => !v)}>
+              {showFullProse ? "Less reasoning" : "Full reasoning"}
+            </button>
+          )}
+          {primary.hasCodeOrRaw && (
+            <button
+              className="text-link-btn"
+              data-testid="toggle-raw-code-btn"
+              onClick={() => setShowRawCode((v) => !v)}
+            >
+              {showRawCode ? "Hide code & output" : "Inspect code & output"}
+            </button>
+          )}
+        </div>
+        {showRawCode && (
+          <div style={{ marginTop: 8 }} data-testid="raw-code-panel">
+            {primary.step.tool_calls.map((call) => (
+              <div key={call.tool_call_id} style={{ marginBottom: 10 }}>
+                <div style={{ fontSize: 11, fontWeight: 600, color: "var(--muted)", marginBottom: 4 }}>
+                  {call.tool_name}
+                  {call.target_path ? ` · ${shortPath(call.target_path)}` : ""}
+                </div>
+                {call.command && <ContextFoldedOutput text={call.command} isError={false} />}
+                {call.output && (
+                  <div style={{ marginTop: 6 }}>
+                    <ContextFoldedOutput text={call.output} isError={Boolean(call.is_error)} />
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       data-testid={isStuckLoop ? "stuck-loop-card" : "child-action-card"}
       data-step={primary.step.step_number}
       data-focused={isFocus ? "true" : "false"}
-      className={`child-action-card ${isFocus ? "is-focus" : ""} ${isStuckLoop || hasError ? "has-error" : ""}`}
+      className={`child-row ${isFocus ? "is-focus" : ""} ${isStuckLoop || hasError ? "is-error" : ""}`}
       onClick={() => {
         if (!isFocus) onFocus();
       }}
     >
-      <div className="fisheye-card-head">
-        <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-          <span className={`turn-num-pill ${isFocus ? "focus-pill" : ""}`}>
+      <div className="child-row-top">
+        <div className="child-row-left">
+          <span className="child-step-num">
             {isRange ? `#${firstNum}–#${lastNum}` : `#${firstNum}`}
           </span>
-          {isStuckLoop && <span className="badge danger">Loop ×{steps.length}</span>}
-          {!isStuckLoop && isRange && <span className="badge">×{steps.length}</span>}
-          {!isStuckLoop && hasError && <span className="badge danger">Error</span>}
-          {primary.isFinish && <span className="badge ok">Submit</span>}
-          <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: isFocus ? "normal" : "nowrap" }}>
-            {headline}
-          </span>
+          {isStuckLoop && <span className="status-text danger">Loop ×{steps.length}</span>}
+          {!isStuckLoop && hasError && <span className="status-text danger">ERR</span>}
+          {primary.isFinish && <span className="status-text ok">SUBMIT</span>}
+          <span className="child-headline">{headline}</span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <span style={{ fontSize: 11, color: "var(--faint)", fontFamily: "var(--mono)", flexShrink: 0 }}>
+          {formatTok(totalTok)} tok
+        </span>
+      </div>
+
+      {(showFullProse ? primary.intentText : distinctNote) && (
+        <div className="child-note">
+          {showFullProse ? primary.intentText : distinctNote}
+        </div>
+      )}
+
+      {(isFocus || isRange) && (
+        <div className="child-actions-bar" onClick={(e) => e.stopPropagation()}>
           {isRange && (
             <button
-              className="btn-sm"
+              className="text-link-btn"
               data-testid="expand-loop-turns-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                setExpandLoopTurns((v) => !v);
-              }}
+              onClick={() => setExpandLoopTurns((v) => !v)}
             >
               {expandLoopTurns
                 ? `Hide ${steps.length} calls`
                 : `Show all ${steps.length} ${isStuckLoop ? "loop " : ""}calls`}
             </button>
           )}
-          <span style={{ fontSize: 11, color: "var(--muted)", fontFamily: "var(--mono)" }}>
-            {totalTok} tok
-          </span>
-        </div>
-      </div>
-
-      {note && (
-        <div className="fisheye-snippet" style={{ marginTop: 4 }}>
-          {showFullProse ? primary.intentText : note}
+          {isFocus && primary.intentText.length > 130 && (
+            <button className="text-link-btn muted" onClick={() => setShowFullProse((v) => !v)}>
+              {showFullProse ? "Less reasoning" : "Full reasoning"}
+            </button>
+          )}
+          {isFocus && primary.hasCodeOrRaw && (
+            <button
+              className="text-link-btn"
+              data-testid="toggle-raw-code-btn"
+              onClick={() => setShowRawCode((v) => !v)}
+            >
+              {showRawCode ? "Hide code & output" : "Inspect code & output"}
+            </button>
+          )}
         </div>
       )}
 
       {expandLoopTurns && isRange && (
-        <div
-          style={{
-            marginTop: 7,
-            paddingTop: 7,
-            borderTop: "1px solid var(--border-subtle)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 4,
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
+        <div className="loop-sublist" onClick={(e) => e.stopPropagation()}>
           {steps.map((s) => (
-            <div
-              key={s.step.step_id}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                gap: 8,
-                fontSize: 11.5,
-                padding: "3px 7px",
-                background: "var(--surface)",
-                border: "1px solid var(--border)",
-                borderRadius: 4,
-              }}
-            >
-              <span style={{ color: "var(--text)" }}>
-                <strong>#{s.step.step_number}</strong> · {s.actionHeadline}
+            <div key={s.step.step_id} className="loop-subitem">
+              <span>
+                <strong style={{ fontFamily: "var(--mono)" }}>#{s.step.step_number}</strong> · {s.actionHeadline}
               </span>
-              <span style={{ color: "var(--muted)", fontFamily: "var(--mono)" }}>
-                {s.step.tokens} tok
+              <span style={{ fontFamily: "var(--mono)", color: "var(--faint)" }}>
+                {formatTok(s.step.tokens)} tok
               </span>
             </div>
           ))}
         </div>
       )}
 
-      {/* Depth 4: Raw Code / Diffs / Output (Hidden by Default) */}
-      {isFocus && (
-        <div className="fisheye-focus-footer" onClick={(e) => e.stopPropagation()}>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            {primary.intentText.length > 140 && (
-              <button className="btn-sm" onClick={() => setShowFullProse((v) => !v)}>
-                {showFullProse ? "Show short summary" : "Read full reasoning"}
-              </button>
-            )}
-            {primary.hasCodeOrRaw && (
-              <button
-                className="btn-sm"
-                data-testid="toggle-raw-code-btn"
-                onClick={() => setShowRawCode((v) => !v)}
-              >
-                {showRawCode ? "Hide code & raw output ▲" : "Inspect code / raw output ▼"}
-              </button>
-            )}
-          </div>
-
-          {showRawCode && (
-            <div style={{ marginTop: 10 }} data-testid="raw-code-panel">
-              {primary.step.tool_calls.map((call) => (
-                <div key={call.tool_call_id} style={{ marginBottom: 10 }}>
-                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted)", marginBottom: 4 }}>
-                    {call.tool_name}
-                    {call.target_path ? ` · ${shortPath(call.target_path)}` : ""}
-                  </div>
-                  {call.command && <ContextFoldedOutput text={call.command} isError={false} />}
-                  {call.output && (
-                    <div style={{ marginTop: 6 }}>
-                      <ContextFoldedOutput text={call.output} isError={Boolean(call.is_error)} />
-                    </div>
-                  )}
+      {isFocus && showRawCode && (
+        <div className="raw-payload" data-testid="raw-code-panel" onClick={(e) => e.stopPropagation()}>
+          {primary.step.tool_calls.map((call) => (
+            <div key={call.tool_call_id} style={{ marginBottom: 10 }}>
+              <div style={{ fontSize: 11, fontWeight: 600, color: "var(--muted)", marginBottom: 4 }}>
+                {call.tool_name}
+                {call.target_path ? ` · ${shortPath(call.target_path)}` : ""}
+              </div>
+              {call.command && <ContextFoldedOutput text={call.command} isError={false} />}
+              {call.output && (
+                <div style={{ marginTop: 6 }}>
+                  <ContextFoldedOutput text={call.output} isError={Boolean(call.is_error)} />
                 </div>
-              ))}
+              )}
             </div>
-          )}
+          ))}
         </div>
       )}
     </div>

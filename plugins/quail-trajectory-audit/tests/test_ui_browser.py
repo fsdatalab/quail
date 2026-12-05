@@ -94,7 +94,7 @@ async def _run_browser_checks(url: str, debug_port: int) -> dict:
             text = await _eval_js(
                 ws, seq, "document.body ? document.body.innerText : ''"
             )
-            if "Quail Trajectory Audit" in str(text) and "View Quail SQL" in str(text):
+            if "Quail Audit" in str(text) and "All Rollouts" in str(text):
                 ready = True
                 break
             await asyncio.sleep(0.05)

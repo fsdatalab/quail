@@ -426,23 +426,7 @@ export const App: React.FC = () => {
 
   const activePreset = presets.find((p) => p.id === activePresetId) ?? presets[0];
   const resolvedCount = allRollouts.filter((r) => r.reward >= 0.5).length;
-  const failedCount = allRollouts.length - resolvedCount;
   const passRate = allRollouts.length > 0 ? (resolvedCount / allRollouts.length) * 100 : 0;
-
-  const breakdownSegments = [
-    "resolved",
-    "passed_own_tests_failed_eval",
-    "stuck_in_loop",
-    "max_iterations_exhausted",
-    "infra_timeout",
-    "wrong_patch",
-  ]
-    .map((key) => ({
-      key,
-      count: allRollouts.filter((r) => r.finding_label === key).length,
-      meta: FINDING_META[key],
-    }))
-    .filter((s) => s.count > 0);
 
   const currentVerdict = selectedRow ? labelByTraj.get(selectedRow.trajectory_id) : undefined;
   const selectedMeta = selectedRow ? FINDING_META[selectedRow.finding_label] : undefined;
@@ -450,31 +434,12 @@ export const App: React.FC = () => {
   return (
     <div className="workspace-shell">
       <header className="topbar">
-        <div className="topbar-brand">
-          <h1>Quail Trajectory Audit</h1>
-          <span className="meta-pill">{bundle.meta.run_id}</span>
-        </div>
-        <div className="topbar-stats">
-          <span className="stat-chip">
-            <span className="legend-dot" style={{ background: "#16a34a", marginRight: 0 }} />
-            <strong>{resolvedCount}</strong> resolved ({passRate.toFixed(1)}%)
-          </span>
-          <span className="stat-chip">
-            <span className="legend-dot" style={{ background: "#dc2626", marginRight: 0 }} />
-            <strong>{failedCount}</strong> failed
-          </span>
-          <span className="stat-chip" data-testid="calibration-counter">
-            Audit: <strong>{bundle.calibration.num_labeled}</strong> labeled
-            {bundle.calibration.num_labeled > 0
-              ? ` · ${(bundle.calibration.precision * 100).toFixed(0)}% agree`
-              : ""}
-          </span>
-        </div>
-      </header>
-
-      <section className="question-bar">
-        <div className="preset-row">
-          <div className="preset-pills" role="tablist">
+        <div className="topbar-left">
+          <div className="topbar-brand">
+            <h1>Quail Audit</h1>
+          </div>
+          <div className="topbar-divider" />
+          <div className="preset-tabs" role="tablist">
             {presets.map((preset) => (
               <button
                 key={preset.id}
@@ -486,48 +451,39 @@ export const App: React.FC = () => {
               </button>
             ))}
           </div>
+        </div>
+
+        <div className="topbar-right">
+          <span className="stat-inline">
+            <span className="legend-dot" style={{ background: "#15803d", marginRight: 0 }} />
+            <strong>{resolvedCount}</strong>/{allRollouts.length} ({passRate.toFixed(0)}%)
+          </span>
+          <span className="stat-inline" data-testid="calibration-counter">
+            <strong>{bundle.calibration.num_labeled}</strong> audited
+          </span>
           <button
             className="btn-sm"
             onClick={() => setShowSql((v) => !v)}
             data-testid="toggle-sql-btn"
           >
-            {showSql ? "Hide Quail SQL ▲" : "View Quail SQL ▼"}
+            {showSql ? "Hide SQL" : "SQL"}
           </button>
         </div>
+      </header>
 
-        <div className="breakdown-strip" title="Click any colored segment to filter by outcome">
-          {breakdownSegments.map((seg) => (
-            <button
-              key={seg.key}
-              className="breakdown-seg"
-              title={`${seg.meta.label}: ${seg.count} rollouts (${((seg.count / Math.max(1, allRollouts.length)) * 100).toFixed(1)}%)`}
-              style={{
-                width: `${(seg.count / Math.max(1, allRollouts.length)) * 100}%`,
-                background: seg.meta.color,
-              }}
-              onClick={() =>
-                setActivePresetId(
-                  presets.some((p) => p.id === seg.key) ? seg.key : "all"
-                )
-              }
-            />
-          ))}
-        </div>
-
-        {showSql && activePreset && (
-          <div className="sql-drawer" data-testid="quail-sql-drawer">
-            <div className="sql-drawer-head">
-              <span>
-                <strong>Quail SQL</strong> · {activePreset.description}
-              </span>
-              <span>
-                {filteredRollouts.length} matching rollouts · backend: {bundle.kv_backend}
-              </span>
-            </div>
-            <pre>{activePreset.sql}</pre>
+      {showSql && activePreset && (
+        <div className="sql-drawer" data-testid="quail-sql-drawer">
+          <div className="sql-drawer-head">
+            <span>
+              <strong>Quail SQL</strong> · {activePreset.description}
+            </span>
+            <span>
+              {filteredRollouts.length} matching · {bundle.kv_backend}
+            </span>
           </div>
-        )}
-      </section>
+          <pre>{activePreset.sql}</pre>
+        </div>
+      )}
 
       <main className="split-workspace">
         <aside className="list-pane" data-testid="rollout-list-pane">
@@ -535,7 +491,7 @@ export const App: React.FC = () => {
             <input
               className="search-input"
               type="text"
-              placeholder="Search repo, issue, or command…"
+              placeholder="Filter repo or issue…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -556,8 +512,9 @@ export const App: React.FC = () => {
               const meta = FINDING_META[row.finding_label];
               const isSel = row.trajectory_id === selectedTid;
               const verdict = labelByTraj.get(row.trajectory_id);
+              const showFindingLine = activePresetId === "all" || activePresetId === "paired";
               return (
-                <div
+                <button
                   key={row.trajectory_id}
                   className={`rollout-row ${isSel ? "selected" : ""}`}
                   data-testid="rollout-row"
@@ -565,38 +522,38 @@ export const App: React.FC = () => {
                 >
                   <div className="rollout-row-top">
                     <span className="rollout-task">{row.task_id}</span>
-                    <span className={`badge ${row.reward >= 0.5 ? "ok" : "danger"}`}>
+                    <span className={`status-text ${row.reward >= 0.5 ? "ok" : "danger"}`}>
                       {row.reward >= 0.5 ? "PASS" : "FAIL"}
                     </span>
                   </div>
-                  <div className="rollout-row-mid">
-                    <span className={`badge ${meta?.tone ?? ""}`}>
+                  {showFindingLine && (
+                    <div className="rollout-row-finding">
                       {meta?.label ?? row.finding_label}
-                    </span>
-                    {row.sibling_trajectory_id && (
-                      <span className="badge info">
-                        has {row.sibling_reward && row.sibling_reward >= 0.5 ? "PASS" : "FAIL"} pair
-                      </span>
-                    )}
-                    {verdict && (
-                      <span className={`badge ${verdict === "positive" ? "ok" : "danger"}`}>
-                        {verdict === "positive" ? "✓ Agreed" : "✗ False Alarm"}
-                      </span>
-                    )}
-                  </div>
+                    </div>
+                  )}
                   <div className="rollout-row-meta">
                     <span>
-                      {row.num_steps > 0 ? `${row.num_steps} turns · ` : ""}
+                      {row.num_steps > 0 ? `${row.num_steps}t · ` : ""}
                       {(row.total_tokens / 1000).toFixed(1)}k tok
+                      {row.has_patch ? ` · ${row.patch_lines}L` : ""}
                     </span>
-                    <span>{row.has_patch ? `${row.patch_lines}L diff` : "no patch"}</span>
+                    <span style={{ display: "inline-flex", gap: 6 }}>
+                      {verdict && (
+                        <span className={`status-text ${verdict === "positive" ? "ok" : "danger"}`}>
+                          {verdict === "positive" ? "✓" : "✗"}
+                        </span>
+                      )}
+                      {row.sibling_trajectory_id && (
+                        <span className="status-text accent">↔ pair</span>
+                      )}
+                    </span>
                   </div>
-                </div>
+                </button>
               );
             })}
             {filteredRollouts.length === 0 && (
               <div style={{ padding: 20, color: "var(--muted)", textAlign: "center" }}>
-                No rollouts match this filter.
+                No rollouts match.
               </div>
             )}
           </div>
@@ -606,135 +563,92 @@ export const App: React.FC = () => {
           {selectedRow ? (
             <>
               <div className="inspector-header">
-                <div className="inspector-title-row">
-                  <div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <h2>{selectedRow.task_id}</h2>
-                      <span className={`badge ${selectedRow.reward >= 0.5 ? "ok" : "danger"}`}>
-                        {selectedRow.reward >= 0.5 ? "RESOLVED (PASS)" : "FAILED EVAL"}
-                      </span>
-                      {selectedRow.repo && <span className="meta-pill">{selectedRow.repo}</span>}
-                    </div>
-                    <div style={{ display: "flex", gap: 8, marginTop: 5, fontSize: 12, color: "var(--muted)", flexWrap: "wrap" }}>
-                      <span>{trace?.num_steps ?? selectedRow.num_steps} turns</span>
-                      <span>·</span>
-                      <span>{(trace?.total_tokens ?? selectedRow.total_tokens).toLocaleString()} tokens</span>
-                      <span>·</span>
-                      <span>exit: <code>{selectedRow.stop_reason}</code></span>
-                      {selectedRow.top_repeated_sig && (
-                        <>
-                          <span>·</span>
-                          <span>repeated {selectedRow.top_repeated_count}×: <code>{selectedRow.top_repeated_sig.slice(0, 48)}</code></span>
-                        </>
-                      )}
-                    </div>
+                <div className="inspector-header-row">
+                  <div className="inspector-title-group">
+                    <h2>{selectedRow.task_id}</h2>
+                    <span className={`status-text ${selectedRow.reward >= 0.5 ? "ok" : "danger"}`}>
+                      {selectedRow.reward >= 0.5 ? "PASS" : "FAIL"}
+                    </span>
+                    <span className="inspector-sub">
+                      {selectedMeta?.label ?? selectedRow.finding_label} · {trace?.num_steps ?? selectedRow.num_steps} turns · {(trace?.total_tokens ?? selectedRow.total_tokens).toLocaleString()} tok
+                    </span>
                   </div>
-                </div>
 
-                {selectedRow.reward < 0.5 ? (
-                  <div className="audit-bar" data-testid="inline-audit-bar">
-                    <div className="audit-bar-text">
-                      <div>
-                        <strong style={{ color: "var(--text)" }}>
-                          Automated label: {selectedMeta?.label ?? selectedRow.finding_label}
-                        </strong>
-                        {selectedRow.finding_step && (
-                          <span style={{ marginLeft: 6, color: "var(--muted)" }}>
-                            (Turn #{selectedRow.finding_step})
-                          </span>
-                        )}
-                      </div>
-                      {selectedRow.finding_quote && (
-                        <div style={{ fontFamily: "var(--mono)", fontSize: 11.5, color: "var(--text-secondary)", marginTop: 3 }}>
-                          “{selectedRow.finding_quote.slice(0, 140)}”
-                        </div>
-                      )}
-                    </div>
-                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                  {selectedRow.reward < 0.5 && (
+                    <div className="inspector-actions" data-testid="inline-audit-bar">
                       {selectedRow.finding_step && (
                         <button
                           className="btn-sm"
                           onClick={() => jumpToStep(selectedRow.finding_step!)}
                         >
-                          Jump to Turn #{selectedRow.finding_step}
+                          Jump #{selectedRow.finding_step}
                         </button>
                       )}
                       <button
-                        className="btn-ok"
+                        className={`btn-ok ${currentVerdict === "positive" ? "is-active" : ""}`}
                         disabled={busyLabel}
                         onClick={() => handleVote("positive")}
                       >
-                        {currentVerdict === "positive" ? "✓ Agreed" : "✓ Agree"}
+                        {currentVerdict === "positive" ? "✓ Agreed" : "Agree"}
                       </button>
                       <button
-                        className="btn-danger"
+                        className={`btn-danger ${currentVerdict === "negative" ? "is-active" : ""}`}
                         disabled={busyLabel}
                         onClick={() => handleVote("negative")}
                       >
-                        {currentVerdict === "negative" ? "✗ Marked False Alarm" : "✗ False Alarm"}
+                        {currentVerdict === "negative" ? "✗ False Alarm" : "False Alarm"}
                       </button>
                     </div>
-                  </div>
-                ) : (
-                  <div className="audit-bar resolved-bar">
-                    <div className="audit-bar-text" style={{ color: "#166534" }}>
-                      <strong>Passed ground-truth evaluation suite.</strong>{" "}
-                      {selectedRow.sibling_trajectory_id
-                        ? "Use Compare FAIL vs PASS below to inspect how this solution differed from the failed attempt on the same issue."
-                        : "Inspect the final git patch or step transcript below."}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div className="inspector-subtabs">
-                <div className="tab-strip">
-                  <button
-                    className={`tab-btn ${inspectorTab === "transcript" ? "active" : ""}`}
-                    onClick={() => setInspectorTab("transcript")}
-                  >
-                    Transcript ({trace?.steps.length ?? 0} turns)
-                  </button>
-                  <button
-                    className={`tab-btn ${inspectorTab === "patch" ? "active" : ""}`}
-                    onClick={() => setInspectorTab("patch")}
-                  >
-                    Git Patch ({selectedRow.patch_lines > 0 ? `${selectedRow.patch_lines} lines` : "empty"})
-                  </button>
-                  {selectedRow.sibling_trajectory_id && (
-                    <button
-                      className={`tab-btn ${inspectorTab === "compare" ? "active" : ""}`}
-                      onClick={() => setInspectorTab("compare")}
-                    >
-                      Compare FAIL vs PASS
-                    </button>
                   )}
                 </div>
 
-                {inspectorTab === "compare" && (
-                  <div className="tab-strip">
+                <div className="inspector-tabs-row">
+                  <div className="underline-tabs">
                     <button
-                      className={`tab-btn ${compareMode === "steps" ? "active" : ""}`}
-                      style={{ padding: "4px 9px", fontSize: 11.5 }}
-                      onClick={() => setCompareMode("steps")}
+                      className={`tab-btn ${inspectorTab === "transcript" ? "active" : ""}`}
+                      onClick={() => setInspectorTab("transcript")}
                     >
-                      Compare Behavior (Fisheye)
+                      Transcript ({trace?.steps.length ?? 0})
                     </button>
                     <button
-                      className={`tab-btn ${compareMode === "patch" ? "active" : ""}`}
-                      style={{ padding: "4px 9px", fontSize: 11.5 }}
-                      onClick={() => setCompareMode("patch")}
+                      className={`tab-btn ${inspectorTab === "patch" ? "active" : ""}`}
+                      onClick={() => setInspectorTab("patch")}
                     >
-                      Compare Git Patches
+                      Git Patch ({selectedRow.patch_lines > 0 ? `${selectedRow.patch_lines}L` : "empty"})
                     </button>
+                    {selectedRow.sibling_trajectory_id && (
+                      <button
+                        className={`tab-btn ${inspectorTab === "compare" ? "active" : ""}`}
+                        onClick={() => setInspectorTab("compare")}
+                      >
+                        Compare FAIL vs PASS
+                      </button>
+                    )}
                   </div>
-                )}
+
+                  {inspectorTab === "compare" && (
+                    <div className="timeline-controls" style={{ paddingBottom: 4 }}>
+                      <button
+                        className={`btn-ghost ${compareMode === "steps" ? "active" : ""}`}
+                        onClick={() => setCompareMode("steps")}
+                      >
+                        Behavior
+                      </button>
+                      <button
+                        className={`btn-ghost ${compareMode === "patch" ? "active" : ""}`}
+                        onClick={() => setCompareMode("patch")}
+                      >
+                        Git Patches
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="inspector-body">
                 {loadingTrace && (
-                  <div style={{ padding: 24, color: "var(--muted)" }}>
-                    Loading real trajectory transcript and git diff…
+                  <div style={{ padding: 20, color: "var(--muted)" }}>
+                    Loading trajectory…
                   </div>
                 )}
 
@@ -762,29 +676,21 @@ export const App: React.FC = () => {
                     ].map((rec) => (
                       <div
                         key={rec.trajectory_id}
-                        style={{
-                          background: "var(--surface)",
-                          border: `1px solid ${rec.reward >= 0.5 ? "#bbf7d0" : "#fecaca"}`,
-                          borderTop: `3px solid ${rec.reward >= 0.5 ? "#16a34a" : "#dc2626"}`,
-                          borderRadius: 8,
-                          padding: 12,
-                        }}
+                        className={`compare-col ${rec.reward >= 0.5 ? "pass" : "fail"}`}
                       >
                         <div
                           style={{
                             display: "flex",
                             justifyContent: "space-between",
-                            alignItems: "center",
+                            alignItems: "baseline",
                             marginBottom: 10,
-                            flexWrap: "wrap",
-                            gap: 6,
                           }}
                         >
-                          <span className={`badge ${rec.reward >= 0.5 ? "ok" : "danger"}`}>
+                          <span className={`status-text ${rec.reward >= 0.5 ? "ok" : "danger"}`}>
                             {rec.reward >= 0.5 ? "PASSED EVAL" : "FAILED EVAL"}
                           </span>
-                          <span className="meta-pill">
-                            {rec.num_steps} turns · {(rec.total_tokens / 1000).toFixed(1)}k tok
+                          <span style={{ fontSize: 11.5, color: "var(--muted)", fontFamily: "var(--mono)" }}>
+                            {rec.num_steps}t · {(rec.total_tokens / 1000).toFixed(1)}k tok
                           </span>
                         </div>
                         {compareMode === "patch" ? (
@@ -800,7 +706,7 @@ export const App: React.FC = () => {
             </>
           ) : (
             <div style={{ padding: 28, color: "var(--muted)" }}>
-              Select any rollout from the left list to inspect its real transcript, git patch, and automated failure label.
+              Select a rollout from the left list.
             </div>
           )}
         </section>
