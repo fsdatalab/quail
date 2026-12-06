@@ -57,19 +57,28 @@ pub fn draft_gains(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draft_lengths(
-    cap: usize,
-    limit: usize,
-    survival: &[f64],
-    written: &[i64],
-    num_streams: &[i64],
-    rho: &[f64],
-    trials: &[i64],
-    accepts: &[i64],
-) -> Vec<usize> {
-    let gains = draft_gains(cap, limit, survival, written, num_streams, trials, accepts);
-    written
+pub struct DraftState<'a> {
+    pub cap: usize,
+    pub limit: usize,
+    pub survival: &'a [f64],
+    pub written: &'a [i64],
+    pub num_streams: &'a [i64],
+    pub trials: &'a [i64],
+    pub accepts: &'a [i64],
+}
+
+pub fn draft_lengths(state: &DraftState<'_>, rho: &[f64]) -> Vec<usize> {
+    let gains = draft_gains(
+        state.cap,
+        state.limit,
+        state.survival,
+        state.written,
+        state.num_streams,
+        state.trials,
+        state.accepts,
+    );
+    state
+        .written
         .iter()
         .zip(rho)
         .zip(&gains)
@@ -77,11 +86,11 @@ pub fn draft_lengths(
             let mut writes = 1.0;
             let mut best = 0;
             let mut best_cost = f64::INFINITY;
-            for j in 0..=cap {
+            for j in 0..=state.cap {
                 if j > 0 {
                     writes += gains[j - 1];
                 }
-                let cost = if *written as usize + j >= limit {
+                let cost = if *written as usize + j >= state.limit {
                     f64::INFINITY
                 } else {
                     ((1 + j) as f64 + rho) / writes

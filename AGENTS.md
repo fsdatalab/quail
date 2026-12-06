@@ -55,6 +55,7 @@ Run every check before you push:
 
     uv run --no-sync ruff check quail bench calibrate tests experiments tools
     uv run --no-sync python tools/check_comments.py
+    uv run --no-sync python tools/check_clippy_allows.py
     uv run --no-sync python tools/check_long_strings.py
     uv run --no-sync python tools/check_names.py
     uv run --no-sync vulture
@@ -71,6 +72,9 @@ Run every check before you push:
 - `check_comments.py` flags inline and block comments in `quail/` and
   `crates/`, allowing only linter pragmas, license headers, and Python
   docstrings.
+- `check_clippy_allows.py` flags an `allow` or `expect` of a clippy lint
+  in `crates/`, apart from the PyO3 bindings its `ALLOWED` list names.
+  Group the parameters into a struct or name the type instead.
 - `lint-imports` lets a Python package import only the packages below
   it in `[tool.importlinter]`. Put shared code in the lower package.
 - `check_long_strings.py` flags a string over 200 characters unless its

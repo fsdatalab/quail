@@ -1361,7 +1361,6 @@ leaf_classes! {
     }
 
     #[pyo3(signature = (answer, prefix, complete=false, may_be_null=false, tails=None, max_chars=None))]
-    #[allow(clippy::too_many_arguments)]
     fn decide(
         slf: &Bound<'_, Self>,
         answer: &str,

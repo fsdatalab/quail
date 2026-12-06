@@ -167,6 +167,21 @@ fn label_parts(prompt: &LoweredPrompt, alias: &str) -> (Vec<i64>, Vec<i64>) {
         .expect("a label piece per alias")
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LabelPrompt<'a> {
+    pub head: i64,
+    pub frame: i64,
+    pub labels: &'a [Vec<i64>],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct JoinedClassify<'a> {
+    pub partner: &'a str,
+    pub expected_rows: f64,
+    pub partner_tokens: f64,
+    pub anchors: Option<f64>,
+}
+
 impl ClassifyTable {
     fn inputs(
         &self,
@@ -189,7 +204,6 @@ impl ClassifyTable {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn estimate(
         &self,
         scoring: &str,
@@ -237,15 +251,12 @@ impl ClassifyTable {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn choose(
         &self,
         expected_rows: f64,
-        head: i64,
-        frame: i64,
-        labels: &[Vec<i64>],
+        prompt: LabelPrompt<'_>,
         resident: bool,
-        lettered: Option<&(i64, i64, Vec<Vec<i64>>)>,
+        lettered: Option<LabelPrompt<'_>>,
         probabilities: bool,
     ) -> Result<(String, ClassifyCost), CompileError> {
         let mut candidates = Vec::new();
@@ -255,7 +266,7 @@ impl ClassifyTable {
         if self.tree {
             candidates.push(TREE_SCORING);
         }
-        if self.model.canvas_tokens == 0 && !probabilities && decodable(labels) {
+        if self.model.canvas_tokens == 0 && !probabilities && decodable(prompt.labels) {
             candidates.push(DECODE_SCORING);
         }
         if candidates.is_empty() {
@@ -267,12 +278,18 @@ impl ClassifyTable {
         }
         let mut best: Option<((f64, f64), &str, ClassifyCost)> = None;
         for scoring in candidates {
-            let estimated = match (scoring, lettered) {
-                (LETTERS_SCORING, Some((head, frame, ids))) => {
-                    self.estimate(scoring, expected_rows, *head, *frame, ids, resident)?
-                }
-                _ => self.estimate(scoring, expected_rows, head, frame, labels, resident)?,
+            let active = match (scoring, lettered) {
+                (LETTERS_SCORING, Some(lettered)) => lettered,
+                _ => prompt,
             };
+            let estimated = self.estimate(
+                scoring,
+                expected_rows,
+                active.head,
+                active.frame,
+                active.labels,
+                resident,
+            )?;
             let key = (estimated.seconds, estimated.suffix_tokens);
             if best.as_ref().is_none_or(|(found, _, _)| key < *found) {
                 best = Some((key, scoring, estimated));
@@ -297,24 +314,25 @@ impl ClassifyTable {
             spec.prompt_token_parts[1].clone(),
         );
         let mut labels = spec.label_token_ids.clone();
-        let mut lettered = None;
         let mut letter_parts = None;
         if let Some(prompt) = lower_prompt(&call.prompt, tokenizer)?.lettered {
             let parts = classify_prompt_tokens(&prompt, &prompt.prompt.letters, tokenizer)?;
-            lettered = Some((
-                parts.0.len() as i64,
-                parts.1.len() as i64 - 1,
-                parts.2.clone(),
-            ));
             letter_parts = Some(parts);
         }
+        let lettered = letter_parts.as_ref().map(|parts| LabelPrompt {
+            head: parts.0.len() as i64,
+            frame: parts.1.len() as i64 - 1,
+            labels: &parts.2,
+        });
         let (scoring, estimated) = self.choose(
             spec.expected_rows,
-            head.len() as i64,
-            tail.len() as i64 - 1,
-            &labels,
+            LabelPrompt {
+                head: head.len() as i64,
+                frame: tail.len() as i64 - 1,
+                labels: &labels,
+            },
             resident,
-            lettered.as_ref(),
+            lettered,
             spec.probabilities,
         )?;
         if scoring == LETTERS_SCORING {
@@ -355,15 +373,7 @@ impl ClassifyTable {
             return self.set_choice_spec(call, name, expected_rows, &lowered, tokenizer);
         }
         if self.model.role == "decision" {
-            return self.choice_spec(
-                call,
-                name,
-                expected_rows,
-                vec![self.alias.clone()],
-                lowered.preamble_token_ids.clone(),
-                &lowered,
-                tokenizer,
-            );
+            return self.choice_spec(call, name, expected_rows, &lowered, tokenizer);
         }
         let (head, tail, labels) = classify_prompt_tokens(&lowered, &labels_of(call), tokenizer)?;
         let mut spec = base_spec(
@@ -380,17 +390,19 @@ impl ClassifyTable {
         Ok((spec, Work::default()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn classify_joined(
         &self,
         call: &ModelCall,
         name: &str,
-        partner: &str,
-        expected_rows: f64,
-        partner_tokens: f64,
-        anchors: Option<f64>,
+        joined: &JoinedClassify<'_>,
         tokenizer: &Tokenizer,
     ) -> Result<(ClassifySpec, Work), CompileError> {
+        let JoinedClassify {
+            partner,
+            expected_rows,
+            partner_tokens,
+            ..
+        } = *joined;
         if call.probabilities {
             return refused(format!(
                 "a classification of joined rows returns its label only; {} asks for the \
@@ -399,15 +411,7 @@ impl ClassifyTable {
             ));
         }
         if self.model.attention_mask == "set" {
-            return self.joined_set_choice_spec(
-                call,
-                name,
-                partner,
-                expected_rows,
-                partner_tokens,
-                anchors,
-                tokenizer,
-            );
+            return self.joined_set_choice_spec(call, name, joined, tokenizer);
         }
         if self.model.role == "decision" {
             return self.joined_choice_spec(
@@ -523,17 +527,19 @@ impl ClassifyTable {
         Ok((spec, work))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn joined_set_choice_spec(
         &self,
         call: &ModelCall,
         name: &str,
-        partner: &str,
-        expected_rows: f64,
-        partner_tokens: f64,
-        anchors: Option<f64>,
+        joined: &JoinedClassify<'_>,
         tokenizer: &Tokenizer,
     ) -> Result<(ClassifySpec, Work), CompileError> {
+        let JoinedClassify {
+            partner,
+            expected_rows,
+            partner_tokens,
+            anchors,
+        } = *joined;
         let prompt = lower_prompt(&call.prompt, tokenizer)?;
         let (anchor_label, frame) = label_parts(&prompt, &self.alias);
         let (partner_label, _) = label_parts(&prompt, partner);
@@ -579,17 +585,16 @@ impl ClassifyTable {
         Ok((spec, work))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn choice_spec(
         &self,
         call: &ModelCall,
         name: &str,
         expected_rows: f64,
-        aliases: Vec<String>,
-        head: Vec<i64>,
         lowered: &LoweredPrompt,
         tokenizer: &Tokenizer,
     ) -> Result<(ClassifySpec, Work), CompileError> {
+        let aliases = vec![self.alias.clone()];
+        let head = lowered.preamble_token_ids.clone();
         let (tail, frame, blocks) = choice_token_parts(lowered, tokenizer)?;
         let request = tail.len() as i64 - frame;
         let estimated = classify::estimate_suffixes(

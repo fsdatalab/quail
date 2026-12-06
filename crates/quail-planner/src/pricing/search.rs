@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::budgets::parallel_copies;
 use crate::cost::joins::{
-    PricedJoin, longest_join_input, packed_join_work, stage_work as join_work,
+    JoinStage, PricedJoin, longest_join_input, packed_join_work, stage_work as join_work,
 };
 use crate::cost::sol::{speed_of_light, unrounded_seconds};
 use crate::cost::statistics::AliasStats;
@@ -659,50 +659,62 @@ pub fn anchor_documents(spec: &PricedJoin, anchor: &str, expected: &BTreeMap<Str
     surviving_documents(expected[anchor], partners, Some(spec.pair_fraction))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct JoinStageContext<'a> {
+    pub expected: &'a BTreeMap<String, f64>,
+    pub lengths: &'a BTreeMap<String, AliasStats>,
+    pub pre: i64,
+    pub window: i64,
+    pub set_size: i64,
+}
+
 pub fn stage_work(
     spec: &PricedJoin,
     anchor: &str,
-    expected: &BTreeMap<String, f64>,
-    lengths: &BTreeMap<String, AliasStats>,
-    pre: i64,
+    stage: &JoinStageContext<'_>,
     resident: bool,
-    window: i64,
-    set_size: i64,
 ) -> Result<Work, CompileError> {
     if let Some(cost) = &spec.score {
         return Ok(score_join_work(
             cost,
             &spec.aliases,
             spec.pair_fraction,
-            expected,
+            stage.expected,
         ));
     }
-    let documents = anchor_documents(spec, anchor, expected);
-    let tuples = cross_tuples(spec, expected);
-    if set_size != 0 {
-        return packed_join_work(
-            spec, anchor, documents, tuples, lengths, pre, window, set_size,
-        )
-        .map_err(CompileError::new);
+    let join_stage = JoinStage {
+        anchor,
+        documents: anchor_documents(spec, anchor, stage.expected),
+        tuples: cross_tuples(spec, stage.expected),
+        lengths: stage.lengths,
+        pre: stage.pre,
+        window: stage.window,
+    };
+    if stage.set_size != 0 {
+        return packed_join_work(spec, &join_stage, stage.set_size).map_err(CompileError::new);
     }
-    join_work(
-        spec, anchor, documents, tuples, lengths, pre, resident, window,
-    )
-    .map_err(CompileError::new)
+    join_work(spec, &join_stage, resident).map_err(CompileError::new)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct JoinStepInputs<'a> {
+    expected: &'a BTreeMap<String, f64>,
+    lengths: &'a BTreeMap<String, AliasStats>,
+    resident: &'a BTreeSet<String>,
+    pre: i64,
+}
+
 fn join_step(
     spec: &PricedJoin,
     anchor: &str,
-    expected: &BTreeMap<String, f64>,
-    lengths: &BTreeMap<String, AliasStats>,
-    resident: &BTreeSet<String>,
-    pre: i64,
+    inputs: &JoinStepInputs<'_>,
     state: &KvState,
     context: &PlanningContext,
 ) -> Result<(Work, JoinStep, KvState), CompileError> {
+    let JoinStepInputs {
+        expected,
+        lengths,
+        resident,
+        pre,
+    } = *inputs;
     let model = &context.model;
     let same_group = state.group_open
         && state.pending_anchor.as_deref() == Some(anchor)
@@ -720,12 +732,14 @@ fn join_step(
     let work = stage_work(
         spec,
         anchor,
-        expected,
-        lengths,
-        pre,
+        &JoinStageContext {
+            expected,
+            lengths,
+            pre,
+            window: model.sliding_window,
+            set_size,
+        },
         kind != "none",
-        model.sliding_window,
-        set_size,
     )?;
     let step = JoinStep {
         written_position: spec.written_position,
@@ -771,7 +785,16 @@ pub fn walk(
             thin(&mut expected, found);
         }
         let (work, step, next) = join_step(
-            spec, anchor, &expected, lengths, resident, pre, &state, context,
+            spec,
+            anchor,
+            &JoinStepInputs {
+                expected: &expected,
+                lengths,
+                resident,
+                pre,
+            },
+            &state,
+            context,
         )?;
         state = next;
         records.push(step);
@@ -825,18 +848,30 @@ fn insert_nondominated(frontier: &mut Vec<Candidate>, candidate: Candidate) {
 
 type StateKey = (BTreeSet<String>, BTreeSet<usize>, KvState);
 
-#[allow(clippy::too_many_arguments)]
+pub struct JoinSearchInputs<'a> {
+    pub expected: &'a BTreeMap<String, f64>,
+    pub lengths: &'a BTreeMap<String, AliasStats>,
+    pub resident: &'a BTreeSet<String>,
+    pub pre: i64,
+    pub chunk: i64,
+    pub base: &'a Work,
+    pub fixed_order: bool,
+}
+
 pub fn search_joins(
     specs: &[PricedJoin],
-    expected: &BTreeMap<String, f64>,
-    lengths: &BTreeMap<String, AliasStats>,
-    resident: &BTreeSet<String>,
-    pre: i64,
-    chunk: i64,
+    inputs: &JoinSearchInputs<'_>,
     context: &PlanningContext,
-    base: &Work,
-    fixed_order: bool,
 ) -> Result<Option<JoinSearch>, CompileError> {
+    let JoinSearchInputs {
+        expected,
+        lengths,
+        resident,
+        pre,
+        chunk,
+        base,
+        fixed_order,
+    } = *inputs;
     let gpus = context.gpus;
     if specs.is_empty() {
         return Ok(Some(JoinSearch {
@@ -952,8 +987,18 @@ pub fn search_joins(
                     })
                     .clone();
                 for anchor in feasible_anchors(spec, true, lengths, pre, chunk) {
-                    let (_, step, next_state) =
-                        join_step(spec, &anchor, &now, lengths, resident, pre, &state, context)?;
+                    let (_, step, next_state) = join_step(
+                        spec,
+                        &anchor,
+                        &JoinStepInputs {
+                            expected: &now,
+                            lengths,
+                            resident,
+                            pre,
+                        },
+                        &state,
+                        context,
+                    )?;
                     let work = step.copy_work(gpus);
                     let key = (next_relations.clone(), next_applied.clone(), next_state);
                     let position = match index_of.get(&key) {
@@ -1192,14 +1237,16 @@ pub fn choose_operator_order(
         let search = |fixed: bool| {
             search_joins(
                 &statistics.specs,
-                &live,
-                &statistics.lengths,
-                &resident,
-                statistics.pre,
-                statistics.chunk,
+                &JoinSearchInputs {
+                    expected: &live,
+                    lengths: &statistics.lengths,
+                    resident: &resident,
+                    pre: statistics.pre,
+                    chunk: statistics.chunk,
+                    base: &base,
+                    fixed_order: fixed,
+                },
                 context,
-                &base,
-                fixed,
             )
         };
         let result = match search(rule == "as_written")? {
@@ -1332,14 +1379,16 @@ mod tests {
         let seconds = |work: &Work| speed_of_light(work, &model, &device, 8192, 0).seconds();
         let found = search_joins(
             &specs,
-            &expected,
-            &lengths,
-            &resident,
-            5,
-            8192,
+            &JoinSearchInputs {
+                expected: &expected,
+                lengths: &lengths,
+                resident: &resident,
+                pre: 5,
+                chunk: 8192,
+                base: &Work::default(),
+                fixed_order: false,
+            },
             &context,
-            &Work::default(),
-            false,
         )
         .unwrap()
         .unwrap();
