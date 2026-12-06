@@ -22,14 +22,6 @@ class QuailModelExecution:
         self.operator_types = operator_types()
 
     @property
-    def gates_preconditions(self) -> bool:
-        """Whether a chain asks a preconditioned node only where its precondition holds.
-
-        Set attention asks a pass group's questions of each document together.
-        """
-        return self.context.model.attention_mask != "set"
-
-    @property
     def query(self) -> QueryExecutionState:
         """Return the current query state.
 

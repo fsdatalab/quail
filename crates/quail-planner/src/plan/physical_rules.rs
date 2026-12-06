@@ -192,25 +192,13 @@ fn set_pass_groups(
                 .iter()
                 .map(|member| expected_documents(&nodes[*member]))
                 .collect();
-            let mut kept: Vec<f64> = rows
-                .windows(2)
-                .map(|pair| {
-                    if pair[0] != 0.0 {
-                        pair[1] / pair[0]
-                    } else {
-                        1.0
-                    }
-                })
-                .collect();
-            kept.push(1.0);
             let questions: Vec<i64> = chain
                 .iter()
                 .map(|member| pass_question_tokens(&nodes[*member], state_tail))
                 .collect();
             let chosen = choose_pass_groups(
                 &questions,
-                &kept,
-                rows[0],
+                &rows,
                 state + summary.mean(),
                 state as i64 + summary.maximum,
                 model,

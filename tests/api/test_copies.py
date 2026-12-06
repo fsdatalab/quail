@@ -21,6 +21,10 @@ REVIEWS = pa.table({
 def _answer(kind, prompt, rows):
     """A review is short unless slow; two reviews agree when both are of rooms."""
     bodies = [BODIES[int(row.split("/")[0][1:])] for row in rows]
+    if kind == "label":
+        return "room" if "room" in bodies[0] else "lift"
+    if kind == "map":
+        return bodies[0].split()[0]
     if len(bodies) == 1:
         return not bodies[0].startswith("slow")
     return all("room" in body for body in bodies)
@@ -69,4 +73,31 @@ rows 9
   r4, r4
   r5, r0
   r5, r5
+""")
+
+
+def test_a_guarded_pipeline_asks_once_per_text_and_verdict_of_its_preconditions():
+    place = "AI_CLASSIFY(PROMPT('place: {0}', r.body), ['room', 'lift'])"
+    with Transcripts({"reviews": REVIEWS}, _answer) as runs:
+        transcript = runs.query(
+            f"SELECT r.id, CASE WHEN r.hotel = 'h1' THEN {place} END AS p, "
+            "AI_MAP(r.body, 'Summarize.') AS s FROM reviews r")
+    assert_transcript(transcript, """\
+--- SELECT r.id, CASE WHEN r.hotel = 'h1' THEN AI_CLASSIFY(PROMPT('place: {0}', r.body),
+    ['room', 'lift']) END AS p, AI_MAP(r.body, 'Summarize.') AS s FROM reviews r ---
+plan
+  s = ai_map(r.body, 'Summarize.')
+  __quail_call_1 = ai_classify('place: {0}', r.body, make_array('room', 'lift')),
+      precondition: r.hotel = 'h1' IS TRUE
+asked 8 of 12
+  'place: {0}': r0/r2/r4 'room', r1/r5 'room', r3 'lift'
+  'Summarize.': r0/r2/r4 'noisy', r0/r2/r4 'noisy', r1/r5 'cold', r1/r5 'cold', r3
+      'slow'
+rows 6
+  r0, 'room', 'noisy'
+  r1, NULL, 'cold'
+  r2, NULL, 'noisy'
+  r3, 'lift', 'slow'
+  r4, NULL, 'noisy'
+  r5, 'room', 'cold'
 """)

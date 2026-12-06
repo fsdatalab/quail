@@ -31,7 +31,7 @@ use crate::pricing::costs::question_tokens;
 use crate::pricing::scores::score_spec;
 use crate::pricing::search::{
     ASK, OperatorOrder, StepKey, TableStep, choose_operator_order, column_step_kind, label_calls,
-    resident_after,
+    resident_steps,
 };
 use crate::pricing::statistics::{RowFlow, pair_counts};
 use crate::prompts::prompt_layout;
@@ -418,11 +418,9 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         }
         let mut port = port;
         let mut flow = RowFlow::new(expected_rows);
-        let mut previous: Option<usize> = None;
+        let resident = resident_steps(&steps.iter().collect::<Vec<_>>());
         for run in &runs {
             let kind = steps[run[0]].kind;
-            let resident =
-                previous.is_some_and(|previous| resident_after(&steps[previous], &steps[run[0]]));
             let expected_rows = flow.rows();
             let mut asked = Vec::new();
             for index in run {
@@ -452,9 +450,9 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                         StepKey::Position(_) => unreachable!("a column step has a name"),
                     })
                     .collect();
-                port = self.emit_columns(alias, expected_rows, port, &columns, resident)?;
+                let resident: Vec<bool> = run.iter().map(|index| resident[*index]).collect();
+                port = self.emit_columns(alias, expected_rows, port, &columns, &resident)?;
             }
-            previous = run.last().copied();
         }
         Ok(port)
     }
@@ -794,7 +792,7 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         expected_rows: f64,
         port: PortRef,
         columns: &[SemanticColumn],
-        resident: bool,
+        resident: &[bool],
     ) -> Result<PortRef, CompileError> {
         let computed = self
             .computed_columns
@@ -805,7 +803,7 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         let mut expected_rows = expected_rows;
         for (index, column) in columns.iter().enumerate() {
             let node =
-                self.column_operator(column, port.clone(), expected_rows, resident || index > 0)?;
+                self.column_operator(column, port.clone(), expected_rows, resident[index])?;
             let rows_port = node.rows_port();
             let node_id = node.id().to_string();
             let mut names = vec![];

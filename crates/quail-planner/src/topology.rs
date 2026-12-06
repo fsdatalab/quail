@@ -512,6 +512,20 @@ impl PhysicalNode {
         }
     }
 
+    pub fn asked_rows(&self) -> Option<AskedRows> {
+        match self {
+            PhysicalNode::AiFilter(node) => Some(AskedRows::of_filter(
+                node.attributes.precondition.as_ref(),
+                node.attributes.alternative.as_ref(),
+                node.attributes.answer.as_ref(),
+                node.attributes.disjunction.as_ref(),
+                node.attributes.short_circuit,
+            )),
+            _ if self.document_aliases().is_empty() => None,
+            _ => Some(AskedRows::of_column(self.precondition())),
+        }
+    }
+
     pub fn answer(&self) -> Option<&String> {
         match self {
             PhysicalNode::AiFilter(node) => node.attributes.answer.as_ref(),
@@ -827,7 +841,21 @@ pub fn resident_inputs(nodes: &[PhysicalNode], pipelines: &Pipelines) -> BTreeSe
             continue;
         };
         if members[0] != index {
-            resident.insert(node.id().to_string());
+            let mut read = ReadRows::default();
+            for member in members {
+                let member = &nodes[*member];
+                let Some(asked) = member.asked_rows() else {
+                    continue;
+                };
+                let closes = matches!(member, PhysicalNode::AiFilter(filter)
+                    if filter.attributes.closes_disjunction);
+                if read.read(&[], &asked, closes) && member.id() == node.id() {
+                    resident.insert(node.id().to_string());
+                }
+                if member.id() == node.id() {
+                    break;
+                }
+            }
             continue;
         }
         let alias = node.document_aliases()[0].clone();
