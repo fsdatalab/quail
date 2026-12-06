@@ -56,3 +56,35 @@ def test_a_file_loader_registers_files_that_datafusion_reads(session, tmp_path,
     getattr(session, f"register_{file_format}")("reviews", str(path), id_col="id")
     assert _kept(session) == ["r0", "r2", "r3"]
 
+
+def test_from_dataset_and_from_hf_validate_and_scan_through_session(
+        session, monkeypatch):
+    from types import SimpleNamespace
+
+    from datasets import Dataset
+
+    from quail.catalog import DocumentProvider, ScanRequest
+    from quail.common.expressions import CompileError
+
+    with pytest.raises(TypeError, match="pyarrow.dataset.Dataset"):
+        DocumentProvider.from_dataset(REVIEWS, id_col="id")
+    with pytest.raises(CompileError, match="id column 'id'"):
+        DocumentProvider.from_dataset(
+            ds.dataset(pa.table({"body": ["first"]})), id_col="id")
+
+    provider = DocumentProvider.from_dataset(ds.dataset(REVIEWS), id_col="id")
+    batches = list(provider.scan(ScanRequest(columns=("body",), limit=3, batch_rows=2)))
+    assert [batch.num_rows for batch in batches] == [2, 1]
+
+    class Builder:
+        info = SimpleNamespace(features={"id": object(), "body": object()})
+
+    monkeypatch.setattr(
+        "datasets.load_dataset_builder", lambda *args, **kwargs: Builder())
+    monkeypatch.setattr(
+        "datasets.load_dataset",
+        lambda *args, **kwargs: Dataset.from_dict(REVIEWS.to_pydict()))
+    session.register("reviews", DocumentProvider.from_hf(
+        "owner/reviews", id_col="id", split="test", config="plain"))
+    assert _kept(session) == ["r0", "r2", "r3"]
+
