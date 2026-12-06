@@ -10,6 +10,7 @@ pub mod statistics;
 use std::collections::BTreeMap;
 
 use crate::budgets::{floor_divide, pages_of, parallel_copies};
+use crate::cost::packing::pass_documents;
 use crate::cost::score::score_fixed_tokens;
 use crate::cost::sol::{speed_of_light, unrounded_seconds};
 use crate::cost::statistics::{AliasStats, round_half_even};
@@ -292,7 +293,11 @@ impl PlanPricer {
                         + if index > 0 { header } else { 0 }) as f64
                 })
                 .collect();
-            let rows = expected_documents(first) * self.distinct(context, &alias);
+            let asked: Vec<f64> = members
+                .iter()
+                .map(|member| expected_documents(&nodes[*member]))
+                .collect();
+            let rows = pass_documents(&asked) * self.distinct(context, &alias);
             let state =
                 Quantity::Scalar(head_tokens(first) as f64 + summary.mean() + state_tail as f64);
             let pass = &packed(&state, &questions, model.sliding_window)

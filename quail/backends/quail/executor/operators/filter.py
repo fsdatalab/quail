@@ -19,7 +19,7 @@ from quail.execution.finished import finished_rows, finished_table
 from quail.execution.ids import document_ids as arrow_ids
 from quail.execution.ids import id_positions
 from quail.execution.metrics import NodeMetrics, NodeResult
-from quail.execution.precondition import condition_columns
+from quail.execution.precondition import condition_columns, earlier_terms
 from quail.execution.result import filter_answer_table
 from quail.execution.rows import Rows
 from quail.execution.runtimes.filter import filter_scores, tested_table
@@ -321,38 +321,32 @@ class ConditionGate(SingleNodeOperator):
 
 
 class PreconditionGate(ConditionGate):
-    """A preconditioned node's test, asked as each document enters its stages.
+    """A node's precondition, decided as each document enters its stages.
 
-    The model is asked where the precondition is TRUE and, for a
-    short-circuit term of an OR, no earlier term passed. An AI filter
-    that drops rows keeps a document whatever the model answers while
-    its OR stays undecided, or once a term of the OR passed it: the OR's
-    alternative or an earlier AI filter. It drops an unasked document it
-    does not keep. Any other node skips an unasked document's stages, and
-    the document goes on to the next operator with its KV.
+    ``preconditioned`` says which documents the model is asked about and
+    which the node keeps whatever the model answers. An asked document
+    runs the node's stages. An unasked one the node keeps skips them and
+    goes on to the next operator with its KV; the node drops the rest.
 
-    A gate that reads only the table's columns decides every document
-    of the chain at once; one that reads earlier answers decides the
-    documents entering a stage together.
+    A gate that reads no answer of the chain decides every document of
+    the chain at once; any other decides the documents entering a stage
+    together.
     """
 
     @classmethod
     def build(cls, region, node, chain):
-        """Bind a node's conditions to the operators before it and the table."""
-        alias = node.alias if isinstance(node, AiFilter) else node.spec.aliases[0]
+        """Bind a node's conditions to the operators before it in the chain."""
         disjunction = getattr(node, "disjunction", None)
         terms = tuple(operator for operator in chain
                       if disjunction is not None and any(
                           getattr(member, "disjunction", None) == disjunction
                           for member in operator.nodes))
-        return cls(node, _producers(condition_columns(node), chain),
-                   region.context.sources.get(columns_key(alias)), terms,
-                   region.document_ids())
+        return cls(node, _producers(condition_columns(node), chain), terms, region)
 
-    def __init__(self, node, producers, columns, terms, ids):
-        super().__init__(node, producers, None, columns)
+    def __init__(self, node, producers, terms, region):
+        super().__init__(node, producers, None, None)
         self.terms = terms
-        self.ids = ids
+        self.region = region
         self.positions.update({
             id(term): {document: index for index, document in enumerate(term.ids)}
             for term in terms})
@@ -376,38 +370,40 @@ class PreconditionGate(ConditionGate):
         if self.producers or self.terms:
             documents = [document for document in documents
                          if document not in self.verdicts]
-        elif documents[0] not in self.verdicts:
-            documents = self.ids.tolist()
+        elif documents and documents[0] not in self.verdicts:
+            documents = self.region.document_ids().tolist()
         else:
             return
         if not documents:
             return
-        node = self.node
-        asked = self._holds(node.precondition, documents, True)
-        earlier = np.zeros(len(documents), bool)
-        if self.terms:
-            earlier = self._holds(node.alternative, documents, False) | np.fromiter(
-                (any(term.answers.get(self.positions[id(term)][document]) == [1]
-                     for term in self.terms) for document in documents),
-                bool, len(documents))
-        if getattr(node, "short_circuit", False):
-            asked &= ~earlier
-        if (not isinstance(node, AiFilter) or node.answer is not None
-                or node.disjunction is not None and not node.closes_disjunction):
-            kept = np.ones(len(documents), bool)
-        else:
-            kept = earlier | self._holds(node.alternative, documents, False)
+        found = self.region.preconditioned(self.node, self._rows(documents))
+        asked = pc.fill_null(found.asked, False).to_numpy(zero_copy_only=False)
+        kept = found.kept().to_numpy(zero_copy_only=False)
         verdicts = np.where(asked, None, np.where(kept, Stage.SKIP, Stage.DROP))
         self.verdicts.update(zip(documents, zip(verdicts.tolist(), kept.tolist())))
 
-    def _holds(self, condition, documents, default) -> np.ndarray:
-        """Whether condition is TRUE for each document; default without one."""
-        if condition is None:
-            return np.full(len(documents), default)
-        names = dict.fromkeys(reference.column for reference in condition.references)
-        held = accepts(condition, pa.table(
-            {name: self.read(name, documents) for name in names}))
-        return pc.fill_null(held, False).to_numpy(zero_copy_only=False)
+    def _rows(self, documents) -> Rows:
+        """Return the documents as rows carrying the chain's answers so far.
+
+        The rows hold each column an operator of the chain computes for
+        the node's conditions, and whether a term of the node's OR has
+        passed each document.
+        """
+        node = self.node
+        alias = node.alias if isinstance(node, AiFilter) else node.spec.aliases[0]
+        rows = Rows({alias: pa.array(documents, pa.int32())})
+        if self.terms:
+            earlier = earlier_terms(node, rows, alias, self.region.context)
+            passed = np.fromiter(
+                (any(term.answers.get(self.positions[id(term)][document]) == [1]
+                     for term in self.terms) for document in documents),
+                bool, len(documents))
+            if earlier is not None:
+                passed |= earlier.to_numpy(zero_copy_only=False)
+            rows = rows.with_column(node.disjunction, pa.array(passed))
+        for name in self.producers:
+            rows = rows.with_column(name, self.read(name, documents))
+        return rows
 
 
 def _producers(names, chain) -> dict:

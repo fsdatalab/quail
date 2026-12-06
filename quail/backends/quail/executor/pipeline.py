@@ -8,6 +8,8 @@ answered, since a step asks only the rows the steps before it kept.
 """
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 
 from quail.backends.quail.executor.operators.filter import (
     filter_result,
@@ -31,6 +33,8 @@ from quail.backends.quail.executor.region import pipeline_ids, pipeline_rows
 from quail.common.tokens import DocumentPrefixes
 from quail.execution.finished import report_outputs
 from quail.execution.ids import id_positions
+from quail.execution.precondition import is_preconditioned, may_ask, preconditioned
+from quail.execution.rows import Rows
 from quail.execution.runtimes.filter import FilterRuntime
 from quail.physical import (
     AiClassify,
@@ -104,6 +108,12 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
     of a packed pass. A join's anchors are the rows kept so far, and the
     classifications of its pairs follow it.
 
+    In a pipeline of several nodes, a group asks only the rows some
+    member's precondition may accept, and each member reads its answers
+    only for the rows its precondition accepts, once the steps before it
+    have answered. Its result holds every other row it keeps, with a
+    NULL answer.
+
     Args:
         state: The query's execution state.
         nodes: The pipeline's nodes, in order.
@@ -124,19 +134,27 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
     kept = np.arange(len(ids))
     results, groups, join, inputs = {}, {}, None, inputs or {}
     model_spec = state.loaded_model.model_spec
+    gated = context is not None and len(nodes) > 1
     for index, node in enumerate(nodes):
         kind = _kind(node)
         if kind in PACKED:
             if node.pass_group not in groups:
                 members = [member for member in nodes if _kind(member) in PACKED
                            and member.pass_group == node.pass_group]
-                group = ask.group(node.pass_group, kept)
-                groups[node.pass_group] = (members, group, kept[group.positions])
+                may = kept[_may_ask(members, alias, ids[kept], context)
+                           ] if gated else kept
+                group = ask.group(node.pass_group, may)
+                groups[node.pass_group] = (members, group, may[group.positions])
             members, group, answered = groups[node.pass_group]
-            at = np.searchsorted(answered, kept)
+            found = preconditioned(node, _node_inputs(node, results, inputs),
+                                   context) if gated else None
+            reads = kept if found is None else np.intersect1d(kept, _positions(
+                ids, id_positions(found.rows.ids[alias].filter(
+                    pc.fill_null(found.asked, False)))))
+            at = np.searchsorted(answered, reads)
             hit = at < len(answered)
-            hit[hit] = answered[at[hit]] == kept[hit]
-            asked, values = kept[hit], group.answers[members.index(node)][at[hit]]
+            hit[hit] = answered[at[hit]] == reads[hit]
+            asked, values = reads[hit], group.answers[members.index(node)][at[hit]]
             lead = node is members[0]
             cost = dict(tokens=group.tokens if lead else 0,
                         gpu_s=group.gpu_s if lead else 0.0,
@@ -147,8 +165,7 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
                     node, dict(enumerate([int(bit)] for bit in passed)),
                     cost["tokens"], ids[asked], gpu_s=cost["gpu_s"],
                     chunks=cost["chunks"])
-                report_outputs(node, results[node.node_id])
-                kept = asked[passed]
+                kept = _settled(node, found, results, ids, asked[passed], context)
                 continue
             suffix_tokens = group.suffix_tokens[members.index(node)]
             priors = [] if kind == "extract" else [
@@ -168,17 +185,16 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
                 if texts is None:
                     raise ValueError(f"AI.EXTRACT reads the text of {alias!r}, "
                                      f"which was not loaded")
-                found, keep = found_reads(values, model_spec.read_found)
+                read, keep = found_reads(values, model_spec.read_found)
                 answers, characters = read_texts(
                     values, keep, [prefixes[int(p)] for p in asked],
                     [texts[int(ids[p])] for p in asked],
                     len(node.spec.prompt_token_parts[0]),
                     state.loaded_model.tokenizer.token_bytes())
                 results[node.node_id] = read_result(node, ids[asked], SetReads(
-                    answers, characters, list(found), suffix_tokens=suffix_tokens,
+                    answers, characters, list(read), suffix_tokens=suffix_tokens,
                     **cost))
-            report_outputs(node, results[node.node_id])
-            kept = asked
+            kept = _settled(node, found, results, ids, asked, context)
             continue
         if kind == "condition":
             results[node.node_id] = FilterRuntime().execute(
@@ -200,6 +216,37 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
         if rows is not None:
             kept = _positions(ids, id_positions(rows.ids[alias]))
     return results
+
+
+def _may_ask(members, alias: str, documents, context) -> np.ndarray:
+    """Whether some member of a pass group may ask about each document."""
+    rows = Rows({alias: pa.array(documents, pa.int32())})
+    may = np.zeros(len(documents), bool)
+    for member in members:
+        may |= may_ask(member, rows, context).to_numpy(zero_copy_only=False)
+    return may
+
+
+def _settled(node, found, results, ids, kept, context) -> np.ndarray:
+    """Finish a packed node's result; return the positions the node keeps.
+
+    Args:
+        node: The node.
+        found: Its Preconditioned, or None for a node that asks every row.
+        results: Node id -> NodeResult; the node's is over the rows asked.
+        ids: The document ids the pipeline reads.
+        kept: The positions the node keeps of the rows it asked.
+        context: The execution context, or None.
+    """
+    if found is not None:
+        results[node.node_id] = found.expanded(results[node.node_id])
+        alias = node.document_aliases[0]
+        rows = results[node.node_id].outputs[f"rows:{alias}"]
+        kept = _positions(ids, id_positions(rows.ids[alias]))
+    if context is not None:
+        context.hold_answers(results[node.node_id].outputs)
+    report_outputs(node, results[node.node_id])
+    return kept
 
 
 class SetChain:
@@ -238,7 +285,11 @@ class SetChain:
         last = self.nodes[-1]
         ending = (self.groups.get(last.pass_group) if _kind(last) in PACKED
                   else None)
-        self.ending = ending if ending and len(ending.passes) == 1 else None
+        gated = len(nodes) > 1 and any(
+            is_preconditioned(node) for node in nodes
+            if _kind(node) in PACKED and node.pass_group == last.pass_group)
+        self.ending = (ending if ending and len(ending.passes) == 1 and not gated
+                       else None)
         first_filter = next((node for node in nodes if isinstance(node, AiFilter)),
                             None)
         self.stop_groups = (None if first_filter is None or self.ending is None

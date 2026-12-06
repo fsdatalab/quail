@@ -213,6 +213,14 @@ class ModelOperator(ABC):
     def results(self) -> dict:
         """Return the results close built, by node id."""
 
+    @abstractmethod
+    def keep_results(self, results) -> None:
+        """Replace the results close built with ones over every row read.
+
+        Args:
+            results: Node id -> NodeResult, for each of the operator's nodes.
+        """
+
 
 class ColumnOperator:
     """Settled output columns available to conditions in a chain."""
@@ -263,6 +271,9 @@ class SingleNodeOperator(ModelOperator):
     def results(self) -> dict:
         """Return the result keyed by physical node ID."""
         return {self.node.node_id: self.result_value}
+
+    def keep_results(self, results) -> None:
+        self.result_value = results[self.node.node_id]
 
 
 def operator_label(word: str, nodes) -> str:
@@ -386,7 +397,7 @@ def stage_slices(operators) -> list:
     return slices
 
 
-def close_operators(operators, every, spans, tokens, stats) -> dict:
+def close_operators(operators, every, spans, tokens, stats, closed=None) -> dict:
     """Read each operator's answers and build its nodes' results.
 
     The first operator with stages receives the document token costs,
@@ -400,6 +411,10 @@ def close_operators(operators, every, spans, tokens, stats) -> dict:
         spans: Per-chunk row counts and timing events.
         tokens: Fresh token count of the whole run.
         stats: Packing time and prefix-sharing counts.
+        closed: Callable(results so far, an operator's results) -> the
+            operator's results with the rows it was not asked about, or
+            None to keep each result as its operator closed it. The
+            operators after it read the results it returns.
 
     Returns:
         Node id -> NodeResult, for every operator's nodes.
@@ -411,11 +426,15 @@ def close_operators(operators, every, spans, tokens, stats) -> dict:
     remainder = tokens - sum(own[index] or 0 for index in staged[1:])
     results = {}
     for index, (operator, (low, high)) in enumerate(zip(operators, slices)):
-        results.update(operator.close(
+        found = operator.close(
             remainder if staged and index == staged[0] else (own[index] or 0),
             stage_spans(spans, low, high),
             stats if staged and index == staged[0] else {},
-            low))
+            low)
+        if closed is not None:
+            found = closed(results, found)
+            operator.keep_results(found)
+        results.update(found)
     return results
 
 

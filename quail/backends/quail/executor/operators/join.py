@@ -252,6 +252,9 @@ class JoinOperator(ModelOperator):
         """Return results for every join predicate in the group."""
         return self._results
 
+    def keep_results(self, results) -> None:
+        self._results = dict(results)
+
 
 def settled_pairs(node, anchor_id, partner_tuples) -> list:
     """The finished rows of an anchor's pairs a join answered true.

@@ -240,6 +240,115 @@ tagged_struct! {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AskedRows {
+    precondition: Option<ValueExpression>,
+    alternative: Option<ValueExpression>,
+    disjunction: Option<String>,
+    short_circuit: bool,
+    keeps_unasked: bool,
+}
+
+impl AskedRows {
+    pub fn of_column(precondition: Option<&ValueExpression>) -> Self {
+        AskedRows {
+            precondition: precondition.cloned(),
+            keeps_unasked: true,
+            ..AskedRows::default()
+        }
+    }
+
+    pub fn of_filter(
+        precondition: Option<&ValueExpression>,
+        alternative: Option<&ValueExpression>,
+        answer: Option<&String>,
+        disjunction: Option<&String>,
+        short_circuit: bool,
+    ) -> Self {
+        AskedRows {
+            precondition: precondition.cloned(),
+            alternative: alternative.cloned(),
+            disjunction: disjunction.cloned(),
+            short_circuit,
+            keeps_unasked: answer.is_some(),
+        }
+    }
+
+    fn undecided(&self) -> (Option<&ValueExpression>, Option<&String>) {
+        if self.short_circuit {
+            (self.alternative.as_ref(), self.disjunction.as_ref())
+        } else {
+            (None, None)
+        }
+    }
+
+    fn within(&self, read: &AskedRows) -> bool {
+        let same = |theirs: Option<&ValueExpression>, ours: Option<&ValueExpression>| {
+            theirs.is_none_or(|theirs| Some(theirs) == ours)
+        };
+        let (theirs, ours) = (read.undecided(), self.undecided());
+        same(read.precondition.as_ref(), self.precondition.as_ref())
+            && same(theirs.0, ours.0)
+            && theirs.1.is_none_or(|name| Some(name) == ours.1)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReadRows {
+    document_head: Option<Vec<i64>>,
+    every: bool,
+    asked: Vec<AskedRows>,
+    split: Vec<String>,
+}
+
+impl ReadRows {
+    pub fn read(&mut self, document_head: &[i64], asked: &AskedRows, closes_or: bool) -> bool {
+        if self.document_head.as_deref() != Some(document_head) {
+            let mut split = std::mem::take(&mut self.split);
+            split.extend(
+                self.asked
+                    .iter()
+                    .filter_map(|read| read.disjunction.clone()),
+            );
+            *self = ReadRows {
+                document_head: Some(document_head.to_vec()),
+                split,
+                ..ReadRows::default()
+            };
+        }
+        let resident = self.every || self.asked.iter().any(|read| asked.within(read));
+        let whole = asked
+            .disjunction
+            .as_ref()
+            .is_none_or(|name| !self.split.contains(name));
+        let opens = !self
+            .asked
+            .iter()
+            .any(|read| read.disjunction.is_some() && read.disjunction == asked.disjunction);
+        let asks_every = asked.precondition.is_none()
+            && (!asked.short_circuit || (asked.alternative.is_none() && whole && opens));
+        let returns_asked = !asked.keeps_unasked
+            && asked.alternative.is_none()
+            && whole
+            && (closes_or || asked.disjunction.is_none());
+        self.every |= asks_every || returns_asked;
+        self.asked.push(asked.clone());
+        resident
+    }
+}
+
+impl FilterPredicate {
+    pub fn asked_rows(&self) -> AskedRows {
+        AskedRows::of_filter(
+            self.precondition.as_ref(),
+            self.alternative.as_ref(),
+            self.answer.as_ref(),
+            self.disjunction.as_ref(),
+            self.short_circuit,
+        )
+    }
+}
+
 tagged_struct! {
     Equality(EqualityFields, EqualityTagged) = "quail.common.expressions.Equality" | "quail.logical.expressions.Equality" {
         left: ValueExpression,
@@ -806,6 +915,67 @@ mod tests {
             let schema = Schema { ipc: ipc.into() };
             assert!(schema.names().unwrap_err().message().starts_with(message));
         }
+    }
+
+    fn column(name: &str) -> ValueExpression {
+        let tag = "quail.common.expressions.ColumnRef";
+        let text =
+            format!(r#"{{"type":"{tag}","alias":"r","provider":"reviews","column":"{name}"}}"#);
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn or_term(alternative: Option<&ValueExpression>) -> AskedRows {
+        AskedRows::of_filter(None, alternative, None, Some(&"or".to_string()), true)
+    }
+
+    #[test]
+    fn a_member_reads_resident_rows_only_under_a_precondition_an_earlier_member_asked() {
+        let (long, short) = (column("long"), column("short"));
+        let mut read = ReadRows::default();
+        assert!(!read.read(&[1], &AskedRows::of_column(Some(&long)), false));
+        assert!(read.read(&[1], &AskedRows::of_column(Some(&long)), false));
+        assert!(!read.read(&[1], &AskedRows::of_column(Some(&short)), false));
+        assert!(!read.read(&[1], &AskedRows::of_column(None), false));
+        assert!(read.read(&[1], &AskedRows::of_column(Some(&column("new"))), false));
+    }
+
+    #[test]
+    fn the_rows_a_preconditioned_filter_returns_are_resident_for_every_later_member() {
+        let long = column("long");
+        let answer = "answer".to_string();
+        let returns = AskedRows::of_filter(Some(&long), None, None, None, false);
+        let keeps = AskedRows::of_filter(Some(&long), None, Some(&answer), None, false);
+        for (filter, resident) in [(returns, true), (keeps, false)] {
+            let mut read = ReadRows::default();
+            assert!(!read.read(&[1], &filter, false));
+            assert_eq!(
+                read.read(&[1], &AskedRows::of_column(None), false),
+                resident
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_or_term_reads_resident_rows_and_a_closed_or_leaves_every_row_read() {
+        let mut read = ReadRows::default();
+        assert!(!read.read(&[1], &or_term(None), false));
+        assert!(read.read(&[1], &or_term(None), true));
+        assert!(read.read(&[1], &AskedRows::of_column(None), false));
+
+        let long = column("long");
+        let mut read = ReadRows::default();
+        assert!(!read.read(&[1], &or_term(Some(&long)), false));
+        assert!(read.read(&[1], &or_term(Some(&long)), true));
+        assert!(!read.read(&[1], &AskedRows::of_column(None), false));
+    }
+
+    #[test]
+    fn a_new_document_head_reads_fresh_rows_and_an_or_split_across_heads_stays_unread() {
+        let mut read = ReadRows::default();
+        assert!(!read.read(&[1], &or_term(None), false));
+        assert!(!read.read(&[2], &or_term(None), true));
+        assert!(!read.read(&[2], &AskedRows::of_column(None), false));
+        assert!(read.read(&[2], &AskedRows::of_column(None), false));
     }
 
     #[test]
