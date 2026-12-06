@@ -448,16 +448,16 @@ def _close_workers():
 atexit.register(_close_workers)
 
 
-def _ensure_workers(gpus, configuration):
-    """Return live workers for the configuration, replacing any others.
+def _ensure_workers(gpus, config):
+    """Return live workers for the config, replacing any others.
 
     Args:
         gpus: How many GPUs, one worker process each.
-        configuration: The model, device, backend, and GPU count the
+        config: The model, device, backend, and GPU count the
             workers load.
     """
     global _WORKERS
-    if (_WORKERS is None or _WORKERS[0] != configuration
+    if (_WORKERS is None or _WORKERS[0] != config
             or not _WORKERS[1].alive()):
         _close_workers()
         workers = _quail_native.Workers(gpus)
@@ -467,7 +467,7 @@ def _ensure_workers(gpus, configuration):
         except BaseException:
             workers.close()
             raise
-        _WORKERS = (configuration, workers)
+        _WORKERS = (config, workers)
     return _WORKERS[1]
 
 

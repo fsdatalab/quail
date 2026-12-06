@@ -58,7 +58,12 @@ SYNONYMS = {
     "survival": ("expected_survival",),
     "ports": ("frontier",),
     "run": ("arm",),
+    "precondition": ("guard",),
+    "preconditions": ("guards",),
+    "preconditioned": ("guarded",),
 }
+# words allowed alone (e.g. loop/slice counts `n` or JSON `number`) but not as prefixes
+MULTIWORD_ONLY = frozenset({"n", "number"})
 # whole identifiers that name a concept the project calls something else
 RENAMED = {
     "live": "expected_rows",
@@ -171,10 +176,13 @@ def _canonical(identifier: str) -> str:
     counted = COUNT_SUFFIX.match(identifier)
     if counted:
         return f"{counted.group(1)}num_{counted.group(2)}"
+    stripped = identifier.strip("_")
+    if not stripped:
+        return identifier
     prefix = identifier[:len(identifier) - len(identifier.lstrip("_"))]
     suffix = identifier[len(identifier.rstrip("_")):]
-    words = identifier.strip("_").split("_")
-    if len(words) == 1:
+    words = stripped.split("_")
+    if len(words) == 1 and words[0] in MULTIWORD_ONLY:
         return identifier
     replaced = []
     for word in words:
