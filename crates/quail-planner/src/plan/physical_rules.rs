@@ -142,7 +142,7 @@ fn packed_kind(node: &PhysicalNode) -> Option<&'static str> {
         PhysicalNode::AiFilter(_) => Some("filter"),
         PhysicalNode::AiClassify(_) if node.spec_aliases().len() != 2 => Some("label"),
         PhysicalNode::AiExtract(_) => Some("extract"),
-        PhysicalNode::AiScore(_) if !node.document_aliases().is_empty() => Some("score"),
+        PhysicalNode::AiScore(_) if node.spec_aliases().len() == 1 => Some("score"),
         _ => None,
     }
 }
@@ -192,25 +192,13 @@ fn set_pass_groups(
                 .iter()
                 .map(|member| expected_documents(&nodes[*member]))
                 .collect();
-            let mut kept: Vec<f64> = rows
-                .windows(2)
-                .map(|pair| {
-                    if pair[0] != 0.0 {
-                        pair[1] / pair[0]
-                    } else {
-                        1.0
-                    }
-                })
-                .collect();
-            kept.push(1.0);
             let questions: Vec<i64> = chain
                 .iter()
                 .map(|member| pass_question_tokens(&nodes[*member], state_tail))
                 .collect();
             let chosen = choose_pass_groups(
                 &questions,
-                &kept,
-                rows[0],
+                &rows,
                 state + summary.mean(),
                 state as i64 + summary.maximum,
                 model,

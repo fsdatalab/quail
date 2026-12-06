@@ -19,9 +19,11 @@ from quail.execution.finished import finished_rows, finished_table
 from quail.execution.ids import document_ids as arrow_ids
 from quail.execution.ids import id_positions
 from quail.execution.metrics import NodeMetrics, NodeResult
+from quail.execution.precondition import condition_columns, earlier_terms
 from quail.execution.result import filter_answer_table
 from quail.execution.rows import Rows
 from quail.execution.runtimes.filter import filter_scores, tested_table
+from quail.physical import AiFilter
 from quail.progress import answer_sink
 
 NAN_KEY = ("NaN",)
@@ -75,12 +77,30 @@ class FilterOperator(SingleNodeOperator):
         self.finished = []
         self.priors, self.prior_tables = [], []
 
+    @property
+    def tested_columns(self) -> tuple:
+        """The filter's answer column, when it returns one."""
+        answer = getattr(self.node, "answer", None)
+        return () if answer is None else (answer,)
+
+    def tested_values(self, column, positions):
+        """Read the filter's answers at positions, NULL where it was not asked."""
+        return pa.array([bool(self.answers[position][0])
+                         if position in self.answers else None
+                         for position in positions], pa.bool_())
+
     @staticmethod
     def prepare_group(operators):
-        """Retain the common question preamble across consecutive filters."""
+        """Retain the common question preamble across consecutive filters.
+
+        A filter that may skip a document does not write the preamble for
+        the filters after it, so they each write their whole question.
+        """
+        frames = operators[0].frames and all(
+            operator.precondition_gate is None for operator in operators[:-1])
         stages = filter_stages(
             [operator.node.question_token_ids for operator in operators],
-            operators[0].stages[0].readout, operators[0].frames)
+            operators[0].stages[0].readout, frames)
         for operator, stage in zip(operators, stages):
             operator.stages = [stage]
             operator._keep_answer()
@@ -89,12 +109,23 @@ class FilterOperator(SingleNodeOperator):
         """Advance a document on the answer the filter keeps: no when negated.
 
         A filter that returns its answer keeps every document, so the next
-        operator asks about each from the same KV.
+        operator asks about each from the same KV; a gated filter also
+        keeps each document its gate keeps. Either records the answer as it
+        lands, for a later operator's precondition or term of its OR.
         """
-        if getattr(self.node, "answer", None) is not None:
-            self.stages[0].decide = lambda _, row: True
-        elif self.node.negated:
-            self.stages[0].decide = lambda _, row: not any(row)
+        node, gate = self.node, self.precondition_gate
+        answer = getattr(node, "answer", None)
+        if answer is None and gate is None:
+            if node.negated:
+                self.stages[0].decide = lambda _, row: not any(row)
+            return
+
+        def keep(anchor, row):
+            passed = bool(row[0]) != node.negated
+            self.answers[anchor] = [int(passed)]
+            return passed or answer is not None or gate.keeps(self.ids[anchor])
+
+        self.stages[0].decide = keep
 
     def settle(self, document, survived, row):
         self.finished.append((document, survived, bool(row[0]) if len(row) else None))
@@ -106,17 +137,23 @@ class FilterOperator(SingleNodeOperator):
         "documents"}``, where ``documents`` lists ``[document id, stage,
         passed]`` per document. The documents that passed are the rows
         of the filter's rows port. A filter that returns its answer keeps
-        every document, with its answer.
+        every document, with its answer. A filter that leaves its OR
+        undecided returns no rows, which its whole result gives.
         """
         finished, self.finished = self.finished, []
         if getattr(self.node, "answer", None) is not None:
             return self._answered_rows(finished)
         sink = answer_sink()
-        if sink is not None and finished:
+        gated = self.precondition_gate is not None
+        documents = [[int(self.ids[document]), 0,
+                      answer != self.node.negated if gated else survived]
+                     for document, survived, answer in finished
+                     if not gated or answer is not None]
+        if sink is not None and documents:
             sink({"kind": "filter", "node": self.node.node_id,
-                  "alias": self.node.alias, "stages": 1,
-                  "documents": [[int(self.ids[document]), 0, passed]
-                                for document, passed, _ in finished]})
+                  "alias": self.node.alias, "stages": 1, "documents": documents})
+        if self.node.disjunction is not None and not self.node.closes_disjunction:
+            return []
         passed = [document for document, survived, _ in finished if survived]
         return passed_rows(self.node, self.node.alias,
                            [self.ids[document] for document in passed])
@@ -146,8 +183,7 @@ class FilterOperator(SingleNodeOperator):
         """Record filter answers and leave token accounting to the region."""
         for stage in every:
             for document, row in stage.items():
-                self.answers.setdefault(document, []).append(
-                    int(bool(row[0]) != self.node.negated))
+                self.answers[document] = [int(bool(row[0]) != self.node.negated)]
         return len(self.answers) * (len(self.stages[0].suffixes[0])
                                     + self.frame_tokens
                                     + self.canvas_tokens)
@@ -187,16 +223,10 @@ class ConditionGate(SingleNodeOperator):
         """Bind a condition to the operators computing its columns and the table."""
         node = nodes[0]
         source_id = node.inputs[0].source.node_id
-        producers = {}
-        for name in node.tested_columns:
-            operator = next((operator for operator in reversed(chain)
-                             if name in operator.tested_columns), None)
-            if operator is not None:
-                producers[name] = operator
         source = next(operator for operator in reversed(chain)
                       if any(member.node_id == source_id
                              for member in operator.nodes))
-        return cls(node, producers, source,
+        return cls(node, _producers(node.tested_columns, chain), source,
                    region.context.sources.get(columns_key(node.aliases[0])),
                    region.document_ids)
 
@@ -288,6 +318,103 @@ class ConditionGate(SingleNodeOperator):
             return filter_scores(self.node, rows)
         return filter_scores(self.node, rows, tested_table(
             self.node, rows, lambda name, ids: self.read(name, ids.to_pylist())))
+
+
+class PreconditionGate(ConditionGate):
+    """A node's precondition, decided as each document enters its stages.
+
+    ``preconditioned`` says which documents the model is asked about and
+    which the node keeps whatever the model answers. An asked document
+    runs the node's stages. An unasked one the node keeps skips them and
+    goes on to the next operator with its KV; the node drops the rest.
+
+    A gate that reads no answer of the chain decides every document of
+    the chain at once; any other decides the documents entering a stage
+    together.
+    """
+
+    @classmethod
+    def build(cls, region, node, chain):
+        """Bind a node's conditions to the operators before it in the chain."""
+        disjunction = getattr(node, "disjunction", None)
+        terms = tuple(operator for operator in chain
+                      if disjunction is not None and any(
+                          getattr(member, "disjunction", None) == disjunction
+                          for member in operator.nodes))
+        return cls(node, _producers(condition_columns(node), chain), terms, region)
+
+    def __init__(self, node, producers, terms, region):
+        super().__init__(node, producers, None, None)
+        self.terms = terms
+        self.region = region
+        self.positions.update({
+            id(term): {document: index for index, document in enumerate(term.ids)}
+            for term in terms})
+        self.verdicts = {}
+
+    def decide(self, keys):
+        """Decide the documents of keys together; return the keys asked."""
+        self._decide([key[1] for key in keys])
+        return [key for key in keys if self.verdicts[key[1]][0] is None]
+
+    def gate(self, key):
+        self._decide([key[1]])
+        return self.verdicts[key[1]][0]
+
+    def keeps(self, document) -> bool:
+        """Whether the node keeps the document whatever the model answers."""
+        return self.verdicts[document][1]
+
+    def _decide(self, documents) -> None:
+        """Record each undecided document's verdict and whether the node keeps it."""
+        if self.producers or self.terms:
+            documents = [document for document in documents
+                         if document not in self.verdicts]
+        elif documents and documents[0] not in self.verdicts:
+            documents = self.region.document_ids().tolist()
+        else:
+            return
+        if not documents:
+            return
+        found = self.region.preconditioned(self.node, self._rows(documents))
+        asked = pc.fill_null(found.asked, False).to_numpy(zero_copy_only=False)
+        kept = found.kept().to_numpy(zero_copy_only=False)
+        verdicts = np.where(asked, None, np.where(kept, Stage.SKIP, Stage.DROP))
+        self.verdicts.update(zip(documents, zip(verdicts.tolist(), kept.tolist())))
+
+    def _rows(self, documents) -> Rows:
+        """Return the documents as rows carrying the chain's answers so far.
+
+        The rows hold each column an operator of the chain computes for
+        the node's conditions, and whether a term of the node's OR has
+        passed each document.
+        """
+        node = self.node
+        alias = node.alias if isinstance(node, AiFilter) else node.spec.aliases[0]
+        rows = Rows({alias: pa.array(documents, pa.int32())})
+        if self.terms:
+            earlier = earlier_terms(node, rows, alias, self.region.context)
+            passed = np.fromiter(
+                (any(term.answers.get(self.positions[id(term)][document]) == [1]
+                     for term in self.terms) for document in documents),
+                bool, len(documents))
+            if earlier is not None:
+                passed |= earlier.to_numpy(zero_copy_only=False)
+            rows = rows.with_column(node.disjunction, pa.array(passed))
+        for name in self.producers:
+            rows = rows.with_column(name, self.read(name, documents))
+        return rows
+
+
+def _producers(names, chain) -> dict:
+    """Map each column name to the last operator of chain that computes it."""
+    producers = {}
+    for name in names:
+        operator = next((operator for operator in reversed(chain)
+                         if name in operator.tested_columns), None)
+        if operator is not None:
+            producers[name] = operator
+    return producers
 
 
 def _hashable(value):

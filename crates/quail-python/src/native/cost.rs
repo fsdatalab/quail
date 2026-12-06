@@ -155,8 +155,7 @@ impl CostModel {
     fn choose_pass_groups(
         &self,
         question_tokens: Vec<i64>,
-        selectivities: Vec<f64>,
-        rows: f64,
+        rows: Vec<f64>,
         state_tokens: f64,
         longest_state: i64,
         model: &str,
@@ -167,8 +166,7 @@ impl CostModel {
     ) -> PyResult<Vec<usize>> {
         packing::choose_pass_groups(
             &question_tokens,
-            &selectivities,
-            rows,
+            &rows,
             state_tokens,
             longest_state,
             self.model(model)?,

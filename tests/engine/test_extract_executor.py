@@ -35,6 +35,7 @@ from quail.backends.quail.executor.region import RegionExecution
 from quail.backends.quail.executor.state import LoadedModelState, QueryExecutionState
 from quail.backends.quail.worker import _execution_state
 from quail.builtins import built_in_registry
+from quail.execution.runner import ExecutionContext
 from quail.physical import (
     AiExtract,
     AiFilter,
@@ -50,7 +51,7 @@ def execute_extractions(state, nodes, inputs) -> dict:
     """Run extraction nodes alone over the documents, as a region runs them."""
     region = RegionExecution(
         SimpleNamespace(query=state, operator_types=operator_types()),
-        SimpleNamespace(sources={}, state={
+        ExecutionContext(runtimes={}, state={
             "documents": inputs["documents"], "texts": inputs["texts"],
             "gpu_timing": inputs.get("gpu_timing", False)}))
     return region.run(nodes, {node.node_id: {"input:0": inputs["document_ids"]}

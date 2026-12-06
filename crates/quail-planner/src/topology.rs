@@ -393,10 +393,6 @@ impl PhysicalNode {
             PhysicalNode::Filter(node) if node.attributes.aliases.len() == 1 => {
                 node.attributes.aliases.clone()
             }
-            PhysicalNode::AiScore(node) => match &node.attributes.spec {
-                Some(spec) if spec.state_tail_tokens != 0 => vec![spec.aliases[0].clone()],
-                _ => Vec::new(),
-            },
             _ if self.is_inference() => self.spec_aliases().into_iter().take(1).collect(),
             _ => Vec::new(),
         }
@@ -442,8 +438,25 @@ impl PhysicalNode {
         mine == theirs
     }
 
+    fn asks_partners(&self) -> bool {
+        match self {
+            PhysicalNode::AiJoin(_) => true,
+            PhysicalNode::AiScore(_) | PhysicalNode::AiClassify(_) => {
+                self.spec_aliases().len() == 2
+            }
+            PhysicalNode::AiFilter(node) => node.attributes.attention == "tree",
+            _ => false,
+        }
+    }
+
+    fn scores_one_table(&self) -> bool {
+        matches!(self, PhysicalNode::AiScore(_)) && self.spec_aliases().len() == 1
+    }
+
     pub fn can_follow(&self, previous: &PhysicalNode, first: &PhysicalNode) -> bool {
-        if self.runs_alone() {
+        if (self.scores_one_table() && (previous.asks_partners() || first.asks_partners()))
+            || (self.asks_partners() && previous.scores_one_table() && previous.id() != first.id())
+        {
             return false;
         }
         match self {
@@ -452,10 +465,10 @@ impl PhysicalNode {
                 if matches!(previous, PhysicalNode::AiJoin(_)) {
                     return self.classifies_join(previous);
                 }
-                node.attributes
-                    .spec
-                    .as_ref()
-                    .is_some_and(|spec| spec.aliases.len() != 2)
+                !node
+                    .inputs
+                    .iter()
+                    .any(|input| input.source.port.starts_with("join_answers:"))
                     && self.document_head() == first.document_head()
             }
             PhysicalNode::AiExtract(node) => {
@@ -473,9 +486,6 @@ impl PhysicalNode {
     }
 
     pub fn can_precede(&self, consumer: &PhysicalNode) -> bool {
-        if self.runs_alone() {
-            return false;
-        }
         match self {
             PhysicalNode::AiJoin(node) => match consumer {
                 PhysicalNode::AiJoin(next) => {
@@ -497,14 +507,23 @@ impl PhysicalNode {
             PhysicalNode::AiExtract(node) => node.attributes.precondition.as_ref(),
             PhysicalNode::AiMap(node) => node.attributes.precondition.as_ref(),
             PhysicalNode::AiSaeFeatures(node) => node.attributes.precondition.as_ref(),
+            PhysicalNode::AiScore(node) => node.attributes.precondition.as_ref(),
             _ => None,
         }
     }
 
-    pub fn runs_alone(&self) -> bool {
-        let ored = matches!(self, PhysicalNode::AiFilter(node)
-            if node.attributes.disjunction.is_some());
-        self.precondition().is_some() || self.alternative().is_some() || ored
+    pub fn asked_rows(&self) -> Option<AskedRows> {
+        match self {
+            PhysicalNode::AiFilter(node) => Some(AskedRows::of_filter(
+                node.attributes.precondition.as_ref(),
+                node.attributes.alternative.as_ref(),
+                node.attributes.answer.as_ref(),
+                node.attributes.disjunction.as_ref(),
+                node.attributes.short_circuit,
+            )),
+            _ if self.document_aliases().is_empty() => None,
+            _ => Some(AskedRows::of_column(self.precondition())),
+        }
     }
 
     pub fn answer(&self) -> Option<&String> {
@@ -822,7 +841,21 @@ pub fn resident_inputs(nodes: &[PhysicalNode], pipelines: &Pipelines) -> BTreeSe
             continue;
         };
         if members[0] != index {
-            resident.insert(node.id().to_string());
+            let mut read = ReadRows::default();
+            for member in members {
+                let member = &nodes[*member];
+                let Some(asked) = member.asked_rows() else {
+                    continue;
+                };
+                let closes = matches!(member, PhysicalNode::AiFilter(filter)
+                    if filter.attributes.closes_disjunction);
+                if read.read(&[], &asked, closes) && member.id() == node.id() {
+                    resident.insert(node.id().to_string());
+                }
+                if member.id() == node.id() {
+                    break;
+                }
+            }
             continue;
         }
         let alias = node.document_aliases()[0].clone();

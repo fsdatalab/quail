@@ -20,8 +20,8 @@ use crate::operators::predicate_asked_fraction;
 use crate::operators::{Operators, SemanticColumn};
 use crate::pricing::plan_statistics::plan_prompts;
 use crate::pricing::search::{
-    ASK, StepKey, StepPricing, default_order_rule, label_calls, order_steps, resident_after,
-    table_steps,
+    ASK, StepKey, StepPricing, TableStep, default_order_rule, label_calls, order_steps,
+    resident_steps, table_steps,
 };
 use crate::prompts::lowering::LoweredPrompt;
 use crate::prompts::prompt_layout;
@@ -100,6 +100,13 @@ fn refuse_unpriced(found: &Operators) -> Result<(), CompileError> {
                 ));
             }
         }
+    }
+    if let Some(column) = found.scores.first() {
+        return not_priced(format!(
+            "the speed of light estimate does not price the score column {}; it prices \
+             AI.CLASSIFY, AI.EXTRACT, AI.SAE_FEATURES, and AI.MAP columns",
+            repr_str(&column.name)
+        ));
     }
     for (_, tests) in &found.column_filters {
         for test in tests {
@@ -813,7 +820,6 @@ impl<'a, 'c> Estimate<'a, 'c> {
                 &asks,
                 &StepPricing::Estimate {
                     mean_tokens: self.pre as f64 + mean,
-                    chunk: self.chunk,
                 },
                 self.context,
             )?;
@@ -844,14 +850,15 @@ impl<'a, 'c> Estimate<'a, 'c> {
                 }
                 reached = Some(found);
             }
-            let mut previous: Option<usize> = None;
+            let ordered_steps: Vec<&TableStep> =
+                ordered.iter().map(|index| &steps[*index]).collect();
+            let resident = resident_steps(&ordered_steps);
             for (place, index) in ordered.iter().enumerate() {
                 if let Some(reached) = &reached {
                     rows = reached[place].clone();
                 }
                 let step = &steps[*index];
-                let first = previous.is_none_or(|previous| !resident_after(&steps[previous], step));
-                previous = Some(*index);
+                let first = !resident[place];
                 let (passed, stage_work, asked) = match &step.key {
                     StepKey::Position(position) => {
                         let predicate = &predicates[*position];

@@ -1,0 +1,1868 @@
+"""Qwen4 MoE forward pass over the vendored vLLM model weights.
+
+Layers alternate three Gated DeltaNet layers and one Qwen Sparse
+Attention (QSA) layer across four HyperConnection (HC) residual streams,
+each followed by a 256-expert FP8 MoE block with a gated BF16 shared
+expert. Layer 2 (index 1) folds a host-offloaded 20B N-gram embedding
+table (PLE) into the four streams via a gated projection and dilated
+short convolution. The final HyperConnection mixer collapses the four
+streams into the output hidden state for the LM head.
+"""
+
+from __future__ import annotations
+
+import math
+from contextlib import ExitStack
+
+from quail.backends.quail.executor.attention import Engine
+from quail.backends.quail.executor.gdn import (
+    _pool_delta_rule,
+    gdn_core,
+    gdn_prefill_backend,
+)
+from quail.backends.quail.executor.models.base import ModelPipeline, overlaid_rows
+from quail.backends.quail.executor.models.qwen3_5_kernels import (
+    fp8_linear,
+    gdn_gated_norm,
+    is_static_fp8,
+    qkv_gemma_norm_rope_gate,
+    sigmoid_gate,
+    silu_mul,
+)
+from quail.backends.quail.executor.models.qwen4_kernels import (
+    GatedSharedMoEOutput,
+    gdn_fused_gather_conv_prep,
+    gdn_scatter_gated_norm,
+    gdn_suffix1_readonly,
+    grouped_gemma_rmsnorm,
+    hc_combine,
+    hc_combine_norm,
+    hc_gate_mix,
+    hc_silu,
+    hc_up_gate_mix_triton,
+    ple_conv_phase,
+    ple_gate,
+    ple_lookup_uva,
+    ple_ngram_ids,
+    qsa_flashinfer_primts_prefill,
+    qsa_grouped_sparse_paged_attention,
+    qsa_index_q_norm_rope,
+    qsa_select_blocks,
+    qsa_sparse_paged_attention,
+    qsa_update_indexer_cache,
+)
+from quail.backends.quail.executor.moe import init_moe_workspace
+from quail.common.budgets import kernel_index_cap
+
+_HC_TRITON_UP_MIN_ROWS = 512
+_B200_SHARED_OVERLAP_MIN_ROWS = 8192
+_H100_GROUPED_QSA_MAX_SEQ_LEN = 65536
+
+
+def _gemma_norm_cpu(x, weight, eps: float):
+    import torch
+
+    xf = x.float()
+    rrms = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
+    return (xf * rrms * (1.0 + weight.float())).to(x.dtype)
+
+
+def _apply_partial_rope_cpu(rotary_emb, positions, tensor):
+    import torch
+
+    rows, num_heads, head_dim = tensor.shape
+    rotary_dim = int(rotary_emb.rotary_dim)
+    half_rot = rotary_dim // 2
+    positions_1d = positions[0] if positions.ndim == 2 else positions
+    cache = rotary_emb.cos_sin_cache[positions_1d.long()].float()
+    cos = cache[:, :half_rot].unsqueeze(1)
+    sin = cache[:, half_rot:2 * half_rot].unsqueeze(1)
+    x1 = tensor[..., :half_rot].float()
+    x2 = tensor[..., half_rot:rotary_dim].float()
+    r1 = (x1 * cos - x2 * sin).to(tensor.dtype)
+    r2 = (x2 * cos + x1 * sin).to(tensor.dtype)
+    if rotary_dim < head_dim:
+        return torch.cat((r1, r2, tensor[..., rotary_dim:]), dim=-1)
+    return torch.cat((r1, r2), dim=-1)
+
+
+def _ple_ngram_ids_cpu(
+    input_ids,
+    query_start_loc,
+    ngram_context,
+    layer_multipliers,
+    vocab_sizes,
+    vocab_offsets,
+    eos_token_id: int,
+    heads_per_ngram: int,
+):
+    import torch
+
+    flat_ids = input_ids.reshape(-1).long()
+    qsl = query_start_loc.long()
+    num_reqs = qsl.numel() - 1
+    num_tokens = flat_ids.shape[0]
+    context_len = ngram_context.shape[1]
+    ngram_size = context_len + 1
+    ngram_heads = context_len * heads_per_ngram
+    out = torch.empty(
+        (num_tokens, ngram_heads), dtype=torch.int64, device=flat_ids.device
+    )
+    mult = layer_multipliers.long()
+    sizes = vocab_sizes.long()
+    offsets = vocab_offsets.long()
+    for req in range(num_reqs):
+        start = int(qsl[req].item())
+        end = int(qsl[req + 1].item())
+        if end <= start:
+            continue
+        seq = torch.cat((ngram_context[req].long(), flat_ids[start:end]), dim=0)
+        for j in range(end - start):
+            position = context_len + j
+            cur = seq[position]
+            crossed = False
+            history = [cur]
+            for shift in range(1, ngram_size):
+                cand = (
+                    seq[position - shift]
+                    if position - shift >= 0
+                    else seq.new_full((), eos_token_id)
+                )
+                if crossed:
+                    cand = seq.new_full((), eos_token_id)
+                elif int(cand.item()) == eos_token_id:
+                    crossed = True
+                history.append(cand)
+            row_ids = []
+            for ngram in range(2, ngram_size + 1):
+                mixed = history[0] * mult[0]
+                for step in range(1, ngram):
+                    mixed = torch.bitwise_xor(mixed, history[step] * mult[step])
+                lo = (ngram - 2) * heads_per_ngram
+                hi = lo + heads_per_ngram
+                row_ids.append(torch.remainder(mixed, sizes[lo:hi]) + offsets[lo:hi])
+            out[start + j] = torch.cat(row_ids, dim=0)
+    return out
+
+
+def _ple_gate_cpu(
+    key, value, hidden, norm_key_w, norm_query_w, norm_conv_w, eps: float
+):
+    import torch
+
+    rows, width = value.shape
+    num_streams = hidden.shape[-1] // width
+    dtype = hidden.dtype
+    k = key.view(rows, num_streams, width)
+    q = hidden.view(rows, num_streams, width)
+    k_normed = _gemma_norm_cpu(k, norm_key_w.view(num_streams, width), eps)
+    q_normed = _gemma_norm_cpu(q, norm_query_w.view(num_streams, width), eps)
+    prod = (k_normed.float() * q_normed.float()).to(dtype)
+    dot = prod.float().sum(dim=-1, keepdim=True).to(dtype).float()
+    d = (dot / math.sqrt(float(width))).to(dtype).float()
+    sign = torch.where(d < 0, -1.0, torch.where(d > 0, 1.0, 0.0))
+    mag = torch.sqrt(torch.clamp(d.abs(), min=1e-6)).to(dtype)
+    gate = torch.sigmoid(sign * mag).to(dtype).float()
+    gated = (gate * value.unsqueeze(1).float()).to(dtype).reshape(rows, -1)
+    normed = _gemma_norm_cpu(
+        gated.view(rows, num_streams, width),
+        norm_conv_w.view(num_streams, width),
+        eps,
+    ).reshape(rows, -1)
+    return gated, normed
+
+
+def _ple_conv_phase_cpu(
+    conv_input,
+    gated_output,
+    outer_residual,
+    conv_state,
+    conv_weight,
+    phase,
+    dilation: int,
+):
+    import torch
+    import torch.nn.functional as F
+
+    num_reqs = phase.cu_seqlens.numel() - 1
+    kernel_size = conv_weight.shape[1]
+    state_len = (kernel_size - 1) * dilation
+    dtype = gated_output.dtype
+    for req in range(num_reqs):
+        start = int(phase.cu_seqlens[req].item())
+        end = int(phase.cu_seqlens[req + 1].item())
+        length = end - start
+        if length <= 0:
+            continue
+        rows = (
+            torch.arange(start, end, device=conv_input.device)
+            if phase.contiguous_from_zero
+            else phase.rows[start:end]
+        )
+        seq_x = conv_input.index_select(0, rows)
+        if phase.read_slots is not None:
+            prior = conv_state[int(phase.read_slots[req].item())].transpose(0, 1)
+        else:
+            prior = conv_input.new_zeros((state_len, conv_input.shape[1]))
+        window = torch.cat((prior, seq_x), dim=0)
+        if phase.output:
+            acc = torch.zeros_like(seq_x, dtype=torch.float32)
+            for tap in range(kernel_size):
+                offset = tap * dilation
+                tap_w = conv_weight[:, tap].float()
+                acc += window[offset:offset + length].float() * tap_w
+            conv_y = F.silu(acc.to(dtype).float()).to(dtype)
+            res = gated_output.index_select(0, rows)
+            ple_sum = (res + conv_y).to(dtype)
+            outer = outer_residual.index_select(0, rows)
+            total = (outer.float() + ple_sum.float()).to(dtype)
+            gated_output.index_copy_(0, rows, total)
+        if phase.write_slots is not None:
+            new_tail = window[-state_len:].transpose(0, 1).contiguous()
+            conv_state[int(phase.write_slots[req].item())].copy_(new_tail)
+
+
+def _update_ngram_context(
+    ngram_context, input_ids, phase, eos_token_id: int
+):
+    import torch
+
+    context_len = ngram_context.shape[1]
+    num_reqs = phase.cu_seqlens.numel() - 1
+    if phase.read_slots is None:
+        prior = torch.full(
+            (num_reqs, context_len),
+            eos_token_id,
+            dtype=torch.int64,
+            device=input_ids.device,
+        )
+    else:
+        prior = ngram_context.index_select(0, phase.read_slots)
+    if phase.write_slots is not None:
+        phase_tokens = int(sum(phase.lengths))
+        seq_ids = (
+            input_ids[:phase_tokens]
+            if phase.contiguous_from_zero
+            else input_ids.index_select(0, phase.rows)
+        )
+        starts = phase.cu_seqlens[:-1].long()
+        ends = phase.cu_seqlens[1:].long()
+        lengths = ends - starts
+        new_ctx = prior.clone()
+        for col in range(context_len):
+            back = context_len - col
+            from_seq = lengths >= back
+            seq_index = (ends - back).clamp(min=0)
+            from_prior_col = (col + lengths).clamp(max=context_len - 1)
+            prior_val = prior.gather(1, from_prior_col.unsqueeze(1)).squeeze(1)
+            seq_val = seq_ids.index_select(0, seq_index).long()
+            new_ctx[:, col] = torch.where(from_seq, seq_val, prior_val)
+        ngram_context.index_copy_(0, phase.write_slots, new_ctx)
+    return prior
+
+
+def _select_final_block(block_output, final):
+    if isinstance(block_output, GatedSharedMoEOutput):
+        return GatedSharedMoEOutput(
+            block_output.routed.index_select(0, final),
+            block_output.shared.index_select(0, final),
+            block_output.shared_gate.index_select(0, final),
+        )
+    return block_output.index_select(0, final)
+
+
+class Qwen4Pipeline(ModelPipeline):
+    """Forward pass for Qwen4 MoE hybrid checkpoints (GDN + QSA + PLE + HC)."""
+
+    needs_pages = True
+    tree_attention = False
+    warm_row_classes = False
+    warm_joins = False
+    gemm_warmup = False
+    masks = ("causal",)
+    visual = None
+    images = None
+
+    def __init__(self, model, arena, *, spec, kernels="quail", engine_class=Engine):
+        text = getattr(model, "language_model", model)
+        self.spec = spec
+        self.visual = getattr(model, "visual", None)
+        self.arena = arena
+        self.vllm_config = getattr(model, "quail_vllm_config", None)
+        self.layers = text.model.layers
+        self.embed = text.model.embed_tokens
+        self.final_mixer = text.model.hyper_connection_mixer
+        self.num_streams = self.final_mixer.num_streams
+        self.attention_layer = next(
+            layer for layer in self.layers if hasattr(layer, "self_attn")
+        )
+        self.gdn_layer = next(
+            layer for layer in self.layers if hasattr(layer, "linear_attn")
+        )
+        self.ple_layers = {
+            index: layer.ple
+            for index, layer in enumerate(self.layers)
+            if getattr(layer, "ple", None) is not None
+        }
+        attn = self.attention_layer.self_attn
+        self.engine = engine_class(
+            arena,
+            num_q_heads=attn.num_heads,
+            num_kv_heads=attn.num_kv_heads,
+            head_dim=attn.head_dim,
+            rotary=attn.rotary_emb,
+            fp8=False,
+            kernels=kernels,
+        )
+        gdn_layers = [
+            index for index, layer in enumerate(self.layers)
+            if hasattr(layer, "linear_attn")
+        ]
+        self.gdn_slots = {index: slot for slot, index in enumerate(gdn_layers)}
+        qsa_layers = [
+            index for index, layer in enumerate(self.layers)
+            if hasattr(layer, "self_attn")
+        ]
+        self.qsa_slots = {index: slot for slot, index in enumerate(qsa_layers)}
+        self.qkv_index_weights = {}
+        self.gdn_fused_weights = {}
+        self.shared_fused_weights = {}
+        self._is_blackwell = False
+        self._graph_ple_prefetched = {}
+        self._detect_device_arch()
+        self._fuse_qkv_index_weights()
+        self._fuse_shared_expert_weights()
+        if self._is_blackwell:
+            self._fuse_gdn_in_weights()
+        if spec.experts:
+            init_moe_workspace()
+            self.warm_tokens += (4096, 8192, 16384)
+            self.warm_row_classes = True
+        self.max_chunk_tokens = kernel_index_cap(spec)
+        self._ple_state_slots = -1
+        self.ple_conv_state = {}
+        self.ple_ngram_context = {}
+        self._ple_conv_weights = {}
+        self._ple_stream = None
+        self._shared_stream = None
+        self._shared_events = None
+        self._qsa_pages = -1
+        self.qsa_raw_k = []
+        self.qsa_compressed_k = []
+        self._qsa_primts_workspace = {}
+        self._qsa_select_workspace = {}
+
+    def _detect_device_arch(self) -> None:
+        import torch
+
+        weight = getattr(self.embed, "weight", None)
+        if weight is not None and weight.is_cuda:
+            cap = torch.cuda.get_device_capability(weight.device)
+            self._is_blackwell = cap[0] >= 10
+
+    def _fuse_shared_expert_weights(self) -> None:
+        import torch
+
+        for index, layer in enumerate(self.layers):
+            mlp = layer.mlp
+            shared = getattr(mlp, "shared_expert", None)
+            gate = getattr(mlp, "shared_expert_gate", None)
+            if shared is None or gate is None:
+                continue
+            gu = getattr(shared, "gate_up_proj", None)
+            if (
+                getattr(gu, "weight", None) is not None
+                and getattr(gate, "weight", None) is not None
+                and gu.weight.is_cuda
+                and gu.weight.dtype == torch.bfloat16
+                and gate.weight.dtype == torch.bfloat16
+                and getattr(gu, "bias", None) is None
+                and getattr(gate, "bias", None) is None
+            ):
+                gu_rows = gu.weight.shape[0]
+                gate_rows = gate.weight.shape[0]
+                pad_rows = (-(gu_rows + gate_rows)) % 16
+                parts = [gu.weight.detach(), gate.weight.detach()]
+                if pad_rows:
+                    parts.append(
+                        torch.zeros(
+                            (pad_rows, gu.weight.shape[1]),
+                            dtype=gu.weight.dtype,
+                            device=gu.weight.device,
+                        )
+                    )
+                self.shared_fused_weights[index] = (
+                    torch.cat(parts, dim=0).contiguous(),
+                    gu_rows,
+                )
+                gu.weight = None
+                gate.weight = None
+
+    def _fuse_gdn_in_weights(self) -> None:
+        import torch
+
+        for index in self.gdn_slots:
+            mixer = self.layers[index].linear_attn
+            qkvz = mixer.in_proj_qkvz
+            ba = mixer.in_proj_ba
+            if (
+                getattr(qkvz, "weight", None) is not None
+                and getattr(ba, "weight", None) is not None
+                and qkvz.weight.dtype == torch.bfloat16
+                and ba.weight.dtype == torch.bfloat16
+                and getattr(qkvz, "bias", None) is None
+                and getattr(ba, "bias", None) is None
+            ):
+                self.gdn_fused_weights[index] = torch.cat(
+                    (qkvz.weight.detach(), ba.weight.detach()), dim=0
+                ).contiguous()
+                if qkvz.weight.is_cuda:
+                    qkvz.weight = None
+                    ba.weight = None
+
+    def _fuse_qkv_index_weights(self) -> None:
+        import torch
+
+        for index in self.qsa_slots:
+            attn = self.layers[index].self_attn
+            qkv = attn.qkv_proj
+            index_proj = attn.indexer.index_qk_proj
+            if (
+                getattr(qkv, "weight", None) is not None
+                and getattr(index_proj, "weight", None) is not None
+                and qkv.weight.dtype == torch.bfloat16
+                and index_proj.weight.dtype == torch.bfloat16
+                and getattr(qkv, "bias", None) is None
+                and getattr(index_proj, "bias", None) is None
+            ):
+                self.qkv_index_weights[index] = torch.cat(
+                    (qkv.weight.detach(), index_proj.weight.detach()), dim=0
+                ).contiguous()
+                if qkv.weight.is_cuda:
+                    qkv.weight = None
+                    index_proj.weight = None
+
+    def convolutions(self):
+        """Return the GDN convolution weights and activation used by this model."""
+        conv = self.gdn_layer.linear_attn.conv1d
+        return ((conv.weight.squeeze(1), conv.bias, True),)
+
+    def _ensure_ple_state(self, device) -> None:
+        import torch
+
+        if not self.ple_layers:
+            return
+        num_slots = max(1, getattr(self.arena, "num_state_slots", 0))
+        if self._ple_state_slots == num_slots and self.ple_conv_state:
+            return
+        self.ple_conv_state = {}
+        self.ple_ngram_context = {}
+        for index, ple in self.ple_layers.items():
+            self.ple_conv_state[index] = torch.zeros(
+                (num_slots, ple.hc_hidden_size, ple.conv_state_len),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            context_len = ple.ple_embedding.ngram_size - 1
+            self.ple_ngram_context[index] = torch.full(
+                (num_slots, context_len),
+                ple.ple_embedding.eos_token_id,
+                dtype=torch.int64,
+                device=device,
+            )
+        self._ple_state_slots = num_slots
+
+    def _ensure_qsa_cache(self, device) -> None:
+        import torch
+
+        if self.arena is None or not getattr(self.arena, "num_pages", 0):
+            return
+        num_pages = self.arena.num_pages
+        if self._qsa_pages == num_pages and self.qsa_raw_k:
+            return
+        self.qsa_raw_k = []
+        self.qsa_compressed_k = []
+        if str(device).startswith("cuda"):
+            torch.cuda.empty_cache()
+        page_tokens = self.arena.page_tokens
+        indexer = self.attention_layer.self_attn.indexer
+        head_dim = indexer.index_head_dim
+        ratio = indexer.compress_ratio
+        if page_tokens % ratio:
+            raise ValueError(
+                f"page_tokens ({page_tokens}) must divide by "
+                f"compress_ratio ({ratio})"
+            )
+        comp_dtype = (
+            torch.float8_e4m3fn if str(device).startswith("cuda") else torch.bfloat16
+        )
+        num_qsa = len(self.qsa_slots)
+        self.qsa_raw_k = [
+            torch.zeros(
+                (num_pages * page_tokens, head_dim),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            for _ in range(num_qsa)
+        ]
+        self.qsa_compressed_k = [
+            torch.zeros(
+                (num_pages, page_tokens // ratio, head_dim),
+                dtype=comp_dtype,
+                device=device,
+            )
+            for _ in range(num_qsa)
+        ]
+        self._qsa_pages = num_pages
+
+    def _linear(self, x, module):
+        bias = getattr(module, "bias", None)
+        if x.is_cuda and is_static_fp8(module) and x.dtype != module.weight.dtype:
+            from vllm._custom_ops import scaled_fp8_quant
+
+            x_fp8, _ = scaled_fp8_quant(x, module.input_scale)
+            return fp8_linear(x_fp8, module, bias)
+        if hasattr(module, "quant_method"):
+            return module.quant_method.apply(module, x, bias)
+        import torch.nn.functional as F
+
+        return F.linear(x, module.weight, bias)
+
+    def _hc_down_and_inject(self, hc, xn):
+        if not hc.use_combine:
+            lowrank = self._linear(xn, hc.input_mix_weight_down)
+            if xn.is_cuda:
+                return hc_silu(lowrank, hc.num_streams), None
+            import torch.nn.functional as F
+
+            return F.silu(lowrank.float() / hc.num_streams).to(xn.dtype), None
+        down_inj = self._linear(xn, hc.input_mix_weight_down_block_inject)
+        lowrank, injection = down_inj.split(
+            [hc.hc_lowrank, hc.num_streams], dim=-1
+        )[:2] if hc.pad_size == 0 else down_inj.split(
+            [hc.hc_lowrank, hc.num_streams, hc.pad_size], dim=-1
+        )[:2]
+        if xn.is_cuda:
+            return hc_silu(lowrank, hc.num_streams), injection
+        import torch.nn.functional as F
+
+        return F.silu(lowrank.float() / hc.num_streams).to(xn.dtype), injection
+
+    def _hc_up_gate_mix(self, hc, lowrank, xn):
+        if xn.is_cuda:
+            w_up = hc.input_mix_weight_up.weight
+            if (
+                not self._is_blackwell
+                and xn.shape[0] >= _HC_TRITON_UP_MIN_ROWS
+                and hc.num_streams == 4
+                and w_up.dtype == xn.dtype
+                and w_up.shape[1] % 32 == 0
+                and w_up.shape[0] % 128 == 0
+            ):
+                return hc_up_gate_mix_triton(lowrank, xn, w_up, hc.num_streams)
+            gate = self._linear(lowrank, hc.input_mix_weight_up)
+            return hc_gate_mix(xn, gate, hc.num_streams)
+        import torch
+
+        gate = torch.sigmoid(self._linear(lowrank, hc.input_mix_weight_up).float())
+        mixed = (
+            gate.unflatten(-1, (hc.num_streams, hc.hidden_size))
+            * xn.float().unflatten(-1, (hc.num_streams, hc.hidden_size))
+        ).mean(dim=-2)
+        return mixed.to(xn.dtype)
+
+    def _hc_mix(self, hc, hidden):
+        if hidden.is_cuda:
+            xn = grouped_gemma_rmsnorm(
+                hidden, hc.hc_norm.weight, hc.rms_norm_eps, hc.num_streams
+            )
+        else:
+            xn = _gemma_norm_cpu(
+                hidden.unflatten(-1, (hc.num_streams, hc.hidden_size)),
+                hc.hc_norm.weight.view(hc.num_streams, hc.hidden_size),
+                hc.rms_norm_eps,
+            ).flatten(-2)
+        lowrank, injection = self._hc_down_and_inject(hc, xn)
+        return hidden, self._hc_up_gate_mix(hc, lowrank, xn), injection
+
+    def _hc_combine(self, hc, hidden, block_output, injection):
+        if hidden.is_cuda:
+            return hc_combine(hidden, block_output, injection, hc.num_streams)
+        import torch
+
+        if isinstance(block_output, GatedSharedMoEOutput):
+            gate = torch.sigmoid(block_output.shared_gate.float())
+            block = block_output.routed.float() + gate * block_output.shared.float()
+        else:
+            block = block_output.float()
+        res = hidden.float().unflatten(-1, (hc.num_streams, hc.hidden_size))
+        if injection is not None:
+            inj = 2.0 * torch.sigmoid(injection.float() / hc.num_streams)
+            block = block.unsqueeze(-2) * inj.unsqueeze(-1)
+        else:
+            block = block.unsqueeze(-2)
+        return (res + block).flatten(-2).to(hidden.dtype)
+
+    def _hc_combine_and_mix(
+        self, hc, hidden, block_output, injection, *, inplace: bool = False
+    ):
+        if hidden.is_cuda:
+            hidden, xn = hc_combine_norm(
+                hidden,
+                block_output,
+                injection,
+                hc.hc_norm.weight,
+                hc.rms_norm_eps,
+                hc.num_streams,
+                inplace=inplace,
+                num_warps=4 if self._is_blackwell else 8,
+            )
+        else:
+            hidden = self._hc_combine(hc, hidden, block_output, injection)
+            xn = _gemma_norm_cpu(
+                hidden.unflatten(-1, (hc.num_streams, hc.hidden_size)),
+                hc.hc_norm.weight.view(hc.num_streams, hc.hidden_size),
+                hc.rms_norm_eps,
+            ).flatten(-2)
+        lowrank, next_injection = self._hc_down_and_inject(hc, xn)
+        return hidden, self._hc_up_gate_mix(hc, lowrank, xn), next_injection
+
+    def _compute_ple_ngram_ids(self, index: int, input_ids, phases):
+        import torch
+
+        ple = self.ple_layers[index]
+        emb = ple.ple_embedding
+        num_tokens = input_ids.shape[0]
+        ngram_ids = torch.empty(
+            (num_tokens, emb.ngram_heads),
+            dtype=torch.int64,
+            device=input_ids.device,
+        )
+        ctx_pool = self.ple_ngram_context[index]
+        for phase in phases:
+            prior = _update_ngram_context(
+                ctx_pool, input_ids, phase, emb.eos_token_id
+            )
+            if not phase.output:
+                continue
+            phase_tokens = int(sum(phase.lengths))
+            seq_ids = (
+                input_ids[:phase_tokens]
+                if phase.contiguous_from_zero
+                else input_ids.index_select(0, phase.rows)
+            )
+            if input_ids.is_cuda:
+                ids = ple_ngram_ids(
+                    seq_ids,
+                    phase.cu_seqlens,
+                    prior,
+                    emb.layer_multipliers,
+                    emb.ngram_heads_vocab_sizes,
+                    emb.ngram_heads_offsets,
+                    emb.eos_token_id,
+                    emb.heads_per_ngram,
+                )
+            else:
+                ids = _ple_ngram_ids_cpu(
+                    seq_ids,
+                    phase.cu_seqlens,
+                    prior,
+                    emb.layer_multipliers,
+                    emb.ngram_heads_vocab_sizes,
+                    emb.ngram_heads_offsets,
+                    emb.eos_token_id,
+                    emb.heads_per_ngram,
+                )
+            if phase.contiguous_from_zero and phase_tokens == num_tokens:
+                ngram_ids = ids
+            elif phase.contiguous_from_zero:
+                ngram_ids[:phase_tokens].copy_(ids)
+            else:
+                ngram_ids.index_copy_(0, phase.rows, ids)
+        return ngram_ids
+
+    def _start_ple_prefetch(self, input_ids, phases) -> dict:
+        import torch
+
+        prefetched = {}
+        for index, ple in self.ple_layers.items():
+            ngram_ids = self._compute_ple_ngram_ids(index, input_ids, phases)
+            table = ple.ple_embedding.ngram_embedding
+            if input_ids.is_cuda and getattr(table, "uva_weight", None) is not None:
+                if self._ple_stream is None:
+                    self._ple_stream = torch.cuda.Stream(device=input_ids.device)
+                stream = self._ple_stream
+                stream.wait_stream(torch.cuda.current_stream())
+                ngram_ids.record_stream(stream)
+                with torch.cuda.stream(stream):
+                    embeddings = ple_lookup_uva(
+                        table.uva_weight,
+                        ngram_ids,
+                        table.weight_scale,
+                        ple.ple_embedding.head_dim,
+                    )
+                    done = torch.cuda.Event()
+                    done.record(stream)
+                prefetched[index] = (embeddings, done)
+            else:
+                rows = table.host_weight[ngram_ids.cpu()].to(
+                    device=input_ids.device, dtype=torch.bfloat16
+                )
+                if table.weight_scale is not None:
+                    rows = rows * table.weight_scale.to(
+                        device=input_ids.device, dtype=torch.bfloat16
+                    )
+                prefetched[index] = (rows.flatten(-2), None)
+        return prefetched
+
+    def _run_ple(self, index: int, hidden, prefetched: dict, phases):
+        import torch
+
+        ple = self.ple_layers[index]
+        embeddings, done = prefetched[index]
+        if done is not None:
+            torch.cuda.current_stream().wait_event(done)
+        kv = self._linear(embeddings, ple.kv_proj)
+        key, value = kv.split([ple.hc_hidden_size, ple.hidden_size], dim=-1)
+        if hidden.is_cuda:
+            gated, conv_input = ple_gate(
+                key,
+                value,
+                hidden,
+                ple.norm_key.weight,
+                ple.norm_query.weight,
+                ple.norm_conv.weight,
+                ple.norm_key.variance_epsilon,
+            )
+            conv_weight = self._ple_conv_weights.get(index)
+            if conv_weight is None:
+                conv_weight = ple.conv1d.weight.squeeze(1).contiguous()
+                self._ple_conv_weights[index] = conv_weight
+            conv_state = self.ple_conv_state[index]
+            for phase in phases:
+                ple_conv_phase(
+                    conv_input,
+                    gated,
+                    hidden,
+                    conv_state,
+                    conv_weight,
+                    phase,
+                    dilation=ple.short_conv_dilation,
+                )
+            return gated
+        gated, conv_input = _ple_gate_cpu(
+            key,
+            value,
+            hidden,
+            ple.norm_key.weight,
+            ple.norm_query.weight,
+            ple.norm_conv.weight,
+            ple.norm_key.variance_epsilon,
+        )
+        conv_weight = ple.conv1d.weight.squeeze(1).contiguous()
+        conv_state = self.ple_conv_state[index]
+        for phase in phases:
+            _ple_conv_phase_cpu(
+                conv_input,
+                gated,
+                hidden,
+                conv_state,
+                conv_weight,
+                phase,
+                ple.short_conv_dilation,
+            )
+        return gated
+
+    def _gdn_project(self, index: int, mixer, x):
+        fused_w = self.gdn_fused_weights.get(index)
+        if fused_w is not None:
+            import torch.nn.functional as F
+
+            combined = F.linear(x, fused_w)
+            mixed, beta_alpha = combined.split(
+                [mixer.conv_dim + mixer.value_dim, 2 * self.spec.gdn_value_heads],
+                dim=-1,
+            )
+        else:
+            mixed = self._linear(x, mixer.in_proj_qkvz)
+            beta_alpha = self._linear(x, mixer.in_proj_ba)
+        qkv, z = mixed.split([mixer.conv_dim, mixer.value_dim], dim=-1)
+        b, a = beta_alpha.chunk(2, dim=-1)
+        return qkv, z, b, a
+
+    def _gdn_mix(self, index: int, mixer, qkv, z, b, a, phases, *, output=None):
+        conv_weight = mixer.conv1d.weight
+        conv_w2d = conv_weight.view(conv_weight.shape[0], conv_weight.shape[2])
+        slot = self.gdn_slots[index]
+        if (
+            qkv.is_cuda
+            and mixer.conv1d.bias is None
+            and mixer.A_log is not None
+            and mixer.dt_bias is not None
+            and self.spec.gdn_key_dim == 128
+            and hasattr(mixer.norm, "weight")
+            and getattr(mixer.norm, "activation", "sigmoid") == "sigmoid"
+            and gdn_prefill_backend() == "flashinfer"
+        ):
+            active = [phase for phase in phases if phase is not None]
+            if active and all(
+                (
+                    phase.read_slots is None
+                    and (phase.write_slots is None or phase.unique_writes)
+                )
+                or (
+                    phase.read_slots is not None
+                    and phase.write_slots is None
+                )
+                for phase in active
+            ):
+                import torch
+
+                rows = qkv.shape[0]
+                width = self.spec.gdn_value_heads * self.spec.gdn_value_dim
+                covered = sum(phase.rows.numel() for phase in active if phase.output)
+                if output is not None:
+                    gated = output if covered == rows else output.zero_()
+                else:
+                    gated = (torch.empty if covered == rows else torch.zeros)(
+                        (rows, width), dtype=qkv.dtype, device=qkv.device
+                    )
+                conv_pool = (
+                    self.arena.conv_state[:, slot]
+                    if self.arena.conv_state is not None
+                    else None
+                )
+                gdn_pool = (
+                    self.arena.gdn_state[:, slot]
+                    if self.arena.gdn_state is not None
+                    else None
+                )
+                for phase in active:
+                    if (
+                        phase.read_slots is not None
+                        and phase.write_slots is None
+                        and phase.output
+                        and all(length == 1 for length in phase.lengths)
+                    ):
+                        gdn_suffix1_readonly(
+                            qkv,
+                            a,
+                            b,
+                            phase,
+                            conv_w2d,
+                            conv_pool,
+                            mixer.A_log,
+                            mixer.dt_bias,
+                            gdn_pool,
+                            z,
+                            mixer.norm.weight,
+                            gated,
+                            num_k_heads=self.spec.gdn_key_heads,
+                            num_v_heads=self.spec.gdn_value_heads,
+                            head_k_dim=self.spec.gdn_key_dim,
+                            head_v_dim=self.spec.gdn_value_dim,
+                            eps=mixer.norm.eps,
+                        )
+                    else:
+                        q, k, v, g_val, beta_val = gdn_fused_gather_conv_prep(
+                            qkv,
+                            a,
+                            b,
+                            phase,
+                            conv_w2d,
+                            mixer.A_log,
+                            mixer.dt_bias,
+                            num_k_heads=self.spec.gdn_key_heads,
+                            num_v_heads=self.spec.gdn_value_heads,
+                            head_k_dim=self.spec.gdn_key_dim,
+                            head_v_dim=self.spec.gdn_value_dim,
+                            conv_state_pool=conv_pool,
+                        )
+                        core = _pool_delta_rule(
+                            self.spec,
+                            q,
+                            k,
+                            v,
+                            g_val,
+                            beta_val,
+                            self.arena,
+                            phase,
+                            slot,
+                        )
+                        if phase.output:
+                            row_arg = None if phase.contiguous_from_zero else phase.rows
+                            gdn_scatter_gated_norm(
+                                core,
+                                row_arg,
+                                z,
+                                mixer.norm.weight,
+                                mixer.norm.eps,
+                                gated,
+                            )
+                return gated
+        tensors = {
+            "qkv": qkv,
+            "b": b,
+            "a": a,
+            "conv_weight": conv_w2d,
+            "conv_bias": mixer.conv1d.bias,
+            "A_log": mixer.A_log,
+            "dt_bias": mixer.dt_bias,
+        }
+        core = gdn_core(self.spec, tensors, phases, self.arena, slot)
+        if core.is_cuda and hasattr(mixer.norm, "weight"):
+            activation = getattr(mixer.norm, "activation", "sigmoid")
+            gated = gdn_gated_norm(
+                core, z, mixer.norm.weight, mixer.norm.eps, activation=activation
+            )
+            if output is not None:
+                output.copy_(gated)
+                return output
+            return gated
+        rows, heads, width = core.shape
+        gated = mixer.norm(core.reshape(-1, width), z.reshape(-1, width)).reshape(
+            rows, heads * width
+        )
+        if output is not None:
+            output.copy_(gated)
+            return output
+        return gated
+
+    def _gdn(self, index: int, mixer, x, phases):
+        qkv, z, b, a = self._gdn_project(index, mixer, x)
+        gated = self._gdn_mix(index, mixer, qkv, z, b, a, phases)
+        return self._linear(gated, mixer.out_proj)
+
+    def _qsa_update_and_select_cpu(
+        self,
+        index: int,
+        attn,
+        index_q_raw,
+        index_k_raw,
+        positions,
+        unified,
+    ):
+        import torch
+
+        slot = self.qsa_slots[index]
+        indexer = attn.indexer
+        ratio = indexer.compress_ratio
+        raw_cache = self.qsa_raw_k[slot]
+        comp_cache = self.qsa_compressed_k[slot]
+        tail_src, tail_dst = unified.get("tail_src"), unified.get("tail_dst")
+        if tail_src is not None and tail_src.numel() > 0:
+            valid = tail_dst >= 0
+            ts, td = tail_src[valid], tail_dst[valid]
+            raw_cache[td] = raw_cache[ts]
+            done = (td % ratio) == (ratio - 1)
+            if done.any():
+                comp_cache.view(-1, indexer.index_head_dim)[
+                    td[done] // ratio
+                ] = comp_cache.view(-1, indexer.index_head_dim)[ts[done] // ratio]
+        src, dst = unified["src"], unified["dst"]
+        active = dst >= 0
+        src_active, dst_active = src[active], dst[active]
+        raw_cache[dst_active] = index_k_raw[src_active]
+        positions_1d = positions[0] if positions.ndim == 2 else positions
+        comp_flat = comp_cache.view(-1, indexer.index_head_dim)
+        eps = indexer.k_layernorm.variance_epsilon
+        for s_val, d_val in zip(src_active.tolist(), dst_active.tolist()):
+            if d_val % ratio != ratio - 1:
+                continue
+            base = d_val - (ratio - 1)
+            pooled = (
+                raw_cache[base:base + ratio].float().mean(dim=0).to(raw_cache.dtype)
+            )
+            normed = _gemma_norm_cpu(pooled, indexer.k_layernorm.weight, eps).view(
+                1, 1, -1
+            )
+            first_position = positions_1d[s_val:s_val + 1] - (ratio - 1)
+            rot = _apply_partial_rope_cpu(attn.rotary_emb, first_position, normed)
+            comp_flat[d_val // ratio] = rot.view(-1).to(comp_flat.dtype)
+
+        max_used = int(unified["max_used"])
+        if max_used <= indexer.token_topk + ratio - 1:
+            return None
+        q_normed = _gemma_norm_cpu(
+            index_q_raw,
+            indexer.q_layernorm.weight,
+            indexer.q_layernorm.variance_epsilon,
+        )
+        q_rot = _apply_partial_rope_cpu(attn.rotary_emb, positions, q_normed).float()
+        rows = q_rot.shape[0]
+        block_topk = indexer.block_topk
+        block_indices = torch.full(
+            (rows, block_topk), -1, dtype=torch.int32, device=q_rot.device
+        )
+        cu_q = unified["cu_q"].tolist()
+        table = unified["table"]
+        for req in range(len(cu_q) - 1):
+            r_start, r_end = cu_q[req], cu_q[req + 1]
+            pages = table[req].long()
+            seq_keys = comp_cache[pages].reshape(-1, indexer.index_head_dim).float()
+            for r in range(r_start, r_end):
+                vis = (int(positions_1d[r].item()) + 1) // ratio
+                if vis == 0:
+                    continue
+                dots = torch.einsum("hd,bd->bh", q_rot[r], seq_keys[:vis])
+                scores = torch.relu(dots).sum(dim=-1)
+                k = min(block_topk, vis)
+                top = torch.topk(scores, k, largest=True, sorted=False).indices
+                block_indices[r, :k] = top.to(torch.int32)
+        return block_indices
+
+    def _qsa_sparse_attention_cpu(
+        self, layer_index: int, attn, q3, block_indices, positions, unified, gate
+    ):
+        import torch
+
+        rows, num_heads, head_dim = q3.shape
+        kp, vp = self.arena.paged_kv(layer_index)
+        group = num_heads // attn.num_kv_heads
+        ratio = attn.indexer.compress_ratio
+        positions_1d = positions[0] if positions.ndim == 2 else positions
+        cu_q = unified["cu_q"].tolist()
+        table = unified["table"]
+        out = torch.zeros_like(q3)
+        for req in range(len(cu_q) - 1):
+            r_start, r_end = cu_q[req], cu_q[req + 1]
+            pages = table[req].long()
+            keys = kp[pages].reshape(-1, attn.num_kv_heads, head_dim)
+            vals = vp[pages].reshape(-1, attn.num_kv_heads, head_dim)
+            for r in range(r_start, r_end):
+                seq_len = int(positions_1d[r].item()) + 1
+                vis = seq_len // ratio
+                blocks = block_indices[r]
+                blocks = blocks[blocks >= 0].long()
+                tokens = []
+                for b in blocks.tolist():
+                    tokens.extend(range(b * ratio, (b + 1) * ratio))
+                tokens.extend(range(vis * ratio, seq_len))
+                if not tokens:
+                    continue
+                sel = torch.tensor(tokens, dtype=torch.long, device=q3.device)
+                k_sel = keys.index_select(0, sel).repeat_interleave(group, dim=1)
+                v_sel = vals.index_select(0, sel).repeat_interleave(group, dim=1)
+                scores = torch.einsum(
+                    "hd,khd->hk", q3[r].float(), k_sel.float()
+                ) * attn.scaling
+                weights = torch.softmax(scores, dim=-1)
+                out[r] = torch.einsum("hk,khd->hd", weights, v_sel.float()).to(q3.dtype)
+        return (out.reshape(rows, -1) * torch.sigmoid(gate)).to(q3.dtype)
+
+    def _qsa_split_plan(self, unified, budget_limit: int, device):
+        import numpy as np
+        import torch
+
+        cu_q_host = unified.get("cu_q_host")
+        used_host = unified.get("used_host")
+        if cu_q_host is None or used_host is None:
+            return None
+        num_seqs = len(used_host)
+        dense_parts, sparse_parts = [], []
+        dense_cu, sparse_cu = [0], [0]
+        dense_used, dense_seqs, sparse_seqs, sparse_t2r = [], [], [], []
+        for req in range(num_seqs):
+            q_start = int(cu_q_host[req])
+            q_end = int(cu_q_host[req + 1])
+            q_len = q_end - q_start
+            seen = int(used_host[req])
+            start_position = seen - q_len
+            dense_len = max(0, min(q_len, budget_limit - start_position))
+            if dense_len > 0:
+                dense_parts.append(
+                    np.arange(q_start, q_start + dense_len, dtype=np.int64)
+                )
+                dense_cu.append(dense_cu[-1] + dense_len)
+                dense_used.append(start_position + dense_len)
+                dense_seqs.append(req)
+            sparse_len = q_len - dense_len
+            if sparse_len > 0:
+                sparse_parts.append(
+                    np.arange(q_start + dense_len, q_end, dtype=np.int64)
+                )
+                sparse_cu.append(sparse_cu[-1] + sparse_len)
+                sparse_seqs.append(req)
+                sparse_t2r.extend([len(sparse_seqs) - 1] * sparse_len)
+        if not dense_parts:
+            return None
+        dense_rows = torch.from_numpy(np.concatenate(dense_parts)).to(device)
+        dense_seq_t = torch.tensor(dense_seqs, dtype=torch.long, device=device)
+        plan = dict(
+            dense_rows=dense_rows,
+            dense_cu_q=torch.tensor(dense_cu, dtype=torch.int32, device=device),
+            dense_max_q=max(b - a for a, b in zip(dense_cu, dense_cu[1:])),
+            dense_used=torch.tensor(dense_used, dtype=torch.int32, device=device),
+            dense_max_used=max(dense_used),
+            dense_table=unified["table"].index_select(0, dense_seq_t),
+            sparse_rows=None,
+        )
+        if sparse_parts:
+            sparse_rows = torch.from_numpy(np.concatenate(sparse_parts)).to(device)
+            sparse_seq_t = torch.tensor(sparse_seqs, dtype=torch.long, device=device)
+            sparse_cu_cpu = torch.tensor(sparse_cu, dtype=torch.int32)
+            sparse_used = [int(used_host[req]) for req in sparse_seqs]
+            plan.update(
+                sparse_rows=sparse_rows,
+                sparse_cu_q=sparse_cu_cpu.to(device),
+                sparse_cu_q_cpu=sparse_cu_cpu,
+                sparse_max_q=max(b - a for a, b in zip(sparse_cu, sparse_cu[1:])),
+                sparse_used=torch.tensor(
+                    sparse_used, dtype=torch.int32, device=device
+                ),
+                sparse_table=unified["table"].index_select(0, sparse_seq_t),
+                sparse_token_to_req=torch.tensor(
+                    sparse_t2r, dtype=torch.int32, device=device
+                ),
+            )
+        return plan
+
+    def _qsa_sparse_attention_cuda(
+        self,
+        q3,
+        kp,
+        vp,
+        block_indices,
+        positions_1d,
+        block_table,
+        token_to_req,
+        *,
+        gate,
+        cu_q_cpu,
+        seq_lens,
+        max_query_len: int,
+        max_seq_len: int,
+        compress_ratio: int,
+        softmax_scale: float,
+        meta,
+        cache_key: str,
+    ):
+        if self._is_blackwell and max_query_len > 1:
+            from flashinfer.attention.prims_ts import (
+                make_q_token_kv_block_sparse_qo_indptr,
+            )
+
+            group_size = 16 if max_query_len >= 16 else 8
+            key = f"{cache_key}_{group_size}"
+            qo_indptr = meta.get(key)
+            if qo_indptr is None:
+                qo_indptr = make_q_token_kv_block_sparse_qo_indptr(
+                    cu_q_cpu,
+                    q3.shape[0],
+                    group_size=group_size,
+                    device="cpu",
+                ).to(q3.device, non_blocking=True)
+                meta[key] = qo_indptr
+            return qsa_flashinfer_primts_prefill(
+                q3,
+                kp,
+                vp,
+                block_indices,
+                positions_1d,
+                block_table,
+                token_to_req,
+                qo_indptr,
+                seq_lens,
+                gate=gate,
+                compress_ratio=compress_ratio,
+                max_seq_len=max_seq_len,
+                softmax_scale=softmax_scale,
+                workspace_cache=self._qsa_primts_workspace,
+                meta=meta,
+                group_size=group_size,
+            )
+        if (
+            not self._is_blackwell
+            and max_query_len >= 4
+            and max_seq_len <= _H100_GROUPED_QSA_MAX_SEQ_LEN
+        ):
+            return qsa_grouped_sparse_paged_attention(
+                q3,
+                kp,
+                vp,
+                block_indices,
+                positions_1d,
+                block_table,
+                cu_q_cpu,
+                gate=gate,
+                compress_ratio=compress_ratio,
+                max_seq_len=max_seq_len,
+                softmax_scale=softmax_scale,
+                workspace_cache=self._qsa_select_workspace,
+                meta=meta,
+                cache_key=f"{cache_key}_h100_g8",
+                group_size=8,
+            )
+        return qsa_sparse_paged_attention(
+            q3,
+            kp,
+            vp,
+            block_indices,
+            positions_1d,
+            block_table,
+            token_to_req,
+            gate=gate,
+            compress_ratio=compress_ratio,
+            softmax_scale=softmax_scale,
+        )
+
+    def _qsa_sparse_cuda(
+        self,
+        attn,
+        q3,
+        k3,
+        v3,
+        gate,
+        index_q_raw,
+        positions,
+        positions_1d,
+        comp_cache,
+        meta,
+        unified,
+        max_seq_len: int,
+    ):
+        import torch
+
+        rows = q3.shape[0]
+        indexer = attn.indexer
+        budget_limit = indexer.token_topk + indexer.compress_ratio - 1
+        self.engine.write_kv(k3, v3, meta)
+        kp, vp = self.arena.paged_kv(meta["layer"])
+        if "_qsa_split" not in meta:
+            meta["_qsa_split"] = self._qsa_split_plan(
+                unified, budget_limit, q3.device
+            )
+        split = meta["_qsa_split"]
+        if split is not None:
+            out = torch.empty_like(q3)
+            dense_rows = split["dense_rows"]
+            dense_out = self.engine._paged(
+                q3.index_select(0, dense_rows),
+                kp,
+                vp,
+                split["dense_cu_q"],
+                split["dense_max_q"],
+                split["dense_used"],
+                split["dense_max_used"],
+                split["dense_table"],
+                causal=True,
+                softmax_scale=attn.scaling,
+            )
+            dense_gated = sigmoid_gate(
+                dense_out.reshape(dense_rows.numel(), -1).contiguous(),
+                gate.index_select(0, dense_rows),
+            ).view(dense_rows.numel(), attn.num_heads, attn.head_dim)
+            out.index_copy_(0, dense_rows, dense_gated)
+            sparse_rows = split["sparse_rows"]
+            if sparse_rows is not None:
+                sparse_positions = (
+                    positions.index_select(1, sparse_rows)
+                    if positions.ndim == 2
+                    else positions.index_select(0, sparse_rows)
+                )
+                sparse_positions_1d = positions_1d.index_select(0, sparse_rows)
+                q_index = qsa_index_q_norm_rope(
+                    index_q_raw.index_select(0, sparse_rows),
+                    sparse_positions,
+                    indexer.q_layernorm.weight,
+                    attn.rotary_emb,
+                    indexer.q_layernorm.variance_epsilon,
+                    out_dtype=comp_cache.dtype,
+                )
+                visible = (
+                    sparse_positions_1d.to(torch.int32) + 1
+                ) // indexer.compress_ratio
+                block_indices = qsa_select_blocks(
+                    q_index,
+                    comp_cache,
+                    split["sparse_table"],
+                    split["sparse_cu_q"],
+                    visible,
+                    max_query_len=split["sparse_max_q"],
+                    max_seq_len=max_seq_len,
+                    block_topk=indexer.block_topk,
+                    compress_ratio=indexer.compress_ratio,
+                    workspace_cache=self._qsa_select_workspace,
+                )
+                sparse_out = self._qsa_sparse_attention_cuda(
+                    q3.index_select(0, sparse_rows),
+                    kp,
+                    vp,
+                    block_indices,
+                    sparse_positions_1d,
+                    split["sparse_table"],
+                    split["sparse_token_to_req"],
+                    gate=gate.index_select(0, sparse_rows),
+                    cu_q_cpu=split["sparse_cu_q_cpu"],
+                    seq_lens=split["sparse_used"],
+                    max_query_len=split["sparse_max_q"],
+                    max_seq_len=max_seq_len,
+                    compress_ratio=indexer.compress_ratio,
+                    softmax_scale=attn.scaling,
+                    meta=meta,
+                    cache_key="_qsa_split_qo_indptr",
+                )
+                out.index_copy_(0, sparse_rows, sparse_out)
+            meta["layer"] += 1
+            return out.reshape(rows, -1)
+
+        q_index = qsa_index_q_norm_rope(
+            index_q_raw,
+            positions,
+            indexer.q_layernorm.weight,
+            attn.rotary_emb,
+            indexer.q_layernorm.variance_epsilon,
+            out_dtype=comp_cache.dtype,
+        )
+        visible = (positions_1d.to(torch.int32) + 1) // indexer.compress_ratio
+        block_indices = qsa_select_blocks(
+            q_index,
+            comp_cache,
+            unified["table"],
+            unified["cu_q"],
+            visible,
+            max_query_len=int(unified["max_q"]),
+            max_seq_len=max_seq_len,
+            block_topk=indexer.block_topk,
+            compress_ratio=indexer.compress_ratio,
+            workspace_cache=self._qsa_select_workspace,
+        )
+        cu_q = unified["cu_q"]
+        token_to_req = meta.get("_qsa_token_to_req")
+        if token_to_req is None:
+            lengths = cu_q[1:] - cu_q[:-1]
+            token_to_req = torch.repeat_interleave(
+                torch.arange(
+                    lengths.numel(), dtype=torch.int32, device=q3.device
+                ),
+                lengths,
+            )
+            meta["_qsa_token_to_req"] = token_to_req
+        cu_q_host = unified.get("cu_q_host")
+        cu_q_cpu = (
+            torch.as_tensor(cu_q_host, dtype=torch.int32)
+            if cu_q_host is not None
+            else cu_q.cpu()
+        )
+        gated = self._qsa_sparse_attention_cuda(
+            q3,
+            kp,
+            vp,
+            block_indices,
+            positions_1d,
+            unified["table"],
+            token_to_req,
+            gate=gate,
+            cu_q_cpu=cu_q_cpu,
+            seq_lens=unified["used"],
+            max_query_len=int(unified["max_q"]),
+            max_seq_len=max_seq_len,
+            compress_ratio=indexer.compress_ratio,
+            softmax_scale=attn.scaling,
+            meta=meta,
+            cache_key="_qsa_full_qo_indptr",
+        ).reshape(rows, -1)
+        meta["layer"] += 1
+        return gated
+
+    def _qsa_project(self, index: int, attn, x, positions, *, targets=None):
+        rows = x.shape[0]
+        indexer = attn.indexer
+        qkv_width = attn.q_size * 2 + attn.kv_size * 2
+        index_width = (
+            indexer.index_num_heads + indexer.index_kv_heads
+        ) * indexer.index_head_dim
+        fused_w = self.qkv_index_weights.get(index)
+        if fused_w is not None:
+            import torch.nn.functional as F
+
+            combined = F.linear(x, fused_w)
+            qkv, index_qk = combined.split([qkv_width, index_width], dim=-1)
+        else:
+            qkv = self._linear(x, attn.qkv_proj)
+            index_qk = self._linear(x, indexer.index_qk_proj)
+        if (
+            qkv.is_cuda
+            and hasattr(attn.rotary_emb, "cos_sin_cache")
+            and getattr(attn.rotary_emb, "is_neox_style", True)
+        ):
+            q, k, v, gate = qkv_gemma_norm_rope_gate(
+                qkv, positions, attn, **(targets or {})
+            )
+        else:
+            q_gate, k, v = qkv.split(
+                [attn.q_size * 2, attn.kv_size, attn.kv_size], dim=-1
+            )
+            q, gate = q_gate.view(rows, attn.num_heads, -1).chunk(2, dim=-1)
+            q = attn.q_norm(q.reshape(rows, attn.num_heads, attn.head_dim))
+            k = attn.k_norm(k.reshape(rows, attn.num_kv_heads, attn.head_dim))
+            q, k = attn.rotary_emb(
+                positions, q.reshape(rows, -1), k.reshape(rows, -1)
+            )
+            v = v.contiguous()
+            gate = gate.reshape(rows, -1)
+            if targets:
+                targets["q_out"].copy_(q)
+                targets["k_out"].copy_(k)
+                targets["v_out"].copy_(v)
+                targets["gate_out"].copy_(gate)
+                q, k, v, gate = (
+                    targets["q_out"],
+                    targets["k_out"],
+                    targets["v_out"],
+                    targets["gate_out"],
+                )
+        return q, k, v, gate, index_qk
+
+    def _qsa_mix(
+        self,
+        index: int,
+        attn,
+        q,
+        k,
+        v,
+        gate,
+        index_qk,
+        positions,
+        chunk,
+        *,
+        output=None,
+    ):
+        import torch
+
+        rows = q.shape[0]
+        indexer = attn.indexer
+        q3 = q.view(rows, attn.num_heads, attn.head_dim)
+        k3 = k.view(rows, attn.num_kv_heads, attn.head_dim)
+        v3 = v.view(rows, attn.num_kv_heads, attn.head_dim)
+        meta = chunk.meta
+        unified = meta.get("unified")
+        if unified is None or not self.qsa_raw_k:
+            out = self.engine.attention_unified(q3, k3, v3, meta)
+            gated = (
+                sigmoid_gate(out.contiguous(), gate)
+                if out.is_cuda
+                else (out * torch.sigmoid(gate)).to(out.dtype)
+            )
+            if output is not None:
+                output.copy_(gated)
+                return output
+            return gated
+
+        index_q_raw, index_k_raw = index_qk.split(
+            [
+                indexer.index_num_heads * indexer.index_head_dim,
+                indexer.index_kv_heads * indexer.index_head_dim,
+            ],
+            dim=-1,
+        )
+        index_q_raw = index_q_raw.view(
+            rows, indexer.index_num_heads, indexer.index_head_dim
+        )
+        slot = self.qsa_slots[index]
+        if q3.is_cuda:
+            raw_cache = self.qsa_raw_k[slot]
+            comp_cache = self.qsa_compressed_k[slot]
+            qsa_update_indexer_cache(
+                index_k_raw,
+                positions,
+                raw_cache,
+                comp_cache.view(-1, indexer.index_head_dim),
+                unified["src"],
+                unified["dst"],
+                unified.get("tail_src"),
+                unified.get("tail_dst"),
+                indexer.k_layernorm.weight,
+                attn.rotary_emb,
+                indexer.k_layernorm.variance_epsilon,
+                compress_ratio=indexer.compress_ratio,
+            )
+            max_used = int(unified["max_used"])
+            if max_used <= indexer.token_topk + indexer.compress_ratio - 1:
+                out = self.engine.attention_unified(q3, k3, v3, meta)
+                gated = sigmoid_gate(out.contiguous(), gate)
+            else:
+                gated = self._qsa_sparse_cuda(
+                    attn,
+                    q3,
+                    k3,
+                    v3,
+                    gate,
+                    index_q_raw,
+                    positions,
+                    chunk.positions,
+                    comp_cache,
+                    meta,
+                    unified,
+                    max_used,
+                )
+            if output is not None:
+                output.copy_(gated)
+                return output
+            return gated
+
+        block_indices = self._qsa_update_and_select_cpu(
+            index, attn, index_q_raw, index_k_raw, positions, unified
+        )
+        if block_indices is None:
+            out = self.engine.attention_unified(q3, k3, v3, meta)
+            gated = (out * torch.sigmoid(gate)).to(out.dtype)
+        else:
+            self.engine.write_kv(k3, v3, meta)
+            gated = self._qsa_sparse_attention_cpu(
+                meta["layer"], attn, q3, block_indices, chunk.positions, unified, gate
+            )
+            meta["layer"] += 1
+        if output is not None:
+            output.copy_(gated)
+            return output
+        return gated
+
+    def _qsa(self, index: int, attn, x, positions, chunk):
+        q, k, v, gate, index_qk = self._qsa_project(index, attn, x, positions)
+        gated = self._qsa_mix(index, attn, q, k, v, gate, index_qk, positions, chunk)
+        return self._linear(gated, attn.o_proj)
+
+    def _run_shared_expert(self, index: int, mlp, x):
+        fused = self.shared_fused_weights.get(index)
+        if fused is not None:
+            import torch.nn.functional as F
+
+            weight, gu_rows = fused
+            combined = F.linear(x, weight)
+            gate_up = combined[:, :gu_rows]
+            shared_gate = combined[:, gu_rows:gu_rows + 1]
+            act = silu_mul(gate_up)
+            shared = self._linear(act, mlp.shared_expert.down_proj)
+            return shared, shared_gate
+        gate_up = self._linear(x, mlp.shared_expert.gate_up_proj)
+        act = (
+            silu_mul(gate_up)
+            if gate_up.is_cuda
+            else mlp.shared_expert.act_fn(gate_up)
+        )
+        shared = self._linear(act, mlp.shared_expert.down_proj)
+        shared_gate = self._linear(x, mlp.shared_expert_gate)
+        return shared, shared_gate
+
+    def _moe(self, index: int, mlp, x):
+        if hasattr(mlp, "shared_expert") and mlp.shared_expert is not None:
+            if (
+                x.is_cuda
+                and self._is_blackwell
+                and x.shape[0] >= _B200_SHARED_OVERLAP_MIN_ROWS
+            ):
+                import torch
+
+                if self._shared_stream is None:
+                    self._shared_stream = torch.cuda.Stream(device=x.device)
+                    self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
+                main = torch.cuda.current_stream(x.device)
+                ready_in, ready_out = self._shared_events
+                ready_in.record(main)
+                with torch.cuda.stream(self._shared_stream):
+                    ready_in.wait(self._shared_stream)
+                    x.record_stream(self._shared_stream)
+                    shared, shared_gate = self._run_shared_expert(index, mlp, x)
+                    ready_out.record(self._shared_stream)
+                routed = mlp.experts(hidden_states=x, router_logits=x)
+                ready_out.wait(main)
+                shared.record_stream(main)
+                shared_gate.record_stream(main)
+                return GatedSharedMoEOutput(routed, shared, shared_gate)
+            shared, shared_gate = self._run_shared_expert(index, mlp, x)
+            routed = mlp.experts(hidden_states=x, router_logits=x)
+            return GatedSharedMoEOutput(routed, shared, shared_gate)
+        return mlp(x)
+
+    def forward_context(self, num_tokens):
+        """Enter vLLM's config and MoE forward context."""
+        stack = ExitStack()
+        if self.vllm_config is not None:
+            from vllm.config import set_current_vllm_config
+
+            stack.enter_context(set_current_vllm_config(self.vllm_config))
+        if self.spec.experts and self.vllm_config is not None:
+            import torch
+            from vllm.forward_context import set_forward_context
+
+            stack.enter_context(
+                set_forward_context(None, self.vllm_config, num_tokens=num_tokens)
+            )
+            stack.enter_context(torch.cuda.stream(torch.cuda.current_stream()))
+        return stack
+
+    def forward_chunk(self, chunk):
+        with self.forward_context(chunk.input_ids.shape[0]):
+            return self._forward_qwen4(chunk)
+
+    def _forward_qwen4(self, chunk):
+        import torch
+
+        phases = chunk.meta.get("gdn")
+        if phases is None:
+            raise ValueError(
+                "a Qwen4 chunk needs its Gated DeltaNet phases; the "
+                "arena has no checkpoint slots"
+            )
+        device = chunk.input_ids.device
+        self._ensure_ple_state(device)
+        self._ensure_qsa_cache(device)
+        prefetched = self._start_ple_prefetch(chunk.input_ids, phases)
+        if self.images:
+            embed = self.images.embed(torch, self.visual, chunk, self.embed)
+        else:
+            embed = self.embed(chunk.input_ids)
+        hidden = torch.cat([embed] * self.num_streams, dim=-1)
+        rotary = getattr(chunk, "rotary", None)
+        positions = chunk.positions if rotary is None else rotary
+        block_output = None
+        injection = None
+        for index, layer in enumerate(self.layers):
+            attn_hc = layer.attn_hyper_connection
+            if index in self.ple_layers:
+                if block_output is not None:
+                    hidden = self._hc_combine(
+                        attn_hc, hidden, block_output, injection
+                    )
+                    block_output = None
+                    injection = None
+                hidden = self._run_ple(index, hidden, prefetched, phases)
+            if block_output is not None:
+                hidden, x, injection = self._hc_combine_and_mix(
+                    attn_hc, hidden, block_output, injection, inplace=True
+                )
+            else:
+                hidden, x, injection = self._hc_mix(attn_hc, hidden)
+            chunk.meta["layer"] = index
+            if hasattr(layer, "linear_attn"):
+                attn_out = self._gdn(index, layer.linear_attn, x, phases)
+            else:
+                attn_out = self._qsa(index, layer.self_attn, x, positions, chunk)
+            hidden, x, injection = self._hc_combine_and_mix(
+                layer.mlp_hyper_connection,
+                hidden,
+                attn_out,
+                injection,
+                inplace=True,
+            )
+            block_output = self._moe(index, layer.mlp, x)
+        final = chunk.final_indices
+        final_hidden = hidden.index_select(0, final)
+        final_block = _select_final_block(block_output, final)
+        final_inj = None if injection is None else injection.index_select(0, final)
+        _, sample_hidden, _ = self._hc_combine_and_mix(
+            self.final_mixer, final_hidden, final_block, final_inj
+        )
+        return sample_hidden
+
+    def prepare_graph_chunk(self, chunk) -> None:
+        """Prepare PLE/QSA state and launch PLE UVA prefetch before graph replay."""
+        phases = chunk.meta.get("gdn")
+        if phases is None:
+            raise ValueError(
+                "a Qwen4 chunk needs its Gated DeltaNet phases; the "
+                "arena has no checkpoint slots"
+            )
+        device = chunk.input_ids.device
+        self._ensure_ple_state(device)
+        self._ensure_qsa_cache(device)
+        self._graph_ple_prefetched = self._start_ple_prefetch(chunk.input_ids, phases)
+
+    def boundary(self, num_tokens, device) -> dict:
+        """Row-major tensors passed between captured pieces and eager mixers."""
+        import torch
+
+        spec = self.spec
+        attn = self.attention_layer.self_attn
+        indexer = attn.indexer
+        gdn = self.gdn_layer.linear_attn
+        q_width = attn.q_size
+        kv_width = attn.kv_size
+        index_width = (
+            indexer.index_num_heads + indexer.index_kv_heads
+        ) * indexer.index_head_dim
+        value_width = gdn.value_dim
+        hidden = torch.zeros(
+            (num_tokens, self.num_streams * spec.hidden),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        injection = torch.zeros(
+            (num_tokens, self.num_streams), dtype=torch.bfloat16, device=device
+        )
+        (gdn_gated,), (qsa_gated,) = overlaid_rows(
+            torch, num_tokens, device, [value_width], [q_width]
+        )
+        (qkv, z, b, a), (q, k, v, gate, index_qk) = overlaid_rows(
+            torch,
+            num_tokens,
+            device,
+            [
+                gdn.conv_dim,
+                value_width,
+                spec.gdn_value_heads,
+                spec.gdn_value_heads,
+            ],
+            [q_width, kv_width, kv_width, q_width, index_width],
+        )
+        return dict(
+            hidden=hidden,
+            injection=injection,
+            gdn_gated=gdn_gated,
+            qsa_gated=qsa_gated,
+            qkv=qkv,
+            z=z,
+            b=b,
+            a=a,
+            q=q,
+            k=k,
+            v=v,
+            gate=gate,
+            index_qk=index_qk,
+        )
+
+    def _project_mixer_into(self, index: int, layer, x, buffers) -> None:
+        if hasattr(layer, "linear_attn"):
+            qkv, z, b, a = self._gdn_project(index, layer.linear_attn, x)
+            buffers.qkv.copy_(qkv)
+            buffers.z.copy_(z)
+            buffers.b.copy_(b)
+            buffers.a.copy_(a)
+            return
+        targets = dict(
+            q_out=buffers.q,
+            k_out=buffers.k,
+            v_out=buffers.v,
+            gate_out=buffers.gate,
+        )
+        _, _, _, _, index_qk = self._qsa_project(
+            index, layer.self_attn, x, buffers.positions, targets=targets
+        )
+        buffers.index_qk.copy_(index_qk)
+        buffers.write_kv(self.engine, buffers.k, buffers.v, index)
+
+    def piece(self, index, buffers) -> None:
+        """Captured dense/HC/MoE work before layer index's token mixer."""
+        import torch
+
+        if index == 0:
+            embed = self.embed(buffers.ids)
+            buffers.hidden.copy_(torch.cat([embed] * self.num_streams, dim=-1))
+            layer = self.layers[0]
+            if 0 in self.ple_layers:
+                return
+            _, x, inj = self._hc_mix(layer.attn_hyper_connection, buffers.hidden)
+            buffers.injection.copy_(inj)
+            self._project_mixer_into(0, layer, x, buffers)
+            return
+
+        prev_index = index - 1
+        prev_layer = self.layers[prev_index]
+        if hasattr(prev_layer, "linear_attn"):
+            attn_out = self._linear(buffers.gdn_gated, prev_layer.linear_attn.out_proj)
+        else:
+            attn_out = self._linear(buffers.qsa_gated, prev_layer.self_attn.o_proj)
+        hidden, x, inj = self._hc_combine_and_mix(
+            prev_layer.mlp_hyper_connection,
+            buffers.hidden,
+            attn_out,
+            buffers.injection,
+            inplace=True,
+        )
+        block_output = self._moe(prev_index, prev_layer.mlp, x)
+        if index == len(self.layers):
+            _, sample_hidden, _ = self._hc_combine_and_mix(
+                self.final_mixer, hidden, block_output, inj
+            )
+            buffers.output.copy_(sample_hidden)
+            return
+
+        layer = self.layers[index]
+        if index in self.ple_layers:
+            combined = self._hc_combine(
+                layer.attn_hyper_connection, hidden, block_output, inj
+            )
+            if combined is not buffers.hidden:
+                buffers.hidden.copy_(combined)
+            return
+        hidden, x, inj = self._hc_combine_and_mix(
+            layer.attn_hyper_connection, hidden, block_output, inj, inplace=True
+        )
+        if hidden is not buffers.hidden:
+            buffers.hidden.copy_(hidden)
+        buffers.injection.copy_(inj)
+        self._project_mixer_into(index, layer, x, buffers)
+
+    def mixer(self, index, buffers, chunk) -> None:
+        """Run layer index's PLE/GDN/QSA mixer eagerly over real rows."""
+        n = chunk.tokens
+        layer = self.layers[index]
+        phases = chunk.meta["gdn"]
+        rotary = getattr(chunk, "rotary", None)
+        positions = chunk.positions if rotary is None else rotary
+        if index in self.ple_layers:
+            ple_hidden = self._run_ple(
+                index, buffers.hidden[:n], self._graph_ple_prefetched, phases
+            )
+            buffers.hidden[:n].copy_(ple_hidden)
+            _, x, inj = self._hc_mix(layer.attn_hyper_connection, buffers.hidden[:n])
+            buffers.injection[:n].copy_(inj)
+            if hasattr(layer, "linear_attn"):
+                qkv, z, b, a = self._gdn_project(index, layer.linear_attn, x)
+                self._gdn_mix(
+                    index,
+                    layer.linear_attn,
+                    qkv,
+                    z,
+                    b,
+                    a,
+                    phases,
+                    output=buffers.gdn_gated[:n],
+                )
+            else:
+                q, k, v, gate, index_qk = self._qsa_project(
+                    index, layer.self_attn, x, positions
+                )
+                prev_written = chunk.meta.get("kv_written")
+                chunk.meta["kv_written"] = False
+                try:
+                    self._qsa_mix(
+                        index,
+                        layer.self_attn,
+                        q,
+                        k,
+                        v,
+                        gate,
+                        index_qk,
+                        positions,
+                        chunk,
+                        output=buffers.qsa_gated[:n],
+                    )
+                finally:
+                    chunk.meta["kv_written"] = prev_written
+            return
+        if hasattr(layer, "linear_attn"):
+            self._gdn_mix(
+                index,
+                layer.linear_attn,
+                buffers.qkv[:n],
+                buffers.z[:n],
+                buffers.b[:n],
+                buffers.a[:n],
+                phases,
+                output=buffers.gdn_gated[:n],
+            )
+        else:
+            self._qsa_mix(
+                index,
+                layer.self_attn,
+                buffers.q[:n],
+                buffers.k[:n],
+                buffers.v[:n],
+                buffers.gate[:n],
+                buffers.index_qk[:n],
+                positions,
+                chunk,
+                output=buffers.qsa_gated[:n],
+            )

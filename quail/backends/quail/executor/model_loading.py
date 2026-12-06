@@ -31,6 +31,13 @@ def is_decision2(path) -> bool:
             and json.loads(config.read_text()).get("model_type") == "decision2")
 
 
+def is_qwen4(path) -> bool:
+    """Whether a checkpoint directory holds a Qwen4 MoE model."""
+    config = Path(path) / "config.json"
+    return (config.is_file()
+            and json.loads(config.read_text()).get("model_type") == "qwen4_moe")
+
+
 def engine_args(path, architecture: str = "") -> dict:
     """Return the vLLM EngineArgs that load the checkpoint at path.
 
@@ -58,6 +65,10 @@ def engine_args(path, architecture: str = "") -> dict:
                 "hf_overrides": {"architectures": [
                     architecture or BACKBONE_ARCHITECTURE]}}
     settings = {"model": str(path)}
+    compat_tokenizer = Path(path) / "tokenizer-compat"
+    if (not (Path(path) / "tokenizer.json").is_file()
+            and (compat_tokenizer / "tokenizer.json").is_file()):
+        settings["tokenizer"] = str(compat_tokenizer)
     config = Path(path) / "config.json"
     if not config.is_file():
         return settings
@@ -334,6 +345,12 @@ def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
         )
 
         register_backbone()
+    if is_qwen4(model_path):
+        from quail.backends.quail.executor.models.vendor_qwen4 import (
+            register_qwen4,
+        )
+
+        register_qwen4()
     args = {"dtype": "auto", "enforce_eager": True} | engine_args(model_path)
     if max_batched_tokens is not None:
         args["max_num_batched_tokens"] = int(max_batched_tokens)

@@ -9,7 +9,7 @@ use crate::cost::sol::{speed_of_light, unrounded_seconds};
 use crate::cost::statistics::AliasStats;
 use crate::cost::work::Quantity;
 use crate::cost::work::{Work, ask, scan};
-use crate::physical::{FilterPredicate, Prompt, ValueExpression};
+use crate::physical::{AskedRows, FilterPredicate, Prompt, ReadRows, ValueExpression};
 
 use crate::context::PlanningContext;
 use crate::error::CompileError;
@@ -41,10 +41,10 @@ pub struct TableStep {
     pub or_term: Option<OrTerm>,
     pub first: StepCost,
     pub later: StepCost,
-    pub reuse_key: Option<Prompt>,
     pub document_head: Vec<i64>,
     pub reads: Vec<String>,
     pub answer: Option<String>,
+    pub asked: AskedRows,
 }
 
 impl TableStep {
@@ -61,10 +61,10 @@ impl TableStep {
             or_term: OrTerm::of(predicate),
             first: cost.first,
             later: cost.later,
-            reuse_key: cost.reuse_key,
             document_head,
             reads: precondition_reads(predicate.precondition.iter().chain(&predicate.alternative)),
             answer: predicate.answer.clone(),
+            asked: predicate.asked_rows(),
         }
     }
 
@@ -78,6 +78,18 @@ impl TableStep {
         flow.pass(self.selectivity, self.or_term.as_ref(), last);
     }
 
+    pub fn read<'a>(
+        &self,
+        read: &mut ReadRows,
+        later: impl IntoIterator<Item = &'a TableStep>,
+    ) -> bool {
+        read.read(&self.document_head, &self.asked, self.closes_or(later))
+    }
+
+    fn closes_or<'a>(&self, later: impl IntoIterator<Item = &'a TableStep>) -> bool {
+        self.or_term.is_some() && self.is_last_of_or(later)
+    }
+
     fn spared(&self) -> f64 {
         match &self.or_term {
             Some(term) if term.short_circuit => self.selectivity,
@@ -87,8 +99,13 @@ impl TableStep {
     }
 }
 
-pub fn resident_after(previous: &TableStep, step: &TableStep) -> bool {
-    previous.document_head == step.document_head
+pub fn resident_steps(steps: &[&TableStep]) -> Vec<bool> {
+    let mut read = ReadRows::default();
+    steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| step.read(&mut read, steps[index + 1..].iter().copied()))
+        .collect()
 }
 
 pub fn column_step_kind(kind: &str) -> &'static str {
@@ -96,13 +113,14 @@ pub fn column_step_kind(kind: &str) -> &'static str {
         "label" => "classify",
         "extract" => "extract",
         "features" => "features",
+        "score" => "score",
         _ => "map",
     }
 }
 
 pub enum StepPricing<'a> {
     Plan(&'a PlanStatistics),
-    Estimate { mean_tokens: f64, chunk: i64 },
+    Estimate { mean_tokens: f64 },
 }
 
 pub fn table_steps(
@@ -119,12 +137,11 @@ pub fn table_steps(
         .find(|(owner, _)| owner == alias)
         .map(|(_, predicates)| predicates.clone())
         .unwrap_or_default();
-    let (mean_tokens, chunk) = match pricing {
-        StepPricing::Plan(statistics) => (
-            statistics.pre as f64 + statistics.stats[alias].mean_document_tokens(),
-            statistics.chunk,
-        ),
-        StepPricing::Estimate { mean_tokens, chunk } => (*mean_tokens, *chunk),
+    let mean_tokens = match pricing {
+        StepPricing::Plan(statistics) => {
+            statistics.pre as f64 + statistics.stats[alias].mean_document_tokens()
+        }
+        StepPricing::Estimate { mean_tokens } => *mean_tokens,
     };
     let estimate = matches!(pricing, StepPricing::Estimate { .. });
     let head = |prompt: &Prompt| -> Result<Vec<i64>, CompileError> {
@@ -138,7 +155,7 @@ pub fn table_steps(
         .iter()
         .map(|position| predicates[*position].clone())
         .collect();
-    let costs = prepare_filter_costs(&chosen, mean_tokens, chunk, context)?;
+    let costs = prepare_filter_costs(&chosen, mean_tokens, context)?;
     for (position, cost) in asks.iter().zip(costs) {
         let predicate = &predicates[*position];
         let document_head = head(&asked_call(&predicate.expression).prompt)?;
@@ -173,7 +190,12 @@ pub fn table_steps(
             columns.push(column);
         }
     }
-    for list in [&found.extracts, &found.sae_features, &found.maps] {
+    for list in [
+        &found.extracts,
+        &found.sae_features,
+        &found.maps,
+        &found.scores,
+    ] {
         columns.extend(list.iter().filter(|column| column.alias() == alias));
     }
     for column in columns {
@@ -213,10 +235,10 @@ pub fn table_steps(
             or_term: None,
             first,
             later,
-            reuse_key: None,
             document_head: head(&call.prompt)?,
             reads: precondition_reads(&column.precondition),
             answer: Some(column.name.clone()),
+            asked: AskedRows::of_column(column.precondition.as_ref()),
         });
     }
     Ok(steps)
@@ -288,8 +310,8 @@ fn unit_spared(steps: &[TableStep], unit: &[usize]) -> f64 {
 #[derive(Clone)]
 struct Reached {
     flow: RowFlow,
+    read: ReadRows,
     previous: Option<usize>,
-    scored: Vec<Prompt>,
     ordered: Vec<usize>,
     seconds: f64,
 }
@@ -385,22 +407,12 @@ fn searched_order(
      -> Result<(Reached, f64), CompileError> {
         let step = &steps[index];
         let asked = reached.flow.asked(step.or_term.as_ref());
+        let mut next = reached.clone();
+        let fresh = !step.read(&mut next.read, later.iter().map(|index| &steps[*index]));
         let seconds = match reached.previous {
             None => cost(index, asked, true)?,
-            Some(_)
-                if step
-                    .reuse_key
-                    .as_ref()
-                    .is_some_and(|key| reached.scored.contains(key)) =>
-            {
-                0.0
-            }
-            Some(previous) => {
-                let fresh = !resident_after(&steps[previous], step);
-                cost(index, if asked > 0.0 { asked } else { 1.0 }, fresh)?
-            }
+            Some(_) => cost(index, if asked > 0.0 { asked } else { 1.0 }, fresh)?,
         };
-        let mut next = reached.clone();
         next.seconds += if asked > 0.0 || reached.previous.is_none() {
             seconds
         } else {
@@ -408,7 +420,6 @@ fn searched_order(
         };
         next.ordered.push(index);
         next.previous = Some(index);
-        next.scored.extend(step.reuse_key.iter().cloned());
         step.pass(&mut next.flow, later.iter().map(|index| &steps[*index]));
         Ok((next, seconds))
     };
@@ -458,8 +469,8 @@ fn searched_order(
     };
     let start = Reached {
         flow: RowFlow::new(count),
+        read: ReadRows::default(),
         previous: None,
-        scored: Vec::new(),
         ordered: Vec::new(),
         seconds: 0.0,
     };
@@ -1076,13 +1087,14 @@ pub fn filter_works(
         let prefix = Quantity::Scalar(statistics.pre as f64 + stats.mean_document_tokens());
         let mut flow = RowFlow::new(stats.num_documents as f64);
         let mut total = Work::default();
-        let mut previous: Option<&TableStep> = None;
+        let mut read = ReadRows::default();
         let steps = step_orders
             .iter()
             .find(|(owner, _)| owner == alias)
             .map(|(_, steps)| steps.as_slice())
             .unwrap_or(&[]);
         for (index, step) in steps.iter().enumerate() {
+            let resident = step.read(&mut read, &steps[index + 1..]);
             if step.kind == ASK
                 && let StepKey::Position(position) = step.key
                 && statistics.asks_of(alias).contains(&position)
@@ -1092,7 +1104,6 @@ pub fn filter_works(
                     model.canvas_tokens,
                 )?;
                 let question = Quantity::Scalar(question as f64);
-                let resident = previous.is_some_and(|before| resident_after(before, step));
                 let operation = if resident {
                     ask(&prefix, &question, model.sliding_window)
                 } else {
@@ -1103,7 +1114,6 @@ pub fn filter_works(
                 total = &total + &(&operation * asked);
             }
             step.pass(&mut flow, &steps[index + 1..]);
-            previous = Some(step);
         }
         works.push((alias.clone(), total));
     }

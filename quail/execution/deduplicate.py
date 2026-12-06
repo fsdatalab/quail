@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from quail.common.pairs import (
     COPIES,
@@ -16,9 +17,10 @@ from quail.common.pairs import (
 )
 from quail.execution.ids import document_ids
 from quail.execution.metrics import NodeResult
+from quail.execution.precondition import is_preconditioned, verdict_columns
 from quail.execution.result import true_answer_rows
 from quail.execution.rows import Rows, rows_of
-from quail.execution.types import _join_answers_table
+from quail.execution.types import join_answers_table
 from quail.physical import AiFilter, AiInference, AiJoin, ValueType
 
 MODEL_NODES = (AiFilter, AiJoin, AiInference)
@@ -71,7 +73,7 @@ class Deduplicated:
                 keys = self._keys(aliases, pairs)
                 if port.value_type is ValueType.JOIN_ANSWERS:
                     table = (value if isinstance(value, pa.Table)
-                             else _join_answers_table(value))
+                             else join_answers_table(value))
                     outputs[port.name] = _expanded(table, aliases, read, keys, pairs)
                 elif port.value_type is ValueType.FILTER_ANSWERS:
                     outputs[port.name] = _expanded(value, aliases, read, keys, None)
@@ -224,6 +226,7 @@ def deduplicate(graph, nodes, inputs, context) -> Deduplicated | None:
            for node in nodes):
         return None
     inside = {node.node_id for node in nodes}
+    gated = len(nodes) > 1 and any(is_preconditioned(node) for node in nodes)
     keys = {}
     every = {}
     pairs = {}
@@ -237,7 +240,7 @@ def deduplicate(graph, nodes, inputs, context) -> Deduplicated | None:
             aliases = (value.aliases if isinstance(value, Rows)
                        else tuple(value.column_names))
             table = value.table() if isinstance(value, Rows) else value
-            if len(aliases) != 2 or table.num_columns != 2:
+            if gated or len(aliases) != 2 or table.num_columns != 2:
                 return None
             _read_pairs(context, aliases, table, keys, every, pairs, node,
                         port, reduced)
@@ -249,6 +252,12 @@ def deduplicate(graph, nodes, inputs, context) -> Deduplicated | None:
                 return None
             every[alias] = ids
             if _key(context, alias, keys):
+                if gated:
+                    verdicts = verdict_columns(
+                        nodes, rows_of(value, alias), alias, context)
+                    if verdicts is None:
+                        return None
+                    keys[alias] = _split_keys(keys[alias], ids, verdicts)
                 value = _reduced_rows(value, alias, ids, keys[alias])
                 if value is None:
                     return None
@@ -279,6 +288,38 @@ def _key(context, alias: str, keys: dict) -> bool:
             raise KeyError(f"{alias!r} needs its {FIRST_DOCUMENT!r} column")
         keys[alias] = columns.column(FIRST_DOCUMENT).to_numpy().astype(np.int64)
     return True
+
+
+def _split_keys(keys, ids, values: pa.Table) -> np.ndarray:
+    """Give the copies of a document that differ in values key documents of their own.
+
+    Args:
+        keys: Each document's key document.
+        ids: The documents read.
+        values: One row per document read.
+
+    Returns:
+        Each document's key document: a document read, one per key
+        document and distinct row of values.
+    """
+    if not values.num_columns:
+        return keys
+    codes = [keys[ids]]
+    for column in values.columns:
+        column = column.combine_chunks()
+        if pa.types.is_nested(column.type):
+            seen = {}
+            codes.append(np.fromiter(
+                (seen.setdefault(repr(value), len(seen))
+                 for value in column.to_pylist()), np.int64, len(column)))
+        else:
+            codes.append(pc.fill_null(column.dictionary_encode().indices, -1)
+                         .to_numpy(zero_copy_only=False).astype(np.int64))
+    _, first, inverse = np.unique(
+        np.column_stack(codes), axis=0, return_index=True, return_inverse=True)
+    split = keys.copy()
+    split[ids] = np.asarray(ids, dtype=np.int64)[first][inverse.ravel()]
+    return split
 
 
 def _reduced_rows(value, alias: str, ids, keys):

@@ -96,6 +96,7 @@ class ModelOperator(ABC):
     nodes: Sequence = ()
     tested_columns: tuple = ()
     combine: ClassVar[bool] = False
+    precondition_gate = None
     appended_tokens = 0
     frame_tokens = 0
     attention = None
@@ -212,6 +213,14 @@ class ModelOperator(ABC):
     def results(self) -> dict:
         """Return the results close built, by node id."""
 
+    @abstractmethod
+    def keep_results(self, results) -> None:
+        """Replace the results close built with ones over every row read.
+
+        Args:
+            results: Node id -> NodeResult, for each of the operator's nodes.
+        """
+
 
 class ColumnOperator:
     """Settled output columns available to conditions in a chain."""
@@ -263,6 +272,9 @@ class SingleNodeOperator(ModelOperator):
         """Return the result keyed by physical node ID."""
         return {self.node.node_id: self.result_value}
 
+    def keep_results(self, results) -> None:
+        self.result_value = results[self.node.node_id]
+
 
 def operator_label(word: str, nodes) -> str:
     """Return a progress label naming a run's operators, three at most."""
@@ -289,6 +301,26 @@ def _prepare(gates, prepare):
             prepare(keys)
 
     return prepared
+
+
+def _guard(stage, gates) -> None:
+    """Ask a stage's requests only of the documents every gate lets through.
+
+    The first gate that drops or skips a document decides for it.
+    """
+    asked = stage.suffixes if stage.own_suffixes else stage.requests
+
+    def guarded(key):
+        for condition in gates:
+            verdict = condition.gate(key)
+            if verdict is not None:
+                return verdict
+        return None if asked is None else asked(key)
+
+    if stage.own_suffixes:
+        stage.suffixes = guarded
+    else:
+        stage.requests = guarded
 
 
 def gated_stages(operators, gate=None) -> list:
@@ -321,25 +353,20 @@ def gated_stages(operators, gate=None) -> list:
             dependencies.extend(operator.answer_dependencies)
             continue
         first = operator.stages[0]
-        gates = tuple(pending) + ((gate,) if gate is not None and stages else ())
-        if pending:
+        precondition = operator.precondition_gate
+        own = () if precondition is None else (precondition,)
+        gates = (tuple(pending) + ((gate,) if gate is not None and stages else ())
+                 + own)
+        dependencies.extend(precondition.answer_dependencies if own else ())
+        if pending or own:
             first.answer_dependencies = tuple(dict.fromkeys(dependencies))
             dependencies = []
         if gates:
-            asked = first.suffixes if first.own_suffixes else first.requests
-
-            def guarded(key, gates=gates, asked=asked):
-                for condition in gates:
-                    if condition.gate(key) is Stage.DROP:
-                        return Stage.DROP
-                return None if asked is None else asked(key)
-
-            if first.own_suffixes:
-                first.suffixes = guarded
-            else:
-                first.requests = guarded
+            _guard(first, gates)
             first.prepare = _prepare(gates, first.prepare)
             pending = []
+        for later in operator.stages[1:] if own else ():
+            _guard(later, own)
         stages.extend(operator.stages)
     if pending and stages:
         def finish(key, gates=tuple(pending)):
@@ -370,7 +397,7 @@ def stage_slices(operators) -> list:
     return slices
 
 
-def close_operators(operators, every, spans, tokens, stats) -> dict:
+def close_operators(operators, every, spans, tokens, stats, closed=None) -> dict:
     """Read each operator's answers and build its nodes' results.
 
     The first operator with stages receives the document token costs,
@@ -384,6 +411,10 @@ def close_operators(operators, every, spans, tokens, stats) -> dict:
         spans: Per-chunk row counts and timing events.
         tokens: Fresh token count of the whole run.
         stats: Packing time and prefix-sharing counts.
+        closed: Callable(results so far, an operator's results) -> the
+            operator's results with the rows it was not asked about, or
+            None to keep each result as its operator closed it. The
+            operators after it read the results it returns.
 
     Returns:
         Node id -> NodeResult, for every operator's nodes.
@@ -395,11 +426,15 @@ def close_operators(operators, every, spans, tokens, stats) -> dict:
     remainder = tokens - sum(own[index] or 0 for index in staged[1:])
     results = {}
     for index, (operator, (low, high)) in enumerate(zip(operators, slices)):
-        results.update(operator.close(
+        found = operator.close(
             remainder if staged and index == staged[0] else (own[index] or 0),
             stage_spans(spans, low, high),
             stats if staged and index == staged[0] else {},
-            low))
+            low)
+        if closed is not None:
+            found = closed(results, found)
+            operator.keep_results(found)
+        results.update(found)
     return results
 
 

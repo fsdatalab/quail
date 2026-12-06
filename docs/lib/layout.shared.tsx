@@ -1,7 +1,7 @@
 import type { BaseLayoutProps } from 'fumadocs-ui/layouts/shared';
 import Image from 'next/image';
 import quailLogo from '@/assets/quail-logo.svg';
-import { appName, gitConfig } from './shared';
+import { appName, docsRoute, gitConfig } from './shared';
 
 export function baseOptions(): BaseLayoutProps {
   return {
@@ -10,6 +10,7 @@ export function baseOptions(): BaseLayoutProps {
       className: 'quail-theme-switch',
     },
     nav: {
+      url: docsRoute,
       title: (
         <span className="quail-brand">
           <Image src={quailLogo} alt="" width={32} height={32} />

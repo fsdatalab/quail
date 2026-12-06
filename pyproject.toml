@@ -24,7 +24,7 @@ dependencies = [
 quail-server = "quail.remote.server:main"
 
 [project.urls]
-Documentation = "https://fsdatalab.github.io/quail"
+Documentation = "https://fsdatalab.github.io/quail/docs"
 Repository = "https://github.com/fsdatalab/quail"
 Issues = "https://github.com/fsdatalab/quail/issues"
 
@@ -80,6 +80,12 @@ use-base-python = true
 [tool.uv]
 # uv's Python builds include the C headers Triton needs at startup
 python-preference = "only-managed"
+# FlashInfer 0.7.6.post1 adds SM100 PrimTS sparse prefill and TRT-LLM FP8 MoE
+# kernels while restoring SM90 AOT MoE on H100 (upstream vLLM #71868).
+override-dependencies = [
+    "flashinfer-python==0.7.6.post1",
+    "nvidia-cutlass-dsl[cu13]==4.8.1",
+]
 # Require the installed Rust toolchain instead of letting maturin create
 # another CARGO_HOME and invalidate dependency reuse (see AGENTS.md).
 extra-build-variables = { quail-engine = { MATURIN_NO_INSTALL_RUST = "1" } }

@@ -157,12 +157,13 @@ class LoadedGpu:
                 releases the captured graphs before its arena takes
                 their memory.
         """
+        use_graphs = writes_answers or self.spec.arch == "qwen4"
         if arena_pages is not None:
             slots = checkpoint_arena_args(
                 self.spec, self.device, chunk_tokens, arena_pages[0],
                 writes_answers)
             graphs = self.pipeline.piecewise_graphs
-            if graphs is not None and (not writes_answers or tuple(arena_pages)
+            if graphs is not None and (not use_graphs or tuple(arena_pages)
                     != (self.arena.num_pages, self.arena.num_sliding_pages)):
                 self.torch.cuda.synchronize()
                 graphs.invalidate()
@@ -213,7 +214,8 @@ class LoadedGpu:
                                     model=self.model)
                 tier = warm["tier"]
             graphs = self.pipeline.piecewise_graphs
-            if graphs is not None and writes_answers and graphs.prepare():
+            use_graphs = writes_answers or self.spec.arch == "qwen4"
+            if graphs is not None and use_graphs and graphs.prepare():
                 tier = tier or "graphs"
         if tier is None:
             return 0.0, None
@@ -256,19 +258,20 @@ def model_tokenizer(spec, model_path: str = ""):
             Face repository at its pinned revision.
     """
     from quail.common.tokens import Tokenizer
-    from quail.specs.files import resolve_model_path
+    from quail.specs.files import resolve_model_path, tokenizer_file_in
 
     path = resolve_model_path(model_path or spec.hf_name,
                               None if model_path else spec.revision,
                               include_weights=False)
-    return Tokenizer(path, spec.turn_suffix)
+    return Tokenizer(tokenizer_file_in(path), spec.turn_suffix)
 
 
 def decision_offsets(spec, path) -> tuple[int, ...]:
     """The rows a decision readout reads, as distances before the last row."""
     from quail.common.tokens import Tokenizer, model_answers
+    from quail.specs.files import tokenizer_file_in
 
-    _, _, offsets = model_answers(spec, Tokenizer(path))
+    _, _, offsets = model_answers(spec, Tokenizer(tokenizer_file_in(path)))
     if len(offsets) != 3:
         raise ValueError(
             f"{spec.name}: the decision readout reads a no row, a yes row, "

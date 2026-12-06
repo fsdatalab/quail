@@ -521,11 +521,11 @@ class ScoringModel(LabelingModel):
     """Answer label and join suffixes from truth, and every score suffix."""
 
     def forward_chunk(self, chunk):
-        if all(suffix[-1] == SCORE_TAIL + 1 for spec in chunk.specs
-               for suffix in spec["suffixes"]):
+        suffixes = [suffix for spec in chunk.specs for suffix in spec["suffixes"]]
+        if any(suffix[-1] == SCORE_TAIL + 1 for suffix in suffixes):
             self.launched.append(chunk.specs)
-            return [len(suffix) % 7 / 7 for spec in chunk.specs
-                    for suffix in spec["suffixes"]]
+            return [len(suffix) % 7 / 7 if suffix[-1] == SCORE_TAIL + 1 else 0
+                    for suffix in suffixes]
         return super().forward_chunk(chunk)
 
 
@@ -613,9 +613,9 @@ RECORDED_CHUNKS = {
     "joined": (12, "55f1c193ef72a23fbfc8dc00d047765ea31d1de12af325e43122dae6e6a66abd",
                {"classify:rp": 171, "group:0": 644, "group:1": 42},
                "fd3e330ee7483b08ce830d7f9c3f4311ec75f5fc84baa60c26f5b8d2586f8653"),
-    "scores": (11, "0dabe20b32fbddbb6b3fe3b141a9b8b413413b2e7fbf79c72d1b56da5af9403b",
+    "scores": (11, "4a0e4938c9c4db0ba8e82388978cf099209070d8769752decc1658aaeb44aaac",
                {"score:r": 350, "score:rp": 756},
-               "5b5d400f4a5835fc1c148132ab952e937fd79ebe2a8a9b43c8d8d1111b78a264"),
+               "ed9e621af73aec0d0776ad29f9a842bdc902b273f45d5454c6b646fb653d49d4"),
 }
 
 
@@ -759,8 +759,8 @@ def test_a_score_hands_on_each_row_once_its_request_is_answered(monkeypatch):
     assert sorted(row for rows in alone for row in rows) == [(d,) for d in range(14)]
     assert sorted(row for rows in pairs for row in rows) == [
         (d, i) for d in range(14) for i in range(4)]
-    # the documents under one prompt head are one anchor, handed on over
-    # several chunks; some document's pairs, too, before it settles
+    # each document's score is handed on with its chunk; some document's
+    # pairs, too, before it settles
     assert len(alone) > 1
     assert max(sum(any(row[0] == d for row in rows) for rows in pairs)
                for d in range(14)) > 1

@@ -11,6 +11,7 @@ from quail.execution.deduplicate import MODEL_NODES, deduplicate
 from quail.execution.finished import renumbered, report_outputs
 from quail.execution.metrics import NodeMetrics, NodeResult, RunResult
 from quail.execution.precondition import (
+    asks_one_table,
     preconditioned,
     present_join_inputs,
     reads_null_documents,
@@ -61,6 +62,19 @@ class ExecutionContext:
     functions: Mapping[str, Callable[..., Any]] = field(default_factory=dict)
     run_pipeline: Callable[..., Mapping[str, "NodeResult"]] | None = None
     deduplicate: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    answers: dict[str, Rows] = field(default_factory=dict)
+
+    def hold_answers(self, outputs: Mapping[str, Any]) -> None:
+        """Record the rows that hold each value column of a node's outputs.
+
+        A precondition reads an earlier node's answer from the rows, by
+        document id, instead of from a copy every node between them carries.
+        """
+        for value in outputs.values():
+            if isinstance(value, Rows):
+                for name in value.column_names:
+                    self.answers[name] = value
+
 
 def _check_ports(node, result) -> None:
     expected = {output.name for output in node.outputs}
@@ -71,20 +85,6 @@ def _check_ports(node, result) -> None:
             f"runtime {node.runtime_key!r} returned wrong ports "
             f"for {node.node_id!r}; "
             f"missing={sorted(missing)}, extra={sorted(extra)}")
-
-
-def _answers(values: Mapping[tuple[str, str], Any]) -> dict[str, Rows]:
-    """Return the rows that hold each value column of the outputs so far.
-
-    A precondition reads an earlier node's answer from those rows, by document
-    id, instead of from a copy every node between them carries.
-    """
-    found = {}
-    for value in values.values():
-        if isinstance(value, Rows):
-            for name in value.column_names:
-                found[name] = value
-    return found
 
 
 class GenericRunner:
@@ -115,15 +115,18 @@ class GenericRunner:
             _check_ports(node, result)
             for port, value in result.outputs.items():
                 values[(node.node_id, port)] = value
+            context.hold_answers(result.outputs)
             node_results[node.node_id] = result
             for observer in context.observers:
                 observer.after_node(node, result)
             report_outputs(node, result)
 
+        context.answers = {}
+        context.hold_answers(initial_outputs or {})
         completed = tuple(dict.fromkeys(ref.node_id for ref in (initial_outputs or ())))
         pipelines = graph.pipelines(completed) if context.run_pipeline else {}
         for pipeline in list(pipelines.values()):
-            if len(pipeline) > 1 and any(
+            if len(pipeline) > 1 and not asks_one_table(pipeline) and any(
                     reads_null_documents(member, context) for member in pipeline):
                 for member in pipeline:
                     if isinstance(member, MODEL_NODES):
@@ -152,13 +155,8 @@ class GenericRunner:
                 for member in pipeline:
                     inputs[member.node_id] = present_join_inputs(
                         member, inputs[member.node_id], context)
-                precondition = preconditioned(
-                    node,
-                    inputs[node.node_id],
-                    context,
-                    runtime_answers=True,
-                    answers=_answers(values),
-                )
+                precondition = None if len(pipeline) > 1 else preconditioned(
+                    node, inputs[node.node_id], context, runtime_answers=True)
                 if precondition is not None:
                     inputs[node.node_id] = precondition.inputs(inputs[node.node_id])
                 deduplicated = deduplicate(graph, pipeline, inputs, context)
@@ -200,8 +198,7 @@ class GenericRunner:
                     for input_port in node.inputs
                 }
                 inputs = present_join_inputs(node, inputs, context)
-                precondition = preconditioned(
-                    node, inputs, context, answers=_answers(values))
+                precondition = preconditioned(node, inputs, context)
                 if precondition is not None:
                     inputs = precondition.inputs(inputs)
                 deduplicated = deduplicate(

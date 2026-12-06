@@ -23,6 +23,7 @@ Configure the session with a vision model when your query reads images or
 - `qwen3.6-35b-a3b-fp8`
 - `qwen3.8-27b-fp8`
 - `qwen3.8-27b-nvfp4` (B200 only)
+- `qwen4-35b-a3b-fp8`
 
 [Models and GPUs](/docs/user-guide/models) lists the GPUs able to run each
 model.
@@ -79,7 +80,7 @@ WHERE AI.IF(PROMPT('Is this receipt''s total over 100,000 rupiah? {0}', r.image)
 | 174,600: returned, `meal` | 230,000: returned, `bakery or snacks` | 91,000: filtered out |
 
 You get answers for all 1,000 receipts in 92 seconds on one H100 with
-`qwen3.5-4b-bf16`, for $0.10. The filter matches 96.8% of the 972 receipts with
+`qwen3.5-4b-bf16`, for \$0.10. The filter matches 96.8% of the 972 receipts with
 a labeled total. The query runs fast because `AI.CLASSIFY` reuses KV, the
 model's saved state for each receipt, from `AI.IF`.
 

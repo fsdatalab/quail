@@ -68,20 +68,18 @@ else:
 
 
 INVALID_PASS_GROUP_INPUTS = [
-    ({"selectivities": []}, "one selectivity"),
-    ({"selectivities": [1.0, 1.0, 1.0]}, "one selectivity"),
-    *[({field: value}, "finite and nonnegative")
-      for field in ("rows", "state_tokens")
-      for value in (-1.0, float("nan"), float("inf"), -float("inf"))],
-    *[({"selectivities": [1.0, value]}, "selectivities must be finite")
-      for value in (-0.1, 1.1, float("nan"), float("inf"))],
+    ({"rows": []}, "one row count"),
+    ({"rows": [100.0, 100.0, 100.0]}, "one row count"),
+    *[(overrides, "finite and nonnegative")
+      for value in (-1.0, float("nan"), float("inf"), -float("inf"))
+      for overrides in ({"rows": [100.0, value]}, {"state_tokens": value})],
     ({"chunk_tokens": 0}, "must be positive"),
     ({"chunk_tokens": -1}, "must be positive"),
     ({"set_size": 0}, "must be positive"),
     ({"question_tokens": [-1, 10]}, "must be nonnegative"),
     ({"longest_state": -1}, "must be nonnegative"),
     ({"header": -1}, "must be nonnegative"),
-    ({"rows": 1e308, "state_tokens": 1e308}, "cost must be finite"),
+    ({"rows": [1e308, 1e308], "state_tokens": 1e308}, "cost must be finite"),
     ({"question_tokens": [2**63 - 1, 10]}, "does not fit"),
     ({"longest_state": 2**63 - 1}, "does not fit"),
 ]
@@ -90,7 +88,7 @@ INVALID_PASS_GROUP_INPUTS = [
 def test_pass_groups_reject_each_invalid_input():
     for overrides, message in INVALID_PASS_GROUP_INPUTS:
         arguments = dict(
-            question_tokens=[10, 10], selectivities=[1.0, 1.0], rows=100.0,
+            question_tokens=[10, 10], rows=[100.0, 100.0],
             state_tokens=20.0, longest_state=20, model=D1_2B_BF16.name,
             device=H100_SXM.name, chunk_tokens=100, set_size=1, header=0,
         )
@@ -101,9 +99,9 @@ def test_pass_groups_reject_each_invalid_input():
 
 
 def test_pass_groups_accept_no_questions_and_a_filter_that_keeps_no_row():
-    for question_tokens, selectivities, expected in (
-            ([], [], []), ([10, 10], [0.0, 1.0], [0, 1])):
+    for question_tokens, rows, expected in (
+            ([], [], []), ([10, 10], [100.0, 0.0], [0, 1])):
         assert cost_model().choose_pass_groups(
-            question_tokens, selectivities, 0.0, 0.0, 0,
+            question_tokens, rows, 0.0, 0,
             D1_2B_BF16.name, H100_SXM.name, 100, 1, 0,
         ) == expected, question_tokens
