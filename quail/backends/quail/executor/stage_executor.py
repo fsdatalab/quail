@@ -529,8 +529,9 @@ class StageExecutor:
             if (shared != self.prefix_lengths[parent]
                     and shared not in self.share_points[parent]):
                 return False
-            if not same_chunk and self.arena.shared_state(
-                    self.keys[parent], shared) is None:
+            if ((not same_chunk or self.arena.is_resident(self.keys[parent]))
+                    and self.arena.shared_state(
+                        self.keys[parent], shared) is None):
                 return False
             return can_borrow(document, parent, same_chunk)
         return check
@@ -540,8 +541,9 @@ class StageExecutor:
         key = self.keys[anchor]
         prefix = self.prefix_lengths[anchor]
         parent, shared = (None, 0) if borrow is None else borrow
-        points = tuple(t for t in self.share_points[anchor]
-                       if shared < t < prefix)
+        points = (() if self.arena.is_resident(key) else
+                  tuple(t for t in self.share_points[anchor]
+                        if shared < t < prefix))
         capacity = prefix + self.capacity_extra
         borrowed = (self.keys[parent], shared) if shared else None
         if self.answer_admission is not None:
