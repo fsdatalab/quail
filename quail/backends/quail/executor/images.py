@@ -20,11 +20,15 @@ its position less the image's ``N - max(rows, columns)``.
 from __future__ import annotations
 
 import io
+import logging
+import struct
 from dataclasses import dataclass
 
 import numpy as np
 import pyarrow as pa
 from _quail_native import IMAGE_TOKEN_BASE, image_size
+
+logger = logging.getLogger("quail")
 
 TEMPORAL_PATCH = 2
 IMAGE_SIGNATURES = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")
@@ -107,11 +111,8 @@ def pixel_patches(torch, rgb, patch_pixels: int, merge: int):
 def decode_image(image: Image, token_pixels: int) -> np.ndarray:
     """An image's pixels at the size the model reads, as (height, width, 3) uint8.
 
-    The planner counts an image's tokens from its header alone, so an
-    image whose data does not decode, such as a truncated JPEG, has its
-    tokens already. It reads as a gray image of that size: the encoder
-    normalizes gray to zero, and the other rows of the query keep their
-    answers.
+    An image whose data does not decode, such as a truncated JPEG,
+    reads as gray at the size the planner counted, with a warning.
 
     Args:
         image: The image.
@@ -123,7 +124,11 @@ def decode_image(image: Image, token_pixels: int) -> np.ndarray:
     try:
         with PILImage.open(io.BytesIO(image.encoded)) as opened:
             rgb = opened.convert("RGB")
-    except OSError:
+    except (OSError, SyntaxError, ValueError, struct.error,
+            PILImage.DecompressionBombError) as error:
+        logger.warning(
+            "an image of %d by %d tokens does not decode (%s); the model reads "
+            "it as gray", image.columns, image.rows, type(error).__name__)
         return np.full((height, width, 3), UNDECODED_SHADE, dtype=np.uint8)
     if rgb.size != (width, height):
         rgb = rgb.resize((width, height), PILImage.Resampling.BICUBIC)

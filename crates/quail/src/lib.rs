@@ -614,7 +614,13 @@ async fn frame(
             state
                 .statement_to_plan(statement)
                 .await
-                .map_err(|_| original)?
+                .map_err(|retried| {
+                    let (first, second) = (original.message(), retried.message());
+                    if first == second {
+                        return original;
+                    }
+                    DataFusionError::Plan(format!("{first}; with lowercased names: {second}"))
+                })?
         }
         planned => planned?,
     };

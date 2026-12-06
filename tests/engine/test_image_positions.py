@@ -5,6 +5,8 @@ at position s at (s, s + i, s + j), and the token after the image at
 s + max(rows, columns).
 """
 
+import struct
+import zlib
 from types import SimpleNamespace
 
 import numpy as np
@@ -141,12 +143,27 @@ def test_an_image_decodes_at_the_size_the_planner_counts():
         assert decode_image(found, 32).shape == (32 * rows, 32 * columns, 3)
 
 
-def test_an_image_that_does_not_decode_reads_as_gray_at_its_counted_size():
+def _png_cut_in_a_later_chunk() -> bytes:
+    """A PNG whose data sits in two chunks, cut inside the second chunk's header."""
+    whole = png(1000, 750)
+    start = whole.index(b"IDAT") - 4
+    (length,) = struct.unpack(">I", whole[start:start + 4])
+    first = whole[start + 8:start + 8 + length // 2]
+    return (whole[:start] + struct.pack(">I", len(first)) + b"IDAT" + first
+            + struct.pack(">I", zlib.crc32(b"IDAT" + first))
+            + struct.pack(">I", length - len(first)) + b"ID")
+
+
+def test_an_image_that_does_not_decode_reads_as_gray_at_its_counted_size(caplog):
     whole = jpeg(1000, 750)
-    truncated = whole[: len(whole) // 2]
-    document = [START, *range(FIRST, FIRST + 23 * 31), END]
-    column = pa.table({"image": pa.array([truncated], pa.binary())})
-    found = RegionImages({"pages": [document]}, {"pages": column}, SPEC).images[FIRST]
-    pixels = decode_image(found, 32)
-    assert pixels.shape == (32 * 23, 32 * 31, 3)
-    assert (pixels == 128).all()
+    for undecoded in (whole[: len(whole) // 2], _png_cut_in_a_later_chunk()):
+        caplog.clear()
+        document = [START, *range(FIRST, FIRST + 23 * 31), END]
+        column = pa.table({"image": pa.array([undecoded], pa.binary())})
+        found = RegionImages({"pages": [document]}, {"pages": column},
+                             SPEC).images[FIRST]
+        with caplog.at_level("WARNING", logger="quail"):
+            pixels = decode_image(found, 32)
+        assert pixels.shape == (32 * 23, 32 * 31, 3)
+        assert (pixels == 128).all()
+        assert "does not decode" in caplog.text

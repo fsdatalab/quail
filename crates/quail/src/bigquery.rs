@@ -2,9 +2,9 @@ use std::ops::ControlFlow;
 
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
-    BinaryOperator, DataType, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart, Value,
-    visit_expressions_mut,
+    ArrayElemTypeDef, BinaryOperator, DataType, ExactNumberInfo, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
+    Value, visit_expressions_mut,
 };
 
 const AI_CALLS: [&str; 6] = [
@@ -33,12 +33,23 @@ pub(crate) fn rewrite(statement: &mut Statement) {
 
 fn rewrite_expr(expr: &mut Expr) {
     match expr {
-        Expr::Cast { data_type, .. } if matches!(data_type, DataType::Float64) => {
-            *data_type = DataType::Double(ExactNumberInfo::None);
-        }
+        Expr::Cast { data_type, .. } => standard_type(data_type),
         Expr::Function(function) if AI_CALLS.contains(&call_name(&function.name).as_str()) => {
             rewrite_ai_call(function);
         }
+        _ => {}
+    }
+}
+
+fn standard_type(data_type: &mut DataType) {
+    match data_type {
+        DataType::Float64 => *data_type = DataType::Double(ExactNumberInfo::None),
+        DataType::Int64 => *data_type = DataType::BigInt(None),
+        DataType::Array(
+            ArrayElemTypeDef::AngleBracket(inner)
+            | ArrayElemTypeDef::SquareBracket(inner, _)
+            | ArrayElemTypeDef::Parenthesis(inner),
+        ) => standard_type(inner),
         _ => {}
     }
 }
@@ -87,7 +98,14 @@ fn rewrite_ai_call(function: &mut Function) {
 
 fn prompt_call(expr: &Expr) -> Option<Expr> {
     let parts = match expr {
-        Expr::Tuple(items) | Expr::Struct { values: items, .. } => items.clone(),
+        Expr::Tuple(items) => items.clone(),
+        Expr::Struct { values, fields } if fields.is_empty() => values
+            .iter()
+            .map(|value| match value {
+                Expr::Named { expr, .. } => expr.as_ref().clone(),
+                other => other.clone(),
+            })
+            .collect(),
         Expr::BinaryOp {
             op: BinaryOperator::StringConcat,
             ..
@@ -97,20 +115,25 @@ fn prompt_call(expr: &Expr) -> Option<Expr> {
         _ => return None,
     };
     let mut template = String::new();
+    let mut text = String::new();
     let mut values = Vec::new();
     for part in parts {
         match literal(&part) {
-            Some(text) if names_a_placeholder(&text) => return None,
-            Some(text) => template.push_str(&text),
+            Some(more) => text.push_str(&more),
             None => {
+                if names_a_placeholder(&text) {
+                    return None;
+                }
+                template.push_str(&std::mem::take(&mut text));
                 template.push_str(&format!("{{{}}}", values.len()));
                 values.push(part);
             }
         }
     }
-    if values.is_empty() {
+    if values.is_empty() || names_a_placeholder(&text) {
         return None;
     }
+    template.push_str(&text);
     let args = std::iter::once(Expr::value(Value::SingleQuotedString(template)))
         .chain(values)
         .map(|value| FunctionArg::Unnamed(FunctionArgExpr::Expr(value)))

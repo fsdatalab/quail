@@ -37,6 +37,15 @@ def session():
     ("snowflake", 'SELECT r.id, r."reviewId" AS reviewId1 FROM reviews r',
      ["r.id", "reviewid1"]),
     ("bq", "SELECT ID FROM Reviews", ["reviews.id"]),
+    ("bq", "SELECT r.vin AS vin FROM reviews r UNION ALL "
+     "SELECT r.vin AS vin FROM reviews r", ["vin"]),
 ])
 def test_a_column_named_with_as_takes_that_name(session, dialect, sql, names):
     assert session.sql(sql, dialect=dialect).run().collect().schema.names == names
+
+
+def test_a_name_neither_spelling_finds_reports_both_errors(session):
+    with pytest.raises(Exception) as raised:
+        session.sql("SELECT ID, missing FROM Reviews", dialect="bq").explain()
+    assert "Reviews" in str(raised.value)
+    assert "missing" in str(raised.value)

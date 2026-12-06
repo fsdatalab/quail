@@ -79,14 +79,23 @@ def ratio(condition, kind):
      filtered("t", "PROMPT('Is {0} a comedy?', t.reviewText)")),
     (filtered("t", "FORMAT('%s is 100%% a comedy', t.reviewText)"),
      filtered("t", "PROMPT('{0} is 100% a comedy', t.reviewText)")),
+    (filtered("t", "STRUCT('Title: ' AS intro, t.title AS title)"),
+     filtered("t", "PROMPT('Title: {0}', t.title)")),
+    (ratio("('Positive? ', r.reviewText)", "INT64"),
+     ratio(POSITIVE, "BIGINT")),
 ])
 def test_a_bigquery_prompt_plans_as_its_prompt_call(session, bigquery, native):
     assert plan(session, bigquery) == plan(session, native)
 
 
-def test_a_literal_naming_a_placeholder_is_left_unrewritten(session):
-    with pytest.raises(Exception, match="needs a PROMPT"):
-        plan(session, filtered("t", "('slot {0}: ', t.title)"))
+@pytest.mark.parametrize(("prompt", "message"), [
+    ("('slot {0}: ', t.title)", "needs a PROMPT"),
+    # two literals that spell a placeholder together
+    ("FORMAT('{%s} %s', '0', t.title)", "unknown function 'format'"),
+])
+def test_a_literal_naming_a_placeholder_is_left_unrewritten(session, prompt, message):
+    with pytest.raises(Exception, match=message):
+        plan(session, filtered("t", prompt))
 
 
 def test_explain_plans_a_bigquery_prompt_as_its_prompt_call(session):
