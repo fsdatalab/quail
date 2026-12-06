@@ -3,11 +3,14 @@ use crate::cost::work::Quantity;
 use crate::cost::work::packed;
 use crate::specs::{DeviceSpec, ModelSpec};
 
+pub fn pass_documents(rows: &[f64]) -> f64 {
+    rows.iter().copied().fold(0.0, f64::max)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn choose_pass_groups(
     question_tokens: &[i64],
-    selectivities: &[f64],
-    rows: f64,
+    rows: &[f64],
     state_tokens: f64,
     longest_state: i64,
     model: &ModelSpec,
@@ -16,19 +19,15 @@ pub fn choose_pass_groups(
     set_size: usize,
     header: i64,
 ) -> Result<Vec<usize>, String> {
-    if question_tokens.len() != selectivities.len() {
-        return Err("one selectivity is required per question".into());
+    if question_tokens.len() != rows.len() {
+        return Err("one row count is required per question".into());
     }
-    for (name, value) in [("rows", rows), ("state_tokens", state_tokens)] {
-        if !value.is_finite() || value < 0.0 {
-            return Err(format!("{name} must be finite and nonnegative"));
-        }
-    }
-    if selectivities
+    if rows
         .iter()
-        .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+        .chain([&state_tokens])
+        .any(|value| !value.is_finite() || *value < 0.0)
     {
-        return Err("selectivities must be finite and between 0 and 1".into());
+        return Err("rows and state_tokens must be finite and nonnegative".into());
     }
     if chunk_tokens <= 0 || set_size == 0 {
         return Err("chunk_tokens and set_size must be positive".into());
@@ -37,11 +36,6 @@ pub fn choose_pass_groups(
         return Err("question_tokens, longest_state and header must be nonnegative".into());
     }
     let m = question_tokens.len();
-    let mut reach = vec![rows];
-    for selectivity in selectivities {
-        let last = *reach.last().expect("one reach");
-        reach.push(last * selectivity);
-    }
     let mut best = vec![f64::INFINITY; m + 1];
     best[0] = 0.0;
     let mut start = vec![0_usize; m + 1];
@@ -63,7 +57,8 @@ pub fn choose_pass_groups(
                     .iter()
                     .map(|tokens| (tokens + header) as f64),
             );
-            let work = &packed(&state, &questions, model.sliding_window) * reach[a - 1];
+            let work =
+                &packed(&state, &questions, model.sliding_window) * pass_documents(&rows[a - 1..b]);
             let cost = best[a - 1] + unrounded_seconds(&work, model, device, chunk_tokens);
             if !cost.is_finite() {
                 return Err("pass-group cost must be finite".into());

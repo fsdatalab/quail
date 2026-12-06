@@ -255,6 +255,9 @@ class MapOperator(ColumnOperator, ModelOperator):
     def results(self) -> dict:
         return self._results
 
+    def keep_results(self, results) -> None:
+        self._results = dict(results)
+
 
 def admission_metrics(stats) -> dict:
     """Headroom and per-pass work metrics of the map's run, for its first map.
@@ -339,6 +342,12 @@ class AnswerBranches(MapOperator):
     def results(self):
         return {key: value for operator in self.operators
                 for key, value in operator.results().items()}
+
+    def keep_results(self, results) -> None:
+        for operator in self.operators:
+            operator.keep_results({
+                node.node_id: results[node.node_id] for node in operator.nodes
+                if node.node_id in results})
 
 
 def branch_operators(operators):

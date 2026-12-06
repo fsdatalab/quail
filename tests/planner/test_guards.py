@@ -29,6 +29,7 @@ TONE = "AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b'])"
 KIND = "AI_FILTER(PROMPT('kind: {0}', r.body))"
 LONG = "AI_FILTER(PROMPT('long: {0}', r.body))"
 EXTRACT = "AI.EXTRACT(r.body, {'w': 'Which word?'})"
+MAP = "AI_MAP(r.body, 'Summarize.')"
 
 
 def _answers(kind=("r0", "r2", "r4"), long=("r2", "r3", "r4")):
@@ -61,8 +62,8 @@ def session():
     found.close()
 
 
-def _transcript(*queries, **answers) -> str:
-    with Transcripts({"reviews": REVIEWS}, _answers(**answers)) as runs:
+def _transcript(*queries, reviews=REVIEWS, **answers) -> str:
+    with Transcripts({"reviews": reviews}, _answers(**answers)) as runs:
         return "\n".join(runs.query(sql) for sql in queries)
 
 
@@ -422,6 +423,16 @@ def test_a_guarded_ai_call_is_priced_on_the_rows_its_guard_passes(session):
     assert preconditioned.expected_rows == pytest.approx(0.8 * everything.expected_rows)
 
 
+def test_a_pipeline_prices_fresh_the_documents_no_earlier_member_read(session):
+    def estimate(precondition):
+        return session.sql(
+            f"SELECT r.id, CASE WHEN r.long THEN {TONE} END AS t, "
+            f"CASE WHEN {precondition} THEN {MAP} END AS s "
+            "FROM reviews r").plan().estimated_seconds
+
+    # the map reads the classification's KV under the same precondition,
+    # and documents of its own under another
+    assert estimate("NOT r.long") > estimate("r.long")
 
 
 def test_a_classification_guarded_by_an_extraction_runs_after_the_extraction():
@@ -619,7 +630,64 @@ rows 5
     assert "filter → classify over r" in _chains(caplog)
 
 
-def test_set_attention_asks_guarded_ai_filters_in_passes_of_their_own(caplog):
+def test_a_guarded_classification_shares_a_pass_with_a_map_and_the_filter_after_them(
+        caplog):
+    caplog.set_level("INFO", logger="quail")
+    assert_transcript(_transcript(
+        f"SELECT r.id, CASE WHEN r.long THEN {TONE} END AS t, {MAP} AS s "
+        f"FROM reviews r WHERE {EXTRACT}['w'] <> 'b1'"), """\
+--- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a',
+    'b']) END AS t, AI_MAP(r.body, 'Summarize.') AS s FROM reviews r WHERE
+    AI.EXTRACT(r.body, {'w': 'Which word?'})['w'] <> 'b1' ---
+plan
+  __quail_call_1 = ai_classify('tone: {0}', r.body, make_array('a', 'b')), precondition:
+      r.long IS TRUE
+  s = ai_map(r.body, 'Summarize.')
+  __quail_column_1 = ai_extract(r.body, named_struct('w', 'Which word?')),
+      inline_predicate: get_field(__quail_column_1, 'w') != 'b1', returns:
+      [__quail_column_1]
+asked 14 of 16
+  'Which word?': r0 'b0', r1 'b1', r2 'b2', r3 'b3', r4 'b4', r5 'b5'
+  'tone: {0}': r0 'a', r3 'b', r5 'b'
+  'Summarize.': r0 'summary r0', r2 'summary r2', r3 'summary r3', r4 'summary r4', r5
+      'summary r5'
+rows 5
+  r0, 'a', 'summary r0'
+  r2, NULL, 'summary r2'
+  r3, 'b', 'summary r3'
+  r4, NULL, 'summary r4'
+  r5, 'b', 'summary r5'
+""")
+    assert "extract → quail.filter → classify → map over r" in _chains(caplog)
+
+
+def test_a_guarded_pipeline_reads_no_row_whose_document_is_null(caplog):
+    caplog.set_level("INFO", logger="quail")
+    bodies = pa.array(["b0", None, "b2", None, "b4", "b5"])
+    assert_transcript(_transcript(
+        f"SELECT r.id, CASE WHEN r.long THEN {TONE} END AS t, {MAP} AS s "
+        "FROM reviews r", reviews=REVIEWS.set_column(1, "body", bodies)), """\
+--- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a',
+    'b']) END AS t, AI_MAP(r.body, 'Summarize.') AS s FROM reviews r ---
+plan
+  s = ai_map(r.body, 'Summarize.')
+  __quail_call_1 = ai_classify('tone: {0}', r.body, make_array('a', 'b')), precondition:
+      r.long IS TRUE
+asked 6 of 8
+  'tone: {0}': r0 'a', r5 'b'
+  'Summarize.': r0 'summary r0', r2 'summary r2', r4 'summary r4', r5 'summary r5'
+rows 6
+  r0, 'a', 'summary r0'
+  r1, NULL, NULL
+  r2, NULL, 'summary r2'
+  r3, NULL, NULL
+  r4, NULL, 'summary r4'
+  r5, 'b', 'summary r5'
+""")
+    assert set(_chains(caplog)) == {"classify → map over r"}
+
+
+def test_set_attention_asks_guarded_ai_filters_in_one_pipeline(caplog):
     caplog.set_level("INFO", logger="quail")
     config = EngineConfig(model="d1-2b-bf16", device="h100-sxm")
     with Transcripts({"reviews": REVIEWS}, _answers(), config=config) as runs:
@@ -648,4 +716,4 @@ rows 6
   r4, NULL, TRUE
   r5, FALSE, NULL
 """)
-    assert "filter (1 predicates)" in _chains(caplog)
+    assert set(_chains(caplog)) == {"filter (2 predicates)"}

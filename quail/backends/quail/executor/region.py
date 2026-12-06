@@ -45,7 +45,12 @@ from quail.execution.finished import (
     report,
 )
 from quail.execution.ids import id_positions
-from quail.execution.precondition import is_preconditioned
+from quail.execution.precondition import (
+    asks_one_table,
+    is_preconditioned,
+    preconditioned,
+    present_documents,
+)
 from quail.execution.rows import Rows
 from quail.physical import AiFilter, AiJoin
 
@@ -129,6 +134,7 @@ class RegionExecution:
         self.model = model
         self.context = context
         self.nodes = ()
+        self.read = {}
         self.inputs = {}
         self.operators = []
         self.executor = None
@@ -160,6 +166,37 @@ class RegionExecution:
             self._ids = pipeline_ids(self.nodes[0], self.inputs)
         return self._ids
 
+    def preconditioned(self, node, rows):
+        """Return which of the rows a node reads the model is asked about.
+
+        Args:
+            node: A node of the chain with one rows input.
+            rows: The rows it reads.
+        """
+        (port,) = node.inputs
+        return preconditioned(node, {port.name: rows}, self.context,
+                              runtime_answers=True)
+
+    def _with_unasked_rows(self, node, result, results):
+        """Return a node's result over every row it read.
+
+        A node of a chain answers only the rows that have a document and
+        that its precondition accepts; every other row it keeps has a
+        NULL answer.
+
+        Args:
+            node: The node.
+            result: Its result over the rows the model was asked about.
+            results: The results of the chain's nodes before it, by node id.
+        """
+        inputs = {
+            port.name: (results[port.source.node_id].outputs[port.source.port]
+                        if port.source.node_id in results
+                        else self.read[node.node_id][port.name])
+            for port in node.inputs}
+        found = preconditioned(node, inputs, self.context, runtime_answers=True)
+        return result if found is None else found.expanded(result)
+
     def run(self, nodes, inputs) -> dict:
         """Run a chain of nodes over its documents.
 
@@ -178,7 +215,10 @@ class RegionExecution:
             if (query.loaded_model.pipeline.whole_sequences
                     and nodes[0].document_aliases):
                 return SetChain(query, nodes, inputs, self.context).execute()
-        self.nodes, self.inputs, self._ids = tuple(nodes), inputs, None
+        self.nodes, self._ids = tuple(nodes), None
+        self.read = self.inputs = inputs
+        if len(nodes) > 1 and asks_one_table(nodes):
+            self.inputs = present_documents(nodes, inputs, self.context)
         self.operators = self._chain(self.nodes)
         if not any(operator.stages for operator in self.operators):
             return self._run_answered()
@@ -228,7 +268,11 @@ class RegionExecution:
         results = {}
         for operator in operators:
             operator.finish_input()
-            results.update(operator.close(0, [], {}, 0))
+            found = operator.close(0, [], {}, 0)
+            if len(self.nodes) > 1:
+                found = self._closed(results, found)
+                operator.keep_results(found)
+            results.update(found)
         return results
 
     def send_finished(self, operator) -> None:
@@ -251,10 +295,11 @@ class RegionExecution:
         """Run the chain's stages in one GPU loop and close its operators."""
         table = self._table()
         return self.run_operators(self.operators, table, self._chain_run(table),
-                                  keep_kv=self._keep_kv())
+                                  keep_kv=self._keep_kv(),
+                                  closed=self._closed if len(self.nodes) > 1 else None)
 
     def run_operators(self, operators, table, settings=None, *,
-                      keep_kv=False) -> dict:
+                      keep_kv=False, closed=None) -> dict:
         """Run operators' stages over a document table in one GPU loop.
 
         Args:
@@ -264,6 +309,9 @@ class RegionExecution:
                 with no limit.
             keep_kv: Whether documents that pass every operator keep
                 their KV.
+            closed: Callable(results so far, an operator's results) ->
+                the operator's results over every row it read, or None
+                to keep each result as its operator closed it.
 
         Returns:
             Node id -> NodeResult.
@@ -328,7 +376,24 @@ class RegionExecution:
             every, spans, tokens = self.executor.run()
         for operator in operators[1:]:
             operator.finish_input()
-        return close_operators(operators, every, spans, tokens, stats)
+        return close_operators(operators, every, spans, tokens, stats, closed)
+
+    def _closed(self, results, closed) -> dict:
+        """Return an operator's results with each node's unasked rows.
+
+        The chain's later nodes read the rows, and the answers they hold.
+
+        Args:
+            results: The results of the operators closed before, by node id.
+            closed: The results the operator closed with, by node id.
+        """
+        nodes = {node.node_id: node for node in self.nodes}
+        found = {}
+        for node_id, result in closed.items():
+            found[node_id] = self._with_unasked_rows(
+                nodes[node_id], result, {**results, **found})
+            self.context.hold_answers(found[node_id].outputs)
+        return found
 
     def _keep_kv(self) -> bool:
         """Whether the chain's last model node retains its documents' KV."""

@@ -9,7 +9,7 @@ use crate::cost::sol::{speed_of_light, unrounded_seconds};
 use crate::cost::statistics::AliasStats;
 use crate::cost::work::Quantity;
 use crate::cost::work::{Work, ask, scan};
-use crate::physical::{FilterPredicate, Prompt, ValueExpression};
+use crate::physical::{AskedRows, FilterPredicate, Prompt, ReadRows, ValueExpression};
 
 use crate::context::PlanningContext;
 use crate::error::CompileError;
@@ -45,6 +45,7 @@ pub struct TableStep {
     pub document_head: Vec<i64>,
     pub reads: Vec<String>,
     pub answer: Option<String>,
+    pub asked: AskedRows,
 }
 
 impl TableStep {
@@ -65,6 +66,7 @@ impl TableStep {
             document_head,
             reads: precondition_reads(predicate.precondition.iter().chain(&predicate.alternative)),
             answer: predicate.answer.clone(),
+            asked: predicate.asked_rows(),
         }
     }
 
@@ -78,6 +80,18 @@ impl TableStep {
         flow.pass(self.selectivity, self.or_term.as_ref(), last);
     }
 
+    pub fn read<'a>(
+        &self,
+        read: &mut ReadRows,
+        later: impl IntoIterator<Item = &'a TableStep>,
+    ) -> bool {
+        read.read(&self.document_head, &self.asked, self.closes_or(later))
+    }
+
+    fn closes_or<'a>(&self, later: impl IntoIterator<Item = &'a TableStep>) -> bool {
+        self.or_term.is_some() && self.is_last_of_or(later)
+    }
+
     fn spared(&self) -> f64 {
         match &self.or_term {
             Some(term) if term.short_circuit => self.selectivity,
@@ -87,8 +101,13 @@ impl TableStep {
     }
 }
 
-pub fn resident_after(previous: &TableStep, step: &TableStep) -> bool {
-    previous.document_head == step.document_head
+pub fn resident_steps(steps: &[&TableStep]) -> Vec<bool> {
+    let mut read = ReadRows::default();
+    steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| step.read(&mut read, steps[index + 1..].iter().copied()))
+        .collect()
 }
 
 pub fn column_step_kind(kind: &str) -> &'static str {
@@ -217,6 +236,7 @@ pub fn table_steps(
             document_head: head(&call.prompt)?,
             reads: precondition_reads(&column.precondition),
             answer: Some(column.name.clone()),
+            asked: AskedRows::of_column(column.precondition.as_ref()),
         });
     }
     Ok(steps)
@@ -288,6 +308,7 @@ fn unit_spared(steps: &[TableStep], unit: &[usize]) -> f64 {
 #[derive(Clone)]
 struct Reached {
     flow: RowFlow,
+    read: ReadRows,
     previous: Option<usize>,
     scored: Vec<Prompt>,
     ordered: Vec<usize>,
@@ -385,6 +406,8 @@ fn searched_order(
      -> Result<(Reached, f64), CompileError> {
         let step = &steps[index];
         let asked = reached.flow.asked(step.or_term.as_ref());
+        let mut next = reached.clone();
+        let fresh = !step.read(&mut next.read, later.iter().map(|index| &steps[*index]));
         let seconds = match reached.previous {
             None => cost(index, asked, true)?,
             Some(_)
@@ -395,12 +418,8 @@ fn searched_order(
             {
                 0.0
             }
-            Some(previous) => {
-                let fresh = !resident_after(&steps[previous], step);
-                cost(index, if asked > 0.0 { asked } else { 1.0 }, fresh)?
-            }
+            Some(_) => cost(index, if asked > 0.0 { asked } else { 1.0 }, fresh)?,
         };
-        let mut next = reached.clone();
         next.seconds += if asked > 0.0 || reached.previous.is_none() {
             seconds
         } else {
@@ -458,6 +477,7 @@ fn searched_order(
     };
     let start = Reached {
         flow: RowFlow::new(count),
+        read: ReadRows::default(),
         previous: None,
         scored: Vec::new(),
         ordered: Vec::new(),
@@ -1076,13 +1096,14 @@ pub fn filter_works(
         let prefix = Quantity::Scalar(statistics.pre as f64 + stats.mean_document_tokens());
         let mut flow = RowFlow::new(stats.num_documents as f64);
         let mut total = Work::default();
-        let mut previous: Option<&TableStep> = None;
+        let mut read = ReadRows::default();
         let steps = step_orders
             .iter()
             .find(|(owner, _)| owner == alias)
             .map(|(_, steps)| steps.as_slice())
             .unwrap_or(&[]);
         for (index, step) in steps.iter().enumerate() {
+            let resident = step.read(&mut read, &steps[index + 1..]);
             if step.kind == ASK
                 && let StepKey::Position(position) = step.key
                 && statistics.asks_of(alias).contains(&position)
@@ -1092,7 +1113,6 @@ pub fn filter_works(
                     model.canvas_tokens,
                 )?;
                 let question = Quantity::Scalar(question as f64);
-                let resident = previous.is_some_and(|before| resident_after(before, step));
                 let operation = if resident {
                     ask(&prefix, &question, model.sliding_window)
                 } else {
@@ -1103,7 +1123,6 @@ pub fn filter_works(
                 total = &total + &(&operation * asked);
             }
             step.pass(&mut flow, &steps[index + 1..]);
-            previous = Some(step);
         }
         works.push((alias.clone(), total));
     }

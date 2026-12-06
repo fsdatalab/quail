@@ -223,6 +223,49 @@ def test_a_label_or_score_packed_with_another_step_answers_the_rows_that_step_ke
         == (100, 0)
 
 
+def test_a_pass_group_asks_only_the_rows_a_precondition_of_its_members_accepts():
+    import pyarrow as pa
+    from helpers.conditions import condition
+
+    from quail.backends.quail.executor import pipeline
+    from quail.backends.quail.executor.pass_groups import GroupAnswers
+    from quail.common.pairs import columns_key
+    from quail.execution.rows import Rows
+    from quail.execution.runner import ExecutionContext
+    from quail.physical import AiClassify, ClassifySpec, PortRef, input_ports
+
+    def label(name, labels, when):
+        spec = ClassifySpec(query_template="", arguments=(), expected_rows=4,
+                            estimated_seconds=0.0, name=name, aliases=("r",),
+                            labels=labels, prompt_token_parts=((), ()),
+                            scoring="set_choice", label_token_ids=((5,), (6,)))
+        return AiClassify(
+            node_id=name, spec=spec, pass_group=0,
+            inputs=input_ports((PortRef("input:r", "rows:r"),)),
+            precondition=condition(when, {"long": pa.bool_()}, "r", "reviews"))
+
+    nodes = (label("mood", ("happy", "sad"), "long"),
+             label("size", ("big", "small"), "long IS NOT FALSE"))
+    rows = Rows({"r": pa.array([0, 1, 2, 3], pa.int32())})
+    inputs = {node.node_id: {node.inputs[0].name: rows} for node in nodes}
+    columns = pa.table({"long": [True, False, None, True]})
+    context = ExecutionContext(runtimes={}, sources={columns_key("r"): columns})
+    # row 1 is long to neither member; the passes answer rows 0, 2, and 3
+    ask = _OneGroup(GroupAnswers(np.arange(3), [
+        np.array([[0.9, 0.1], [0.5, 0.5], [0.2, 0.8]]),
+        np.array([[0.1, 0.9], [0.7, 0.3], [0.6, 0.4]])], [3, 3], tokens=100))
+    state = SimpleNamespace(loaded_model=SimpleNamespace(model_spec=D1_2B_BF16))
+
+    results = pipeline.set_steps(state, nodes, [0, 1, 2, 3], [[0]] * 4, ask,
+                                 inputs=inputs, context=context)
+
+    assert ask.asked == [3]
+    moods, sizes = (results[name].outputs["rows:r"] for name in ("mood", "size"))
+    assert moods.ids["r"].to_pylist() == sizes.ids["r"].to_pylist() == [0, 1, 2, 3]
+    assert moods.column("mood").to_pylist() == ["happy", None, None, "sad"]
+    assert sizes.column("size").to_pylist() == ["small", None, "big", "big"]
+
+
 def test_a_later_step_asks_only_the_documents_the_step_before_kept(monkeypatch):
     from helpers.fakes import (
         cpu_arena,
