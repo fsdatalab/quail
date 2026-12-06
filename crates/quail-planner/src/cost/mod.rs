@@ -15,6 +15,7 @@ pub mod work;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::Path;
 
     use crate::specs::{ModelSpec, Precision, read_devices, read_models};
@@ -25,13 +26,64 @@ mod tests {
             .join(kind)
     }
 
+    fn spec_stems(directory: &Path) -> BTreeSet<String> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                (path.extension().and_then(|ext| ext.to_str()) == Some("toml")).then(|| {
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap()
+                        .to_string()
+                })
+            })
+            .collect()
+    }
+
+    fn is_commit_sha(revision: &str) -> bool {
+        revision.len() == 40
+            && revision
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
     #[test]
     fn every_built_in_spec_reads() {
         let models = read_models(&data("models")).unwrap();
         let devices = read_devices(&data("devices")).unwrap();
-        assert_eq!(models.len(), 21);
-        assert_eq!(devices.len(), 4);
+        let expected_models = spec_stems(&data("models"));
+        let expected_devices = spec_stems(&data("devices"));
+        assert!(!expected_models.is_empty());
+        assert!(!expected_devices.is_empty());
+        assert_eq!(
+            models.keys().cloned().collect::<BTreeSet<_>>(),
+            expected_models,
+        );
+        assert_eq!(
+            devices.keys().cloned().collect::<BTreeSet<_>>(),
+            expected_devices,
+        );
         for model in models.values() {
+            assert!(
+                !model.hf_name.is_empty(),
+                "{}: built-in model spec must set hf_name",
+                model.name,
+            );
+            assert!(
+                is_commit_sha(&model.revision),
+                "{}: built-in model spec must pin revision to a 40-char commit SHA, got {:?}",
+                model.name,
+                model.revision,
+            );
+            if let Some(sae) = &model.sae {
+                assert!(
+                    is_commit_sha(&sae.revision),
+                    "{}: built-in SAE spec must pin revision to a 40-char commit SHA, got {:?}",
+                    model.name,
+                    sae.revision,
+                );
+            }
             let json = serde_json::to_value(model).unwrap();
             assert_eq!(serde_json::from_value::<ModelSpec>(json).unwrap(), *model);
             let toml = toml::to_string(model).unwrap();
