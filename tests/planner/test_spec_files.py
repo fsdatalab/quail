@@ -1,13 +1,14 @@
 """The TOML spec files: every built-in loads, and a variant reads its base."""
 
 import re
+import tomllib
 
 import pytest
 
 from quail.specs import DEVICES, MODELS
 from quail.specs.loading import DATA, read_models
 
-COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def _write(directory, name, text):
@@ -45,16 +46,25 @@ def test_every_built_in_model_loads_with_its_file_name():
     assert set(DEVICES) == device_files
     assert all(name == spec.name for name, spec in MODELS.items())
     assert all(name == spec.name for name, spec in DEVICES.items())
+
+
+def test_every_built_in_model_pins_a_commit_sha():
     for name, spec in MODELS.items():
         assert spec.hf_name, f"{name}: built-in model spec must set hf_name"
-        assert COMMIT_SHA.match(spec.revision), (
+        assert COMMIT_SHA.fullmatch(spec.revision), (
             f"{name}: pin revision to a 40-char commit SHA, got {spec.revision!r}"
         )
         if spec.sae is not None:
-            assert COMMIT_SHA.match(spec.sae.revision), (
+            assert spec.sae.hf_name, f"{name}: built-in SAE spec must set hf_name"
+            assert COMMIT_SHA.fullmatch(spec.sae.revision), (
                 f"{name}: pin sae.revision to a 40-char commit SHA, "
                 f"got {spec.sae.revision!r}"
             )
+        own = tomllib.loads((DATA / "models" / f"{name}.toml").read_text())
+        assert ("hf_name" in own) == ("revision" in own), (
+            f"{name}: a spec file sets hf_name and revision together, "
+            "never one from its base"
+        )
 
 
 def test_a_misspelled_field_or_a_file_named_for_another_spec_is_refused(tmp_path):

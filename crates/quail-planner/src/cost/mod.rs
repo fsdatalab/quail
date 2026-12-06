@@ -65,25 +65,6 @@ mod tests {
             expected_devices,
         );
         for model in models.values() {
-            assert!(
-                !model.hf_name.is_empty(),
-                "{}: built-in model spec must set hf_name",
-                model.name,
-            );
-            assert!(
-                is_commit_sha(&model.revision),
-                "{}: built-in model spec must pin revision to a 40-char commit SHA, got {:?}",
-                model.name,
-                model.revision,
-            );
-            if let Some(sae) = &model.sae {
-                assert!(
-                    is_commit_sha(&sae.revision),
-                    "{}: built-in SAE spec must pin revision to a 40-char commit SHA, got {:?}",
-                    model.name,
-                    sae.revision,
-                );
-            }
             let json = serde_json::to_value(model).unwrap();
             assert_eq!(serde_json::from_value::<ModelSpec>(json).unwrap(), *model);
             let toml = toml::to_string(model).unwrap();
@@ -99,6 +80,39 @@ mod tests {
         assert_eq!(mammoth.layers, models["qwen3.5-27b-fp8"].layers);
         assert_eq!(mammoth.weight_precision, Precision::Bf16);
         assert!(mammoth.bidirectional());
+    }
+
+    #[test]
+    fn every_built_in_model_pins_a_commit_sha() {
+        for (name, model) in read_models(&data("models")).unwrap() {
+            assert!(
+                !model.hf_name.is_empty(),
+                "{name}: built-in model spec must set hf_name",
+            );
+            assert!(
+                is_commit_sha(&model.revision),
+                "{name}: built-in model spec must pin revision to a 40-char commit SHA, got {:?}",
+                model.revision,
+            );
+            if let Some(sae) = &model.sae {
+                assert!(
+                    !sae.hf_name.is_empty(),
+                    "{name}: built-in SAE spec must set hf_name",
+                );
+                assert!(
+                    is_commit_sha(&sae.revision),
+                    "{name}: built-in SAE spec must pin revision to a 40-char commit SHA, got {:?}",
+                    sae.revision,
+                );
+            }
+            let file = data("models").join(format!("{name}.toml"));
+            let own: toml::Table = toml::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+            assert_eq!(
+                own.contains_key("hf_name"),
+                own.contains_key("revision"),
+                "{name}: a spec file sets hf_name and revision together, never one from its base",
+            );
+        }
     }
 
     #[test]
