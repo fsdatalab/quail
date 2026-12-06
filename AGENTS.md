@@ -56,6 +56,7 @@ Run every check before you push:
     uv run --no-sync ruff check quail bench calibrate tests experiments tools
     uv run --no-sync python tools/check_comments.py
     uv run --no-sync python tools/check_clippy_allows.py
+    uv run --no-sync python tools/check_unit_tests.py
     uv run --no-sync python tools/check_long_strings.py
     uv run --no-sync python tools/check_names.py
     uv run --no-sync vulture
@@ -75,6 +76,9 @@ Run every check before you push:
 - `check_clippy_allows.py` flags an `allow` or `expect` of a clippy lint
   in `crates/`, apart from the PyO3 bindings its `ALLOWED` list names.
   Group the parameters into a struct or name the type instead.
+- `check_unit_tests.py` flags inline Rust unit tests under `crates/*/src/`
+  and non-e2e Python test modules under `tests/` outside its allowlists.
+  Write an SQL e2e test instead.
 - `lint-imports` lets a Python package import only the packages below
   it in `[tool.importlinter]`. Put shared code in the lower package.
 - `check_long_strings.py` flags a string over 200 characters unless its
@@ -154,6 +158,10 @@ Run every check before you push:
   `test_a_failed_boot_releases_the_gpu`.
 - Check what the user sees, such as the rows returned, not the order
   of internal calls.
+- Prefer an end-to-end SQL test over an isolated unit test. Add a unit
+  test to `tools/check_unit_tests.py` only for pure arithmetic, parsing,
+  or GPU-only boundaries where an e2e flow cannot isolate off-by-one edge
+  cases.
 
 # Names
 
