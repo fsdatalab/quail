@@ -3,19 +3,32 @@ use crate::cost::work::Quantity;
 use crate::cost::work::packed;
 use crate::specs::{DeviceSpec, ModelSpec};
 
-#[allow(clippy::too_many_arguments)]
-pub fn choose_pass_groups(
-    question_tokens: &[i64],
-    selectivities: &[f64],
-    rows: f64,
-    state_tokens: f64,
-    longest_state: i64,
-    model: &ModelSpec,
-    device: &DeviceSpec,
-    chunk_tokens: i64,
-    set_size: usize,
-    header: i64,
-) -> Result<Vec<usize>, String> {
+pub struct PassGroupInputs<'a> {
+    pub question_tokens: &'a [i64],
+    pub selectivities: &'a [f64],
+    pub rows: f64,
+    pub state_tokens: f64,
+    pub longest_state: i64,
+    pub model: &'a ModelSpec,
+    pub device: &'a DeviceSpec,
+    pub chunk_tokens: i64,
+    pub set_size: usize,
+    pub header: i64,
+}
+
+pub fn choose_pass_groups(inputs: &PassGroupInputs<'_>) -> Result<Vec<usize>, String> {
+    let PassGroupInputs {
+        question_tokens,
+        selectivities,
+        rows,
+        state_tokens,
+        longest_state,
+        model,
+        device,
+        chunk_tokens,
+        set_size,
+        header,
+    } = *inputs;
     if question_tokens.len() != selectivities.len() {
         return Err("one selectivity is required per question".into());
     }

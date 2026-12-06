@@ -204,10 +204,12 @@ pub fn answer_cost(
         &lengths,
         shared,
         inputs,
-        chunk,
-        &context.model,
-        &context.device,
-        context.gpus,
+        &extract::ExtractBudget {
+            chunk,
+            model: &context.model,
+            device: &context.device,
+            gpus: context.gpus,
+        },
     )
     .map_err(CompileError::new)
 }

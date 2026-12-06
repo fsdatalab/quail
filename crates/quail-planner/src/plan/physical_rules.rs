@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::budgets::{cheaper_attention_path, chunk_budget, tree_attention_allowed};
-use crate::cost::packing::choose_pass_groups;
+use crate::cost::packing::{PassGroupInputs, choose_pass_groups};
 use crate::cost::retention::coefficients;
 use crate::cost::statistics::AliasStats;
 use crate::physical::{PhysicalGraph, PhysicalNode};
@@ -207,18 +207,18 @@ fn set_pass_groups(
                 .iter()
                 .map(|member| pass_question_tokens(&nodes[*member], state_tail))
                 .collect();
-            let chosen = choose_pass_groups(
-                &questions,
-                &kept,
-                rows[0],
-                state + summary.mean(),
-                state as i64 + summary.maximum,
+            let chosen = choose_pass_groups(&PassGroupInputs {
+                question_tokens: &questions,
+                selectivities: &kept,
+                rows: rows[0],
+                state_tokens: state + summary.mean(),
+                longest_state: state as i64 + summary.maximum,
                 model,
-                &context.device,
-                chunk,
-                model.set_size as usize,
+                device: &context.device,
+                chunk_tokens: chunk,
+                set_size: model.set_size as usize,
                 header,
-            )
+            })
             .map_err(CompileError::new)?;
             for (member, group) in chain.iter().zip(&chosen) {
                 groups.insert(nodes[*member].id().to_string(), first + *group as i64);

@@ -423,7 +423,6 @@ fn cyclic_live_rows(
         .iter()
         .map(|alias| (alias.clone(), BTreeSet::new()))
         .collect();
-    #[allow(clippy::too_many_arguments)]
     fn visit(
         assignment: &mut BTreeMap<String, i64>,
         aliases: &BTreeSet<String>,
@@ -496,37 +495,49 @@ struct Estimate<'a, 'c> {
     decided: BTreeMap<String, BTreeSet<i64>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stage(
-    operator: &str,
-    alias: &str,
-    template: &str,
+type FilterRun = (Vec<(String, Vec<i64>)>, Work, Vec<Map<String, Value>>);
+
+struct StageRecord<'a> {
+    operator: &'a str,
+    alias: &'a str,
+    template: &'a str,
     written_position: Option<usize>,
     question_tokens: i64,
     selectivity: Option<f64>,
-    rows: &[i64],
-    passed: &[i64],
-    work: &Work,
-) -> Map<String, Value> {
+    rows: &'a [i64],
+    passed: &'a [i64],
+    work: &'a Work,
+}
+
+fn stage(entry: StageRecord<'_>) -> Map<String, Value> {
     let mut record = Map::new();
-    record.insert("operator".into(), Value::from(operator));
-    record.insert("alias".into(), Value::from(alias));
-    record.insert("template".into(), Value::from(template));
-    record.insert("written_position".into(), json!(written_position));
-    record.insert("question_tokens".into(), Value::from(question_tokens));
-    record.insert("provided_selectivity".into(), json!(selectivity));
-    record.insert("evaluated".into(), Value::from(rows.len()));
-    record.insert("passed".into(), Value::from(passed.len()));
+    record.insert("operator".into(), Value::from(entry.operator));
+    record.insert("alias".into(), Value::from(entry.alias));
+    record.insert("template".into(), Value::from(entry.template));
+    record.insert("written_position".into(), json!(entry.written_position));
+    record.insert("question_tokens".into(), Value::from(entry.question_tokens));
+    record.insert("provided_selectivity".into(), json!(entry.selectivity));
+    record.insert("evaluated".into(), Value::from(entry.rows.len()));
+    record.insert("passed".into(), Value::from(entry.passed.len()));
     record.insert(
         "selectivity".into(),
-        Value::from(if rows.is_empty() {
+        Value::from(if entry.rows.is_empty() {
             0.0
         } else {
-            round_to(passed.len() as f64 / rows.len() as f64, 6)
+            round_to(entry.passed.len() as f64 / entry.rows.len() as f64, 6)
         }),
     );
-    record.insert("fresh_tokens".into(), Value::from(work.tokens.total()));
+    record.insert(
+        "fresh_tokens".into(),
+        Value::from(entry.work.tokens.total()),
+    );
     record
+}
+
+struct JoinRows<'a> {
+    resident_rows: &'a [i64],
+    cross_resident_rows: &'a BTreeSet<i64>,
+    allowed: Option<&'a BTreeMap<i64, BTreeSet<i64>>>,
 }
 
 impl<'a, 'c> Estimate<'a, 'c> {
@@ -608,17 +619,19 @@ impl<'a, 'c> Estimate<'a, 'c> {
         work
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn join_stage_work(
         &self,
         anchor: &str,
         partners: &[String],
         survivors: &BTreeMap<String, Vec<i64>>,
         prompt: &LoweredPrompt,
-        resident_rows: &[i64],
-        cross_resident_rows: &BTreeSet<i64>,
-        allowed: Option<&BTreeMap<i64, BTreeSet<i64>>>,
+        rows: JoinRows<'_>,
     ) -> Result<Work, CompileError> {
+        let JoinRows {
+            resident_rows,
+            cross_resident_rows,
+            allowed,
+        } = rows;
         let (labels, tail) = prompt_token_counts(prompt)?;
         let mut partner_rows: Vec<Vec<i64>> = vec![Vec::new()];
         for alias in partners {
@@ -764,10 +777,7 @@ impl<'a, 'c> Estimate<'a, 'c> {
             .collect())
     }
 
-    #[allow(clippy::type_complexity)]
-    fn run_filters(
-        &mut self,
-    ) -> Result<(Vec<(String, Vec<i64>)>, Work, Vec<Map<String, Value>>), CompileError> {
+    fn run_filters(&mut self) -> Result<FilterRun, CompileError> {
         let rule = match &self.inputs.order {
             Some(order) => order.clone(),
             None => default_order_rule(self.found).0,
@@ -958,17 +968,17 @@ impl<'a, 'c> Estimate<'a, 'c> {
                 }
             }
         }
-        stages.push(stage(
-            FILTER,
+        stages.push(stage(StageRecord {
+            operator: FILTER,
             alias,
-            &prompt.template,
-            Some(position),
-            tail,
-            predicate.selectivity,
+            template: &prompt.template,
+            written_position: Some(position),
+            question_tokens: tail,
+            selectivity: predicate.selectivity,
             rows,
-            &passed,
-            &work,
-        ));
+            passed: &passed,
+            work: &work,
+        }));
         Ok((passed, work))
     }
 
@@ -985,17 +995,17 @@ impl<'a, 'c> Estimate<'a, 'c> {
         let work = self.question_work(alias, rows, tail, first);
         self.answer_rows += rows.len() as f64;
         let name = label_name(self.found, call);
-        let mut record = stage(
-            CLASSIFY,
+        let mut record = stage(StageRecord {
+            operator: CLASSIFY,
             alias,
-            &call.prompt.template,
-            None,
-            tail,
-            None,
+            template: &call.prompt.template,
+            written_position: None,
+            question_tokens: tail,
+            selectivity: None,
             rows,
-            rows,
-            &work,
-        );
+            passed: rows,
+            work: &work,
+        });
         record.insert("name".into(), Value::from(name.clone()));
         record.insert("answer_rows".into(), Value::from(rows.len()));
         stages.push(record);
@@ -1021,17 +1031,17 @@ impl<'a, 'c> Estimate<'a, 'c> {
             }
             let passed = self.answer_survivors(&test.condition, &rows, &answers)?;
             let membership = test.labels.is_some();
-            let mut record = stage(
-                if membership { LABEL_IN } else { ANSWER_TEST },
+            let mut record = stage(StageRecord {
+                operator: if membership { LABEL_IN } else { ANSWER_TEST },
                 alias,
-                &call.prompt.template,
-                Some(test.position),
-                0,
-                test.selectivity,
-                &rows,
-                &passed,
-                &Work::default(),
-            );
+                template: &call.prompt.template,
+                written_position: Some(test.position),
+                question_tokens: 0,
+                selectivity: test.selectivity,
+                rows: &rows,
+                passed: &passed,
+                work: &Work::default(),
+            });
             record.insert("name".into(), Value::from(name.clone()));
             match &test.labels {
                 Some(labels) => {
@@ -1078,17 +1088,17 @@ impl<'a, 'c> Estimate<'a, 'c> {
                 sae_encoded: scalar(encoded),
                 ..Work::default()
             };
-        let mut record = stage(
-            FEATURES,
+        let mut record = stage(StageRecord {
+            operator: FEATURES,
             alias,
-            &call.prompt.template,
-            None,
-            tail,
-            None,
+            template: &call.prompt.template,
+            written_position: None,
+            question_tokens: tail,
+            selectivity: None,
             rows,
-            rows,
-            &work,
-        );
+            passed: rows,
+            work: &work,
+        });
         record.insert("name".into(), Value::from(column.name.clone()));
         stages.push(record);
         Ok((rows.to_vec(), work))
@@ -1139,17 +1149,17 @@ impl<'a, 'c> Estimate<'a, 'c> {
             answer_rows += tokens;
         }
         self.answer_rows += answer_rows as f64;
-        let mut record = stage(
-            EXTRACT,
+        let mut record = stage(StageRecord {
+            operator: EXTRACT,
             alias,
-            &call.prompt.template,
-            None,
-            tail,
-            None,
+            template: &call.prompt.template,
+            written_position: None,
+            question_tokens: tail,
+            selectivity: None,
             rows,
-            rows,
-            &work,
-        );
+            passed: rows,
+            work: &work,
+        });
         record.insert("name".into(), Value::from(column.name.clone()));
         record.insert("answer_rows".into(), Value::from(answer_rows));
         stages.push(record);
@@ -1166,17 +1176,17 @@ impl<'a, 'c> Estimate<'a, 'c> {
                 continue;
             }
             let passed = self.answer_survivors(&test.condition, &rows, &answers)?;
-            let mut record = stage(
-                ANSWER_TEST,
+            let mut record = stage(StageRecord {
+                operator: ANSWER_TEST,
                 alias,
-                &call.prompt.template,
-                Some(test.position),
-                0,
-                test.selectivity,
-                &rows,
-                &passed,
-                &Work::default(),
-            );
+                template: &call.prompt.template,
+                written_position: Some(test.position),
+                question_tokens: 0,
+                selectivity: test.selectivity,
+                rows: &rows,
+                passed: &passed,
+                work: &Work::default(),
+            });
             record.insert("name".into(), Value::from(column.name.clone()));
             record.insert(
                 "condition".into(),
@@ -1244,17 +1254,17 @@ impl<'a, 'c> Estimate<'a, 'c> {
             answer_rows += written;
         }
         self.answer_rows += answer_rows as f64;
-        let mut record = stage(
-            MAP,
+        let mut record = stage(StageRecord {
+            operator: MAP,
             alias,
-            &call.prompt.template,
-            None,
-            tail,
-            None,
+            template: &call.prompt.template,
+            written_position: None,
+            question_tokens: tail,
+            selectivity: None,
             rows,
-            rows,
-            &work,
-        );
+            passed: rows,
+            work: &work,
+        });
         record.insert("name".into(), Value::from(column.name.clone()));
         record.insert("answer_rows".into(), Value::from(answer_rows));
         stages.push(record);
@@ -1352,14 +1362,17 @@ impl<'a, 'c> Estimate<'a, 'c> {
             (anchor.to_string(), anchor_rows.clone()),
             (partner.to_string(), survivors[partner].clone()),
         ]);
+        let empty = BTreeSet::new();
         let work = self.join_stage_work(
             anchor,
             &[partner.to_string()],
             &local,
             &self.lower(&call.prompt)?,
-            &anchor_rows,
-            &BTreeSet::new(),
-            Some(&kept),
+            JoinRows {
+                resident_rows: &anchor_rows,
+                cross_resident_rows: &empty,
+                allowed: Some(&kept),
+            },
         )?;
         let pairs: usize = anchor_rows
             .iter()
@@ -1710,18 +1723,21 @@ fn search_joins(
                         .get(&index)
                         .and_then(|by_alias| by_alias.get(anchor))
                         .map(|rows| allowed_map(rows));
+                    let cross_resident = estimate.cross_resident(anchor, &survivors, &cached);
                     let mut stage_work = estimate.join_stage_work(
                         anchor,
                         &partners,
                         &survivors,
                         &estimate.lower(join_prompt)?,
-                        if cached.contains(anchor) {
-                            &survivors[anchor]
-                        } else {
-                            &[]
+                        JoinRows {
+                            resident_rows: if cached.contains(anchor) {
+                                &survivors[anchor]
+                            } else {
+                                &[]
+                            },
+                            cross_resident_rows: &cross_resident,
+                            allowed: allowed.as_ref(),
                         },
-                        &estimate.cross_resident(anchor, &survivors, &cached),
-                        allowed.as_ref(),
                     )?;
                     let mut classified = Vec::new();
                     for call in &classifications {

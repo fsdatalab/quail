@@ -25,10 +25,10 @@ use crate::plan::validation::{
     columns_above_joins, has_score, is_score, score_projections, validate_query,
 };
 use crate::pricing::PlanPricer;
-use crate::pricing::classify::classify_statistics;
+use crate::pricing::classify::{JoinedClassify, classify_statistics};
 use crate::pricing::columns::{ColumnSpec, column_spec};
 use crate::pricing::costs::question_tokens;
-use crate::pricing::scores::score_spec;
+use crate::pricing::scores::{ScoreSizing, score_spec};
 use crate::pricing::search::{
     ASK, OperatorOrder, StepKey, TableStep, choose_operator_order, column_step_kind, label_calls,
     resident_after,
@@ -548,16 +548,12 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
         Ok(port)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn score(
         &mut self,
         prompt: &Prompt,
         fallback: &str,
         inputs: &[PortRef],
-        expected_rows: f64,
-        mean_tokens: f64,
-        pair_fraction: f64,
-        prefix_groups: Option<f64>,
+        sizing: &ScoreSizing,
     ) -> Result<PortRef, CompileError> {
         let scoring = self.scoring.as_ref().expect("a score plan");
         let name = scoring
@@ -566,45 +562,23 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
             .find(|(_, call)| *call.prompt == *prompt)
             .map(|(name, _)| name.clone())
             .unwrap_or_else(|| fallback.to_string());
-        let node = self.score_node(
-            prompt,
-            &name,
-            inputs,
-            expected_rows,
-            mean_tokens,
-            pair_fraction,
-            prefix_groups,
-            None,
-        )?;
+        let node = self.score_node(prompt, &name, inputs, sizing, None)?;
         let port = port_of(node.id(), node.rows_port());
         self.nodes.push(node);
         Ok(port)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn score_node(
         &mut self,
         prompt: &Prompt,
         name: &str,
         inputs: &[PortRef],
-        expected_rows: f64,
-        mean_tokens: f64,
-        pair_fraction: f64,
-        prefix_groups: Option<f64>,
+        sizing: &ScoreSizing,
         precondition: Option<ValueExpression>,
     ) -> Result<PhysicalNode, CompileError> {
         let context = self.context;
         let scoring = self.scoring.as_ref().expect("a score plan");
-        let (spec, work) = score_spec(
-            prompt,
-            name,
-            expected_rows,
-            Some(mean_tokens),
-            context,
-            scoring.chunk,
-            pair_fraction,
-            prefix_groups,
-        )?;
+        let (spec, work) = score_spec(prompt, name, sizing, context, scoring.chunk)?;
         let (prefix, suffix) = score_input_tokens(&spec, context)?;
         let what = if spec.aliases.len() == 1 {
             format!("a document in {}", repr_str(&spec.aliases[0]))
@@ -741,10 +715,12 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
             prompt,
             &format!("__score_join_{position}"),
             &inputs,
-            expected,
-            mean,
-            pair_fraction,
-            Some(prefixes),
+            &ScoreSizing {
+                expected_rows: expected,
+                mean_tokens: Some(mean),
+                pair_fraction,
+                prefix_groups: Some(prefixes),
+            },
         )
     }
 
@@ -953,10 +929,12 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
                 &column.call.prompt,
                 &column.name,
                 inputs,
-                expected_rows,
-                mean_tokens,
-                1.0,
-                None,
+                &ScoreSizing {
+                    expected_rows,
+                    mean_tokens: Some(mean_tokens),
+                    pair_fraction: 1.0,
+                    prefix_groups: None,
+                },
                 column.precondition.clone(),
             );
         }
@@ -1246,10 +1224,12 @@ impl<'a, 'c> GraphBuilder<'a, 'c> {
             let (spec, _) = table.classify_joined(
                 &call,
                 &name,
-                &partner,
-                pairs,
-                self.mean_tokens(&partner),
-                Some(expected[&anchor]),
+                &JoinedClassify {
+                    partner: &partner,
+                    expected_rows: pairs,
+                    partner_tokens: self.mean_tokens(&partner),
+                    anchors: Some(expected[&anchor]),
+                },
                 context.tokenizer,
             )?;
             let index = self.count_of("quail.ai_classify");

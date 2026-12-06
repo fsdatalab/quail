@@ -495,17 +495,26 @@ impl Recipe {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClassifyPrompt<'a> {
+    pub labels: &'a [String],
+    pub descriptions: &'a [String],
+    pub task_description: &'a str,
+}
+
 pub fn bind_classify_prompt(
     template: &str,
     args: &[ValueExpression],
-    labels: &[String],
-    descriptions: &[String],
+    classify: &ClassifyPrompt<'_>,
     turn: &Turn,
-    task_description: &str,
     layout: &PromptLayout,
     letters: &[String],
 ) -> Result<Prompt, CompileError> {
+    let ClassifyPrompt {
+        labels,
+        descriptions,
+        task_description,
+    } = *classify;
     check_placeholders(template, args.len())?;
     let recipe = Recipe {
         categories: labels.to_vec(),
@@ -521,29 +530,10 @@ pub fn bind_classify_prompt(
         } else {
             letters.to_vec()
         };
-        return bind_option_classify_prompt(
-            template,
-            args,
-            labels,
-            descriptions,
-            turn,
-            task_description,
-            layout,
-            &codes,
-            recipe,
-        );
+        return bind_option_classify_prompt(template, args, classify, turn, layout, &codes, recipe);
     }
     if layout.choice_label.is_some() {
-        return bind_choice_classify_prompt(
-            template,
-            args,
-            labels,
-            descriptions,
-            turn,
-            task_description,
-            layout,
-            recipe,
-        );
+        return bind_choice_classify_prompt(template, args, classify, turn, layout, recipe);
     }
     if args.len() == 2 {
         if !distinct_aliases(args) {
@@ -609,18 +599,20 @@ pub fn bind_classify_prompt(
     Ok(bound)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bind_option_classify_prompt(
     template: &str,
     args: &[ValueExpression],
-    labels: &[String],
-    descriptions: &[String],
+    classify: &ClassifyPrompt<'_>,
     turn: &Turn,
-    task_description: &str,
     layout: &PromptLayout,
     codes: &[String],
     recipe: Recipe,
 ) -> Result<Prompt, CompileError> {
+    let ClassifyPrompt {
+        labels,
+        descriptions,
+        task_description,
+    } = *classify;
     let empty = vec![String::new(); labels.len()];
     let descriptions = if descriptions.is_empty() {
         &empty
@@ -789,17 +781,19 @@ fn choice_segments(
     Ok(segments)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bind_choice_classify_prompt(
     template: &str,
     args: &[ValueExpression],
-    labels: &[String],
-    descriptions: &[String],
+    classify: &ClassifyPrompt<'_>,
     turn: &Turn,
-    task_description: &str,
     layout: &PromptLayout,
     recipe: Recipe,
 ) -> Result<Prompt, CompileError> {
+    let ClassifyPrompt {
+        labels,
+        descriptions,
+        task_description,
+    } = *classify;
     if !(1..=2).contains(&args.len()) {
         return Err(if args.is_empty() {
             CompileError::new("AI.CLASSIFY needs a document argument.")
@@ -1053,14 +1047,11 @@ pub fn bind_join_prompt(
     Ok(bound)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn bind(
     kind: &str,
     template: &str,
     args: &[ValueExpression],
-    labels: &[String],
-    descriptions: &[String],
-    task_description: &str,
+    classify: &ClassifyPrompt<'_>,
     turn: &Turn,
     layout: &str,
 ) -> Result<Prompt, CompileError> {
@@ -1069,16 +1060,7 @@ pub fn bind(
         "extract" => bind_extract_prompt(args, template, turn, &layout),
         "map" => bind_map_prompt(args, template, turn),
         "features" => bind_sae_features_prompt(template, args, turn),
-        "label" => bind_classify_prompt(
-            template,
-            args,
-            labels,
-            descriptions,
-            turn,
-            task_description,
-            &layout,
-            &[],
-        ),
+        "label" => bind_classify_prompt(template, args, classify, turn, &layout, &[]),
         "filter" => bind_prompt(template, args, turn, &layout),
         "join" => bind_join_prompt(template, args, turn, &layout),
         "score" => bind_score_prompt(template, args),

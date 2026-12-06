@@ -21,18 +21,31 @@ fn tri(tokens: f64) -> f64 {
     triangle(&Quantity::Scalar(tokens), 0).total()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn score_work(
-    count: f64,
-    mean_tokens: f64,
-    fixed_tokens: i64,
-    variance: f64,
-    prefix_tokens: f64,
-    prefix_variance: f64,
-    groups: f64,
-    shared_tokens: i64,
-    copies: i64,
-) -> Work {
+#[derive(Debug, Clone, Copy)]
+pub struct ScoreWorkInputs {
+    pub count: f64,
+    pub mean_tokens: f64,
+    pub fixed_tokens: i64,
+    pub variance: f64,
+    pub prefix_tokens: f64,
+    pub prefix_variance: f64,
+    pub groups: f64,
+    pub shared_tokens: i64,
+    pub copies: i64,
+}
+
+pub fn score_work(inputs: &ScoreWorkInputs) -> Work {
+    let ScoreWorkInputs {
+        count,
+        mean_tokens,
+        fixed_tokens,
+        variance,
+        prefix_tokens,
+        prefix_variance,
+        groups,
+        shared_tokens,
+        copies,
+    } = *inputs;
     if count <= 0.0 {
         return Work::default();
     }
@@ -123,17 +136,17 @@ impl ScoreCost {
                     ..Work::default()
                 }
         } else {
-            score_work(
-                expected_rows,
-                self.mean_tokens,
-                fixed,
+            score_work(&ScoreWorkInputs {
+                count: expected_rows,
+                mean_tokens: self.mean_tokens,
+                fixed_tokens: fixed,
                 variance,
-                prefix,
+                prefix_tokens: prefix,
                 prefix_variance,
                 groups,
-                shared,
-                self.gpus,
-            )
+                shared_tokens: shared,
+                copies: self.gpus,
+            })
         };
         let seconds = speed_of_light(
             &(&work * (1.0 / copies)),

@@ -697,19 +697,19 @@ impl Executor {
                     }
                 }
                 let ordered = region.has_sorted_input();
-                let ran = run_on_workers(
+                let ran = run_on_workers(WorkerRun {
                     workers,
                     found,
                     scans,
-                    inputs.to_vec(),
-                    &source_rows,
-                    held,
+                    inputs: inputs.to_vec(),
+                    source_rows: &source_rows,
+                    hint: held,
                     conformed,
                     rows,
                     observer,
-                    Arc::clone(&self.progress),
+                    progress: Arc::clone(&self.progress),
                     ordered,
-                )?;
+                })?;
                 self.regions.lock().expect("the regions lock").push(ran);
                 return Ok(());
             }
@@ -750,20 +750,37 @@ fn boot_setup(envelope: &serde_json::Value) -> Result<serde_json::Value> {
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_on_workers(
-    workers: &Mutex<Workers>,
+struct WorkerRun<'a, F> {
+    workers: &'a Mutex<Workers>,
     found: String,
     scans: Vec<ScanInputs>,
     inputs: Vec<InputRows>,
-    source_rows: &BTreeMap<String, Vec<i32>>,
+    source_rows: &'a BTreeMap<String, Vec<i32>>,
     hint: Option<InputHint>,
-    conformed: impl Fn(RecordBatch) -> Result<RecordBatch> + Send + Sync + 'static,
-    rows: &RowSender,
+    conformed: F,
+    rows: &'a RowSender,
     observer: Option<(Observer, bool)>,
     progress: Arc<Mutex<Option<serde_json::Value>>>,
     ordered: bool,
-) -> Result<RegionRan> {
+}
+
+fn run_on_workers<F>(run: WorkerRun<'_, F>) -> Result<RegionRan>
+where
+    F: Fn(RecordBatch) -> Result<RecordBatch> + Send + Sync + 'static,
+{
+    let WorkerRun {
+        workers,
+        found,
+        scans,
+        inputs,
+        source_rows,
+        hint,
+        conformed,
+        rows,
+        observer,
+        progress,
+        ordered,
+    } = run;
     let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
     let plan: serde_json::Value = serde_json::from_str(&found).map_err(read)?;
     if let Some(refusal) = plan.get("refusal") {
