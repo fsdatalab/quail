@@ -520,9 +520,9 @@ class StageExecutor:
         its own end, at a point the parent saves a state for or has
         saved already.
         """
-        def check(doc, parent, same_chunk):
-            shared = self.borrowing.tree_shared[doc]
-            if not shared < self.prefix_lengths[doc]:
+        def check(document, parent, same_chunk):
+            shared = self.borrowing.tree_shared[document]
+            if not shared < self.prefix_lengths[document]:
                 return False
             if not shared > self.borrowing.shared(parent):
                 return False
@@ -532,7 +532,7 @@ class StageExecutor:
             if not same_chunk and self.arena.shared_state(
                     self.keys[parent], shared) is None:
                 return False
-            return can_borrow(doc, parent, same_chunk)
+            return can_borrow(document, parent, same_chunk)
         return check
 
     def _reserve(self, anchor, borrow, rows):
