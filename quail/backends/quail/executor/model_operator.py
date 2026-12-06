@@ -303,14 +303,14 @@ def _prepare(gates, prepare):
     return prepared
 
 
-def _guard(stage, gates) -> None:
+def _gate(stage, gates) -> None:
     """Ask a stage's requests only of the documents every gate lets through.
 
     The first gate that drops or skips a document decides for it.
     """
     asked = stage.suffixes if stage.own_suffixes else stage.requests
 
-    def guarded(key):
+    def gated(key):
         for condition in gates:
             verdict = condition.gate(key)
             if verdict is not None:
@@ -318,9 +318,9 @@ def _guard(stage, gates) -> None:
         return None if asked is None else asked(key)
 
     if stage.own_suffixes:
-        stage.suffixes = guarded
+        stage.suffixes = gated
     else:
-        stage.requests = guarded
+        stage.requests = gated
 
 
 def gated_stages(operators, gate=None) -> list:
@@ -362,11 +362,11 @@ def gated_stages(operators, gate=None) -> list:
             first.answer_dependencies = tuple(dict.fromkeys(dependencies))
             dependencies = []
         if gates:
-            _guard(first, gates)
+            _gate(first, gates)
             first.prepare = _prepare(gates, first.prepare)
             pending = []
         for later in operator.stages[1:] if own else ():
-            _guard(later, own)
+            _gate(later, own)
         stages.extend(operator.stages)
     if pending and stages:
         def finish(key, gates=tuple(pending)):

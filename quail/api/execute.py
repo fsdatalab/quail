@@ -25,17 +25,17 @@ class _BackendState:
     """
 
     def __init__(self):
-        self.configuration = None
+        self.engine_key = None
         self.state = {}
         self.release = None
 
     def bind(self, envelope, backend) -> dict:
         """Return the runtime state for the plan, releasing another engine."""
-        configuration = (getattr(backend, "engine_name", backend.name),
-                         envelope["model"], envelope["device"], envelope["gpus"])
-        if configuration != self.configuration:
+        engine_key = (getattr(backend, "engine_name", backend.name),
+                      envelope["model"], envelope["device"], envelope["gpus"])
+        if engine_key != self.engine_key:
             self.close()
-            self.configuration = configuration
+            self.engine_key = engine_key
             self.release = getattr(backend, "release_request", None)
         return self.state
 
@@ -43,7 +43,7 @@ class _BackendState:
         if self.release is not None:
             self.release(self.state)
         self.state.clear()
-        self.configuration = self.release = None
+        self.engine_key = self.release = None
 
 
 _BACKEND_STATE = _BackendState()
