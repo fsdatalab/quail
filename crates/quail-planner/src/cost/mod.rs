@@ -15,6 +15,7 @@ pub mod work;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::Path;
 
     use crate::specs::{ModelSpec, Precision, read_devices, read_models};
@@ -25,12 +26,44 @@ mod tests {
             .join(kind)
     }
 
+    fn spec_stems(directory: &Path) -> BTreeSet<String> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                (path.extension().and_then(|ext| ext.to_str()) == Some("toml")).then(|| {
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap()
+                        .to_string()
+                })
+            })
+            .collect()
+    }
+
+    fn is_commit_sha(revision: &str) -> bool {
+        revision.len() == 40
+            && revision
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
     #[test]
     fn every_built_in_spec_reads() {
         let models = read_models(&data("models")).unwrap();
         let devices = read_devices(&data("devices")).unwrap();
-        assert_eq!(models.len(), 21);
-        assert_eq!(devices.len(), 4);
+        let expected_models = spec_stems(&data("models"));
+        let expected_devices = spec_stems(&data("devices"));
+        assert!(!expected_models.is_empty());
+        assert!(!expected_devices.is_empty());
+        assert_eq!(
+            models.keys().cloned().collect::<BTreeSet<_>>(),
+            expected_models,
+        );
+        assert_eq!(
+            devices.keys().cloned().collect::<BTreeSet<_>>(),
+            expected_devices,
+        );
         for model in models.values() {
             let json = serde_json::to_value(model).unwrap();
             assert_eq!(serde_json::from_value::<ModelSpec>(json).unwrap(), *model);
@@ -47,6 +80,39 @@ mod tests {
         assert_eq!(mammoth.layers, models["qwen3.5-27b-fp8"].layers);
         assert_eq!(mammoth.weight_precision, Precision::Bf16);
         assert!(mammoth.bidirectional());
+    }
+
+    #[test]
+    fn every_built_in_model_pins_a_commit_sha() {
+        for (name, model) in read_models(&data("models")).unwrap() {
+            assert!(
+                !model.hf_name.is_empty(),
+                "{name}: built-in model spec must set hf_name",
+            );
+            assert!(
+                is_commit_sha(&model.revision),
+                "{name}: built-in model spec must pin revision to a 40-char commit SHA, got {:?}",
+                model.revision,
+            );
+            if let Some(sae) = &model.sae {
+                assert!(
+                    !sae.hf_name.is_empty(),
+                    "{name}: built-in SAE spec must set hf_name",
+                );
+                assert!(
+                    is_commit_sha(&sae.revision),
+                    "{name}: built-in SAE spec must pin revision to a 40-char commit SHA, got {:?}",
+                    sae.revision,
+                );
+            }
+            let file = data("models").join(format!("{name}.toml"));
+            let own: toml::Table = toml::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+            assert_eq!(
+                own.contains_key("hf_name"),
+                own.contains_key("revision"),
+                "{name}: a spec file sets hf_name and revision together, never one from its base",
+            );
+        }
     }
 
     #[test]
