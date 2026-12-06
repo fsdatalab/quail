@@ -30,6 +30,7 @@ pub fn has_score(found: &Operators) -> bool {
         .iter()
         .any(|(_, predicates)| predicates.iter().any(|p| is_score(&p.expression)))
         || found.joins.iter().any(|join| is_score(&join.predicate))
+        || !found.scores.is_empty()
         || found
             .projections
             .iter()
@@ -102,7 +103,7 @@ fn sae_features_refusal(found: &Operators, model: &ModelSpec, scored: bool) -> O
     None
 }
 
-fn score_refusal(found: &Operators) -> Option<Refusal> {
+fn score_refusal(found: &Operators, model: &ModelSpec) -> Option<Refusal> {
     let constraint = "unsupported_score_query";
     let projected = score_projections(found);
     let mut prompts: Vec<&Prompt> = Vec::new();
@@ -134,29 +135,27 @@ fn score_refusal(found: &Operators) -> Option<Refusal> {
         .iter()
         .all(|(_, predicates)| predicates.iter().all(|p| is_score(&p.expression)))
         && found.joins.iter().all(|join| is_score(&join.predicate));
-    if !all_scores {
+    let pairs = found.joins.iter().any(|join| is_score(&join.predicate))
+        || projected
+            .iter()
+            .any(|(_, call)| call_aliases(call).len() == 2);
+    let score_joins = found.joins.iter().any(|join| is_score(&join.predicate));
+    if !all_scores && (score_joins || model.role == "reranker") {
         return Some(refusal(
             "AI.SCORE cannot be mixed with generative AI predicates",
             constraint,
         ));
     }
-    if found.joins.iter().any(|join| join.semantics != "full") {
-        return Some(refusal("AI.SCORE supports full joins only", constraint));
+    if !pairs {
+        return None;
     }
-    if label_calls(found)
-        .iter()
-        .any(|(call, _)| call_aliases(call).len() != 1)
-    {
-        return Some(refusal(
-            "AI.CLASSIFY over a document pair needs its AI join pipeline on one GPU; AI.SCORE \
-             plans cannot execute that classification",
-            "joined_classify_pipeline",
-        ));
+    if score_joins && found.joins.iter().any(|join| join.semantics != "full") {
+        return Some(refusal("AI.SCORE supports full joins only", constraint));
     }
     if columns_above_joins(found)
         .iter()
         .any(|(_, kind)| kind == "label")
-        && !found.joins.is_empty()
+        && score_joins
     {
         return Some(refusal(
             "classification after a score join is unsupported",
@@ -167,6 +166,7 @@ fn score_refusal(found: &Operators) -> Option<Refusal> {
     for prompt in found
         .joins
         .iter()
+        .filter(|join| is_score(&join.predicate))
         .map(|join| asked_call(&join.predicate).prompt.as_ref())
         .chain(
             projected
@@ -186,9 +186,10 @@ fn score_refusal(found: &Operators) -> Option<Refusal> {
         ));
     }
     if found.joins.iter().any(|join| {
-        join.anchor
-            .as_ref()
-            .is_some_and(|anchor| *anchor != prompt_aliases(&asked_call(&join.predicate).prompt)[0])
+        is_score(&join.predicate)
+            && join.anchor.as_ref().is_some_and(|anchor| {
+                *anchor != prompt_aliases(&asked_call(&join.predicate).prompt)[0]
+            })
     }) {
         return Some(refusal(
             "AI.SCORE anchors on its first prompt document",
@@ -348,7 +349,7 @@ pub fn validate_query(
     {
         return Ok(Some(refused));
     }
-    if scored && let Some(refused) = score_refusal(found) {
+    if scored && let Some(refused) = score_refusal(found, model) {
         return Ok(Some(refused));
     }
     let labels = label_calls(found);

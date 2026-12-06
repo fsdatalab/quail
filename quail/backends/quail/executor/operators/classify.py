@@ -15,9 +15,13 @@ from quail.backends.quail.reranker import (
     scored_batch,
 )
 from quail.common.expressions import PROBABILITIES_SUFFIX
+from quail.common.pairs import RowGroups
 from quail.common.selection import document_positions
 from quail.execution.finished import finished_rows, finished_table
+from quail.execution.ids import id_positions
 from quail.execution.metrics import NodeMetrics, NodeResult
+from quail.execution.rows import rows_of
+from quail.physical import ValueType
 from quail.progress import answer_sink
 
 
@@ -43,8 +47,15 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
                                   lambda key: position[key[1]])
             plan.seeds = ids
             return cls(node, ids, plan)
-        join = next(operator for operator in reversed(chain)
-                    if isinstance(operator, JoinOperator))
+        join = next((operator for operator in reversed(chain)
+                     if isinstance(operator, JoinOperator)), None)
+        if join is None:
+            partners = _input_partners(region, node, ids)
+            plan = ClassifyStages(region.query, spec, len(ids),
+                                  lambda key: position[key[1]], partners=partners)
+            operator = cls(node, ids, plan)
+            operator.attention = "tree"
+            return operator
         stage = next(stage for stage in join.nodes
                      if set(spec.aliases) == {stage.anchor, *stage.partners})
         partner_ids = [int(entry[0]) if isinstance(entry, (tuple, list))
@@ -186,6 +197,40 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
                 "borrowed_prefix_tokens": stats.get("borrowed_tokens", 0),
                 "pack_s": round(stats.get("pack_s", 0.0), 3),
             }))
+
+
+def _input_partners(region, node, ids) -> JoinPartners:
+    """The partners a classification of pairs reads without an AI join.
+
+    Each anchor is classified with every partner document, or with the
+    partners a hash join chose.
+    """
+    spec = node.spec
+    inputs = region.node_inputs(node)
+    pairs, partner_ids = None, None
+    for port in node.inputs:
+        if port.value_type is ValueType.PAIRS:
+            pairs = inputs[port.name]
+        elif port.name in inputs and port.source.port == f"rows:{spec.partner}":
+            partner_ids = np.unique(id_positions(
+                rows_of(inputs[port.name], spec.partner).ids[spec.partner]))
+    documents = region.context.state["documents"][spec.partner]
+    every = list(range(len(partner_ids)))
+    if pairs is None:
+        return JoinPartners(
+            ids=partner_ids.tolist(),
+            documents=[documents[partner] for partner in partner_ids],
+            kept=lambda anchor: every)
+    anchor_alias = next(alias for alias in spec.aliases if alias != spec.partner)
+    right = id_positions(pairs.column(spec.partner))
+    known = np.isin(right, partner_ids)
+    allowed = RowGroups(id_positions(pairs.column(anchor_alias))[known],
+                        np.searchsorted(partner_ids, right[known]))
+    return JoinPartners(
+        ids=partner_ids.tolist(),
+        documents=[documents[partner] for partner in partner_ids],
+        kept=lambda anchor: sorted(
+            int(index) for index in allowed.get(int(ids[anchor]))))
 
 
 class KeptPairs:

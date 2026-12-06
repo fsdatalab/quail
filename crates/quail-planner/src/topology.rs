@@ -393,10 +393,6 @@ impl PhysicalNode {
             PhysicalNode::Filter(node) if node.attributes.aliases.len() == 1 => {
                 node.attributes.aliases.clone()
             }
-            PhysicalNode::AiScore(node) => match &node.attributes.spec {
-                Some(spec) if spec.state_tail_tokens != 0 => vec![spec.aliases[0].clone()],
-                _ => Vec::new(),
-            },
             _ if self.is_inference() => self.spec_aliases().into_iter().take(1).collect(),
             _ => Vec::new(),
         }
@@ -442,17 +438,37 @@ impl PhysicalNode {
         mine == theirs
     }
 
+    fn asks_partners(&self) -> bool {
+        match self {
+            PhysicalNode::AiJoin(_) => true,
+            PhysicalNode::AiScore(_) | PhysicalNode::AiClassify(_) => {
+                self.spec_aliases().len() == 2
+            }
+            PhysicalNode::AiFilter(node) => node.attributes.attention == "tree",
+            _ => false,
+        }
+    }
+
+    fn scores_one_table(&self) -> bool {
+        matches!(self, PhysicalNode::AiScore(_)) && self.spec_aliases().len() == 1
+    }
+
     pub fn can_follow(&self, previous: &PhysicalNode, first: &PhysicalNode) -> bool {
+        if (self.scores_one_table() && (previous.asks_partners() || first.asks_partners()))
+            || (self.asks_partners() && previous.scores_one_table() && previous.id() != first.id())
+        {
+            return false;
+        }
         match self {
             PhysicalNode::Filter(_) => true,
             PhysicalNode::AiClassify(node) => {
                 if matches!(previous, PhysicalNode::AiJoin(_)) {
                     return self.classifies_join(previous);
                 }
-                node.attributes
-                    .spec
-                    .as_ref()
-                    .is_some_and(|spec| spec.aliases.len() != 2)
+                !node
+                    .inputs
+                    .iter()
+                    .any(|input| input.source.port.starts_with("join_answers:"))
                     && self.document_head() == first.document_head()
             }
             PhysicalNode::AiExtract(node) => {
@@ -491,6 +507,7 @@ impl PhysicalNode {
             PhysicalNode::AiExtract(node) => node.attributes.precondition.as_ref(),
             PhysicalNode::AiMap(node) => node.attributes.precondition.as_ref(),
             PhysicalNode::AiSaeFeatures(node) => node.attributes.precondition.as_ref(),
+            PhysicalNode::AiScore(node) => node.attributes.precondition.as_ref(),
             _ => None,
         }
     }

@@ -19,7 +19,7 @@ class BarrierRuntime:
     def execute(self, node, inputs, context) -> NodeResult:
         if not isinstance(node, Barrier):
             raise TypeError(type(node).__name__)
-        from quail.execution.types import _join_answers_table
+        from quail.execution.types import join_answers_table
 
         survivors = {}
         tables = []
@@ -30,7 +30,7 @@ class BarrierRuntime:
                 survivors[alias] = document_ids(value)
             elif port.value_type is ValueType.JOIN_ANSWERS:
                 tables.append(value if isinstance(value, pa.Table)
-                              else _join_answers_table(value))
+                              else join_answers_table(value))
         survivors = joined_survivors(
             [true_answer_rows(table) for table in tables], survivors)
         return NodeResult({f"rows:{alias}": Rows({alias: survivors[alias]})

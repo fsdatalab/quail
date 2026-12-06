@@ -142,7 +142,7 @@ fn packed_kind(node: &PhysicalNode) -> Option<&'static str> {
         PhysicalNode::AiFilter(_) => Some("filter"),
         PhysicalNode::AiClassify(_) if node.spec_aliases().len() != 2 => Some("label"),
         PhysicalNode::AiExtract(_) => Some("extract"),
-        PhysicalNode::AiScore(_) if !node.document_aliases().is_empty() => Some("score"),
+        PhysicalNode::AiScore(_) if node.spec_aliases().len() == 1 => Some("score"),
         _ => None,
     }
 }

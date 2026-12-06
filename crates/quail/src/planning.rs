@@ -515,12 +515,12 @@ fn pair_fractions(
     tables: &HashMap<String, TableRows>,
 ) -> Result<BTreeMap<usize, f64>, CompileError> {
     let mut fractions = BTreeMap::new();
-    for (position, join) in found.joins.iter().enumerate() {
+    for (position, join) in found.hash_joins().into_iter().enumerate() {
         let kept = match join.filter {
             Some(_) => quail_planner::constants::DEFAULT_SELECTIVITY,
             None => 1.0,
         };
-        let conditions = &join.on;
+        let conditions = join.on;
         let Some(first) = conditions.first() else {
             if join.filter.is_some() {
                 fractions.insert(position, kept);

@@ -174,9 +174,6 @@ impl Binder {
                             "features" => unsupported(
                                 "DataFusion must evaluate this expression of an AI.SAE_FEATURES list.",
                             ),
-                            "score" => unsupported(
-                                "DataFusion must evaluate this expression of a model result.",
-                            ),
                             _ => column_of(found).map(Some),
                         },
                         None => self.extract_column(&node),

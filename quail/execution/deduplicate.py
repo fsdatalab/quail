@@ -20,7 +20,7 @@ from quail.execution.metrics import NodeResult
 from quail.execution.precondition import is_preconditioned, verdict_columns
 from quail.execution.result import true_answer_rows
 from quail.execution.rows import Rows, rows_of
-from quail.execution.types import _join_answers_table
+from quail.execution.types import join_answers_table
 from quail.physical import AiFilter, AiInference, AiJoin, ValueType
 
 MODEL_NODES = (AiFilter, AiJoin, AiInference)
@@ -73,7 +73,7 @@ class Deduplicated:
                 keys = self._keys(aliases, pairs)
                 if port.value_type is ValueType.JOIN_ANSWERS:
                     table = (value if isinstance(value, pa.Table)
-                             else _join_answers_table(value))
+                             else join_answers_table(value))
                     outputs[port.name] = _expanded(table, aliases, read, keys, pairs)
                 elif port.value_type is ValueType.FILTER_ANSWERS:
                     outputs[port.name] = _expanded(value, aliases, read, keys, None)

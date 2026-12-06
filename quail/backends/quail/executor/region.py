@@ -281,15 +281,27 @@ class RegionExecution:
 
     def _chain_run(self, table) -> ChainRun:
         """The GPU loop's settings for this chain."""
-        first, operators = self.nodes[0], self.operators
+        operators = self.operators
         settings = ChainRun(
             label=_chain_label(self.nodes),
             limit=self.context.state.get("filter_limit"),
-            attention=(first.attention or None
-                       if isinstance(first, (AiFilter, AiJoin)) else None))
+            attention=self._attention())
         if self.one_family:
             settings = type(operators[0]).alone(self, operators, table, settings)
         return settings
+
+    def _attention(self) -> str | None:
+        """The attention path the plan chose for the chain's first node.
+
+        A chain of several model operators whose first node has no path
+        runs unified, as a filter with unshared prefixes does. None
+        leaves the path to the GPU loop.
+        """
+        first = self.nodes[0]
+        if isinstance(first, (AiFilter, AiJoin)) and first.attention:
+            return first.attention
+        asking = sum(1 for operator in self.operators if operator.stages)
+        return "unified" if asking > 1 else None
 
     def _run_stages(self) -> dict:
         """Run the chain's stages in one GPU loop and close its operators."""

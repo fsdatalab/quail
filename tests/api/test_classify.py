@@ -471,3 +471,72 @@ def test_streamed_classifications_and_their_tests_share_one_pipeline(session):
     assert members(("topic", ("refund", "shipping")), ("kind", ("complaint",)),
                    ("topic", ("refund",))) == (
         topic.node_id, "filter:d:0", "filter:d:2", kind.node_id, "filter:d:1")
+
+
+def _kinship(kind, prompt, rows):
+    if kind == "filter":
+        return rows[0] != "l1"
+    return "close" if (int(rows[0][1:]) + int(rows[1][1:])) % 2 == 0 else "far"
+
+
+def test_a_pair_classification_without_an_ai_join_reads_the_kv_of_a_filter():
+    tables = {alias: pa.table({
+        "id": [f"{alias}{index}" for index in range(count)],
+        "k": [index % 2 for index in range(count)],
+        "body": [f"{alias} animal {index}" for index in range(count)]})
+        for alias, count in (("l", 3), ("r", 4))}
+    label = ("AI.CLASSIFY(PROMPT('Kinship of {0} and {1}', l.body, r.body), "
+             "['close', 'far'])")
+    furry = "AI.IF(PROMPT('Furry? {0}', l.body))"
+    queries = (
+        f"SELECT l.id AS left_id, r.id AS right_id, {label} AS kin "
+        f"FROM l CROSS JOIN r WHERE {furry}",
+        f"SELECT l.id AS left_id, r.id AS right_id, {label} AS kin "
+        f"FROM l JOIN r ON l.k = r.k WHERE {furry}",
+    )
+    with Transcripts(tables, _kinship) as runs:
+        assert_transcript("\n".join(
+            runs.query(sql, dialect="bq") for sql in queries), """\
+--- SELECT l.id AS left_id, r.id AS right_id, AI.CLASSIFY(PROMPT('Kinship of {0} and
+    {1}', l.body, r.body), ['close', 'far']) AS kin FROM l CROSS JOIN r WHERE
+    AI.IF(PROMPT('Furry? {0}', l.body)) ---
+plan
+  kin = ai_classify('Kinship of {0} and {1}', l.body, r.body, make_array('close',
+      'far'))
+  __quail_answer_1 = ai_filter('Furry? {0}', l.body), inline_predicate:
+      __quail_answer_1, returns: []
+asked 11 of 20
+  'Furry? {0}': l0 TRUE, l1 FALSE, l2 TRUE
+  'Kinship of {0} and {1}': l0+r0 'close', l0+r1 'far', l0+r2 'close', l0+r3 'far',
+      l2+r0 'close', l2+r1 'far', l2+r2 'close', l2+r3 'far'
+rows 8
+  l0, r0, 'close'
+  l0, r1, 'far'
+  l0, r2, 'close'
+  l0, r3, 'far'
+  l2, r0, 'close'
+  l2, r1, 'far'
+  l2, r2, 'close'
+  l2, r3, 'far'
+
+--- SELECT l.id AS left_id, r.id AS right_id, AI.CLASSIFY(PROMPT('Kinship of {0} and
+    {1}', l.body, r.body), ['close', 'far']) AS kin FROM l JOIN r ON l.k = r.k WHERE
+    AI.IF(PROMPT('Furry? {0}', l.body)) ---
+plan
+  kin = ai_classify('Kinship of {0} and {1}', l.body, r.body, make_array('close',
+      'far'))
+  __quail_answer_1 = ai_filter('Furry? {0}', l.body), inline_predicate:
+      __quail_answer_1, returns: []
+asked 7 of 10
+  'Furry? {0}': l0 TRUE, l1 FALSE, l2 TRUE
+  'Kinship of {0} and {1}': l0+r0 'close', l0+r2 'close', l2+r0 'close', l2+r2 'close'
+rows 4
+  l0, r0, 'close'
+  l0, r2, 'close'
+  l2, r0, 'close'
+  l2, r2, 'close'
+""")
+        for sql in queries:
+            text = runs.session.sql(sql, dialect="bq").explain()
+            assert "ai_filter:l -> ai-classify:0" in text
+            assert text.count("ModelRegionExec") <= 1

@@ -235,10 +235,8 @@ def test_a_mammoth_score_packs_each_document_before_its_question(
     from helpers.planted_model import host_torch
 
     from quail.backends.quail.executor import chunk as chunk_mod
-    from quail.backends.quail.executor.operators.score import (
-        ScoreOperator,
-        ScoreRows,
-    )
+    from quail.backends.quail.executor.operators.score import ScoreOperator
+    from quail.common.tokens import DocumentPrefixes
 
     cpu_staging(monkeypatch)
     plan = session.sql(
@@ -257,17 +255,21 @@ def test_a_mammoth_score_packs_each_document_before_its_question(
             pipeline=SimpleNamespace(mask="document_isolated", canvas_ids=()),
             model_spec=MAMMOTH,
             arena=arena))
-    operator = ScoreOperator(state, node, ScoreRows((np.array([0, 1]),)), {},
-                             closed)
-    assert len(operator.table.prefixes) == 2
-    assert operator.table.tree is None
+    region = SimpleNamespace(
+        query=state, documents=closed, document_ids=lambda: np.array([0, 1]),
+        node_inputs=lambda node: {port.name: None for port in node.inputs})
+    operator = ScoreOperator(region, node, ())
+    # the score reads the region's documents, as a filter does
+    assert operator.layout(region) is None
+    prefixes = DocumentPrefixes(node.document_head, closed["d"], region.document_ids())
+    assert len(prefixes) == 2
     (stage,) = operator.stages
     assert stage.frame == []
     (question,) = stage.suffixes
     assert _text(session, question) == (
         "Question: Asks for a refund?" + NOUL_OPTIONS + TURN_CLOSE_TEXT)
-    prefix = list(operator.table.prefixes[0])
-    key = operator.table.keys[0]
+    prefix = list(prefixes[0])
+    key = ("d", 0)
     arena.activate(key, len(prefix), capacity_tokens=len(prefix) + len(question),
                    base_tokens=len(prefix))
     unified = chunk_mod.pack_chunk(

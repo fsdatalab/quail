@@ -41,7 +41,6 @@ pub struct TableStep {
     pub or_term: Option<OrTerm>,
     pub first: StepCost,
     pub later: StepCost,
-    pub reuse_key: Option<Prompt>,
     pub document_head: Vec<i64>,
     pub reads: Vec<String>,
     pub answer: Option<String>,
@@ -62,7 +61,6 @@ impl TableStep {
             or_term: OrTerm::of(predicate),
             first: cost.first,
             later: cost.later,
-            reuse_key: cost.reuse_key,
             document_head,
             reads: precondition_reads(predicate.precondition.iter().chain(&predicate.alternative)),
             answer: predicate.answer.clone(),
@@ -115,13 +113,14 @@ pub fn column_step_kind(kind: &str) -> &'static str {
         "label" => "classify",
         "extract" => "extract",
         "features" => "features",
+        "score" => "score",
         _ => "map",
     }
 }
 
 pub enum StepPricing<'a> {
     Plan(&'a PlanStatistics),
-    Estimate { mean_tokens: f64, chunk: i64 },
+    Estimate { mean_tokens: f64 },
 }
 
 pub fn table_steps(
@@ -138,12 +137,11 @@ pub fn table_steps(
         .find(|(owner, _)| owner == alias)
         .map(|(_, predicates)| predicates.clone())
         .unwrap_or_default();
-    let (mean_tokens, chunk) = match pricing {
-        StepPricing::Plan(statistics) => (
-            statistics.pre as f64 + statistics.stats[alias].mean_document_tokens(),
-            statistics.chunk,
-        ),
-        StepPricing::Estimate { mean_tokens, chunk } => (*mean_tokens, *chunk),
+    let mean_tokens = match pricing {
+        StepPricing::Plan(statistics) => {
+            statistics.pre as f64 + statistics.stats[alias].mean_document_tokens()
+        }
+        StepPricing::Estimate { mean_tokens } => *mean_tokens,
     };
     let estimate = matches!(pricing, StepPricing::Estimate { .. });
     let head = |prompt: &Prompt| -> Result<Vec<i64>, CompileError> {
@@ -157,7 +155,7 @@ pub fn table_steps(
         .iter()
         .map(|position| predicates[*position].clone())
         .collect();
-    let costs = prepare_filter_costs(&chosen, mean_tokens, chunk, context)?;
+    let costs = prepare_filter_costs(&chosen, mean_tokens, context)?;
     for (position, cost) in asks.iter().zip(costs) {
         let predicate = &predicates[*position];
         let document_head = head(&asked_call(&predicate.expression).prompt)?;
@@ -192,7 +190,12 @@ pub fn table_steps(
             columns.push(column);
         }
     }
-    for list in [&found.extracts, &found.sae_features, &found.maps] {
+    for list in [
+        &found.extracts,
+        &found.sae_features,
+        &found.maps,
+        &found.scores,
+    ] {
         columns.extend(list.iter().filter(|column| column.alias() == alias));
     }
     for column in columns {
@@ -232,7 +235,6 @@ pub fn table_steps(
             or_term: None,
             first,
             later,
-            reuse_key: None,
             document_head: head(&call.prompt)?,
             reads: precondition_reads(&column.precondition),
             answer: Some(column.name.clone()),
@@ -310,7 +312,6 @@ struct Reached {
     flow: RowFlow,
     read: ReadRows,
     previous: Option<usize>,
-    scored: Vec<Prompt>,
     ordered: Vec<usize>,
     seconds: f64,
 }
@@ -410,14 +411,6 @@ fn searched_order(
         let fresh = !step.read(&mut next.read, later.iter().map(|index| &steps[*index]));
         let seconds = match reached.previous {
             None => cost(index, asked, true)?,
-            Some(_)
-                if step
-                    .reuse_key
-                    .as_ref()
-                    .is_some_and(|key| reached.scored.contains(key)) =>
-            {
-                0.0
-            }
             Some(_) => cost(index, if asked > 0.0 { asked } else { 1.0 }, fresh)?,
         };
         next.seconds += if asked > 0.0 || reached.previous.is_none() {
@@ -427,7 +420,6 @@ fn searched_order(
         };
         next.ordered.push(index);
         next.previous = Some(index);
-        next.scored.extend(step.reuse_key.iter().cloned());
         step.pass(&mut next.flow, later.iter().map(|index| &steps[*index]));
         Ok((next, seconds))
     };
@@ -479,7 +471,6 @@ fn searched_order(
         flow: RowFlow::new(count),
         read: ReadRows::default(),
         previous: None,
-        scored: Vec::new(),
         ordered: Vec::new(),
         seconds: 0.0,
     };
