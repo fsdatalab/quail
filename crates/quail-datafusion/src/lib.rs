@@ -13,9 +13,13 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::common::{Result, ScalarValue};
+use datafusion::config::Dialect;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::{SessionConfig, SessionContext, SessionState};
 use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::sql::sqlparser::ast::{Select, SelectItem, SetExpr, Statement as SqlStatement};
+use datafusion::sql::sqlparser::dialect::{GenericDialect, dialect_from_str};
+use datafusion::sql::sqlparser::parser::Parser;
 
 pub use extension::QuailExtension;
 pub use functions::field_access::StructFieldAccess;
@@ -157,13 +161,57 @@ fn computed_by<'a>(plan: &'a LogicalPlan, name: &str) -> Option<(&'a Expr, &'a L
     }
 }
 
-pub fn quail_schema(plan: &LogicalPlan) -> SchemaRef {
+pub fn quail_schema(plan: &LogicalPlan, query: &str, dialect: Dialect) -> SchemaRef {
+    let aliases = select_aliases(query, dialect);
     let fields: Vec<Field> = plan
         .schema()
         .fields()
         .iter()
         .zip(quail_column_names(plan))
-        .map(|(field, name)| field.as_ref().clone().with_name(name))
+        .enumerate()
+        .map(|(index, (field, name))| {
+            let named = aliases
+                .get(index)
+                .and_then(Option::as_deref)
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(field.name()));
+            let name = if named { field.name().clone() } else { name };
+            field.as_ref().clone().with_name(name)
+        })
         .collect();
     Arc::new(Schema::new(fields))
+}
+
+fn first_select(body: &SetExpr) -> Option<&Select> {
+    match body {
+        SetExpr::Select(select) => Some(select),
+        SetExpr::Query(query) => first_select(query.body.as_ref()),
+        SetExpr::SetOperation { left, .. } => first_select(left),
+        _ => None,
+    }
+}
+
+fn select_aliases(query: &str, dialect: Dialect) -> Vec<Option<String>> {
+    let Some(parser_dialect) = dialect_from_str(dialect.to_string().to_lowercase()) else {
+        return Vec::new();
+    };
+    let Ok(statements) = Parser::parse_sql(parser_dialect.as_ref(), query)
+        .or_else(|_| Parser::parse_sql(&GenericDialect {}, query))
+    else {
+        return Vec::new();
+    };
+    let [SqlStatement::Query(query)] = statements.as_slice() else {
+        return Vec::new();
+    };
+    let Some(select) = first_select(query.body.as_ref()) else {
+        return Vec::new();
+    };
+    let mut aliases = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => aliases.push(Some(alias.value.clone())),
+            SelectItem::UnnamedExpr(_) => aliases.push(None),
+            _ => return Vec::new(),
+        }
+    }
+    aliases
 }
