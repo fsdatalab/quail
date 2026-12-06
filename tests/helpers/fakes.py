@@ -55,6 +55,14 @@ FRAME = 4000
 SETTINGS = {"filter_limit": None, "retention": {}}
 
 
+def named(case, check, *args, **options):
+    """Run a check, naming the case in any failure."""
+    try:
+        check(*args, **options)
+    except AssertionError as error:
+        raise AssertionError(f"{case}: {error}") from error
+
+
 def bare_arena(arena, pages):
     """Give a tensor-free KVArena the accounting of a single-pool arena."""
     arena.accounting = PageArena(pages, 16)

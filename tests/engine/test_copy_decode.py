@@ -9,7 +9,7 @@ from helpers.conditions import condition as sql_condition
 from helpers.extract_fakes import make_spec
 from helpers.extract_reference import Decoder, add_answers
 from helpers.extract_reference import ReferenceInputs as ExtractionInputs
-from test_kv_reads import named
+from helpers.fakes import named
 from test_map_decode import events_torch
 
 from quail.backends.quail.executor.map_decoder import MapDecoder

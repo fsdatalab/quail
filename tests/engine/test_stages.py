@@ -2,10 +2,10 @@
 
 import pyarrow as pa
 import pytest
+from helpers.fakes import named
 from helpers.oracle import Oracle, oracle_executor
 from helpers.quailb_data import standin_sets
 from helpers.sessions import TOKENIZER
-from test_kv_reads import named
 
 import quail
 from bench.quailb import queries, register_tables

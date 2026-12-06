@@ -14,9 +14,8 @@ import numpy as np
 import pyarrow as pa
 import torch
 from helpers.conditions import condition as sql_condition
-from helpers.fakes import cpu_staging, fake_pipeline
+from helpers.fakes import cpu_staging, fake_pipeline, named
 from helpers.kv_checker import HashModel, Setup, chain, cpu_torch, make_arena
-from test_kv_reads import named
 
 from quail.backends.quail.executor.admission import pages_for
 from quail.backends.quail.executor.answer_admission import (
