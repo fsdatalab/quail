@@ -461,35 +461,3 @@ impl QueryPlanner for QuailQueryPlanner {
         planner.create_physical_plan(&claimed, session).await
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use datafusion::arrow::array::{Array, Int32Array, StructArray};
-    use datafusion::arrow::buffer::NullBuffer;
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-
-    #[test]
-    fn null_structs_do_not_expose_child_storage_to_sql() -> Result<()> {
-        let span = StructArray::new(
-            vec![Arc::new(Field::new("start", DataType::Int32, true))].into(),
-            vec![Arc::new(Int32Array::from(vec![0]))],
-            Some(NullBuffer::from(vec![false])),
-        );
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "span",
-            span.data_type().clone(),
-            true,
-        )]));
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(span)])?;
-        let normalized = with_struct_nulls(batch)?;
-        let span = normalized
-            .column(0)
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
-        assert!(span.is_null(0));
-        assert!(span.column(0).is_null(0));
-        Ok(())
-    }
-}

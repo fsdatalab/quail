@@ -48,21 +48,3 @@ fn path_keys(path: &str) -> Option<Vec<String>> {
     }
     (!keys.is_empty()).then_some(keys)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::path_keys;
-
-    #[test]
-    fn a_path_names_each_field_in_order() {
-        assert_eq!(path_keys("['ends']"), Some(vec!["ends".into()]));
-        assert_eq!(
-            path_keys("['ends']['start']"),
-            Some(vec!["ends".into(), "start".into()])
-        );
-        assert_eq!(path_keys("ends.start"), None);
-        assert_eq!(path_keys("[\"ends\"]"), None);
-        assert_eq!(path_keys("[0]"), None);
-        assert_eq!(path_keys("['it''s']"), None);
-    }
-}

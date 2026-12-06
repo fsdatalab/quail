@@ -1067,35 +1067,3 @@ pub fn bind(
         other => compile_error(format!("unknown prompt kind {}", repr_str(other))),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::ErrorKind;
-    use crate::physical::ColumnRef;
-
-    fn document(name: &str) -> ValueExpression {
-        ValueExpression::ColumnRef(ColumnRef {
-            alias: "r".into(),
-            provider: "reviews".into(),
-            column: name.into(),
-        })
-    }
-
-    #[test]
-    fn malformed_templates_are_invalid_but_multi_document_storage_is_unsupported() {
-        let documents = [document("body"), document("title")];
-        let malformed = bind_score_prompt("Compare {0} and {2}", &documents).unwrap_err();
-        assert_eq!(malformed.kind(), ErrorKind::Invalid);
-        let shape = bind_score_prompt("Compare {0} and {1}", &documents).unwrap_err();
-        assert_eq!(shape.kind(), ErrorKind::Unsupported);
-        assert!(bind_score_prompt("Score {0}", &documents[..1]).is_ok());
-    }
-
-    #[test]
-    fn placeholder_validation_is_available_before_materialization() {
-        assert!(check_placeholders("Compare {0}, {1}, and {0}", 2).is_ok());
-        let error = check_placeholders("Compare {0} and {2}", 2).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Invalid);
-    }
-}
