@@ -100,10 +100,6 @@ class PlantedModel:
         """Return each read row's scores over the vocabulary."""
         ids = chunk.input_ids.tolist()
         positions = chunk.positions.tolist()
-        images = getattr(self.pipeline, "images", None)
-        if images:
-            images.rotary_positions(
-                chunk, getattr(self.arena, "answer_keys", ()))
         if self.oracle.check_kv:
             self._check_chunk_meta(chunk, len(ids), positions)
         page = self.arena.page_tokens

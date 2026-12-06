@@ -21,8 +21,8 @@ def _session(model: str, tables: dict[str, pa.Table]):
     return session
 
 
-def _shared_corpus(count: int = 8) -> dict[str, pa.Table]:
-    prefix = "Standard lease agreement terms between landlord and tenant. " * 3
+def _shared_corpus(count: int = 8, repeats: int = 3) -> dict[str, pa.Table]:
+    prefix = "Standard lease agreement terms between landlord and tenant. " * repeats
     return {
         "contracts": pa.table({
             "id": [f"c{i}" for i in range(count)],
@@ -41,7 +41,8 @@ def _shared_corpus(count: int = 8) -> dict[str, pa.Table]:
     }
 
 
-def test_causal_memory_pressure_eviction_and_gpu_timing(monkeypatch, tmp_path):
+def test_a_join_a_map_and_an_extraction_fit_a_small_arena_and_report_gpu_time(
+        monkeypatch, tmp_path):
     trace_path = tmp_path / "extract.jsonl"
     monkeypatch.setenv("QUAIL_EXTRACT_TRACE", str(trace_path))
     tables = _shared_corpus(8)
@@ -137,8 +138,9 @@ def test_hybrid_gdn_shared_prefix_and_state_slot_pressure():
     assert rows == expected
 
 
-def test_sliding_window_diffusion_model_end_to_end():
-    tables = _shared_corpus(5)
+def test_a_sliding_window_model_reads_documents_longer_than_its_window():
+    # each contract is about 1,280 tokens; the model's window is 1,024
+    tables = _shared_corpus(5, repeats=28)
     with _session("diffusion-gemma-26b-a4b-fp8", tables) as session:
         query = session.sql("""
             SELECT c.id, k.id AS clause_id,
@@ -154,8 +156,8 @@ def test_sliding_window_diffusion_model_end_to_end():
             filters={"c": {"signed": [True, True, False, True, False]}},
             joins={("c", "k"): lambda c, k: (c + k) % 2 == 0},
             labels=lambda spec, ids: "formal" if ids[0] == 0 else "casual",
-            arena_pages=64,
-            sliding_pages=64,
+            arena_pages=160,
+            sliding_pages=160,
             chunk_tokens=256,
             check_kv=True,
         )
@@ -208,7 +210,7 @@ def test_set_attention_model_pass_groups_end_to_end():
     assert sum(m["gpu_s"] for m in result.report["node_metrics"].values()) > 0
 
 
-def test_vision_model_image_rotary_positions_end_to_end():
+def test_a_vision_model_filters_and_maps_images():
     tables = {
         "pages": pa.table({
             "id": ["p0", "p1", "p2"],
