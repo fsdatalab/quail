@@ -382,14 +382,16 @@ pub fn draft_lengths<'py>(
     accepts: PyBuffer<i64>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let lengths: Vec<i64> = draft_policy::draft_lengths(
-        cap,
-        limit,
-        &survival.to_vec(py)?,
-        &written.to_vec(py)?,
-        &num_streams.to_vec(py)?,
+        &draft_policy::DraftState {
+            cap,
+            limit,
+            survival: &survival.to_vec(py)?,
+            written: &written.to_vec(py)?,
+            num_streams: &num_streams.to_vec(py)?,
+            trials: &trials.to_vec(py)?,
+            accepts: &accepts.to_vec(py)?,
+        },
         &rho.to_vec(py)?,
-        &trials.to_vec(py)?,
-        &accepts.to_vec(py)?,
     )
     .into_iter()
     .map(|length| length as i64)

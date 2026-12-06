@@ -14,6 +14,14 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use quail_datafusion::derive;
 
+type DerivedRegion = (Option<String>, Option<String>, bool);
+type PyPlan<'py> = (String, Bound<'py, pyo3::types::PyDict>);
+type PrefixTree = (Vec<usize>, Vec<Option<usize>>, Vec<i64>);
+type AnswerTable = (String, Py<PyAny>, Py<PyAny>);
+type NamedTable = (String, Py<PyAny>);
+type IndexedTable = (i64, Py<PyAny>);
+type CollectedAnswers = (Vec<AnswerTable>, Vec<NamedTable>, Vec<IndexedTable>, String);
+
 fn python_error(error: DataFusionError) -> PyErr {
     PyRuntimeError::new_err(error.to_string())
 }
@@ -262,7 +270,6 @@ impl NativeSession {
         self.session.observe(observer, false);
     }
 
-    #[allow(clippy::type_complexity)]
     fn take_regions<'py>(
         &self,
         py: Python<'py>,
@@ -335,7 +342,6 @@ impl NativeSession {
         })
     }
 
-    #[allow(clippy::type_complexity)]
     #[pyo3(signature = (query, turn, layout, dialect=None))]
     fn region_plans(
         &self,
@@ -344,7 +350,7 @@ impl NativeSession {
         turn: (String, String),
         layout: &str,
         dialect: Option<String>,
-    ) -> PyResult<(Vec<(Option<String>, Option<String>, bool)>, bool)> {
+    ) -> PyResult<(Vec<DerivedRegion>, bool)> {
         py.detach(|| {
             let plan = self.session.optimized_plan(query, dialect.as_deref())?;
             let whole = matches!(&plan, LogicalPlan::Extension(_));
@@ -365,14 +371,13 @@ impl NativeSession {
         .map_err(python_error)
     }
 
-    #[allow(clippy::type_complexity)]
     #[pyo3(signature = (query, dialect=None))]
     fn plans<'py>(
         &self,
         py: Python<'py>,
         query: &str,
         dialect: Option<String>,
-    ) -> PyResult<Vec<(String, Option<(String, Bound<'py, pyo3::types::PyDict>)>)>> {
+    ) -> PyResult<Vec<(String, Option<PyPlan<'py>>)>> {
         let found = py
             .detach(|| self.session.plans(query, dialect.as_deref()))
             .map_err(python_error)?;
@@ -490,9 +495,11 @@ fn bind_prompt(
         kind,
         template,
         &args,
-        &labels,
-        &descriptions,
-        task_description,
+        &quail_planner::prompts::ClassifyPrompt {
+            labels: &labels,
+            descriptions: &descriptions,
+            task_description,
+        },
         &turn,
         layout,
     ) {
@@ -849,8 +856,7 @@ impl PrefixIndex {
         Ok(Self { index })
     }
 
-    #[allow(clippy::type_complexity)]
-    fn tree(&self, page_tokens: i64) -> PyResult<(Vec<usize>, Vec<Option<usize>>, Vec<i64>)> {
+    fn tree(&self, page_tokens: i64) -> PyResult<PrefixTree> {
         if page_tokens < 1 {
             return Err(PyValueError::new_err("page_tokens must be positive"));
         }
@@ -1008,17 +1014,11 @@ fn explain_plan(request: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
-#[allow(clippy::type_complexity)]
 fn collect_answers<'py>(
     py: Python<'py>,
     request: &str,
     outputs: std::collections::HashMap<(String, String), Bound<'py, PyAny>>,
-) -> PyResult<(
-    Vec<(String, Py<PyAny>, Py<PyAny>)>,
-    Vec<(String, Py<PyAny>)>,
-    Vec<(i64, Py<PyAny>)>,
-    String,
-)> {
+) -> PyResult<CollectedAnswers> {
     use pyo3::IntoPyObjectExt;
     let request: crate::results::AnswerRequest = from_json(request)?;
     let relations = read_relations(outputs)?;

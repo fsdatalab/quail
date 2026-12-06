@@ -308,13 +308,16 @@ impl Session {
     }
 }
 
+pub type RegionInput = (String, SchemaRef, Vec<RecordBatch>);
+
+pub type PlannedEntry = (String, Option<planning::PlannedRegion>);
+
 impl Session {
-    #[allow(clippy::type_complexity)]
     pub fn region_inputs(
         &self,
         query: &str,
         dialect: Option<&str>,
-    ) -> Result<Vec<Vec<(String, SchemaRef, Vec<RecordBatch>)>>> {
+    ) -> Result<Vec<Vec<RegionInput>>> {
         let regions = self.regions(query, dialect)?;
         self.runtime().block_on(async {
             let mut found = Vec::new();
@@ -386,12 +389,7 @@ impl Session {
         self.runner.region_report(region)
     }
 
-    #[allow(clippy::type_complexity)]
-    pub fn plans(
-        &self,
-        query: &str,
-        dialect: Option<&str>,
-    ) -> Result<Vec<(String, Option<planning::PlannedRegion>)>> {
+    pub fn plans(&self, query: &str, dialect: Option<&str>) -> Result<Vec<PlannedEntry>> {
         let regions = self.regions(query, dialect)?;
         let computed = self.region_inputs(query, dialect)?;
         regions

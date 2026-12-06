@@ -12,7 +12,7 @@ use quail_planner::expressions::{column_alias_of, column_name, explain_call, rep
 use quail_planner::physical::{
     Alias, ColumnRef, ExtractStruct, ModelCall, ScoreTest, ValueExpression,
 };
-use quail_planner::prompts;
+use quail_planner::prompts::{self, ClassifyPrompt};
 use serde_json::Value;
 
 pub(super) fn arguments(expr: &Expr) -> &[Expr] {
@@ -98,7 +98,6 @@ impl Binder {
         Ok((template, references))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn bind_ai_call(
         &mut self,
         prompt_expr: &Expr,
@@ -136,9 +135,11 @@ impl Binder {
                 "label",
                 &template,
                 &references,
-                labels,
-                descriptions,
-                task,
+                &ClassifyPrompt {
+                    labels,
+                    descriptions,
+                    task_description: task,
+                },
                 &self.turn,
                 &self.layout,
             )?,
@@ -153,9 +154,7 @@ impl Binder {
                     kind,
                     &template,
                     &references,
-                    &[],
-                    &[],
-                    "",
+                    &ClassifyPrompt::default(),
                     &self.turn,
                     &self.layout,
                 )?
@@ -376,9 +375,7 @@ impl Binder {
                 "extract",
                 question,
                 std::slice::from_ref(&reference),
-                &[],
-                &[],
-                "",
+                &ClassifyPrompt::default(),
                 &self.turn,
                 &self.layout,
             )?;
@@ -420,9 +417,7 @@ impl Binder {
             "map",
             &instruction,
             std::slice::from_ref(&reference),
-            &[],
-            &[],
-            "",
+            &ClassifyPrompt::default(),
             &self.turn,
             &self.layout,
         )?;

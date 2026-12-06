@@ -2,7 +2,7 @@ use crate::constants::SAMPLE_ROWS;
 use std::collections::BTreeMap;
 
 use crate::budgets::parallel_copies;
-use crate::cost::draft_policy::{DraftPolicy, draft_lengths};
+use crate::cost::draft_policy::{DraftPolicy, DraftState, draft_lengths};
 use crate::cost::sol::unrounded_seconds;
 use crate::cost::work::{Quantity, numpy_sum};
 use crate::cost::work::{Work, ask, scan, triangle};
@@ -211,14 +211,16 @@ pub fn document_work(
                 .map(|context| inputs.round_cost_per_token * context)
                 .collect();
             draft_lengths(
-                policy.cap,
-                policy.max_answer_tokens,
-                &curve,
-                &ones,
-                &ones,
+                &DraftState {
+                    cap: policy.cap,
+                    limit: policy.max_answer_tokens,
+                    survival: &curve,
+                    written: &ones,
+                    num_streams: &ones,
+                    trials: &policy.trials,
+                    accepts: &policy.accepts,
+                },
                 &rho,
-                &policy.trials,
-                &policy.accepts,
             )
             .into_iter()
             .map(|draft| draft as i64)
@@ -344,17 +346,26 @@ pub struct ExtractCost {
     pub rows: f64,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct ExtractBudget<'a> {
+    pub chunk: i64,
+    pub model: &'a ModelSpec,
+    pub device: &'a DeviceSpec,
+    pub gpus: i64,
+}
+
 pub fn estimate(
     expected_rows: f64,
     lengths: &[f64],
     shared: &[f64],
     inputs: &ExtractInputs,
-    chunk: i64,
-    model: &ModelSpec,
-    device: &DeviceSpec,
-    gpus: i64,
+    budget: &ExtractBudget<'_>,
 ) -> Result<ExtractCost, String> {
+    let ExtractBudget {
+        chunk,
+        model,
+        device,
+        gpus,
+    } = *budget;
     let n = lengths.len();
     if expected_rows <= 0.0 || n == 0 {
         return Ok(ExtractCost {
