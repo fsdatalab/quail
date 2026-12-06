@@ -21,9 +21,8 @@ from tree_sitter import Language, Node, Parser
 
 DEFAULT_PATHS = ("crates",)
 
-CLIPPY_ATTR_PATTERN = re.compile(
-    r"\b(?:allow|expect)\s*\(([^()]*)\)",
-)
+ROOT = Path(__file__).resolve().parents[1]
+SUPPRESSION_PATTERN = re.compile(r"\b(?:allow|expect)\s*\(")
 CLIPPY_LINT_PATTERN = re.compile(r"clippy::[a-z0-9_]+")
 
 ALLOWED: dict[tuple[str, str, str], str] = {
@@ -111,10 +110,27 @@ def _item_name(node: Node, raw: bytes) -> str:
 
 
 def _clippy_lints(text: str) -> list[str]:
+    """Return the clippy lints an attribute's `allow` and `expect` lists name.
+
+    A list ends at its closing parenthesis, so a reason that holds
+    parentheses, such as `reason = "FFI (PyO3)"`, hides no lint.
+    """
     found = []
-    for match in CLIPPY_ATTR_PATTERN.finditer(text):
-        found.extend(CLIPPY_LINT_PATTERN.findall(match.group(1)))
+    for match in SUPPRESSION_PATTERN.finditer(text):
+        depth, end = 1, match.end()
+        while end < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            end += 1
+        found.extend(CLIPPY_LINT_PATTERN.findall(text[match.end():end]))
     return found
+
+
+def _key_path(path: Path) -> str:
+    """Return a file's path from the repository root, or as given outside it."""
+    try:
+        return path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return path.as_posix()
 
 
 def _file_suppressions(
@@ -161,7 +177,9 @@ def find_disallowed(
 
     Args:
         paths: Rust files or directories to scan.
-        allowed: Explicit `(path, item, lint) -> reason` allowlist.
+        allowed: Explicit `(path, item, lint) -> reason` allowlist. An
+            entry covers one item: a second item of the same name in the
+            file is reported.
         check_stale: Report allowlist entries missing from the scanned files.
 
     Returns:
@@ -173,6 +191,8 @@ def find_disallowed(
     seen: set[tuple[str, str, str]] = set()
     for entry in paths:
         root = Path(entry)
+        if not root.exists() and not root.is_absolute():
+            root = ROOT / root
         files = (
             [root]
             if root.is_file()
@@ -181,15 +201,15 @@ def find_disallowed(
             )
         )
         for path in files:
-            key_path = path.as_posix()
+            key_path = _key_path(path)
             for lineno, item, lint in _file_suppressions(path, parser):
                 key = (key_path, item, lint)
-                seen.add(key)
-                if key not in allowlist:
+                if key not in allowlist or key in seen:
                     findings.append(
                         f"{key_path}:{lineno}: {item} suppresses {lint}; "
                         f"fix: {_fix_hint(lint)}"
                     )
+                seen.add(key)
     if check_stale:
         for key in sorted(set(allowlist) - seen):
             key_path, item, lint = key

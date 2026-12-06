@@ -7,7 +7,7 @@ import textwrap
 from tools import check_clippy_allows
 
 
-def test_flags_unallowlisted_suppressions_and_names_the_fix(tmp_path):
+def test_a_suppression_off_the_allowlist_is_reported_with_its_fix(tmp_path):
     file = tmp_path / "sample.rs"
     source_text = textwrap.dedent("""\
         #![allow(clippy::all)]
@@ -42,7 +42,7 @@ def test_flags_unallowlisted_suppressions_and_names_the_fix(tmp_path):
     ]
 
 
-def test_allows_explicit_entries_and_flags_stale_entries(tmp_path):
+def test_an_allowlisted_suppression_passes_and_a_stale_entry_is_reported(tmp_path):
     file = tmp_path / "ffi.rs"
     file.write_text(
         "#[allow(clippy::too_many_arguments)]\n"
@@ -64,12 +64,32 @@ def test_allows_explicit_entries_and_flags_stale_entries(tmp_path):
     ]
 
 
-def test_crates_tree_has_no_unallowlisted_or_stale_clippy_suppressions():
-    findings = check_clippy_allows.find_disallowed(["crates"], check_stale=True)
-    assert findings == []
+def test_the_crates_hold_no_suppression_off_the_allowlist_and_no_stale_entry(
+        tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert check_clippy_allows.find_disallowed(["crates"], check_stale=True) == []
+    crates = check_clippy_allows.ROOT / "crates"
+    assert check_clippy_allows.find_disallowed([str(crates)], check_stale=True) == []
 
 
-def test_main_returns_zero_on_clean_tree_and_one_on_suppression(tmp_path):
+def test_a_reason_with_parentheses_hides_no_suppression(tmp_path):
+    file = tmp_path / "reason.rs"
+    file.write_text(
+        '#[allow(clippy::too_many_arguments, reason = "FFI (PyO3) binding")]\n'
+        "fn wide() {}\n")
+    assert len(check_clippy_allows.find_disallowed([str(file)], allowed={})) == 1
+
+
+def test_an_allowlist_entry_covers_one_item_of_its_name(tmp_path):
+    file = tmp_path / "twice.rs"
+    binding = "#[allow(clippy::too_many_arguments)]\nfn binding() {}\n"
+    file.write_text(binding + "mod inner {\n" + binding + "}\n")
+    allowed = {(file.as_posix(), "binding", "clippy::too_many_arguments"): "FFI"}
+    findings = check_clippy_allows.find_disallowed([str(file)], allowed=allowed)
+    assert [finding.split(": ")[0] for finding in findings] == [f"{file}:4"]
+
+
+def test_the_check_exits_zero_on_a_clean_file_and_one_on_a_suppression(tmp_path):
     clean = tmp_path / "clean.rs"
     clean.write_text("#[allow(dead_code)]\nfn ok() {}\n")
     assert check_clippy_allows.main([str(clean)]) == 0
