@@ -449,7 +449,7 @@ atexit.register(_close_workers)
 
 
 def _ensure_workers(gpus, config):
-    """Return live workers for the config, replacing any others.
+    """Return live workers for the configuration, replacing any others.
 
     Args:
         gpus: How many GPUs, one worker process each.

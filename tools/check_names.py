@@ -54,16 +54,15 @@ SYNONYMS = {
     "tokens": ("toks",),
     "estimate": ("est",),
     "count": ("cnt",),
-    "gpus": ("gpu_count",),
-    "survival": ("expected_survival",),
     "ports": ("frontier",),
     "run": ("arm",),
     "precondition": ("guard",),
     "preconditions": ("guards",),
     "preconditioned": ("guarded",),
 }
-# words allowed alone (e.g. loop/slice counts `n` or JSON `number`) but not as prefixes
-MULTIWORD_ONLY = frozenset({"n", "number"})
+# words allowed as a whole identifier, such as a count `n` or a JSON
+# `number`, and flagged as a word of a longer one
+ALLOWED_ALONE = frozenset({"n", "number"})
 # whole identifiers that name a concept the project calls something else
 RENAMED = {
     "live": "expected_rows",
@@ -72,7 +71,11 @@ RENAMED = {
     "expected_tuples": "expected_rows",
     "written_pos": "written_position",
     "exec_idx": "exec_index",
+    "gpu_count": "gpus",
+    "expected_survival": "survival",
 }
+# the words of one snake_case part: `DocGuard` is `Doc` and `Guard`
+CASE_PARTS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 # a count is `num_<things>`, never `<thing>_count`
 COUNT_SUFFIX = re.compile(r"^(_*)(\w+)_count$")
 
@@ -182,16 +185,26 @@ def _canonical(identifier: str) -> str:
     prefix = identifier[:len(identifier) - len(identifier.lstrip("_"))]
     suffix = identifier[len(identifier.rstrip("_")):]
     words = stripped.split("_")
-    if len(words) == 1 and words[0] in MULTIWORD_ONLY:
+    if len(words) == 1 and words[0] in ALLOWED_ALONE:
         return identifier
-    replaced = []
-    for word in words:
-        for chosen, others in SYNONYMS.items():
-            if word in others:
-                word = chosen
-                break
-        replaced.append(word)
+    replaced = ["".join(_chosen(part) for part in CASE_PARTS.findall(word))
+                for word in words]
     return prefix + "_".join(replaced) + suffix
+
+
+def _chosen(part: str) -> str:
+    """Return the project's word for one word of an identifier, in the word's case.
+
+    A constant or a class keeps `N` and `Number`, as in `TILE_N`.
+    """
+    if not part.islower() and part.lower() in ALLOWED_ALONE:
+        return part
+    for chosen, others in SYNONYMS.items():
+        if part.lower() in others:
+            if part.isupper():
+                return chosen.upper()
+            return chosen.capitalize() if part[0].isupper() else chosen
+    return part
 
 
 def _identifiers(tree, defined=frozenset()):
@@ -209,6 +222,12 @@ def _identifiers(tree, defined=frozenset()):
                     yield keyword.arg, node.lineno
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
             yield node.attr, node.lineno
+        elif isinstance(node, ast.alias) and node.asname:
+            yield node.asname, node.lineno
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            yield node.name, node.lineno
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            yield node.name, node.lineno
 
 
 # names SQL fixes, kept as SQL spells them
