@@ -252,7 +252,7 @@ def find_disallowed(
 
     for entry in paths:
         root = Path(entry)
-        if not root.exists() and not root.is_absolute():
+        if not root.is_absolute() and (ROOT / root).exists():
             root = ROOT / root
         files = [root] if root.is_file() else sorted(
             path for path in root.rglob("*") if path.is_file()

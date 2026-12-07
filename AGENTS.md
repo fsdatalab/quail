@@ -152,8 +152,8 @@ Run every check before you push:
     for the method.
   - Assert directly on what a transcript does not show: explain text,
     costs, error messages, and reports.
-- Give a bug fix one small regression case, in the test file that
-  covers the path.
+- Give a bug fix one small regression case, as a query in the test
+  file that covers the path. Add none where no query reaches the fix.
 - Name a test as a sentence, such as
   `test_a_failed_boot_releases_the_gpu`.
 - Check what the user sees, such as the rows returned, not the order
