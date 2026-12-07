@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{RecordBatch, StringArray};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::Result;
 use datafusion::datasource::MemTable;
@@ -130,6 +131,24 @@ fn aspects() -> Result<MemTable> {
     MemTable::try_new(schema, vec![vec![batch]])
 }
 
+fn strings(batches: &[RecordBatch], column: usize) -> Vec<String> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let text = cast(batch.column(column), &DataType::Utf8).expect("a text column");
+            let text = text
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("strings")
+                .clone();
+            text.iter()
+                .flatten()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 #[test]
 fn a_rust_program_runs_multi_gpu_joins_and_ai_columns_end_to_end() -> Result<()> {
     let session = quail_python::session_with_engine(multi_op_engine())?;
@@ -147,20 +166,16 @@ fn a_rust_program_runs_multi_gpu_joins_and_ai_columns_end_to_end() -> Result<()>
            AND AI.IF(PROMPT('qa: {0}', a.aspect)) \
          ORDER BY r.id, a.id",
     )?;
-    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    assert_eq!(total_rows, 3);
+    assert_eq!(strings(&batches, 0), ["r0", "r2", "r3"]);
+    assert_eq!(strings(&batches, 1), ["a0", "a0", "a1"]);
+    assert_eq!(strings(&batches, 2), ["positive", "positive", "negative"]);
+    assert_eq!(strings(&batches, 4), ["alpha", "beta", "gamma"]);
 
     let topk = session.sql(
         "SELECT r.id, AI.MAP(r.body, 'Label.', 8) AS tag \
-         FROM reviews r ORDER BY tag LIMIT 1",
+         FROM reviews r ORDER BY tag DESC LIMIT 1",
     )?;
-    let first_id = topk[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("string id")
-        .value(0);
-    assert_eq!(first_id, "r0");
+    assert_eq!(strings(&topk, 0), ["r1"]);
 
     let joined_extract = session.sql(
         "SELECT r.id, a.id AS aspect_id \
