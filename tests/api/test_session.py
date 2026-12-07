@@ -258,3 +258,47 @@ class NodeTypes:
 
     def report(self) -> dict:
         return {"types": list(self.types)}
+
+
+INVALID_SQL_CASES = [
+    ("SELECT r.id FROM reviews r WHERE AI.IF(r.body)",
+     "AI.IF needs a PROMPT as its first argument."),
+    ("SELECT r.id FROM reviews r WHERE AI.SCORE(r.body) > 0.5",
+     "AI.SCORE needs a PROMPT as its first argument."),
+    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT(1, r.body))",
+     "PROMPT needs a string template as its first argument."),
+    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q: {0}', r.body), "
+     "{'selectivity': 'bad'})",
+     "The selectivity option must be a number."),
+    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q: {0}', r.body), 3)",
+     "AI options must be an object such as {'selectivity': 0.3}."),
+    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q: {0}', r.body), {'typo': 1})",
+     "Unknown option 'typo' must be replaced with one of ['anchor', 'selectivity']."),
+    ("SELECT r.id FROM reviews r WHERE AI.CLASSIFY(r.body, ['a', 'b'], "
+     "{'probabilities': 'yes'}) = 'a'",
+     "The probabilities option must be true or false."),
+]
+
+
+def test_invalid_sql_reports_plain_compile_errors():
+    from quail.api.context import SessionContext
+    from quail.common.expressions import CompileError
+
+    table = pa.table({"id": ["r0"], "body": ["text"], "stars": [5]})
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        context = SessionContext(session)
+        context.register(
+            "reviews", quail.DocumentProvider.from_table(table, id_col="id"))
+        for query_text, expected in INVALID_SQL_CASES:
+            with pytest.raises(CompileError) as error:
+                session.sql(query_text).plan()
+            assert str(error.value) == expected, query_text
+        for bad_sql, fragment in (
+            ("SELECT MOD(stars, 2) FROM reviews", "stars % 2"),
+            ("SELECT r.stars, COUNT(*) FROM reviews r", "not in GROUP BY"),
+            ("SELECT nope(stars) FROM reviews", "unknown function 'nope'"),
+            ("SELECT missing FROM reviews r", "No field named missing."),
+        ):
+            with pytest.raises((RuntimeError, CompileError)) as error:
+                context.explain(bad_sql)
+            assert fragment in str(error.value), bad_sql

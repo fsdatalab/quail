@@ -74,3 +74,58 @@ def test_query_scans_provider_and_preserves_extension_objects(
     assert received.plan == response.plan
     assert received.node_metrics == response.node_metrics
     session.close()
+
+
+def test_extension_registration_rollback_and_custom_backend(monkeypatch):
+    import sys
+    import types
+
+    import pytest
+
+    from quail.api.execute import _execute_physical
+    from quail.builtins import built_in_registry
+    from quail.execution.types import PhysicalRequest, document_input
+    from quail.extensions import PhysicalRule
+    from quail.physical import ExtensionNode, OutputPort, PhysicalGraph, PortRef
+    from quail.physical.plan import PhysicalPlan
+
+    class ExampleBackend:
+        name = "test.example"
+
+        def execute_request(self, context):
+            nodes = [node.node_id for node in context.graph.nodes]
+            return PhysicalResponse({}, {"backend": self.name, "nodes": nodes})
+
+    module = types.ModuleType("test_quail_extension")
+    module.register_quail_extension = lambda reg: (
+        reg.register_backend(ExampleBackend()),
+        reg.register_physical_rule(PhysicalRule("custom_rule")),
+    )
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    registry = built_in_registry().load_extension(module)
+    assert "custom_rule" in registry.rules
+
+    bad = types.ModuleType("test_failed_extension")
+    bad.register_quail_extension = lambda reg: (
+        reg.register_physical_rule(PhysicalRule("added")),
+        reg.register_physical_rule(PhysicalRule("custom_rule")),
+    )
+    monkeypatch.setitem(sys.modules, bad.__name__, bad)
+    with pytest.raises(ValueError, match="duplicate physical_rule"):
+        registry.load_extension(bad)
+    assert "added" not in registry.rules
+
+    scan = Scan(node_id="input:d", alias="d", input_id="d", num_documents=2)
+    plan = PhysicalPlan(model="qwen3-4b-fp8", device="h100-sxm", gpus=1,
+                        backend=ExampleBackend.name, nodes=(scan,))
+    request = PhysicalRequest(
+        plan.to_envelope(), {"d": document_input(pa.array([[1], [2]]))})
+    response = _execute_physical(request, registry)
+    assert response.metrics == {"backend": "test.example", "nodes": ["input:d"]}
+
+    node = ExtensionNode(
+        "test.custom", "custom",
+        outputs=(OutputPort("rows:d", quail.physical.ValueType.ROWS, schema=("d",)),),
+        alias="d", input_id="d")
+    graph = PhysicalGraph((node,), PortRef("custom", "rows:d"))
+    assert PhysicalGraph.from_json(graph.to_json()) == graph
