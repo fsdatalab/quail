@@ -16,10 +16,6 @@ from quail.physical.plan import plan_from_json
 from quail.specs import H100_SXM, QWEN3_4B_FP8
 
 
-def node_kinds(plan):
-    return [type(node).__name__ for node in plan.nodes]
-
-
 def tokenizer(text):
     return text.split()
 

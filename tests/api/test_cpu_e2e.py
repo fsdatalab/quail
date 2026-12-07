@@ -286,7 +286,7 @@ def test_sae_features_condition_gate_end_to_end():
     assert [row["r.id"] for row in rows] == ["r0", "r1", "r2"]
 
 
-def test_multi_join_retention_and_eviction_under_tight_arena():
+def test_a_join_and_a_classification_fit_a_small_arena():
     tables = {
         "claims": pa.table({
             "id": [f"c{i}" for i in range(10)],

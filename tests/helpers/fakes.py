@@ -6,7 +6,6 @@ length, and the join frame is [FRAME] * length.
 """
 
 import json
-import random
 import threading
 import time
 import traceback
@@ -18,7 +17,6 @@ import _quail_native
 import numpy as np
 import pyarrow as pa
 
-from quail.backends.quail import QuailModelExecution
 from quail.backends.quail.executor import chunk as chunk_mod
 from quail.backends.quail.executor.arena import KVArena
 from quail.backends.quail.executor.models.base import ModelPipeline
@@ -29,30 +27,20 @@ from quail.backends.quail.graph import (
     region_report,
     serve_region,
 )
-from quail.builtins import built_in_registry
-from quail.common.expressions import ColumnRef
 from quail.common.tokens import token_table
 from quail.execution.finished import finished_rows, hinted_tables, region_hint
 from quail.execution.runner import compute_subgraph
 from quail.execution.stages import plain
 from quail.physical import (
-    AiFilter,
-    AiJoin,
-    Barrier,
-    HashJoin,
     PhysicalGraph,
-    PortRef,
     Scan,
-    input_ports,
 )
 from quail.progress import answer_sink, progress_sink
-from quail.specs import DEVICES, MODELS
 
 DOC = 1000
 QUESTION = 2000
 PARTNER = 3000
 FRAME = 4000
-SETTINGS = {"filter_limit": None, "retention": {}}
 
 
 def named(case, check, *args, **options):
@@ -134,36 +122,6 @@ def cpu_arena(pages):
     return arena
 
 
-class FakeModel:
-    """Answer packed suffixes from planted truth tables."""
-
-    def __init__(self, filter_truth, join_truth, streamed_anchors=True):
-        self.filter_truth = filter_truth
-        self.join_truth = join_truth
-        self.streamed_anchors = streamed_anchors
-        self.launched = []      # ("filter" | "join", specs)
-
-    def forward_chunk(self, chunk):
-        bits = []
-        kind = None
-        for spec in chunk.specs:
-            for suffix in spec["suffixes"]:
-                head = suffix[0]
-                if head >= FRAME:
-                    bits.append(0)
-                    kind = "join"
-                elif head >= PARTNER:
-                    bits.append(self.join_truth[spec["key"]][head - PARTNER])
-                    kind = "join"
-                else:
-                    document = spec["key"][1]
-                    bits.append(self.filter_truth[document][head - QUESTION])
-                    kind = "filter"
-            if (self.streamed_anchors and kind == "join"
-                    and spec["prefix"] is not None):
-                raise AssertionError("a streamed anchor packed its prefix")
-        self.launched.append((kind, chunk.specs))
-        return bits
 
 
 def fake_torch():
@@ -228,164 +186,10 @@ def fake_pack(torch, arena, specs, **kw):
                            meta=meta)
 
 
-def two_alias_graph(pipelined, *, stages=1, hash_join=False,
-                    filtered=True, semantics="full", keep_kv=False):
-    """R's filter sequence into a join with p.
-
-    Args:
-        pipelined: Whether the sequence and the join run as one pipeline;
-            otherwise a Barrier between them materializes the
-            survivors and the sequence retains their KV.
-        stages: Filter stages on r.
-        hash_join: Pair r and p on their "key" columns with a HashJoin
-            over the scans that feeds the join its pairs port.
-        filtered: Whether r's filter sequence runs at all; otherwise the
-            join reads r's scan and loads every anchor itself.
-        semantics: The join stage's semantics, "full" or "anti".
-        keep_kv: Whether the join retains surviving anchors' KV.
-    """
-    nodes = [Scan(node_id="input:r", alias="r", input_id="r"),
-             Scan(node_id="input:p", alias="p", input_id="p")]
-    anchor_src = PortRef("input:r", "rows:r")
-    if filtered:
-        for index in range(stages):
-            node_id = "filter:r" if index == 0 else f"filter:r:{index}"
-            nodes.append(AiFilter(
-                node_id=node_id, inputs=input_ports((anchor_src,)), alias="r",
-                arena_writes=True, keep_kv=not pipelined, written_position=index,
-                question_tokens=1, preamble_tokens=0,
-                selectivity=0.8 - 0.1 * index, expected_rows=14 * 0.8 ** index,
-                question_token_ids=(QUESTION + index,)))
-            anchor_src = PortRef(node_id, "rows:r")
-    if filtered and not pipelined:
-        nodes.append(Barrier(node_id="barrier:r",
-                             inputs=input_ports((anchor_src,)),
-                             next_anchor="r", aliases=("r",)))
-        anchor_src = PortRef("barrier:r", "rows:r")
-    join_inputs = []
-    pairs_from = ""
-    if hash_join:
-        nodes.append(HashJoin(
-            node_id="hash_join:r-p",
-            inputs=input_ports((PortRef("input:r", "rows:r"),
-                                PortRef("input:p", "rows:p"))),
-            left="r", right="p", written_position=0,
-            on=((ColumnRef("r", "r", "key"), ColumnRef("p", "p", "key")),)))
-        join_inputs.append(PortRef("hash_join:r-p", "pairs:0"))
-        pairs_from = "hash_join:r-p"
-    resident = "filter" if filtered and pipelined else "none"
-    nodes.append(AiJoin(
-        node_id="group:0", anchor="r", anchor_resident=resident, keep_kv=keep_kv,
-        inputs=input_ports((anchor_src, PortRef("input:p", "rows:p"),
-                            *join_inputs)),
-        written_position=0, exec_index=0, partners=("p",), semantics=semantics,
-        selectivity=0.5, expected_rows=1, anchor_frame_tokens=1,
-        pair_tail_tokens=0, tuple_tokens=0, pairs_from=pairs_from,
-        frame_token_ids=(FRAME,), label_token_ids=(("p", ()),), tail_token_ids=()))
-    return PhysicalGraph(tuple(nodes), PortRef("group:0", "rows:r"))
 
 
-def run_graph_on_arena(monkeypatch, graph, *, num_documents=14, num_partners=4,
-                       seed=5, pages=64, stages=1, partner_tokens=20,
-                       streamed_anchors=True, shared_prefix=0, **extra):
-    """Run a graph over random documents through the real graph runtime.
-
-    Returns:
-        (result, model, filter_truth, join_truth); the arena is empty
-        afterwards.
-    """
-    monkeypatch.setattr(chunk_mod, "pack_chunk", fake_pack)
-    rng = random.Random(seed)
-    documents = {
-        "r": [[DOC - 1] * shared_prefix + [DOC + d] * rng.randrange(10, 40)
-              for d in range(num_documents)],
-        "p": [[PARTNER + i] * partner_tokens for i in range(num_partners)],
-    }
-    filter_truth = [[1 if rng.random() < p else 0
-                     for p in (0.8, 0.7)[:stages]] for _ in range(num_documents)]
-    join_truth = {
-        ("r", d): [1 if rng.random() < 0.5 else 0 for _ in range(num_partners)]
-        for d in range(num_documents)
-    }
-    model = FakeModel(filter_truth, join_truth, streamed_anchors)
-    torch = fake_torch()
-    arena = cpu_arena(pages)
-    pipeline = fake_pipeline(forward_chunk=model.forward_chunk)
-    execution = QuailModelExecution(SimpleNamespace(model=MODELS["qwen3-4b-fp8"]))
-    execution.bind_loaded_model(model=object(), arena=arena,
-                                pipeline=pipeline)
-    execution.bind_query(
-        torch=torch,
-        async_answers=fake_readout(),
-        answer_rows=object(),
-        chunk_tokens=120)
-    state = {
-        "gpu": SimpleNamespace(torch=torch, arena=arena, pipeline=pipeline,
-                               execution=execution, spec=MODELS["qwen3-4b-fp8"]),
-        "runtimes": built_in_registry().runtimes,
-        "device": DEVICES["h100-sxm"],
-        "chunk_tokens": 120, "documents": documents, **extra,
-    }
-    result = run_graph(state, SETTINGS, graph)
-    assert not arena.accounting.owned
-    return result, model, filter_truth, join_truth
 
 
-class FakeArena:
-    num_pages = 100
-    page_tokens = 16
-    retention_cap_pages = None
-    evicted_keys = evicted_pages = evicted_prefix_tokens = 0
-
-    def __init__(self):
-        self.accounting = self
-        self.owned = set()
-        self.retained = set()
-
-    @property
-    def retained_pages(self):
-        return len(self.retained)
-
-    @property
-    def retained_prefix_tokens(self):
-        return 16 * len(self.retained)
-
-    def pages_needed(self, tokens):
-        return -(-tokens // self.page_tokens)
-
-    def configure_retention(self, policy, cap_pages):
-        self.retention_policy = policy
-        self.retention_cap_pages = cap_pages
-
-    def is_resident(self, key):
-        return key in self.owned
-
-    def resident_keys(self):
-        return list(self.owned)
-
-    def retained_keys(self):
-        return list(self.retained)
-
-    def free_key(self, key):
-        self.owned.discard(key)
-        self.retained.discard(key)
-
-    def free_all(self):
-        self.owned.clear()
-        self.retained.clear()
-
-    def retain(self, key, prefix_tokens, priority=None):
-        self.owned.add(key)
-        self.retained.add(key)
-
-    def evict_retained(self, pages):
-        return ()
-
-    def reset_stats(self):
-        pass
-
-    def write_trace_files(self):
-        pass
 
 
 def plain_arena(pages=64):
