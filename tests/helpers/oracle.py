@@ -103,7 +103,8 @@ class Oracle:
     def __init__(self, filters=None, joins=None, labels=None, scores=None,
                  answers=None, features=None, maps=None, *, truth=None,
                  join_metrics=None, chunk_tokens=None, tightens_after=(),
-                 reader=None):
+                 reader=None, arena_pages=None, sliding_pages=None,
+                 state_slots=None, gpu_timing=False, check_kv=False):
         self.filters = filters or {}
         self.joins = joins or {}
         self.labels = labels
@@ -125,6 +126,11 @@ class Oracle:
         self.chunk_tokens = chunk_tokens
         self.tightens_after = frozenset(tightens_after)
         self.reader = reader
+        self.arena_pages = arena_pages
+        self.sliding_pages = sliding_pages
+        self.state_slots = state_slots
+        self.gpu_timing = gpu_timing
+        self.check_kv = check_kv
         self.texts = {}
         self.documents = {}
         # by alias, each document's row in the registered table, which the
@@ -334,6 +340,7 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
         gpus: How many GPUs the run has.
     """
     from helpers.fakes import fake_readout
+    from quail.backends.quail.executor.readout import AnswerRows, AsyncAnswers
     from quail.backends.quail.graph import payload_tables, serve_region
     from quail.builtins import built_in_registry
 
@@ -360,16 +367,26 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
             graph = graph_from_envelope(plan)
             device = registry.device(plan["device"])
             if gpu is None:
-                gpu = load(registry.model(plan["model"]), device, gpu_index, gpus)
+                gpu = load(registry.model(plan["model"]), device, gpu_index, gpus,
+                           arena_pages=oracle.arena_pages,
+                           sliding_pages=oracle.sliding_pages,
+                           state_slots=oracle.state_slots)
             model = PlantedModel(oracle, graph, gpu, payload)
             end.begin(model)
             gpu.pipeline.forward_chunk = model.forward_chunk
             chunk_tokens = oracle.chunk_tokens or payload["chunk_tokens"]
+            loaded_model = gpu.execution.loaded_model.model
+            allowed = sorted(set(payload["true_ids"]) | set(payload["false_ids"]))
+            loaded_model.quail_answer_token_ids = tuple(allowed)
+            loaded_model.quail_answer_weights = (
+                loaded_model.quail_full_head[allowed])
+            answer_rows = AnswerRows(
+                gpu.torch, gpu.torch.nn.functional, loaded_model,
+                payload["true_ids"], payload["false_ids"])
             gpu.execution.bind_query(
-                torch=gpu.torch, answer_rows=object(), chunk_tokens=chunk_tokens,
-                async_answers=fake_readout(
-                    submit=lambda rows: (rows[:, model.yes] > rows[:, model.no]
-                                         ).tolist()),
+                torch=gpu.torch, answer_rows=answer_rows,
+                chunk_tokens=chunk_tokens,
+                async_answers=AsyncAnswers(gpu.torch, answer_rows),
                 async_scores=fake_readout(
                     dtype=np.float32,
                     submit=lambda rows: rows[:, model.yes].numpy()))
@@ -378,7 +395,7 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
                 "texts": payload["texts"], "columns": payload["columns"],
                 "runtimes": registry.runtimes, "device": device,
                 "chunk_tokens": chunk_tokens,
-                "gpu_timing": payload.get("gpu_timing", False)}
+                "gpu_timing": oracle.gpu_timing or payload.get("gpu_timing", False)}
             # as the GPU worker does, send each answer to a listener
             if region["listening"][1]:
                 set_answer_sink(
@@ -450,6 +467,7 @@ class OracleWorkers:
         try:
             payload = {
                 "physical_plan": request.plan, **request.plan["settings"],
+                "gpu_timing": self.oracle.gpu_timing,
                 "documents": {node.alias: request.inputs[node.input_id].documents
                               for node in scans},
                 "columns": request.column_tables(),

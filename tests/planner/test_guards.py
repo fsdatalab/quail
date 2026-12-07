@@ -705,9 +705,9 @@ plan
   __quail_call_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS DISTINCT FROM
       Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
       Boolean(true) IS NOT FALSE
-asked 5 of 12
-  'kind: {0}': r0 TRUE, r3 FALSE, r5 FALSE
-  'long: {0}': r1 FALSE, r4 TRUE
+asked 10 of 12
+  'kind: {0}': r0 TRUE, r1 FALSE, r3 FALSE, r4 TRUE, r5 FALSE
+  'long: {0}': r0 FALSE, r1 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
 rows 6
   r0, TRUE, NULL
   r1, NULL, FALSE
@@ -716,4 +716,4 @@ rows 6
   r4, NULL, TRUE
   r5, FALSE, NULL
 """)
-    assert set(_chains(caplog)) == {"filter (2 predicates)"}
+    assert set(_chains(caplog)) == {"pass group (2 questions)"}

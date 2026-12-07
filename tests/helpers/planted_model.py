@@ -24,6 +24,7 @@ from quail.backends.quail import QuailModelExecution
 from quail.backends.quail.executor.arena import KVArena
 from quail.backends.quail.executor.chunk import InputStaging
 from quail.backends.quail.executor.extract.vocabulary import same_word
+from quail.backends.quail.executor.models.diffusion_gemma import canvas_token_ids
 from quail.backends.quail.executor.sae import SaeEncoder
 from quail.backends.quail.prompts import join_request
 from quail.physical import (
@@ -72,6 +73,8 @@ class PlantedModel:
     def __init__(self, oracle, graph, gpu, settings):
         self.oracle = oracle
         self.arena = gpu.arena
+        self.pipeline = gpu.pipeline
+        self.spec = gpu.spec
         self.vocabulary = gpu.execution.loaded_model.vocabulary
         self.yes = min(settings["true_ids"])
         self.no = min(settings["false_ids"])
@@ -82,6 +85,10 @@ class PlantedModel:
         self.called = {}        # node id -> the rows the oracle scored or labeled
         self.writes = []        # (node, document, planted text), as asked
         self.by_tokens = {}     # alias -> document tokens -> document
+        self.state_pos = {}     # GDN checkpoint slot -> last covered position
+        canvas = getattr(gpu.pipeline, "canvas_ids", ())
+        answer_row = getattr(gpu.pipeline, "canvas_answer_row", 0)
+        self.canvas_prefix = tuple(canvas[:answer_row + 1]) if canvas else ()
         # node id -> each node the model answers for
         self.asking = {node.node_id: node for node in graph.nodes if isinstance(
             node, (AiFilter, AiJoin, AiClassify, AiMap, AiExtract, AiSaeFeatures,
@@ -93,6 +100,8 @@ class PlantedModel:
         """Return each read row's scores over the vocabulary."""
         ids = chunk.input_ids.tolist()
         positions = chunk.positions.tolist()
+        if self.oracle.check_kv:
+            self._check_chunk_meta(chunk, len(ids), positions)
         page = self.arena.page_tokens
         # a document may borrow pages a document later in the chunk writes
         for key, row0, suffix0, _ in chunk.row_spans:
@@ -122,6 +131,51 @@ class PlantedModel:
         for index, row in enumerate(finals):
             self._answer(out[index], *prompts[row])
         return out
+
+    def _check_chunk_meta(self, chunk, num_rows, positions) -> None:
+        """Verify recurrent checkpoint phases and sliding-window bounds."""
+        meta = chunk.meta
+        if self.arena.num_state_slots:
+            phases = meta.get("gdn")
+            assert phases, "a hybrid chunk has no recurrent phases"
+            outputs = set()
+            for phase in phases:
+                rows = phase.rows.tolist()
+                bounds = phase.cu_seqlens.tolist()
+                reads = ([-1] * len(phase.lengths)
+                         if phase.read_slots is None else [
+                             self.state_pos.get(int(slot), -2)
+                             for slot in phase.read_slots.tolist()])
+                writes = []
+                for index, (begin, end) in enumerate(zip(bounds, bounds[1:])):
+                    position = reads[index]
+                    assert position >= -1, "a recurrent phase reads an unwritten slot"
+                    for row in rows[begin:end]:
+                        assert positions[row] == position + 1, (
+                            f"recurrent row at {positions[row]} follows "
+                            f"state at {position}")
+                        position += 1
+                        if phase.output:
+                            assert row not in outputs
+                            outputs.add(row)
+                    writes.append(position)
+                if phase.write_slots is not None:
+                    for slot, position in zip(phase.write_slots.tolist(), writes):
+                        self.state_pos[int(slot)] = position
+            assert outputs == set(range(num_rows)), "recurrent outputs omit rows"
+        if (self.arena.has_sliding and chunk.attention_mode == "unified"
+                and "sliding" in meta.get("unified", {})):
+            unified = meta["unified"]
+            cu = unified["cu_q"].tolist()
+            s_used = unified["sliding"]["used"].tolist()
+            for index in range(len(cu) - 1):
+                count = cu[index + 1] - cu[index]
+                first = positions[cu[index]]
+                origin = first - (s_used[index] - count)
+                lowest = max(0, first - self.arena.window + 1)
+                assert lowest >= origin, (
+                    f"row at {first} needs window row {lowest}; "
+                    f"sliding pages start at {origin}")
 
     def _follow(self, ids, positions, key, row0, suffix0, end, prompts):
         """Follow one group's rows through the KV they read.
@@ -167,8 +221,13 @@ class PlantedModel:
         Raises:
             KeyError: No operator of the region asks the prompt.
         """
+        if not isinstance(key, tuple):
+            return self._answer_set(row, tokens)
         alias, document = _alias(key[0]), int(key[1])
         after = tuple(tokens[self.prefix_tokens[key]:])
+        if (self.canvas_prefix and len(after) >= len(self.canvas_prefix)
+                and after[-len(self.canvas_prefix):] == self.canvas_prefix):
+            after = after[:-len(self.canvas_prefix)]
         frame = answered = False
         # a score with a filter's prompt reads the same row; the score writes last
         for node in sorted(self.asking.values(),
@@ -188,6 +247,65 @@ class PlantedModel:
             raise KeyError(f"no operator of {alias!r} asks {self._text(after)!r}")
         # a frame's own row: nothing reads it
         return None
+
+    def _answer_set(self, row, tokens) -> None:
+        """Answer one slot row of a set-attention pass (whole_sequences)."""
+        seq = tuple(tokens)
+        for node in sorted(self.asking.values(),
+                           key=lambda node: isinstance(node, AiScore)):
+            if not node.document_aliases:
+                continue
+            alias = node.document_aliases[0]
+            if isinstance(node, AiFilter):
+                cut = node.state_tail_tokens
+                q_tokens = tuple(node.question_token_ids[cut:])
+                head = tuple(node.document_head)
+                tail = tuple(node.question_token_ids[:cut])
+            elif isinstance(node, (AiClassify, AiScore)):
+                spec = node.spec
+                if isinstance(node, AiClassify) and spec.partner is not None:
+                    continue
+                cut = spec.state_tail_tokens
+                q_tokens = tuple(spec.prompt_token_parts[1][cut:])
+                head = tuple(spec.prompt_token_parts[0])
+                tail = tuple(spec.prompt_token_parts[1][:cut])
+            else:
+                continue
+            if not q_tokens or seq[-len(q_tokens):] != q_tokens:
+                continue
+            by_tokens = self.by_tokens.get(alias)
+            if by_tokens is None:
+                by_tokens = self.by_tokens[alias] = {}
+                for doc_id, found in enumerate(self.oracle.documents[alias]):
+                    by_tokens.setdefault(tuple(int(t) for t in found), doc_id)
+            if seq[:len(head)] != head:
+                continue
+            body = seq[len(head):]
+            document = None
+            for length in sorted({len(found) for found in by_tokens}, reverse=True):
+                if length <= len(body):
+                    found = by_tokens.get(body[:length])
+                    if found is not None and body[length:length + len(tail)] == tail:
+                        document = found
+                        break
+            if document is None:
+                continue
+            if isinstance(node, AiFilter):
+                self._bit(row, self._planted(
+                    node, (document,),
+                    lambda n=node, d=document: self.oracle._filter_answer(n, d)))
+            elif isinstance(node, AiScore):
+                score = self._planted(
+                    node, (document,),
+                    lambda n=node, d=document: self.oracle.score(n.spec, (d,)))
+                temp = self.spec.answer_temperature
+                row[self.yes] = temp * math.log(max(min(score, 1.0 - 1e-6), 1e-6))
+                row[self.no] = temp * math.log(
+                    max(min(1.0 - score, 1.0 - 1e-6), 1e-6))
+            elif isinstance(node, AiClassify):
+                self._label(row, node, (document,), ())
+            return None
+        raise KeyError(f"no set-attention operator asks {self._text(seq[-40:])!r}")
 
     @staticmethod
     def _head(node) -> tuple:
@@ -241,6 +359,10 @@ class PlantedModel:
                 return False
             self._label(row, node, (document, *partners), ())
         elif isinstance(node, AiClassify):
+            if (self.spec.answer_canvas is not None
+                    and spec.scoring == "letters"
+                    and len(rest) <= self.spec.answer_canvas.rows):
+                rest = ()
             self._label(row, node, (document,), rest)
         elif isinstance(node, AiSaeFeatures):
             if rest:
@@ -436,7 +558,8 @@ class StoppingTokenizer:
 _IDLE = {}
 
 
-def load(spec, device, gpu_index, gpus):
+def load(spec, device, gpu_index, gpus, *, arena_pages=None,
+         sliding_pages=None, state_slots=None):
     """Bind a production model execution to a CPU arena and an identity head.
 
     A worker that ends puts what it loaded in ``idle`` for the next one.
@@ -446,6 +569,9 @@ def load(spec, device, gpu_index, gpus):
         device: The GPUs' device spec.
         gpu_index: Which of the run's GPUs the worker stands for.
         gpus: How many GPUs the run has.
+        arena_pages: Override full-attention KV pool pages for memory pressure.
+        sliding_pages: Override sliding-window KV pool pages.
+        state_slots: Override recurrent checkpoint slots for hybrid models.
 
     Returns:
         The worker's torch, arena, pipeline, and execution.
@@ -453,15 +579,50 @@ def load(spec, device, gpu_index, gpus):
     from helpers.fakes import fake_pipeline
     from helpers.sessions import encoder
 
-    idle = _IDLE.setdefault((spec.name, device.name, gpu_index, gpus), [])
+    key = (spec.name, device.name, gpu_index, gpus,
+           arena_pages, sliding_pages, state_slots)
+    idle = _IDLE.setdefault(key, [])
     try:
         return idle.pop()
     except IndexError:
         pass
     tokenizer = StoppingTokenizer(encoder())
-    arena = KVArena(num_layers=1, num_pages=PAGES, page_tokens=PAGE_TOKENS,
-                    num_kv_heads=1, d_head=1, dtype=torch.float32, device="cpu")
-    pipeline = fake_pipeline()
+    pages = arena_pages or PAGES
+    arena_kwargs = {}
+    if spec.sliding_window:
+        arena_kwargs.update(
+            num_layers=2,
+            layer_kv=[(1, 1), (1, 1)],
+            sliding_layers=(1,),
+            sliding_window=spec.sliding_window,
+            num_sliding_pages=sliding_pages or pages,
+        )
+    else:
+        arena_kwargs["num_layers"] = 1
+    if spec.state_layers:
+        arena_kwargs.update(
+            num_state_slots=state_slots or 256,
+            gdn_state_shape=(1, 1, 1, 1),
+            conv_state_shape=(1, 1, 1),
+        )
+    arena = KVArena(num_pages=pages, page_tokens=PAGE_TOKENS,
+                    num_kv_heads=1, d_head=1, dtype=torch.float32,
+                    device="cpu", **arena_kwargs)
+    pipeline_kwargs = {"spec": spec}
+    if spec.state_layers:
+        pipeline_kwargs["tree_attention"] = False
+    if spec.vision_tower and spec.role != "decision" and not spec.checkpoint_layers:
+        pipeline_kwargs["images"] = None
+    if spec.attention_mask == "set":
+        pipeline_kwargs["whole_sequences"] = True
+    if spec.arch == "diffusion_gemma":
+        pipeline_kwargs["needs_pages"] = True
+        pipeline_kwargs["tree_attention"] = False
+        if spec.canvas_tokens:
+            pipeline_kwargs["canvas_ids"] = canvas_token_ids(
+                len(tokenizer), spec.canvas_tokens)
+            pipeline_kwargs["canvas_answer_row"] = spec.canvas_answer_row
+    pipeline = fake_pipeline(**pipeline_kwargs)
     execution = QuailModelExecution(SimpleNamespace(
         model=spec, device=device, gpu_index=gpu_index, gpus=gpus))
     head = torch.eye(len(tokenizer))

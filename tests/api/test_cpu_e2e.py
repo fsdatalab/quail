@@ -1,0 +1,237 @@
+"""End-to-end CPU SQL queries across model families, memory pressure, and metrics."""
+
+import json
+
+import pyarrow as pa
+import pytest
+from helpers.images import jpeg, png
+from helpers.oracle import Oracle, finish
+from helpers.sessions import TOKENIZER
+
+import quail
+from quail.api.config import EngineConfig
+from quail.catalog import DocumentProvider
+
+
+def _session(model: str, tables: dict[str, pa.Table]):
+    session = quail.Session(
+        EngineConfig(model=model, device="h100-sxm"), tokenizer=TOKENIZER)
+    for name, table in tables.items():
+        session.register(name, DocumentProvider.from_table(table, id_col="id"))
+    return session
+
+
+def _shared_corpus(count: int = 8, repeats: int = 3) -> dict[str, pa.Table]:
+    prefix = "Standard lease agreement terms between landlord and tenant. " * repeats
+    return {
+        "contracts": pa.table({
+            "id": [f"c{i}" for i in range(count)],
+            "region": [i % 2 for i in range(count)],
+            "body": [
+                f"{prefix}Contract {i} ends on March {i + 1}, 2027. "
+                f"Rent is ${1000 + i * 100} per month."
+                for i in range(count)
+            ],
+        }),
+        "clauses": pa.table({
+            "id": ["k0", "k1", "k2"],
+            "region": [0, 1, 0],
+            "clause": ["termination date", "monthly rent", "renewal notice"],
+        }),
+    }
+
+
+def test_a_join_a_map_and_an_extraction_fit_a_small_arena_and_report_gpu_time(
+        monkeypatch, tmp_path):
+    trace_path = tmp_path / "extract.jsonl"
+    monkeypatch.setenv("QUAIL_EXTRACT_TRACE", str(trace_path))
+    tables = _shared_corpus(8)
+    with _session("qwen3-4b-fp8", tables) as session:
+        query = session.sql("""
+            SELECT c.id, k.id AS clause_id,
+                   AI.MAP(c.body, 'Summarize.', 20) AS summary,
+                   AI.EXTRACT(c.body, {
+                       'end_date': 'When does it end?',
+                       'rent': 'What is the rent?'
+                   }) AS details
+            FROM contracts c
+            JOIN clauses k
+              ON c.region = k.region
+             AND AI_FILTER(PROMPT('Does {0} cover {1}?', c.body, k.clause))
+            WHERE AI_FILTER(PROMPT('Is {0} active?', c.body))
+            ORDER BY c.id, k.id
+        """)
+        oracle = Oracle(
+            filters={"c": {"active": [i % 2 == 0 for i in range(8)]}},
+            joins={("c", "k"): lambda c, k: (c + k) % 2 == 0},
+            maps=lambda spec, doc: f"sum {doc} ok",
+            answers=lambda spec, doc: (
+                f"March {doc + 1}, 2027" if "end" in spec.question
+                else f"${1000 + doc * 100}"
+            ),
+            arena_pages=96,
+            chunk_tokens=256,
+            gpu_timing=True,
+            check_kv=True,
+        )
+        result = finish(query, oracle)
+        rows = result.collect().to_pylist()
+    expected = [
+        {
+            "c.id": f"c{c}",
+            "clause_id": f"k{k}",
+            "summary": f"sum {c} ok",
+            "details": {
+                "end_date": f"March {c + 1}, 2027",
+                "rent": f"${1000 + c * 100}",
+            },
+        }
+        for c in range(8) if c % 2 == 0
+        for k in range(3) if (c % 2 == [0, 1, 0][k]) and (c + k) % 2 == 0
+    ]
+    assert rows == expected
+    metrics = result.report["node_metrics"].values()
+    assert sum(m["gpu_s"] for m in metrics) > 0
+    assert sum(m["chunks"] for m in metrics) > 0
+    assert sum(m["fresh_tokens"] for m in metrics) > 0
+    records = [json.loads(line) for line in trace_path.read_text().splitlines()]
+    assert records
+
+
+def test_hybrid_gdn_shared_prefix_and_state_slot_pressure():
+    tables = _shared_corpus(6)
+    with _session("qwen3.5-4b-bf16", tables) as session:
+        query = session.sql("""
+            SELECT c.id, k.id AS clause_id,
+                   AI.CLASSIFY(PROMPT('Risk of {0}?', c.body),
+                               ARRAY['low', 'high']) AS risk,
+                   AI.MAP(c.body, 'Name the month.', 8) AS month,
+                   AI.EXTRACT(c.body, {'end_date': 'End date?'}) AS info
+            FROM contracts c
+            JOIN clauses k
+              ON AI_FILTER(PROMPT('Does {0} mention {1}?', c.body, k.clause))
+            WHERE AI_FILTER(PROMPT('Is {0} valid?', c.body))
+            ORDER BY c.id, k.id
+        """)
+        oracle = Oracle(
+            filters={"c": {"valid": [True, False, True, True, False, True]}},
+            joins={("c", "k"): lambda c, k: k == (c % 3)},
+            labels=lambda spec, ids: "high" if ids[0] % 2 else "low",
+            maps=lambda spec, doc: f"march {doc}",
+            answers=lambda spec, doc: f"March {doc + 1}, 2027",
+            arena_pages=96,
+            state_slots=12,
+            chunk_tokens=256,
+            check_kv=True,
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    expected = [
+        {
+            "c.id": f"c{c}",
+            "clause_id": f"k{c % 3}",
+            "risk": "high" if c % 2 else "low",
+            "month": f"march {c}",
+            "info": {"end_date": f"March {c + 1}, 2027"},
+        }
+        for c in (0, 2, 3, 5)
+    ]
+    assert rows == expected
+
+
+def test_a_sliding_window_model_reads_documents_longer_than_its_window():
+    # each contract is about 1,280 tokens; the model's window is 1,024
+    tables = _shared_corpus(5, repeats=28)
+    with _session("diffusion-gemma-26b-a4b-fp8", tables) as session:
+        query = session.sql("""
+            SELECT c.id, k.id AS clause_id,
+                   AI.CLASSIFY(PROMPT('Tone of {0}?', c.body),
+                               ARRAY['formal', 'casual']) AS tone
+            FROM contracts c
+            JOIN clauses k
+              ON AI_FILTER(PROMPT('Does {0} discuss {1}?', c.body, k.clause))
+            WHERE AI_FILTER(PROMPT('Is {0} signed?', c.body))
+            ORDER BY c.id, k.id
+        """)
+        oracle = Oracle(
+            filters={"c": {"signed": [True, True, False, True, False]}},
+            joins={("c", "k"): lambda c, k: (c + k) % 2 == 0},
+            labels=lambda spec, ids: "formal" if ids[0] == 0 else "casual",
+            arena_pages=160,
+            sliding_pages=160,
+            chunk_tokens=256,
+            check_kv=True,
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    expected = [
+        {
+            "c.id": f"c{c}",
+            "clause_id": f"k{k}",
+            "tone": "formal" if c == 0 else "casual",
+        }
+        for c in (0, 1, 3)
+        for k in range(3) if (c + k) % 2 == 0
+    ]
+    assert rows == expected
+
+
+def test_set_attention_model_pass_groups_end_to_end():
+    tables = {
+        "reviews": pa.table({
+            "id": [f"r{i}" for i in range(5)],
+            "body": [f"Review {i}: " + "great film " * 20 for i in range(5)],
+        }),
+    }
+    with _session("d1-2b-bf16", tables) as session:
+        query = session.sql("""
+            SELECT r.id,
+                   AI.CLASSIFY(PROMPT('Mood of {0}?', r.body),
+                               ARRAY['happy', 'sad']) AS mood,
+                   AI.SCORE(PROMPT('Quality of {0}?', r.body)) AS score
+            FROM reviews r
+            WHERE AI_FILTER(PROMPT('Is {0} positive?', r.body))
+              AND AI_FILTER(PROMPT('Is {0} detailed?', r.body))
+            ORDER BY r.id
+        """)
+        oracle = Oracle(
+            filters={"r": {
+                "positive": [True, False, True, True, False],
+                "detailed": [True, True, False, True, True],
+            }},
+            labels=lambda spec, ids: "happy" if ids[0] == 0 else "sad",
+            scores=lambda spec, ids: 0.8 if ids[0] == 0 else 0.2,
+            gpu_timing=True,
+        )
+        result = finish(query, oracle)
+        rows = result.collect().to_pylist()
+    assert [row["r.id"] for row in rows] == ["r0", "r3"]
+    assert [row["mood"] for row in rows] == ["happy", "sad"]
+    assert rows[0]["score"] == pytest.approx(0.8, abs=1e-3)
+    assert rows[1]["score"] == pytest.approx(0.2, abs=1e-3)
+    assert sum(m["gpu_s"] for m in result.report["node_metrics"].values()) > 0
+
+
+def test_a_vision_model_filters_and_maps_images():
+    tables = {
+        "pages": pa.table({
+            "id": ["p0", "p1", "p2"],
+            "image": pa.array(
+                [png(256, 320), jpeg(320, 256), png(128, 128)], pa.binary()),
+        }),
+    }
+    with _session("qwen3.5-4b-bf16", tables) as session:
+        query = session.sql("""
+            SELECT p.id, AI.MAP(p.image, 'Describe page.', 8) AS caption
+            FROM pages p
+            WHERE AI.IF(PROMPT('Has chart: {0}', p.image))
+            ORDER BY p.id
+        """)
+        oracle = Oracle(
+            filters={"p": {"Has chart": [True, False, True]}},
+            maps=lambda spec, doc: f"page {doc}",
+            check_kv=True,
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    assert rows == [
+        {"p.id": "p0", "caption": "page 0"},
+        {"p.id": "p2", "caption": "page 2"},
+    ]
