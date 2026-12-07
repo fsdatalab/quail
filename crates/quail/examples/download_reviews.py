@@ -1,5 +1,3 @@
-"""Download the Stanford IMDB reviews and write reviews.arrow."""
-
 import pyarrow as pa
 from datasets import load_dataset
 

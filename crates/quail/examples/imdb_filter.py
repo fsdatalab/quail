@@ -1,5 +1,3 @@
-"""Filter IMDB reviews from an Arrow IPC file with a language model."""
-
 import sys
 
 import pyarrow as pa
