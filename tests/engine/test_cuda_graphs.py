@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
-from test_kv_reads import named
+from helpers.fakes import named
 
 from quail.backends.quail.executor.cuda_graphs import (
     CapturedPieces,

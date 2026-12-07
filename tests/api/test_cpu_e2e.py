@@ -235,3 +235,91 @@ def test_a_vision_model_filters_and_maps_images():
         {"p.id": "p0", "caption": "page 0"},
         {"p.id": "p2", "caption": "page 2"},
     ]
+
+
+def test_long_document_exceeding_chunk_budget_prefills_over_passes():
+    tables = {
+        "reviews": pa.table({
+            "id": ["r0", "r1"],
+            "body": ["word " * 200, "short review"],
+        }),
+    }
+    with _session("qwen3-4b-fp8", tables) as session:
+        query = session.sql(
+            "SELECT r.id FROM reviews r "
+            "WHERE AI_FILTER(PROMPT('Is {0} long?', r.body)) ORDER BY r.id"
+        )
+        oracle = Oracle(
+            filters={"r": {"long": [True, False]}},
+            chunk_tokens=160,
+            check_kv=True,
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    assert rows == [{"r.id": "r0"}]
+
+
+def test_sae_features_condition_gate_end_to_end():
+    tables = {
+        "reviews": pa.table({
+            "id": ["r0", "r1", "r2"],
+            "body": ["great film", "meh", "bad film"],
+        }),
+    }
+    with _session("qwen3.5-2b-sae-bf16", tables) as session:
+        query = session.sql("""
+            SELECT r.id,
+                   AI.SAE_FEATURES(PROMPT('About? {0}', r.body),
+                                   {'pooling': 'last'}) AS feats,
+                   AI.SAE_FEATURES(PROMPT('Tone? {0}', r.body),
+                                   {'pooling': 'last'}) AS tone_feats
+            FROM reviews r
+            WHERE AI.SAE_FEATURES(PROMPT('About? {0}', r.body),
+                                  {'pooling': 'last'}) IS NOT NULL
+            ORDER BY r.id
+        """)
+        oracle = Oracle(
+            features=lambda spec, doc: (
+                [{"feature": doc + 1, "strength": 1.5}] if doc != 1 else []
+            ),
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    assert [row["r.id"] for row in rows] == ["r0", "r1", "r2"]
+
+
+def test_a_join_and_a_classification_fit_a_small_arena():
+    tables = {
+        "claims": pa.table({
+            "id": [f"c{i}" for i in range(10)],
+            "claim": [f"Claim {i}: " + "evidence text " * 25 for i in range(10)],
+        }),
+        "docs": pa.table({
+            "id": [f"d{i}" for i in range(4)],
+            "body": [f"Doc {i}: " + "context words " * 20 for i in range(4)],
+        }),
+    }
+    with _session("qwen3-4b-fp8", tables) as session:
+        query = session.sql("""
+            SELECT c.id, d.id AS doc_id,
+                   AI.CLASSIFY(PROMPT('Stance of {0}?', c.claim),
+                               ARRAY['pro', 'con']) AS stance
+            FROM claims c
+            JOIN docs d
+              ON AI_FILTER(PROMPT('Does {0} match {1}?', c.claim, d.body))
+            WHERE AI_FILTER(PROMPT('Is {0} clear?', c.claim))
+            ORDER BY c.id, d.id
+        """)
+        oracle = Oracle(
+            filters={"c": {"clear": [i % 2 == 0 for i in range(10)]}},
+            joins=lambda node, a: (a["c"] + a["d"]) % 3 == 0,
+            labels=lambda spec, ids: "pro" if ids[0] % 4 == 0 else "con",
+            arena_pages=64,
+            chunk_tokens=512,
+            check_kv=True,
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    expected = [
+        {"c.id": f"c{c}", "doc_id": f"d{d}", "stance": "pro" if c % 4 == 0 else "con"}
+        for c in range(0, 10, 2)
+        for d in range(4) if (c + d) % 3 == 0
+    ]
+    assert rows == expected
