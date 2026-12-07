@@ -54,6 +54,7 @@ jobs:
       - run: uv run --no-sync ruff check quail bench calibrate tests experiments tools
       - run: uv run --no-sync python tools/check_comments.py
       - run: uv run --no-sync python tools/check_clippy_allows.py
+      - run: uv run --no-sync python tools/check_unit_tests.py
       - run: uv run --no-sync python tools/check_long_strings.py
       - run: uv run --no-sync python tools/check_names.py
       - run: uv run --no-sync vulture
