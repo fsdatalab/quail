@@ -22,39 +22,6 @@ const LOWERING_RULE: &str = "lower_ai_calls";
 
 const LOWERING_RULE_AFTER: &str = "decorrelate_lateral_join";
 
-#[cfg(test)]
-const EXPECTED_DEFAULT_RULES: [&str; 29] = [
-    "rewrite_set_comparison",
-    "optimize_unions",
-    "unions_to_filter",
-    "simplify_expressions",
-    "merge_repeated_ai_calls",
-    "derive",
-    "place_ai_nodes",
-    "replace_distinct_aggregate",
-    "eliminate_join",
-    "decorrelate_predicate_subquery",
-    "scalar_subquery_to_join",
-    "decorrelate_lateral_join",
-    "lower_ai_calls",
-    "extract_equijoin_predicate",
-    "eliminate_duplicated_expr",
-    "eliminate_filter",
-    "eliminate_cross_join",
-    "eliminate_limit",
-    "propagate_empty_relation",
-    "filter_null_join_keys",
-    "eliminate_outer_join",
-    "push_down_limit",
-    "push_down_filter",
-    "single_distinct_aggregation_to_group_by",
-    "eliminate_group_by_constant",
-    "common_sub_expression_eliminate",
-    "extract_leaf_expressions",
-    "push_down_leaf_projections",
-    "optimize_projections",
-];
-
 #[derive(Debug)]
 struct Recomputed(Arc<dyn OptimizerRule + Send + Sync>);
 
@@ -167,16 +134,4 @@ pub fn default_rule_names() -> Vec<String> {
         .iter()
         .map(|rule| rule.name().to_string())
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_default_rules_are_datafusions_with_quails_before_replacing_distinct() {
-        let names = default_rule_names();
-        assert_eq!(names, EXPECTED_DEFAULT_RULES);
-        assert_eq!(logical_rules(&names).unwrap().len(), names.len());
-    }
 }

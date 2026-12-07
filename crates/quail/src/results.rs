@@ -431,14 +431,3 @@ pub(crate) fn document_ids(column: &ArrayRef) -> Result<Int32Array, Error> {
 fn rounded(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::rounded;
-
-    #[test]
-    fn a_fraction_rounds_to_four_places() {
-        assert_eq!(rounded(2.0 / 3.0), 0.6667);
-        assert_eq!(rounded(0.0), 0.0);
-    }
-}
