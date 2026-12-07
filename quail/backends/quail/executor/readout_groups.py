@@ -1,18 +1,7 @@
-"""Group a stage list's readouts so each gets one submission per chunk."""
-
 import numpy as np
 
 
 class ReadoutGroups:
-    """Stages grouped by readout, each group submitted once per chunk.
-
-    Attributes:
-        shared_readout: Whether every stage reads through one readout.
-        group_key: Per stage, the index of its group.
-        readout_of: Per group, its readout.
-        read_all_of: Per group, whether its stages read every suffix row.
-    """
-
     def __init__(self, torch, stages):
         self.torch = torch
         self.shared_readout = all(stage.readout is stages[0].readout
@@ -34,7 +23,6 @@ class ReadoutGroups:
         return len(self.readout_of)
 
     def results(self, handles) -> list:
-        """Wait on each group's handle; returns the answer values by group."""
         values = [None] * len(self.readout_of)
         for key, handle in handles:
             values[key] = self.readout_of[key].result(handle)
@@ -49,12 +37,6 @@ class ReadoutGroups:
         return [normed[r] for r in index]
 
     def submit(self, normed, entries, rows_per_answer):
-        """Submit answer rows to readouts and return handles by readout group.
-
-        With one readout for every stage the whole chunk goes in one
-        call, in group zero; otherwise each readout's stages' rows go to
-        it in one call, selected with one index.
-        """
         if self.shared_readout:
             readout = self.readout_of[0]
             if rows_per_answer is None:

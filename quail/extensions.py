@@ -1,5 +1,3 @@
-"""Per session extension registration."""
-
 from __future__ import annotations
 
 import importlib
@@ -16,25 +14,12 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class LogicalRule:
-    """A logical optimizer rule that DataFusion runs over a query's plan.
-
-    The name is the rule's ``OptimizerRule::name()``: one of Quail's
-    rules or DataFusion's default rules, listed in
-    ``quail_datafusion::logical_rule``. A registry lists the rules a
-    session applies, by name, in the order they apply.
-    """
-
     name: str
     kind: ClassVar[str] = "logical"
 
 
 @dataclass(frozen=True)
 class PhysicalRule:
-    """A physical rule of the Rust planner, which rewrites a physical graph.
-
-    The rules are in ``crates/quail-planner/src/physical_rules.rs``.
-    """
-
     name: str
     kind: ClassVar[str] = "physical"
 
@@ -47,15 +32,12 @@ _KINDS = {
 
 
 class ExtensionRegistry:
-    """Register and look up the extensions visible to one session."""
-
     def __init__(self) -> None:
         self._registrations: dict[tuple[str, str], object] = {}
         self._modules: dict[str, None] = {}
 
     @classmethod
     def with_built_ins(cls) -> ExtensionRegistry:
-        """Create a registry containing Quail's built in extensions."""
         from quail.builtins import built_in_registry
 
         return built_in_registry()
@@ -77,7 +59,6 @@ class ExtensionRegistry:
 
     @property
     def rules(self) -> Mapping[str, LogicalRule | PhysicalRule]:
-        """Return both rule categories in their shared registration order."""
         return MappingProxyType({
             name: value
             for (kind, name), value in self._registrations.items()
@@ -129,7 +110,6 @@ class ExtensionRegistry:
     def register_runtime(
         self, runtime: NodeRuntime, *, key: str | None = None,
     ) -> ExtensionRegistry:
-        """Register the runtime for one physical node type."""
         return self._add(
             "runtime", getattr(runtime, "runtime_key", None) if key is None else key,
             runtime,
@@ -138,7 +118,6 @@ class ExtensionRegistry:
     def register_observer(
         self, factory: Callable[[], ExecutionObserver], *, name: str | None = None,
     ) -> ExtensionRegistry:
-        """Register a factory that creates an observer for each query."""
         return self._add(
             "observer", getattr(factory, "name", None) if name is None else name,
             factory,
@@ -158,23 +137,16 @@ class ExtensionRegistry:
     def register_logical_rule(
         self, rule: LogicalRule, *, name: str | None = None,
     ) -> ExtensionRegistry:
-        """Register a logical rule of the Rust planner by name."""
         return self._register_rule(
             rule, name, kind="logical_rule", rule_type=LogicalRule)
 
     def register_physical_rule(
         self, rule: PhysicalRule, *, name: str | None = None,
     ) -> ExtensionRegistry:
-        """Register a physical rule of the Rust planner by name, in apply order."""
         return self._register_rule(
             rule, name, kind="physical_rule", rule_type=PhysicalRule)
 
     def load_extension(self, module: str | ModuleType) -> ExtensionRegistry:
-        """Call a module's register_quail_extension function once.
-
-        Args:
-            module: Extension module or importable module name.
-        """
         loaded = (
             module if isinstance(module, ModuleType)
             else importlib.import_module(module)
@@ -201,7 +173,6 @@ class ExtensionRegistry:
 
     @property
     def extension_modules(self) -> tuple[str, ...]:
-        """Return loaded module names in registration order."""
         return tuple(self._modules)
 
     def backend(self, name: str) -> ModelBackend:
@@ -231,5 +202,4 @@ class ExtensionRegistry:
             ) from error
 
     def new_observers(self) -> tuple[ExecutionObserver, ...]:
-        """Create fresh execution observers for one query."""
         return tuple(factory() for factory in self.observer_factories.values())

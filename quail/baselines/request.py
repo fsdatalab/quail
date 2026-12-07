@@ -1,5 +1,3 @@
-"""The request backend: engine support, planning entry, boot, and the graph run."""
-
 from __future__ import annotations
 
 import time
@@ -21,7 +19,6 @@ from quail.specs import DEVICES, SupportResult
 
 
 def execute_request_graph(context, backend, engine_state, boot):
-    """Run a request backend over its compute subgraph."""
     envelope = context.request.plan
     documents = {
         node.alias: context.request.inputs[node.input_id].documents
@@ -111,7 +108,6 @@ def _run_request_graph(context, backend, engine_state, boot, model_execution,
 
 
 def request_runtimes() -> dict:
-    """Return runtimes for the request backends' physical node."""
     return {RequestExecution.runtime_key: ModelNodeRuntime()}
 
 
@@ -133,16 +129,6 @@ UNSERVED_ARCHS = frozenset({"lfm3", "qwen4"})
 
 @dataclass
 class LoadedRequestEngine:
-    """One request engine loaded for a backend configuration.
-
-    Attributes:
-        settings: The client, sampling parameters, and capacity the
-            engine adapter's boot returned.
-        resources: Owns the engine; closing it stops the engine.
-        prepared_boot: The boot record of a prepare_request not yet
-            consumed by an execute_request.
-    """
-
     settings: dict = field(default_factory=dict)
     resources: ExitStack = field(default_factory=ExitStack)
     prepared_boot: dict | None = None
@@ -153,14 +139,6 @@ class LoadedRequestEngine:
 
 @dataclass(frozen=True)
 class RequestBackend:
-    """A model backend that submits one request per prompt to an engine.
-
-    The engine adapter boots vLLM and returns a client with
-    generate, reset_prefix_cache, and run_filter_sequence. The submission
-    strategies decide how filter stages, join tuples, and maps become
-    requests.
-    """
-
     name: str
     engine: Any
     filter_submission: str
@@ -214,7 +192,6 @@ class RequestBackend:
 
     @property
     def request_settings(self) -> dict:
-        """How Rust's planner submits this backend's operators."""
         return {
             "backend_name": self.name,
             "filter_submission": self.filter_submission,
@@ -227,7 +204,6 @@ class RequestBackend:
         return RequestModelExecution(context)
 
     def _load_engine(self, context) -> tuple[LoadedRequestEngine, dict]:
-        """Boot the engine into the runtime state, or reuse the one there."""
         engine = context.runtime_state.get("engine")
         if engine is not None:
             return engine, _warm_boot()
@@ -249,7 +225,6 @@ class RequestBackend:
         return engine, {**boot, "boot_s": round(time.perf_counter() - started, 2)}
 
     def prepare_request(self, context) -> None:
-        """Boot and warm the engine before the query's documents are ready."""
         engine, boot = self._load_engine(context)
         engine.prepared_boot = boot
 
@@ -260,5 +235,4 @@ class RequestBackend:
         return execute_request_graph(context, self, engine.settings, boot)
 
     def release_request(self, state) -> None:
-        """Stop the engine loaded for this configuration."""
         release_models(state)

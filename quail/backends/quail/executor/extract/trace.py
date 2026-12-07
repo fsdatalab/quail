@@ -1,5 +1,3 @@
-"""Opt-in extraction choices for comparing decoder paths on identical inputs."""
-
 import json
 import math
 import os
@@ -10,12 +8,10 @@ TRACE_WIDTH = 7
 
 
 def trace_path():
-    """Return the JSONL destination, or None when tracing is disabled."""
     return os.environ.get("QUAIL_EXTRACT_TRACE") or None
 
 
 def choice_values(scores, allowed, best, stop, top):
-    """Return best/runner-up tokens, margin, and allowed/stop/top log probabilities."""
     allowed = np.unique(allowed)
     allowed = allowed[allowed >= 0]
     best = -1 if best is None or not np.isfinite(scores[best]) else int(best)
@@ -32,8 +28,6 @@ def choice_values(scores, allowed, best, stop, top):
 
 
 def write_choices(path, documents, question, indices, chosen, values):
-    """Append accepted choices, including stopping choices, to a JSONL file."""
-
     def number(value):
         return float(value) if math.isfinite(value) else None
 

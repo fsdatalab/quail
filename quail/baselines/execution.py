@@ -1,5 +1,3 @@
-"""Execution of one request node over a loaded engine."""
-
 from __future__ import annotations
 
 import itertools
@@ -40,8 +38,6 @@ from quail.physical import PhysicalNode, RequestExecution, RequestExtractSpec
 
 
 class RequestModelExecution:
-    """Execute one request engine node with one loaded engine."""
-
     def __init__(self, context: GpuContext):
         settings = context.query_settings
         self.client = settings["client"]
@@ -76,12 +72,6 @@ class RequestModelExecution:
         return classify_documents(self.client, spec, bodies)
 
     def _join_submission(self, prefixes) -> str:
-        """Suffix-major only when every anchor prefix fits in KV at once.
-
-        Suffix-major sends every anchor for one partner before the next
-        partner, so anchors that do not all fit are recomputed once per
-        partner; anchor-major keeps each anchor's prefix hot instead.
-        """
         if self.join_submission != "suffix-major":
             return self.join_submission
         held = sum(len(prefix) for prefix in prefixes)
@@ -153,7 +143,6 @@ class RequestModelExecution:
         )
 
     def _execute_filters(self, node, survivors, outputs, steps):
-        """Submit filters and collect their answers."""
         for filter_index, spec in enumerate(node.filters):
             document_ids = list(survivors[spec.alias])
             bodies = [
@@ -222,7 +211,6 @@ class RequestModelExecution:
             ))
 
     def _execute_classifications(self, node, survivors, outputs, steps):
-        """Submit classifications and collect their answers."""
         for spec in node.classifies:
             if spec.partner is not None:
                 continue
@@ -263,7 +251,6 @@ class RequestModelExecution:
             ))
 
     def _execute_joins(self, node, survivors, outputs, steps):
-        """Submit joins and collect their answers."""
         for spec in node.joins:
             alias_documents = {
                 alias: list(survivors[alias]) for alias in spec.aliases
@@ -409,7 +396,6 @@ class RequestModelExecution:
             ))
 
     def _execute_joined_classifications(self, node, survivors, outputs, steps):
-        """Submit joined classifications and collect their answers."""
         for spec in node.classifies:
             if spec.partner is None:
                 continue
@@ -441,15 +427,6 @@ class RequestModelExecution:
             ))
 
     def _answer_groups(self, node, specs, survivors, function):
-        """Yield each group of answer specs with its documents' prompt bodies.
-
-        The specs of one alias with the same preamble run together, so
-        each document's KV serves all of them.
-
-        Yields:
-            (alias, specs, document ids, document texts, token bodies,
-            text bodies or None).
-        """
         groups = {}
         for spec in specs:
             preamble = token_list(spec.preamble_token_ids
@@ -472,7 +449,6 @@ class RequestModelExecution:
                     if self.submit_text else None))
 
     def _execute_extractions(self, node, survivors, outputs, steps):
-        """Submit extractions and collect their answers."""
         for alias, specs, ids, texts, bodies, body_texts in self._answer_groups(
                 node, node.extracts, survivors, "AI.EXTRACT"):
             results = extract_fields(self.client, specs, bodies, texts,
@@ -481,7 +457,6 @@ class RequestModelExecution:
                 self._extracted(alias, spec, ids, result, outputs, steps)
 
     def _execute_maps(self, node, survivors, outputs, steps):
-        """Submit every map's prompts and collect the answers."""
         for alias, specs, ids, _, bodies, body_texts in self._answer_groups(
                 node, node.maps, survivors, "AI.MAP"):
             results = map_documents(self.client, specs, bodies, body_texts,
@@ -490,7 +465,6 @@ class RequestModelExecution:
                 self._mapped(alias, spec, ids, result, outputs, steps)
 
     def _execute_answers(self, node, survivors, outputs, steps):
-        """Submit each document's extraction and map prompts in one generate call."""
         for alias, specs, ids, texts, bodies, body_texts in self._answer_groups(
                 node, [*node.extracts, *node.maps], survivors,
                 "AI.EXTRACT and AI.MAP"):
@@ -506,7 +480,6 @@ class RequestModelExecution:
                 self._mapped(alias, spec, ids, result, outputs, steps)
 
     def _extracted(self, alias, spec, ids, result, outputs, steps):
-        """Record one extraction field's answers and its request step."""
         outputs[f"extract_answers:{spec.output}"] = extraction_rows(
             alias, spec.output, spec.span_output, ids,
             result["answers"], result["spans"])
@@ -522,7 +495,6 @@ class RequestModelExecution:
         ))
 
     def _mapped(self, alias, spec, ids, result, outputs, steps):
-        """Record one map's answers and its request step."""
         outputs[f"map_answers:{spec.output}"] = Rows(
             {alias: document_ids(ids)},
             pa.table({spec.output: pa.array(result["answers"], pa.string())}))

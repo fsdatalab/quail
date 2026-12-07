@@ -1,5 +1,3 @@
-"""A record of vLLM's scheduler steps, for measuring preemption."""
-
 from __future__ import annotations
 
 import json
@@ -10,16 +8,6 @@ STEP_TRACE_ENV = "QUAIL_VLLM_STEP_TRACE"
 
 
 def install_step_trace() -> None:
-    """Append one JSON line per vLLM scheduler step to a file.
-
-    vLLM loads this as a general plugin in every process it starts. It
-    does nothing unless ``QUAIL_VLLM_STEP_TRACE`` names the file. Each
-    line holds the step's wall-clock time ``t``, the tokens it
-    schedules, the tokens of those it recomputes because their request
-    was preempted, the requests preempted since the previous step and
-    those of them preempted before, the requests running and waiting,
-    and the fraction of KV blocks in use.
-    """
     path = os.environ.get(STEP_TRACE_ENV)
     if not path:
         return

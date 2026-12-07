@@ -1,5 +1,3 @@
-"""Measured H100 settings for large DiffusionGemma expert batches."""
-
 import json
 from pathlib import Path
 
@@ -26,7 +24,6 @@ TUNED = {
 
 
 def write_configs(folder, base_folder) -> Path:
-    """Extend the installed vLLM tables with Quail's measured batch sizes."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     for name, overrides in TUNED.items():

@@ -1,5 +1,3 @@
-"""Generic execution for typed physical graphs."""
-
 from __future__ import annotations
 
 import time
@@ -27,8 +25,6 @@ from quail.physical import (
 
 
 class NodeRuntime(Protocol):
-    """Runtime implementation for one physical node type."""
-
     def execute(
         self,
         node: PhysicalNode,
@@ -38,8 +34,6 @@ class NodeRuntime(Protocol):
 
 
 class ExecutionObserver(Protocol):
-    """Observe node results without changing plan values."""
-
     name: str
 
     def after_node(self, node: PhysicalNode, result: NodeResult) -> None: ...
@@ -49,8 +43,6 @@ class ExecutionObserver(Protocol):
 
 @dataclass
 class ExecutionContext:
-    """State shared while one physical graph runs."""
-
     runtimes: Mapping[str, NodeRuntime]
     model_execution: Any = None
     sources: Mapping[str, Any] = field(default_factory=dict)
@@ -65,11 +57,6 @@ class ExecutionContext:
     answers: dict[str, Rows] = field(default_factory=dict)
 
     def hold_answers(self, outputs: Mapping[str, Any]) -> None:
-        """Record the rows that hold each value column of a node's outputs.
-
-        A precondition reads an earlier node's answer from the rows, by
-        document id, instead of from a copy every node between them carries.
-        """
         for value in outputs.values():
             if isinstance(value, Rows):
                 for name in value.column_names:
@@ -88,12 +75,6 @@ def _check_ports(node, result) -> None:
 
 
 class GenericRunner:
-    """Graph runner that executes operators after their inputs are ready.
-
-    Compatible graph paths run together once their external inputs are ready.
-    Each document advances through the path while its KV remains resident.
-    """
-
     def run(
         self,
         graph: PhysicalGraph,
@@ -227,13 +208,6 @@ class GenericRunner:
 
 
 def _without_early_stops(ordered, pipelines) -> dict:
-    """Return node id -> a filter without its stop key, where it would stop too soon.
-
-    A key stops once a document passes the last filter that carries the
-    key. A filter before it stops the key at the same point only when
-    the two run in one pipeline, which counts the documents that pass
-    its last filter.
-    """
     last = {node.alias: node.node_id for node in ordered
             if isinstance(node, AiFilter) and node.stop_key}
     return {
@@ -246,13 +220,6 @@ def _without_early_stops(ordered, pipelines) -> dict:
 
 
 def _renumbered(precondition, deduplicated):
-    """Report a node's rows over the region's rows while it runs.
-
-    A precondition keeps the region's ids, so the rows a node finishes go on at
-    once, unless its result adds rows the node never reported. A
-    deduplicated node's rows go to every copy of their key documents.
-    Any other report waits for the node's expanded result.
-    """
     if precondition is not None and not precondition.reports_as_run():
         return renumbered()
     if deduplicated is not None:
@@ -261,7 +228,6 @@ def _renumbered(precondition, deduplicated):
 
 
 def compute_subgraph(graph: PhysicalGraph) -> PhysicalGraph:
-    """Return model nodes and the input nodes they read."""
     by_id = {node.node_id: node for node in graph.nodes}
     selected = {
         node.node_id for node in graph.nodes

@@ -1,9 +1,3 @@
-"""The Modal images the benchmark and experiment scripts run on.
-
-Each image mounts the quail package and the bench package, which is
-not in the wheel, so the benchmark runner imports inside a container.
-"""
-
 import importlib.util
 import os
 import urllib.request
@@ -95,27 +89,15 @@ def _cuda_base() -> modal.Image:
 
 
 def _with_sources(image: modal.Image) -> modal.Image:
-    """Mount the quail and bench packages, with the model and device specs.
-
-    A Python source mount copies Python files only; the specs are TOML.
-    """
     return (image.add_local_python_source("quail", "bench")
             .add_local_dir(SPEC_DATA, "/root/quail/specs/data"))
 
 
 def _is_rust_source(path: Path) -> bool:
-    """Whether a file under crates/ is source the dependency build leaves out."""
     return path.suffix == ".rs"
 
 
 def _prebuilt_native_url() -> str | None:
-    """Return the URL of the prebuilt _quail_native for this checkout's Rust.
-
-    CI uploads one module per key of the Rust sources
-    (tools/native_key.py). None when it has uploaded none for these
-    sources, when the release cannot be reached, and inside a container,
-    where the image is already built.
-    """
     script = REPOSITORY / "tools" / "native_key.py"
     if not modal.is_local() or not script.exists():
         return None
@@ -133,14 +115,6 @@ def _prebuilt_native_url() -> str | None:
 
 
 def _with_native_planner(image: modal.Image) -> modal.Image:
-    """Put the _quail_native module, which plans queries in Rust, into an image.
-
-    The image downloads the module CI built for the checkout's Rust
-    sources when there is one. Otherwise it builds the module: the
-    dependencies in one layer, from the manifests and the lock file
-    alone, and Quail's crates in the next, so an edit to Quail's Rust
-    rebuilds only Quail's crates.
-    """
     url = _prebuilt_native_url()
     if url is not None:
         fetch = f"import urllib.request as r; r.urlretrieve('{url}', '/tmp/native.whl')"
@@ -186,16 +160,6 @@ def _with_native_planner(image: modal.Image) -> modal.Image:
 def gpu_image(*local_dirs: tuple[str, str],
               packages: tuple[str, ...] = (),
               commands: tuple[str, ...] = ()) -> modal.Image:
-    """The GPU image: quail's locked dependencies and the dev group.
-
-    Args:
-        local_dirs: (local path, remote path) pairs mounted after the
-            quail source; Modal refuses a build step after a mount.
-        packages: Extra packages installed before the mounts, such as
-            a profiler a cell runs.
-        commands: Shell commands run before the mounts, such as an
-            install into a folder outside the project's environment.
-    """
     image = (_cuda_base().uv_sync(groups=["dev"], uv_version=UV_VERSION)
              .run_commands(
                  "FLASHINFER_WORKSPACE_BASE=/tmp/fi-ws python - <<'EOF'\n"
@@ -217,12 +181,6 @@ def gpu_image(*local_dirs: tuple[str, str],
 
 
 def pypi_gpu_image(*local_dirs: tuple[str, str]) -> modal.Image:
-    """A GPU image with the installed PyPI release of Quail.
-
-    Args:
-        local_dirs: (local path, remote path) pairs copied after Quail is
-            installed.
-    """
     package = f"quail-engine=={version('quail-engine')}"
     image = _cuda_base().uv_pip_install(package, uv_version=UV_VERSION)
     for local, remote in local_dirs:
@@ -231,7 +189,6 @@ def pypi_gpu_image(*local_dirs: tuple[str, str]) -> modal.Image:
 
 
 def cpu_image() -> modal.Image:
-    """The CPU image: the locked dependencies without the GPU stack."""
     image = (modal.Image.debian_slim(python_version="3.12")
              .apt_install("git")
              .uv_sync(groups=["dev"], uv_version=UV_VERSION,

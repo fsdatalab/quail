@@ -1,24 +1,7 @@
-"""Triton kernels for the LFM3 layers' work around their matrix multiplies.
-
-Each kernel reads its inputs once and writes its outputs once, in
-place of several PyTorch operations that each read and write the
-whole hidden state. Each rounds where the PyTorch code it replaces
-rounds to bf16, so a pass's answers stay those of that code.
-
-- gated_conv: a short convolution block's B * x gate, its causal
-  depthwise convolution within each sequence, and its C gate.
-- post_norm_add_norm: a block's output norm, the residual add, and the
-  next norm of the new residual.
-- gate_heads: the sigmoid gate of each attention head's output.
-- merge_questions: under set attention, a question row's attention over
-  its state and over itself, merged by log-sum-exp.
-"""
-
 _KERNELS = {}
 
 
 def _kernels() -> dict:
-    """Compile the kernels on first use; Triton needs a GPU process."""
     if _KERNELS:
         return _KERNELS
     import triton
@@ -118,7 +101,6 @@ def _kernels() -> dict:
 
 
 def sequence_starts(torch, lengths, device):
-    """Each packed row's first row of its sequence, as int32 on the device."""
     import numpy as np
 
     lengths = np.asarray(lengths, dtype=np.int64)
@@ -127,17 +109,6 @@ def sequence_starts(torch, lengths, device):
 
 
 def gated_conv(projected, taps, starts):
-    """C * conv(B * x) of a short convolution block, within each sequence.
-
-    Args:
-        projected: (rows, 3 * channels) input projection: B, C, then x.
-        taps: (channels, width) convolution weights.
-        starts: Per row, the first row of its sequence (sequence_starts).
-
-    Returns:
-        (rows, channels) bf16 outputs, B * x rounded to bf16 before the
-        convolution and the convolution rounded before the C gate.
-    """
     import torch
 
     rows, width3 = projected.shape
@@ -154,18 +125,6 @@ def gated_conv(projected, taps, starts):
 
 
 def post_norm_add_norm(x, hidden, post_weight, next_weight, eps):
-    """Hidden += norm(x) in place; return the next norm of hidden.
-
-    Args:
-        x: (rows, width) block output.
-        hidden: (rows, width) residual stream, updated in place.
-        post_weight: The block output norm's weight.
-        next_weight: The next norm's weight, or None to skip it.
-        eps: The norms' variance epsilon.
-
-    Returns:
-        The next norm's output, or None.
-    """
     import torch
 
     rows, width = x.shape
@@ -181,12 +140,6 @@ def post_norm_add_norm(x, hidden, post_weight, next_weight, eps):
 
 
 def gate_heads(out, gate):
-    """Out (rows, heads * dim) *= sigmoid(gate) per head, in place.
-
-    Args:
-        out: Contiguous attention output.
-        gate: (rows, heads) gate logits; any row stride.
-    """
     rows, heads = gate.shape
     _kernels()["gate_heads"][(rows,)](
         out, gate, out.stride(0), gate.stride(0), HEADS=heads,
@@ -195,16 +148,6 @@ def gate_heads(out, gate):
 
 
 def merge_questions(out, rows, over_state, lse_state, own, lse_own):
-    """Write each question row's two attention reads, merged, into out.
-
-    Args:
-        out: (all rows, heads, dim) attention output.
-        rows: The question rows' indices in out.
-        over_state: (questions, heads, dim) reads of the state.
-        lse_state: (heads, questions) their log-sum-exp.
-        own: (questions, heads, dim) reads of the question itself.
-        lse_own: (heads, questions) their log-sum-exp.
-    """
     count, heads, dim = over_state.shape
     if not count:
         return out

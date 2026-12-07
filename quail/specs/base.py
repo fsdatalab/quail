@@ -1,5 +1,3 @@
-"""Model and device spec structs for the planner."""
-
 import json
 from dataclasses import asdict, dataclass
 from typing import Literal, get_args
@@ -23,8 +21,6 @@ CANVAS_ENTROPY_NATS = 0.1
 
 @dataclass(frozen=True)
 class SupportResult:
-    """Result of checking one backend configuration."""
-
     supported: bool
     reason: str | None = None
 
@@ -39,15 +35,6 @@ class SupportResult:
 
 @dataclass(frozen=True)
 class AnswerCanvas:
-    """Token layout for a diffusion model's classification answer.
-
-    Attributes:
-        rows: Rows of the canvas packed after the classification cue.
-        turn_close_id: The token that closes the model's turn, seeded
-            after the answer's row.
-        pad_id: The padding token, which fills the rows after it.
-    """
-
     rows: int
     turn_close_id: int
     pad_id: int
@@ -55,21 +42,6 @@ class AnswerCanvas:
 
 @dataclass(frozen=True)
 class SaeSpec:
-    """A sparse autoencoder (SAE) read beside a model, for AI.SAE_FEATURES.
-
-    A model with an SAE returns, from its forward pass, the residual
-    stream after its last loaded layer instead of the final-normed
-    rows, and the SAE encodes that stream. Such a model serves feature
-    calls only.
-
-    Attributes:
-        hf_name: Hugging Face repo of the SAE checkpoints.
-        revision: Pinned hub commit hash.
-        file: The read layer's tensors, W_enc and b_enc.
-        num_features: Encoder rows, one per feature.
-        keep: Features kept per token, the SAE's top k.
-    """
-
     hf_name: str
     revision: str
     file: str
@@ -78,7 +50,6 @@ class SaeSpec:
 
 
 def _tuples(value):
-    """A JSON value with its lists as tuples, as the spec's fields hold them."""
     if isinstance(value, list):
         return tuple(_tuples(item) for item in value)
     return value
@@ -171,7 +142,6 @@ class ModelSpec:
                 f"layers slide")
 
     def _properties(self) -> dict:
-        """The derived sizes, computed once by Rust's spec."""
         found = self.__dict__.get("_derived")
         if found is None:
             found = {key: _tuples(value) for key, value in json.loads(
@@ -180,91 +150,70 @@ class ModelSpec:
         return found
 
     def layer_kind(self, layer: int) -> LayerKind:
-        """Return the kind of one layer."""
         return self.layer_kinds[layer] if self.layer_kinds else "full_attention"
 
     @property
     def bidirectional(self) -> bool:
-        """Whether the full-attention layers read whole blocks, both ways.
-
-        A "document_isolated" model's do; its Gated DeltaNet layers stay
-        causal.
-        """
         return self.attention_mask == "document_isolated"
 
     @property
     def reuses_kv(self) -> bool:
-        """Whether a document's KV can be kept and read again by later questions."""
         return self._properties()["reuses_kv"]
 
     @property
     def attention_layers(self) -> tuple[int, ...]:
-        """The layers that store KV."""
         return self._properties()["attention_layers"]
 
     @property
     def gdn_layers(self) -> tuple[int, ...]:
-        """The layers that keep a Gated DeltaNet state."""
         return self._properties()["gdn_layers"]
 
     @property
     def short_conv_layers(self) -> tuple[int, ...]:
-        """The layers that keep a short convolution's input columns."""
         return self._properties()["short_conv_layers"]
 
     @property
     def state_layers(self) -> tuple[int, ...]:
-        """The layers that keep state between a document's tokens."""
         return self._properties()["state_layers"]
 
     @property
     def conv_state_channels(self) -> int:
-        """Channels of the convolution input a state layer keeps."""
         return self._properties()["conv_state_channels"]
 
     @property
     def conv_channels(self) -> int:
-        """Channels of a Gated DeltaNet layer's convolution: q, k, and v joined."""
         return self._properties()["conv_channels"]
 
     @property
     def gdn_state_bytes(self) -> int:
-        """Bytes of one layer's recurrent state, a matrix per value head."""
         return self._properties()["gdn_state_bytes"]
 
     @property
     def conv_state_bytes(self) -> int:
-        """Bytes of one layer's convolution input columns kept between tokens."""
         return self._properties()["conv_state_bytes"]
 
     @property
     def checkpoint_bytes(self) -> int:
-        """Bytes of the state a sequence leaves in every state layer."""
         return self._properties()["checkpoint_bytes"]
 
     @property
     def kv_shapes(self) -> tuple:
-        """Per layer, the (KV heads, head dim) its KV stores."""
         return self._properties()["kv_shapes"]
 
     @property
     def widest_projection(self) -> int:
-        """Output columns of the widest dense projection in any layer."""
         return self._properties()["widest_projection"]
 
     @property
     def kappa(self) -> float:
-        """KV bytes per cached token, summed over the layers."""
         return self._properties()["kappa"]
 
     @property
     def kv_elements_per_token(self) -> int:
-        """KV elements per token, dtype-free: 2 * sum of num_kv_heads * d_head."""
         return self._properties()["kv_elements_per_token"]
 
     @property
     def sliding_layer_set(self) -> frozenset:
-        """The layers that keep only the last sliding_window tokens of KV."""
         if not self.sliding_window:
             return frozenset()
         return frozenset(i for i in range(self.layers)
@@ -272,42 +221,34 @@ class ModelSpec:
 
     @property
     def kappa_sliding(self) -> float:
-        """KV bytes per token on the sliding layers alone."""
         return self._properties()["kappa_sliding"]
 
     @property
     def kappa_full(self) -> float:
-        """KV bytes per token on the layers that keep every token."""
         return self._properties()["kappa_full"]
 
     @property
     def turn(self) -> tuple[str, str]:
-        """The chat-turn text wrapped around every prompt."""
         return self.turn_prefix, self.turn_suffix
 
     @property
     def W_mem(self) -> float:  # noqa: N802
-        """Weight bytes as loaded, before the full untied head is discarded."""
         return self._properties()["W_mem"]
 
     @property
     def head_mem_bytes(self) -> float:
-        """Return untied output-head memory in bytes, or zero for tied weights."""
         return self._properties()["head_mem_bytes"]
 
     @property
     def W_resident(self) -> float:  # noqa: N802
-        """Return model weight bytes resident on the GPU, including the output head."""
         return self._properties()["W_resident"]
 
     @property
     def act_per_token(self) -> float:
-        """Reserved activation bytes per batched token."""
         return self._properties()["act_per_token"]
 
     @property
     def intermediate(self) -> int:
-        """MLP intermediate width; gate_up packs two of them."""
         return self._properties()["intermediate"]
 
 @dataclass(frozen=True)
@@ -334,7 +275,6 @@ class DeviceSpec:
                     f"{self.name}: {precision}_flops must be positive")
 
     def arithmetic_bandwidth(self, precision: Precision) -> float:
-        """Return arithmetic throughput for one component precision."""
         if precision == "fp4":
             return self.fp4_flops
         if precision == "fp8":

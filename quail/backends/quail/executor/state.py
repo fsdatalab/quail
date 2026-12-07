@@ -1,5 +1,3 @@
-"""Resources retained with a loaded model and with one query."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -24,8 +22,6 @@ if TYPE_CHECKING:
 
 @dataclass
 class LoadedModelState:
-    """Resources and reusable buffers retained until the model is released."""
-
     model: Any
     arena: KVArena
     pipeline: ModelPipeline
@@ -40,8 +36,6 @@ class LoadedModelState:
 
 @dataclass
 class QueryExecutionState:
-    """Readouts and execution settings replaced at each query binding."""
-
     loaded_model: LoadedModelState
     torch: ModuleType
     async_answers: AsyncAnswers
@@ -55,8 +49,6 @@ class QueryExecutionState:
 
 
 class GpuRuntime(Protocol):
-    """Loaded GPU resources used by graph execution and worker dispatch."""
-
     torch: ModuleType
     arena: KVArena
     pipeline: ModelPipeline

@@ -1,5 +1,3 @@
-"""Table providers and the session catalog."""
-
 from __future__ import annotations
 
 import hashlib
@@ -15,14 +13,11 @@ INPUT_SEPARATOR = "@"
 
 
 def table_name(provider: str) -> str:
-    """Return the registered table a scanned provider reads."""
     return provider.split(INPUT_SEPARATOR, 1)[0]
 
 
 @dataclass(frozen=True)
 class ScanRequest:
-    """Columns and ordinary restrictions requested from a table."""
-
     columns: tuple[str, ...]
     filter: Any = None
     limit: int | None = None
@@ -31,15 +26,11 @@ class ScanRequest:
 
 @dataclass(frozen=True)
 class TableStatistics:
-    """Statistics available without reading table values."""
-
     num_rows: int | None = None
     num_bytes: int | None = None
 
 
 class TableProvider(Protocol):
-    """Source of bounded Arrow record batches."""
-
     id_col: str
 
     @property
@@ -74,13 +65,6 @@ def _table_reader(table: pa.Table, batch_rows: int) -> pa.RecordBatchReader:
 
 @dataclass(frozen=True)
 class ArrowDatasetProvider:
-    """Table provider backed by a PyArrow dataset.
-
-    ``file_format`` is "parquet", "arrow", "json", or "csv" when the
-    dataset reads every row of its files and nothing else, so DataFusion
-    can read the files itself; empty otherwise.
-    """
-
     dataset: Any
     id_col: str
     file_format: str = ""
@@ -112,8 +96,6 @@ class ArrowDatasetProvider:
 
 @dataclass(frozen=True)
 class HuggingFaceProvider:
-    """Table provider backed by a Hugging Face dataset."""
-
     dataset_name: str
     id_col: str
     split: str = "train"
@@ -173,8 +155,6 @@ class HuggingFaceProvider:
 
 @dataclass(frozen=True)
 class MemoryTableProvider:
-    """Table provider backed by one in memory Arrow table."""
-
     table: pa.Table
     id_col: str
     identity: str = "memory"
@@ -204,11 +184,8 @@ class MemoryTableProvider:
 
 
 class DocumentProvider:
-    """Factories for built in table providers."""
-
     @classmethod
     def from_dataset(cls, dataset, id_col: str) -> ArrowDatasetProvider:
-        """Create a provider for an Arrow dataset."""
         import pyarrow.dataset as ds
 
         if not isinstance(dataset, ds.Dataset):
@@ -225,7 +202,6 @@ class DocumentProvider:
     def from_parquet(
         cls, path: str | Sequence[str], id_col: str
     ) -> ArrowDatasetProvider:
-        """Create a provider for a Parquet file or directory."""
         import pyarrow.dataset as ds
 
         dataset = ds.dataset(path, format="parquet")
@@ -234,7 +210,6 @@ class DocumentProvider:
 
     @classmethod
     def from_ipc(cls, path: str, id_col: str) -> ArrowDatasetProvider:
-        """Create a provider for an Arrow IPC file."""
         import pyarrow.dataset as ds
 
         return replace(cls.from_dataset(ds.dataset(path, format="ipc"), id_col),
@@ -249,17 +224,6 @@ class DocumentProvider:
         config: str = "",
         revision: str = "",
     ) -> HuggingFaceProvider:
-        """Create a provider for a Hugging Face dataset.
-
-        Args:
-            dataset: The dataset repository name.
-            id_col: The column that identifies each document.
-            split: The split to read.
-            config: The dataset configuration, when it has more than one.
-            revision: A dataset commit hash. Empty reads the current head;
-                a remote Session needs a fixed revision and resolves the
-                head to one at registration.
-        """
         from datasets import load_dataset_builder
 
         builder = load_dataset_builder(dataset, config or None,
@@ -287,7 +251,6 @@ class DocumentProvider:
     def from_table(
         cls, table: pa.Table, id_col: str, identity: str = "memory"
     ) -> MemoryTableProvider:
-        """Create a provider for an in memory Arrow table."""
         if id_col not in table.schema.names:
             raise CompileError(
                 f"id column {id_col!r} not in table schema "

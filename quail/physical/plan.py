@@ -1,5 +1,3 @@
-"""A physical plan and a refusal to plan."""
-
 import json
 from dataclasses import dataclass, field
 from typing import Any, Mapping
@@ -11,7 +9,6 @@ from quail.physical import PhysicalGraph, PortRef
 
 @dataclass(frozen=True)
 class Refusal:
-    """Returned when a configuration cannot execute the query."""
     reasons: tuple
     constraint: str
     needed: float
@@ -20,13 +17,10 @@ class Refusal:
 
 
 def refusal_from_fields(fields: dict) -> Refusal:
-    """Return the Refusal whose fields Rust's planner wrote as JSON."""
     return Refusal(**{**fields, "reasons": tuple(fields["reasons"])})
 
 
 class RefusalError(RuntimeError):
-    """Raised when run() is called on a refused plan."""
-
     def __init__(self, refusal: Refusal):
         self.refusal = refusal
         super().__init__(
@@ -36,32 +30,18 @@ class RefusalError(RuntimeError):
 
 
 def _estimates(estimates: dict) -> dict:
-    """The per-node estimates with their member lists as tuples."""
     return {node_id: {key: tuple(value) if isinstance(value, list) else value
                       for key, value in entry.items()}
             for node_id, entry in estimates.items()}
 
 
 def graph_from_envelope(envelope: Mapping[str, Any]) -> PhysicalGraph:
-    """Read and validate the graph of a plan envelope.
-
-    Raises:
-        ValueError: The envelope has a missing or unknown field, or its
-            graph does not read or is invalid.
-    """
     text = json.dumps(envelope)
     _quail_native.read_and_write_plan(text)
     return PhysicalGraph.from_json(json.dumps(envelope["graph"]))
 
 
 def plan_from_json(found: dict):
-    """Return the PhysicalPlan, or the Refusal, that Rust's planner wrote.
-
-    Args:
-        found: A planned region as ``NativePlanner.plan`` returns it, read
-            from JSON: the envelope, the estimates, the operators, and,
-            for Quail's backend, the pricer and the context fields.
-    """
     if "refusal" in found:
         return refusal_from_fields(found["refusal"])
     envelope = found["envelope"]
@@ -83,15 +63,6 @@ def plan_from_json(found: dict):
 
 @dataclass(frozen=True)
 class PhysicalPlan:
-    """A typed physical graph with its settings and estimates.
-
-    estimates holds, per node id, the node's own estimated seconds
-    and, for a filter sequence a later join anchors on, the recompute it
-    would pay if its KV were released instead of pinned. pricing holds
-    the planning context's fields.
-    operators records the selected operators for query execution and explain.
-    """
-
     model: str
     device: str
     gpus: int
@@ -120,7 +91,6 @@ class PhysicalPlan:
         object.__setattr__(self, "graph", graph)
 
     def to_envelope(self) -> dict:
-        """Encode the typed graph for a process boundary."""
         self.graph.validate_backend(self.backend)
         return {
             "backend": self.backend,

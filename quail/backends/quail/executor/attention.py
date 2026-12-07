@@ -1,29 +1,3 @@
-"""The forward-pass engine: kernels, quantization, and attention over the arena.
-
-DeepGEMM matmuls, fused Triton kernels, FlashAttention varlen
-self-attention, paged cross-attention against the arena, and
-softmax-state merge.
-
-Two attention paths: tree (two attention calls merged with a fused
-kernel) and unified (one causal paged attention call after scattering
-current KV into the arena). A chunk with no arena pages skips the
-arena and runs one causal varlen call per group.
-
-Engine(kernels="vllm") swaps the fused Triton kernels for vLLM's
-unfused equivalents. torch is imported lazily.
-
-A forward loop, in models/<arch>.py, calls four primitives: norm_quant,
-qk_norm_rope, attention, and activation_quant. Each picks the kernel
-set and the precision path itself; the attention path comes with the
-Chunk that pack_chunk built. A loop whose layers differ in head
-geometry calls attention_unified directly with (rows, heads, dim)
-tensors, its own softmax scale, and its sliding window.
-
-The fused qk_norm_rope kernel assumes per-head Q and K RMSNorm before
-rotary, as Qwen3 and Gemma 4 have; qkv_norm_rope_heads is its form
-for any head geometry, with Gemma's weightless per-head V norm.
-"""
-
 GROUP = 128
 FA_MAX_HEAD_DIM = 256
 TRITON_DECODE_MAX_Q = 16
@@ -40,7 +14,6 @@ USE_PDL = True
 
 
 def pdl_enabled(device, rows=None) -> bool:
-    """Return whether Hopper/Blackwell PDL should run for device and rows."""
     if not USE_PDL or (rows is not None and rows > _PDL_MAX_ROWS):
         return False
     import torch
@@ -54,7 +27,6 @@ def pdl_enabled(device, rows=None) -> bool:
 
 
 def launch_triton(kernel, grid, args, *, key, kwargs, exact_args=True):
-    """Launch a Triton kernel via its cached compiled handle when safe."""
     import torch
     from triton import knobs
     from triton.runtime import driver
@@ -95,7 +67,6 @@ def launch_triton(kernel, grid, args, *, key, kwargs, exact_args=True):
 def supports_splitkv_decode(fa_version: int, head_dim: int, page_tokens: int,
                             num_q_heads: int, num_kv_heads: int, *,
                             causal: bool, max_q: int, dtype=None) -> bool:
-    """Return whether a paged call should run Triton Split-KV decode."""
     if dtype is not None:
         import torch
 
@@ -109,7 +80,6 @@ def supports_splitkv_decode(fa_version: int, head_dim: int, page_tokens: int,
 
 
 def _splitkv_kernels() -> dict:
-    """Compile the split-KV decode Triton kernels on first use."""
     if _SPLITKV_KERNELS:
         return _SPLITKV_KERNELS
     import triton
@@ -268,7 +238,6 @@ def _splitkv_kernels() -> dict:
 def triton_splitkv_decode(q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k,
                           block_table, *, softmax_scale=None, window=None,
                           output=None, workspace=None):
-    """Causal paged attention for short queries with dynamic Split-KV and PDL."""
     import torch
 
     total_q, num_q_heads, head_dim = q3.shape
@@ -362,13 +331,6 @@ MASKS = ("causal", "document_isolated")
 
 
 def flash_attention_version(capability: tuple[int, int]) -> int:
-    """Select the attention implementation for a supported CUDA architecture.
-
-    FlashAttention 3 is Hopper 9.x only. FlashAttention 4 covers 9.x,
-    10.x, and 11.x. FlashAttention 2 covers 8.0 and up. L40S (8.9)
-    uses 2; B200 (10.x) uses 4; H100 stays on 3; RTX PRO 6000 (12.0)
-    stays on 2.
-    """
     major, _minor = capability
     if capability == (8, 9):
         return 2
@@ -382,26 +344,11 @@ def flash_attention_version(capability: tuple[int, int]) -> int:
 
 
 def deep_gemm_supported(capability: tuple[int, int]) -> bool:
-    """Whether vLLM 0.29.0 enables DeepGEMM on this CUDA capability.
-
-    Matches CudaPlatform.support_deep_gemm: 9.0, 10.x, and 12.x.
-    """
     major, _minor = capability
     return capability == (9, 0) or major in (10, 12)
 
 
 def merge_partial(out, lse, index, out_c, lse_c) -> None:
-    """Merge attention over two disjoint key sets into the selected rows.
-
-    Updates out and lse in place using log-sum-exp weights.
-
-    Args:
-        out: Existing output tensor with shape (rows, heads, dimension).
-        lse: Existing log-sum-exp tensor with shape (heads, rows).
-        index: Indices of the output rows to update.
-        out_c: Partial output for the same queries over another key set.
-        lse_c: Log-sum-exp values corresponding to out_c.
-    """
     lse_b = lse[:, index]
     top = lse_b.maximum(lse_c)
     w_b = (lse_b - top).exp()
@@ -416,19 +363,6 @@ def merge_partial(out, lse, index, out_c, lse_c) -> None:
 
 
 class Engine:
-    """Kernels, quantization, and shared-prefix attention over the paged arena.
-
-    Args:
-        arena: KVArena the attention paths read and write.
-        num_q_heads: Query heads.
-        num_kv_heads: KV heads.
-        head_dim: Head dimension.
-        rotary: The loaded model's rotary embedding module.
-        fp8: Whether the linear weights are fp8 block-quantized.
-        kernels: "quail" for the fused Triton kernels, "vllm" for
-            vLLM's unfused equivalents.
-    """
-
     def __init__(self, arena, *, num_q_heads, num_kv_heads, head_dim, rotary, fp8,
                  kernels="quail"):
         import torch
@@ -484,11 +418,6 @@ class Engine:
             output_dtype=self.torch.bfloat16)
 
     def _triton_activation_scales(self, q_input, input_scale):
-        """Return activation scales in the (tokens, groups) layout Triton wants.
-
-        Engine.quant writes column-major scales whose view is already
-        (tokens, K/128). A (groups, tokens) tensor is transposed.
-        """
         groups = q_input.shape[-1] // GROUP
         tokens = q_input.shape[0]
         if input_scale.shape == (tokens, groups):
@@ -525,12 +454,6 @@ class Engine:
         return self.norm_rows(x, norm.weight, norm.variance_epsilon)
 
     def norm_rows(self, x, weight, eps):
-        """RMS-normalize the last dimension of x with vLLM's CUDA kernel.
-
-        x may have any rank; weight is a vector over the last
-        dimension. Bypasses the module's own dispatch, which runs the
-        unfused PyTorch path on this build.
-        """
         from vllm import _custom_ops as ops
         width = x.shape[-1]
         rows = x.reshape(-1, width)
@@ -547,21 +470,11 @@ class Engine:
         return hidden, residual
 
     def norm_quant_rows(self, x, weight, eps):
-        """RMS-normalize rows and quantize them to fp8 with per-row scales.
-
-        One vLLM kernel. Returns the fp8 rows and their float32 scales,
-        shaped (rows, 1).
-        """
         from vllm import _custom_ops as ops
         return ops.rms_norm_dynamic_per_token_quant(
             x, weight, eps, self.torch.float8_e4m3fn)
 
     def fp8_linear(self, module, x_q, x_s):
-        """One of vLLM's fp8 linears on rows already quantized per row.
-
-        module is a vLLM linear whose weight is fp8 with per-output-
-        channel scales; its own input quantization is skipped.
-        """
         from vllm import _custom_ops as ops
         return ops.cutlass_scaled_mm(
             x_q, module.weight, scale_a=x_s, scale_b=module.weight_scale,
@@ -580,14 +493,6 @@ class Engine:
         eps,
         cos_sin_cache,
     ):
-        """The fused per-head q and k RMS norm plus neox rotary, any geometry.
-
-        custom_qk_norm_rope with the layer's own head counts, head
-        width, norm weights, and rotary cache instead of the engine's,
-        plus the weightless per-head norm of v. Returns contiguous q
-        (rows, num_q_heads * head_dim), k and v (rows, num_kv_heads * head_dim), so
-        the v slice is never copied on its own.
-        """
         n = qkv.shape[0]
         torch = self.torch
         q = torch.empty((n, num_q_heads * head_dim), dtype=torch.bfloat16,
@@ -605,13 +510,6 @@ class Engine:
 
     def qk_norm_rope_heads(self, qkv, positions, *, num_q_heads, num_kv_heads,
                            head_dim, q_weight, k_weight, eps, cos_sin_cache):
-        """The fused per-head q and k RMS norm plus neox rotary, any geometry.
-
-        qkv_norm_rope_heads without the norm of v: q and k are read from
-        the front of each qkv row, whatever columns follow them.
-        Returns contiguous q (rows, num_q_heads * head_dim) and k (rows,
-        num_kv_heads * head_dim).
-        """
         n = qkv.shape[0]
         torch = self.torch
         q = torch.empty((n, num_q_heads * head_dim), dtype=torch.bfloat16,
@@ -625,11 +523,9 @@ class Engine:
         return q, k
 
     def gelu_mul_quant(self, gate_up):
-        """gelu_tanh(gate) * up, quantized to fp8 with per-row scales."""
         return self._gelu_mul_quant(gate_up, match_vllm_rounding=False)
 
     def gelu_mul_quant_vllm(self, gate_up):
-        """Quantize GELU output after matching vLLM's BF16 rounding."""
         return self._gelu_mul_quant(gate_up, match_vllm_rounding=True)
 
     def _gelu_mul_quant(self, gate_up, *, match_vllm_rounding):
@@ -646,11 +542,6 @@ class Engine:
         return q, scales
 
     def scale_add_norm_quant(self, x, residual, scale, weight, eps):
-        """Residual = residual * scale + x in place; the row norm, quantized.
-
-        norm_quant_rows with the residual scaled first. Returns the
-        fp8 rows and their float32 scales, shaped (rows, 1).
-        """
         n, width = x.shape
         q = self.torch.empty((n, width), dtype=self.torch.float8_e4m3fn,
                              device=x.device)
@@ -663,7 +554,6 @@ class Engine:
         return q, scales
 
     def norm_router_quant(self, x, weight, router_weight, eps):
-        """Return FP8 expert input, per-row scales, and BF16 router input."""
         return self._norm_rows2(x, weight, router_weight, eps, True)
 
     def _norm_rows2(self, x, weight1, weight2, eps, output_fp8):
@@ -681,23 +571,6 @@ class Engine:
         return first, scales, second
 
     def gemma_add_rms_norm(self, x, residual, weight, eps):
-        """Add the residual, then RMS-normalize with a (1 + weight) scale.
-
-        Computes in float32 as vLLM's Gemma-style norm does: the sum of
-        x and residual is kept as the new residual, rounded to the
-        input dtype, and the normalized rows come from the float32 sum.
-        With no residual, x is the residual.
-
-        Args:
-            x: (rows, width) block output with unit inner stride.
-            residual: (rows, width) running residual, or None.
-            weight: (width,) raw norm weight; the scale is 1 + weight.
-            eps: Variance epsilon.
-
-        Returns:
-            (normed, residual): new tensors, or x itself as the
-            residual when there was none.
-        """
         n, width = x.shape
         has_residual = residual is not None
         out = self.torch.empty_like(x)
@@ -1089,16 +962,11 @@ class Engine:
 
 
     def vllm_norm_quant(self, hidden, norm, residual):
-        """fused-add rms_norm, then a separate quantize.
-
-        Two kernels where custom_norm_quant is one.
-        """
         normed, residual = self.fused_add_rms_norm(hidden, residual,
                                                    norm)
         return self.quant(normed)
 
     def vllm_silu_quant(self, gate_up):
-        """silu_and_mul, then a separate quantize."""
         out = self.torch.empty(
             (gate_up.shape[0], gate_up.shape[1] // 2),
             dtype=gate_up.dtype, device=gate_up.device)
@@ -1106,10 +974,6 @@ class Engine:
         return self.quant(out)
 
     def vllm_qk_norm_rope(self, qkv, positions, attn):
-        """Per-head q/k norms plus rotary, five kernels in total.
-
-        Two contiguous copies, two rms_norm calls, one rotary.
-        """
         n = qkv.shape[0]
         qw = self.num_q_heads * self.head_dim
         kw = self.num_kv_heads * self.head_dim
@@ -1121,10 +985,6 @@ class Engine:
         return self.rotary(positions, q, k)
 
     def kv_row_scatter(self, k3, v3, src, dst, layer):
-        """Scatter fresh KV rows from the packed chunk into arena pages.
-
-        Negative destination rows are padding and perform no reads or writes.
-        """
         assert k3.is_contiguous() and v3.is_contiguous()
         n = src.shape[0]
         row = k3.shape[1] * k3.shape[2]
@@ -1134,7 +994,6 @@ class Engine:
             ROW=row, ROW_POW2=1 << (row - 1).bit_length())
 
     def write_kv(self, k3, v3, meta, *, tree=False, copy_tail=True):
-        """Write fresh rows and retained partial pages unless already captured."""
         if meta.get("kv_written", False):
             return
         layer = meta["layer"]
@@ -1153,13 +1012,6 @@ class Engine:
                                 pool["tail_src"], pool["tail_dst"], layer)
 
     def merge_attn_quant(self, out_a, lse_a, out_b, lse_b, source, *, output=None):
-        """Merge cached and fresh attention and write the o_proj input.
-
-        The source vector maps each packed row to its row in out_b, or
-        contains -1 when out_a is already the complete answer. An fp8
-        model gets FP8 rows and their scales; one 128-value FP8 group
-        is one attention head. A bf16 model gets bf16 rows and None.
-        """
         n, heads, dim = out_a.shape
         gpb = 4
         if heads % gpb:
@@ -1192,7 +1044,6 @@ class Engine:
 
 
     def norm_quant(self, hidden, norm, residual=None):
-        """RMS-normed, quantized GEMM input; adds the residual first when given."""
         if residual is None:
             return self.quant(self.rms_norm(hidden, norm))
         if self.kernels == "quail":
@@ -1200,23 +1051,16 @@ class Engine:
         return self.vllm_norm_quant(hidden, norm, residual)
 
     def activation_quant(self, gate_up):
-        """SiLU-gated product of the two gate_up halves, quantized."""
         if self.kernels == "quail":
             return self.custom_silu_quant(gate_up)
         return self.vllm_silu_quant(gate_up)
 
     def qk_norm_rope(self, qkv, positions, attn):
-        """Per-head normed and rotated q and k from the fused qkv output."""
         if self.kernels == "quail":
             return self.custom_qk_norm_rope(qkv, positions, attn)
         return self.vllm_qk_norm_rope(qkv, positions, attn)
 
     def attention(self, q, k, v, chunk, *, output=None):
-        """Attention over the chunk and the arena; the quantized o_proj input.
-
-        The chunk carries the path it was packed for. q, k, and v are
-        the flat per-row projections at this engine's head geometry.
-        """
         n = q.shape[0]
         H, KH, D = self.num_q_heads, self.num_kv_heads, self.head_dim
         q3 = q.view(n, H, D)
@@ -1258,7 +1102,6 @@ class Engine:
 
     def _flashinfer_paged(self, q3, kp, vp, metadata, *, causal,
                           softmax_scale, window, output=None):
-        """Run paged attention with a FlashInfer plan shared across layers."""
         import numpy as np
         from flashinfer import BatchPrefillWithPagedKVCacheWrapper
 
@@ -1299,13 +1142,6 @@ class Engine:
     def triton_paged(self, q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k,
                       block_table, *, softmax_scale=None, window=None,
                       output=None):
-        """Causal paged attention for short queries via Triton split-KV.
-
-        Blackwell's head-256 FA4 kernel splits neither the KV nor the query
-        heads that share a KV head, so one-token rows run 3-5x slower. Dynamic
-        splitting saturates all SMs across batch sizes without mid-query
-        Triton compilations.
-        """
         workspace = getattr(self, "_triton_segments", None)
         if workspace is None:
             workspace = self._triton_segments = {}
@@ -1316,12 +1152,6 @@ class Engine:
 
     def _paged(self, q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k, block_table, *,
                causal, softmax_scale=None, window=None, metadata=None, output=None):
-        """One paged attention call.
-
-        FlashAttention 3, or FlashAttention 4 when the head is wider
-        than it takes. A 512-wide head on a GPU that selects
-        FlashAttention 4 runs through FlashInfer CUDA attention.
-        """
         if self.fa_version == 4 and q3.shape[-1] == 512:
             return self._flashinfer_paged(
                 q3, kp, vp, metadata, causal=causal,
@@ -1342,11 +1172,6 @@ class Engine:
         return out
 
     def attention_tree(self, q3, k3, v3, meta, *, output=None):
-        """The tree attention path: two calls, then one fused merge.
-
-        Takes (rows, heads, dim) tensors and returns the input pair
-        for o_proj. Canvas rows are not packed for this path.
-        """
         n, H, D = q3.shape
         layer = meta["layer"]
         if meta.get("canvas") is not None:
@@ -1388,15 +1213,6 @@ class Engine:
         return q_out, scales
 
     def attention_shared(self, q3, k3, v3, meta, *, output=None):
-        """The unified call, plus one stacked read of shared pages, merged.
-
-        Every row reads its own pages in the causal paged call, after
-        its KV is written there. The rows of each group of branches
-        then read the group's shared pages once, together, in a
-        non-causal paged call, and each such row's two results merge by
-        their log-sum-exp weights. Takes (rows, heads, dim) tensors and
-        returns the input pair for o_proj.
-        """
         layer = meta["layer"]
         unified, shared = meta["unified"], meta["shared"]
         self.write_kv(k3, v3, meta)
@@ -1416,41 +1232,12 @@ class Engine:
         return q_out, scales
 
     def _pool(self, layer, tables):
-        """The block tables a layer reads: the sliding pool's on a sliding layer."""
         if tables is None or layer not in self.arena.sliding_layers:
             return tables
         return tables.get("sliding") or tables
 
     def attention_unified(self, q3, k3, v3, meta, *, softmax_scale=None,
                           window=None, output=None):
-        """Write current KV to its cache slots, then one paged attention call.
-
-        The call reads retained and current KV together. It is causal
-        unless the chunk was packed with a non-causal mask, in which
-        each row reads every key of its sequence. Takes (rows, heads,
-        dim) tensors and returns (rows, heads * dim).
-
-        When meta["unified"] is None (no arena pages), falls back to
-        a plain varlen causal call with no scatter or paged read.
-
-        Canvas rows (meta["canvas"]) get a second, non-causal call
-        over the same KV: each canvas row sees its whole prompt and
-        every row of its own canvas. Its result replaces the causal
-        call's rows. A one-row canvas is the last row of its causal
-        segment, which already sees the whole prompt, so it skips the
-        second call.
-
-        Args:
-            q3: Queries, (rows, heads, dim).
-            k3: Keys, (rows, KV heads, dim), contiguous.
-            v3: Values, (rows, KV heads, dim), contiguous.
-            meta: The chunk's attention bookkeeping from pack_chunk.
-            softmax_scale: Attention logit scale; None is 1/sqrt(dim).
-            window: Sliding window in tokens, or None for full
-                attention. Causal rows see `window` keys behind them;
-                canvas rows see `window` keys on either side.
-            output: Optional persistent BF16 attention output, (rows, heads, dim).
-        """
         n = q3.shape[0]
         layer = meta["layer"]
         unified = meta["unified"]

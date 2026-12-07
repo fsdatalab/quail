@@ -1,5 +1,3 @@
-"""Capabilities and entry points for the Quail engine."""
-
 from __future__ import annotations
 
 import os
@@ -17,8 +15,6 @@ from quail.specs import DEVICES, SupportResult
 
 
 class QuailBackend:
-    """Start Quail model execution; the Rust planner plans its queries."""
-
     name = "quail"
     engine_name = "quail"
     runtime_package = "vllm==0.29.0"
@@ -58,25 +54,11 @@ class QuailBackend:
         return QuailModelExecution(context)
 
     def workers(self, config):
-        """Return the GPUs' workers for a session's configuration."""
         return quail_workers(config.model, config.device, config.backend,
                              config.gpus)
 
     def report_region(self, plan, ran: list, boots: list, seconds: float,
                       device) -> dict:
-        """Report a region's run on workers that Rust drove.
-
-        Args:
-            plan: The region's physical plan.
-            ran: Per worker, what it ran: its counters as JSON and its
-                nodes' output tables.
-            boots: Each worker's boot record.
-            seconds: Seconds the region took on the workers.
-            device: The GPUs' device spec.
-
-        Returns:
-            The run's report, with its outputs under "_outputs".
-        """
         report = region_report(plan.graph, ran, seconds, device, gpus=plan.gpus,
                                gpu_timing=plan.settings.get("gpu_timing", False))
         boot = boot_record(boots)
@@ -84,5 +66,4 @@ class QuailBackend:
         return report
 
     def release_request(self, state) -> None:
-        """Release the GPU processes and the model loaded for one configuration."""
         release_quail_request(state)

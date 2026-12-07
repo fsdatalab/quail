@@ -1,14 +1,3 @@
-"""Qwen4 MoE forward pass over the vendored vLLM model weights.
-
-Layers alternate three Gated DeltaNet layers and one Qwen Sparse
-Attention (QSA) layer across four HyperConnection (HC) residual streams,
-each followed by a 256-expert FP8 MoE block with a gated BF16 shared
-expert. Layer 2 (index 1) folds a host-offloaded 20B N-gram embedding
-table (PLE) into the four streams via a gated projection and dilated
-short convolution. The final HyperConnection mixer collapses the four
-streams into the output hidden state for the LM head.
-"""
-
 from __future__ import annotations
 
 import math
@@ -272,8 +261,6 @@ def _select_final_block(block_output, final):
 
 
 class Qwen4Pipeline(ModelPipeline):
-    """Forward pass for Qwen4 MoE hybrid checkpoints (GDN + QSA + PLE + HC)."""
-
     needs_pages = True
     tree_attention = False
     warm_row_classes = False
@@ -443,7 +430,6 @@ class Qwen4Pipeline(ModelPipeline):
                     index_proj.weight = None
 
     def convolutions(self):
-        """Return the GDN convolution weights and activation used by this model."""
         conv = self.gdn_layer.linear_attn.conv1d
         return ((conv.weight.squeeze(1), conv.bias, True),)
 
@@ -1576,7 +1562,6 @@ class Qwen4Pipeline(ModelPipeline):
         return mlp(x)
 
     def forward_context(self, num_tokens):
-        """Enter vLLM's config and MoE forward context."""
         stack = ExitStack()
         if self.vllm_config is not None:
             from vllm.config import set_current_vllm_config
@@ -1657,7 +1642,6 @@ class Qwen4Pipeline(ModelPipeline):
         return sample_hidden
 
     def prepare_graph_chunk(self, chunk) -> None:
-        """Prepare PLE/QSA state and launch PLE UVA prefetch before graph replay."""
         phases = chunk.meta.get("gdn")
         if phases is None:
             raise ValueError(
@@ -1670,7 +1654,6 @@ class Qwen4Pipeline(ModelPipeline):
         self._graph_ple_prefetched = self._start_ple_prefetch(chunk.input_ids, phases)
 
     def boundary(self, num_tokens, device) -> dict:
-        """Row-major tensors passed between captured pieces and eager mixers."""
         import torch
 
         spec = self.spec
@@ -1743,7 +1726,6 @@ class Qwen4Pipeline(ModelPipeline):
         buffers.write_kv(self.engine, buffers.k, buffers.v, index)
 
     def piece(self, index, buffers) -> None:
-        """Captured dense/HC/MoE work before layer index's token mixer."""
         import torch
 
         if index == 0:
@@ -1795,7 +1777,6 @@ class Qwen4Pipeline(ModelPipeline):
         self._project_mixer_into(index, layer, x, buffers)
 
     def mixer(self, index, buffers, chunk) -> None:
-        """Run layer index's PLE/GDN/QSA mixer eagerly over real rows."""
         n = chunk.tokens
         layer = self.layers[index]
         phases = chunk.meta["gdn"]

@@ -1,5 +1,3 @@
-"""vLLM engine adapter and the vLLM request backends."""
-
 from __future__ import annotations
 
 import os
@@ -23,23 +21,6 @@ MAX_MODEL_LEN = -1
 
 def gpu_memory_utilization(device: DeviceSpec | None,
                            model: ModelSpec) -> float:
-    """Return the fraction of device memory vLLM may use.
-
-    The default is ``GPU_MEMORY_UTILIZATION``. A model that sets
-    ``vllm_reserve_bytes`` lowers the fraction so at least that many
-    bytes stay outside the pool.
-
-    Args:
-        device: The device the engine boots on. Required when the
-            model sets a reserve.
-        model: The model spec.
-
-    Returns:
-        The ``gpu_memory_utilization`` value for ``LLM``.
-
-    Raises:
-        ValueError: The model sets a reserve and ``device`` is missing.
-    """
     if not model.vllm_reserve_bytes:
         return GPU_MEMORY_UTILIZATION
     if device is None:
@@ -55,13 +36,6 @@ NGRAM_SPECULATIVE_TOKENS = 5
 
 
 def register_gigatoken() -> None:
-    """Register Gigatoken as vLLM's "gigatoken" tokenizer mode.
-
-    vLLM's engine core runs in a spawned process, which has its own
-    registries, so this is also a vLLM general plugin
-    (pyproject.toml's vllm.general_plugins entry point), which vLLM
-    loads in every process it starts.
-    """
     from vllm.renderers.registry import RENDERER_REGISTRY
     from vllm.tokenizers import TokenizerRegistry
 
@@ -74,11 +48,8 @@ def register_gigatoken() -> None:
 
 
 class GigatokenVLLMTokenizer:
-    """Load Gigatoken through vLLM's tokenizer registry."""
-
     @classmethod
     def from_pretrained(cls, path_or_repo_id, *_args, **kwargs):
-        """Return Gigatoken with the Hugging Face tokenizer interface."""
         from gigatoken import Tokenizer
 
         truncation_side = kwargs.pop("truncation_side", "left")
@@ -94,7 +65,6 @@ class GigatokenVLLMTokenizer:
 
 @contextmanager
 def engine_environment(spec):
-    """Scope vLLM's process selection to construction of one engine."""
     from vllm import envs
 
     settings = {}
@@ -121,11 +91,6 @@ def engine_environment(spec):
 
 @contextmanager
 def diffusion_canvas(spec):
-    """Initialize a one-token vLLM canvas with Quail's fixed token.
-
-    Yields:
-        The initial canvas token IDs, or an empty tuple for other models.
-    """
     if spec.canvas_tokens != 1:
         yield ()
         return
@@ -175,7 +140,6 @@ def _capacity(llm) -> dict:
 
 
 def diffusion_kwargs(spec) -> dict:
-    """Set the canvas length and denoising limit through the public API."""
     if not spec.canvas_tokens:
         return {}
     diffusion = {"canvas_length": spec.canvas_tokens}
@@ -187,12 +151,6 @@ def diffusion_kwargs(spec) -> dict:
 
 
 def text_only_kwargs(spec) -> dict:
-    """Turn off video inputs of a checkpoint with a vision tower.
-
-    Image inputs stay off unless ``QUAIL_VLLM_IMAGES`` is set: an engine
-    that takes images profiles its vision encoder and reserves its cache,
-    and its image processor needs the checkpoint's own tokenizer.
-    """
     if not spec.vision_tower:
         return {}
     if os.environ.get("QUAIL_VLLM_IMAGES"):
@@ -202,11 +160,6 @@ def text_only_kwargs(spec) -> dict:
 
 
 def sampling_kwargs(allowed_ids: list[int], canvas_tokens: int = 0) -> dict:
-    """Set public sampling options for the model's answer format.
-
-    Diffusion sampling rejects temperature and allowed_token_ids.
-    One canvas token uses returned scores; longer canvases use text.
-    """
     if canvas_tokens == 1:
         return {"max_tokens": 1, "logprobs": DIFFUSION_LOGPROBS,
                 "detokenize": False}
@@ -217,8 +170,6 @@ def sampling_kwargs(allowed_ids: list[int], canvas_tokens: int = 0) -> dict:
 
 
 class VLLMClient:
-    """The request operations the backends need from one vLLM LLM."""
-
     accepts_text = True
 
     def __init__(self, llm, capacity: dict):
@@ -233,7 +184,6 @@ class VLLMClient:
         return self.llm._preprocess_cmpl_one(self._prompt(prompt))
 
     def image_pad_id(self) -> int:
-        """The id of the model's ``<|image_pad|>`` token."""
         return self.llm.get_tokenizer().convert_tokens_to_ids("<|image_pad|>")
 
     def generate(self, prompts, sampling_params, use_tqdm=False):
@@ -241,13 +191,6 @@ class VLLMClient:
                                  sampling_params, use_tqdm=use_tqdm)
 
     def decode_params(self, max_tokens: int, stop=None):
-        """Build sampling parameters for greedy text generation.
-
-        Args:
-            max_tokens: The most tokens to generate.
-            stop: Optional strings that end the generation; the text
-                returned excludes the string that stopped it.
-        """
         from vllm import SamplingParams
 
         return SamplingParams(max_tokens=max_tokens, temperature=0.0,
@@ -257,14 +200,12 @@ class VLLMClient:
         return self.llm.reset_prefix_cache()
 
     def close(self):
-        """Stop the engine and its workers."""
         self.llm.llm_engine.engine_core.shutdown()
         self.llm = None
 
     def run_filter_sequence(self, sampling_params, body_ids, question_ids,
                          read_answer, *, tag="q", body_texts=None,
                          question_texts=None):
-        """Pipeline filter stages through the engine's step loop."""
         return run_filter_sequence(
             self.llm.llm_engine,
             sampling_params,
@@ -283,10 +224,6 @@ class VLLMClient:
     def run_extract_fields(self, sampling_params, body_ids, tail_ids, *,
                            answer_tokens, tag="x", body_texts=None,
                            tail_texts=None):
-        """Decode the answers of each document through the engine's step loop.
-
-        sampling_params is one setting for every field, or one per field.
-        """
         return run_extract_fields(
             self.llm.llm_engine,
             sampling_params,
@@ -304,8 +241,6 @@ class VLLMClient:
 
 
 class VLLMEngine:
-    """Boot vLLM for a request backend, with Quail's tuned engine settings."""
-
     kind = "vllm"
     label = "vLLM"
     reads_document_text = True
@@ -315,20 +250,6 @@ class VLLMEngine:
     roles = frozenset({"generative", "decision"})
 
     def llm_kwargs(self, spec, device: DeviceSpec | None = None) -> dict:
-        """Return the LLM constructor arguments beyond the model name.
-
-        A spec with its own chunk cap (a mixture-of-experts model)
-        batches at least that many tokens per step. A one-row-canvas
-        diffusion model runs more sequences per step than vLLM's
-        default for its 256-row canvas. Utilization is 0.91 unless
-        the model spec sets a reserve. ``max_model_len`` is -1, so
-        vLLM uses the model's context length when leftover KV holds
-        it and otherwise the longest length that fits.
-
-        Args:
-            spec: The model spec.
-            device: The device the engine boots on.
-        """
         batched = max(MAX_BATCHED_TOKENS, spec.chunk_cap_tokens)
         utilization = gpu_memory_utilization(device, spec)
         kwargs = {
@@ -362,14 +283,6 @@ class VLLMEngine:
     def boot(self, spec, allowed_ids: list[int],
              device: DeviceSpec | None = None, *,
              resources: ExitStack) -> tuple[dict, dict]:
-        """Load the spec's model and return its settings and boot record.
-
-        Args:
-            spec: The model to load.
-            allowed_ids: The token ids a filter answer may be.
-            device: Device used to calculate the memory reserve.
-            resources: Owns the engine; closing it stops the engine.
-        """
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
         if spec.role == "decision":
             from quail.baselines.vllm_decision import boot_decision
@@ -419,14 +332,6 @@ class VLLMEngine:
 
 
 class DefaultVLLMEngine(VLLMEngine):
-    """Boot vLLM with every engine setting at its default.
-
-    Only the model name is passed, as `vllm serve Qwen/Qwen3-4B-FP8`
-    would, plus the canvas a diffusion model's readout needs. The
-    engine kind differs from `VLLMEngine` so this engine never shares
-    a loaded model with the tuned vLLM backends.
-    """
-
     kind = "dumb_vllm"
     label = "vLLM with default settings"
 
@@ -435,14 +340,6 @@ class DefaultVLLMEngine(VLLMEngine):
 
 
 class NgramVLLMEngine(VLLMEngine):
-    """Boot tuned vLLM with n-gram speculation from the prompt.
-
-    vLLM drafts the next five tokens after a match of the last few
-    output tokens in the prompt, as in vLLM's documented example. The
-    engine kind differs from `VLLMEngine` so a speculative engine never
-    shares a loaded model with the other tuned vLLM backends.
-    """
-
     kind = "ngram_vllm"
     label = "vLLM with n-gram speculation"
 
@@ -453,15 +350,6 @@ class NgramVLLMEngine(VLLMEngine):
 
 
 def speculative_config(value: str) -> dict:
-    """Return the vLLM speculation an experiment turns on.
-
-    Args:
-        value: "ngram:<tokens>", vLLM's n-gram drafts from the prompt
-            with that many draft tokens, from QUAIL_VLLM_SPECULATIVE.
-
-    Raises:
-        ValueError: The value is not ngram:<tokens>.
-    """
     method, _, tokens = value.partition(":")
     if method != "ngram" or not tokens.isdigit() or int(tokens) < 1:
         raise ValueError(
@@ -471,7 +359,6 @@ def speculative_config(value: str) -> dict:
 
 
 def stock_vllm_backend() -> RequestBackend:
-    """Return stock vLLM with operator-at-a-time filter execution."""
     return RequestBackend(
         name="stock_vllm",
         engine=VLLMEngine(),
@@ -480,7 +367,6 @@ def stock_vllm_backend() -> RequestBackend:
 
 
 def pipelined_vllm_backend() -> RequestBackend:
-    """Return vLLM with per document filter and map pipelining."""
     return RequestBackend(
         name="pipelined_vllm",
         engine=VLLMEngine(),
@@ -490,7 +376,6 @@ def pipelined_vllm_backend() -> RequestBackend:
 
 
 def ngram_vllm_backend() -> RequestBackend:
-    """Return stock vLLM with n-gram speculation, operator-at-a-time filters."""
     return RequestBackend(
         name="ngram_vllm",
         engine=NgramVLLMEngine(),
@@ -499,7 +384,6 @@ def ngram_vllm_backend() -> RequestBackend:
 
 
 def shuffled_vllm_backend() -> RequestBackend:
-    """Return stock vLLM sending every map prompt in one call, in random order."""
     return RequestBackend(
         name="shuffled_vllm",
         engine=VLLMEngine(),
@@ -509,7 +393,6 @@ def shuffled_vllm_backend() -> RequestBackend:
 
 
 def dumb_vllm_backend() -> RequestBackend:
-    """Return vLLM at its default settings, operator-at-a-time filters."""
     return RequestBackend(
         name="dumb_vllm",
         engine=DefaultVLLMEngine(),

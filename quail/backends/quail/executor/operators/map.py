@@ -1,11 +1,3 @@
-"""AI.MAP branches in a region's GPU loop.
-
-The document runs the first map after the earlier stages keep it.
-Dependent anchors run the other maps at the same stage, borrowing the
-document's whole pages. Each branch decodes one row per pass. The
-document's stage is reported only after every branch's answer ends.
-"""
-
 from dataclasses import replace
 from itertools import groupby
 
@@ -27,8 +19,6 @@ from quail.execution.rows import Rows
 
 
 class NoAnswers:
-    """A readout for a stage whose answer comes from elsewhere: one 0 per row."""
-
     dtype = None
     trailing_rows = 1
     normalize = False
@@ -43,15 +33,12 @@ class NoAnswers:
 
 
 class MapOperator(ColumnOperator, ModelOperator):
-    """A chain's consecutive maps, decoded as branches at one stage."""
-
     combine = True
     attention = "unified"
     word = "map"
 
     @classmethod
     def build(cls, region, nodes, chain):
-        """Build the maps; each map's rows hold its own answers alone."""
         first = sum(len(operator.answer_limits) for operator in chain)
         return cls(region.query, nodes, region.document_ids(), first)
 
@@ -96,7 +83,6 @@ class MapOperator(ColumnOperator, ModelOperator):
             label=operator_label("maps", self.nodes))]
 
     def branch_inputs(self, prefixes, keys, tree, page_tokens, stage):
-        """Append dependent anchors and their direct document borrows."""
         num_anchors = len(prefixes)
         num_documents = len(self.ids)
         num_dependents = num_documents * (len(self.nodes) - 1)
@@ -130,7 +116,6 @@ class MapOperator(ColumnOperator, ModelOperator):
 
     @property
     def decoder(self):
-        """The region's MapDecoder, which writes the operator's answers."""
         return self._decoder
 
     @decoder.setter
@@ -140,7 +125,6 @@ class MapOperator(ColumnOperator, ModelOperator):
             anchor: self.first + q for anchor, (q, _) in self.branch_of.items()}
 
     def bind_decoder(self, decoder):
-        """Attach answer storage after the branch slots have been assigned."""
         self._decoder = decoder
         for q, slots in enumerate(self.slots):
             decoder.answer_slots[self.first + q] = slots
@@ -148,7 +132,6 @@ class MapOperator(ColumnOperator, ModelOperator):
                              for node in self.nodes)
 
     def _slots(self, q: int, documents) -> np.ndarray:
-        """The decoder slots of map q's answers over the documents."""
         documents = np.asarray(documents, dtype=np.int64)
         return self.slots[q, documents]
 
@@ -161,13 +144,11 @@ class MapOperator(ColumnOperator, ModelOperator):
         return tuple(node.spec.expected_answer_tokens for node in self.nodes)
 
     def settle(self, document, survived, row):
-        """Record that a branch's answer ended: one map's answer for a document."""
         q, position = self.branch_of.get(document, (None, None))
         if q is not None and self.asked[q][position]:
             self.finished.append((q, position))
 
     def take_finished(self):
-        """Return each map's rows whose answers ended since the last call."""
         finished, self.finished = self.finished, []
         if not finished or finished_rows() is None:
             return []
@@ -180,7 +161,6 @@ class MapOperator(ColumnOperator, ModelOperator):
         return tables
 
     def answer_rows(self, q, positions):
-        """The Rows of map q's answers over documents, by position."""
         spec = self.nodes[q].spec
         (values,) = self.column_values(q, positions)
         (alias,) = spec.aliases
@@ -188,7 +168,6 @@ class MapOperator(ColumnOperator, ModelOperator):
                     pa.table({spec.name: values}))
 
     def read_answers(self, every) -> int:
-        """Return the tokens the maps fed: their tails and their decode rows."""
         tails = sum(int(asked.sum()) * len(node.spec.prompt_token_parts[1])
                     for asked, node in zip(self.asked, self.nodes))
         rows = self.decoder.rows_fed[self.first:self.first + len(self.nodes)]
@@ -204,15 +183,12 @@ class MapOperator(ColumnOperator, ModelOperator):
         return (pa.array(texts, pa.string()),)
 
     def answered_positions(self, q):
-        """Return the documents whose rows answer q's table holds, by position."""
         return np.flatnonzero(self.asked[q])
 
     def answer_counts(self, q) -> dict:
-        """Return the operator's own counts of answer q, for its metrics."""
         return {}
 
     def close(self, fresh, spans, stats, offset) -> dict:
-        """Build each answer's table and attribute its GPU work."""
         own = [int(asked.sum()) * len(node.spec.prompt_token_parts[1]) + fed
                for asked, node, fed in zip(self.asked, self.nodes, self.fed)]
         for q, node in enumerate(self.nodes):
@@ -260,16 +236,6 @@ class MapOperator(ColumnOperator, ModelOperator):
 
 
 def admission_metrics(stats) -> dict:
-    """Headroom and per-pass work metrics of the map's run, for its first map.
-
-    headroom_granted_pages is the mean headroom an admitted answer was
-    given; headroom_granted_share the share given any;
-    headroom_running_pages the mean headroom running answers held when
-    the curves were rebuilt; and headroom_partial_admissions the
-    admissions that committed only some of a document's waiting answers.
-    The pass_ metrics count rounds and the tokens, attention pairs, and KV
-    tokens read in them, with their SoL seconds.
-    """
     granted = np.asarray(stats.get("headroom_granted", []), dtype=float)
     trace = stats.get("headroom_trace", [])
     answers = sum(entry[3] for entry in trace)
@@ -290,8 +256,6 @@ def admission_metrics(stats) -> dict:
 
 
 class AnswerBranches(MapOperator):
-    """Adjacent map and extraction fields sharing one branching stage."""
-
     def __init__(self, operators):
         self.operators = operators
         first = operators[0]
@@ -301,7 +265,6 @@ class AnswerBranches(MapOperator):
         self.asked = [asked for operator in operators for asked in operator.asked]
 
     def settle(self, document, survived, row):
-        """Record a branch's ended answer in the operator whose map it is."""
         q, position = self.branch_of.get(document, (None, None))
         if q is None or not self.asked[q][position]:
             return
@@ -351,7 +314,6 @@ class AnswerBranches(MapOperator):
 
 
 def branch_operators(operators):
-    """Coalesce adjacent answer operators without crossing dependent conditions."""
     combined = []
     for answers, group in groupby(
             operators, lambda operator: isinstance(operator, MapOperator)

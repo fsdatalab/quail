@@ -1,5 +1,3 @@
-"""Model specs for Qwen3 checkpoints, read from their config.json."""
-
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -18,39 +16,6 @@ FP8_BLOCK = [128, 128]
 def qwen3_spec(name: str, hf_name: str, revision: str = "", *,
                config: dict | str | Path | None = None,
                config_file: str = "config.json", **fields) -> ModelSpec:
-    """Build a ModelSpec for a Qwen3 checkpoint from its config.json.
-
-    For example, imagine registering a Qwen3 fine-tune that Quail does
-    not ship a spec for:
-
-        spec = qwen3_spec("my-qwen3-1.7b", "Org/My-Qwen3-1.7B",
-                          revision="<commit hash>")
-        registry.register_model(spec)
-
-    `params` counts the weights every token multiplies: the attention
-    and MLP projections and the norms, without the embedding table or
-    the output head, which only reads its TRUE and FALSE rows.
-    `w_mem_bytes` adds the bf16 embedding table, and the output head
-    when it is not tied to the embeddings, to the projection bytes.
-
-    Args:
-        name: The `model=` value the spec is registered under.
-        hf_name: The Hugging Face repo id of the checkpoint.
-        revision: The pinned hub commit hash; "" tracks the default branch.
-        config: The parsed config.json, or a path to it. None downloads
-            `config_file` from `hf_name` at `revision`.
-        config_file: The config's path inside the repo.
-        **fields: ModelSpec fields to set after the derived ones, such
-            as a measured `w_mem_bytes` or a `chunk_cap_tokens`.
-
-    Returns:
-        The ModelSpec.
-
-    Raises:
-        ValueError: The config is not a Qwen3 decoder, slides its
-            attention window, stores a dtype other than bfloat16, or
-            quantizes weights in a layout the executor does not read.
-    """
     config = _read_config(hf_name, revision, config, config_file)
     if config.get("model_type") != "qwen3":
         raise ValueError(

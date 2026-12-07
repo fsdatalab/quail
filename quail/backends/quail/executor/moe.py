@@ -1,8 +1,4 @@
-"""FP8 experts with fused input and activation quantization."""
-
-
 def init_moe_workspace():
-    """Initialize reusable GPU buffers for vLLM's expert kernels."""
     import torch
     from vllm.v1.worker import workspace
 
@@ -11,8 +7,6 @@ def init_moe_workspace():
 
 
 class FP8Experts:
-    """Run vLLM's routed matrix multiplications on prequantized input."""
-
     def __init__(self, module, engine):
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
         from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
@@ -40,7 +34,6 @@ class FP8Experts:
                              "with dynamic per-token scales and GELU gating")
 
     def __call__(self, inputs, scales, logits):
-        """Return expert output valid until the next workspace allocation."""
         import triton.language as tl
         from vllm import _custom_ops as ops
         from vllm.model_executor.layers.fused_moe.fused_moe import (

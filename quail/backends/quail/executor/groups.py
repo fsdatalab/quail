@@ -1,5 +1,3 @@
-"""Layer-group page layouts for answer decoding."""
-
 from dataclasses import replace
 
 import numpy as np
@@ -8,14 +6,11 @@ from quail.backends.quail.executor.chunk import DecodeRows, decode_groups
 
 
 class SlidingAttentionGroup:
-    """Sliding-pool decode tables with each document's retained window origin."""
-
     def __init__(self, arena, keys):
         self.arena = arena
         self.keys = keys
 
     def decode(self, rows):
-        """Build sliding reads and writes without full-pool page identities."""
         slots, inverse = np.unique(rows.slots, return_inverse=True)
         pages = [self.arena.owned_sliding_pages(self.keys[slot]) for slot in slots]
         starts = np.array([self.arena.sliding_start(self.keys[slot])
@@ -33,14 +28,11 @@ class SlidingAttentionGroup:
 
 
 class StateGroup:
-    """Checkpoint metadata for committed tokens and speculative suffixes."""
-
     def __init__(self, arena, keys):
         self.arena = arena
         self.keys = keys
 
     def replays(self, rows):
-        """Return accepted draft spans not yet present in the extension state."""
         if rows is None:
             return []
         spans = []
@@ -58,7 +50,6 @@ class StateGroup:
         return spans
 
     def decode(self, rows, row0):
-        """Describe state reads, committing the chosen input but not draft tokens."""
         groups = []
         offsets = rows.sequence_offsets
         for begin, end in zip(offsets[:-1], offsets[1:]):
@@ -72,8 +63,6 @@ class StateGroup:
 
 
 class FullAttentionGroup:
-    """Full-attention page tables and borrowed-prefix reads by answer slot."""
-
     def __init__(self, num_slots, page_tokens):
         self.page_tokens = page_tokens
         self.pages = np.zeros((num_slots, 1), dtype=np.int32)
@@ -83,7 +72,6 @@ class FullAttentionGroup:
         self.lead = np.zeros(num_slots, dtype=np.int64)
 
     def start(self, document, pages, parent, shared_tokens):
-        """Bind a branch to its pages and borrowed document prefix."""
         self.set_pages(document, pages)
         self.parent[document] = document
         self.borrowed[document] = 0
@@ -94,7 +82,6 @@ class FullAttentionGroup:
             self.lead[parent] = max(self.lead[parent], shared_tokens)
 
     def set_pages(self, document, pages):
-        """Update one slot's table after allocation or growth."""
         pages = np.asarray(pages, dtype=np.int32)
         if len(pages) > self.pages.shape[1]:
             wider = np.zeros((len(self.parent), len(pages)), dtype=np.int32)
@@ -104,7 +91,6 @@ class FullAttentionGroup:
         self.num_pages[document] = len(pages)
 
     def add_pages(self, documents, pages) -> None:
-        """Append one page to each listed slot's table."""
         width = int(self.num_pages[documents].max()) + 1
         if width > self.pages.shape[1]:
             wider = np.zeros((len(self.parent), width), dtype=np.int32)
@@ -114,7 +100,6 @@ class FullAttentionGroup:
         self.num_pages[documents] += 1
 
     def detach(self, document):
-        """Forget sharing identities after a branch is evicted."""
         children = np.flatnonzero(self.parent == document)
         self.parent[children] = children
         self.borrowed[children] = 0
@@ -125,7 +110,6 @@ class FullAttentionGroup:
         return np.union1d(children, [document])
 
     def rows(self, running, positions, share):
-        """Build scatter rows and private and shared attention reads."""
         page = positions // self.page_tokens
         if (page >= self.num_pages[running]).any():
             raise AssertionError("an answer's row is past its pages")

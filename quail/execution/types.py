@@ -1,5 +1,3 @@
-"""Internal physical execution data types."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -24,8 +22,6 @@ from quail.physical import (
 
 @dataclass(frozen=True)
 class TokenizedInput:
-    """A random access sequence of tokenized documents."""
-
     documents: Sequence
     texts: Sequence | None = None
 
@@ -43,21 +39,11 @@ class TokenizedInput:
 
 
 def document_input(tokens, texts=None) -> TokenizedInput:
-    """Build one physical input from a token document sequence."""
     return TokenizedInput(decode_token_documents(tokens), texts)
 
 
 @dataclass(frozen=True)
 class PhysicalRequest:
-    """A physical plan, its token input bindings, and its relations.
-
-    relations holds one value table per alias a HashJoin or an apply()
-    function reads, keyed ``columns:<alias>``; see quail.common.pairs.
-    source_rows holds, by alias, the row in the registered table of each
-    document of a scan that reads some of the table's rows, found by the
-    table's id column.
-    """
-
     plan: Mapping[str, Any]
     inputs: Mapping[str, TokenizedInput]
     relations: Mapping[str, pa.Table] = field(default_factory=dict)
@@ -80,21 +66,17 @@ class PhysicalRequest:
                 raise TypeError("execution relations must be Arrow tables")
 
     def column_tables(self) -> dict[str, pa.Table]:
-        """Return the value tables of the scans, by alias."""
         return {key[len(COLUMNS_PREFIX):]: table
                 for key, table in self.relations.items()
                 if key.startswith(COLUMNS_PREFIX)}
 
     @property
     def gpus(self) -> int:
-        """Return the GPU count selected by the physical plan."""
         return int(self.plan["gpus"])
 
 
 @dataclass(frozen=True)
 class PhysicalResponse:
-    """Arrow output relations and metrics from one physical plan."""
-
     outputs: Mapping[PortRef, pa.Table]
     metrics: Mapping[str, Any]
 
@@ -108,7 +90,6 @@ class PhysicalResponse:
             raise TypeError("execution metrics must be a mapping")
 
     def output(self, node_id: str, port: str) -> pa.Table:
-        """Return one physical output relation."""
         try:
             return self.outputs[PortRef(node_id, port)]
         except KeyError as error:
@@ -117,12 +98,6 @@ class PhysicalResponse:
 
 
 def join_answers_table(value: Mapping[str, Any]) -> pa.Table:
-    """Build the join answer table without visiting pairs in Python.
-
-    A join can hold tens of millions of pairs. Python visits the
-    anchors; the pairs are concatenated across anchors and converted by
-    Arrow, and the partner ids come from one take.
-    """
     anchor = str(value["anchor"])
     partners = tuple(value["partners"])
     anchor_map = value["anchor_index"]
@@ -153,7 +128,6 @@ def join_answers_table(value: Mapping[str, Any]) -> pa.Table:
 
 
 def output_table(node, port: OutputPort, value: Any) -> pa.Table:
-    """Return one output port's value as its Arrow relation."""
     if isinstance(value, Rows):
         return value.table()
     if isinstance(value, pa.Table):
@@ -168,7 +142,6 @@ def output_table(node, port: OutputPort, value: Any) -> pa.Table:
 
 
 def export_physical_outputs(graph: PhysicalGraph, run_result) -> dict:
-    """Convert physical node outputs from one run to Arrow relations."""
     outputs = {}
     for node in graph.nodes:
         if node.node_id not in run_result.nodes:

@@ -1,10 +1,3 @@
-"""Build one chunk's tensors and stage its inputs for the forward pass.
-
-The admission scheduler in pack.py selects the groups. This module lays out
-those groups for attention, KV writes, and answer readouts. Torch is supplied
-by the caller so importing the executor does not load it.
-"""
-
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -16,7 +9,6 @@ from quail.backends.quail.executor.gdn import plan_phases
 
 
 def decode_groups(slots, parent, borrowed, lead):
-    """Return each decode row's shared-read group and shared prefix length."""
     parents = parent[slots]
     as_child = np.where(borrowed[slots] == lead[parents], borrowed[slots], 0)
     as_parent = lead[slots]
@@ -29,36 +21,6 @@ def decode_groups(slots, parent, borrowed, lead):
 
 @dataclass
 class Chunk:
-    """Token tensors and attention metadata for one packed forward pass.
-
-    Attributes:
-        input_ids: Token ids, one per packed row, on the GPU.
-        positions: Rotary position of each row.
-        final_indices: Rows whose hidden state feeds the answer readout.
-        meta: Attention-path bookkeeping built by pack_chunk: the layer
-            counter, KV scatter maps, block tables, and sequence bounds.
-        attention_mode: "unified" or "tree", the path the packer laid
-            the chunk out for.
-        tokens: Rows in the chunk.
-        layout: (arena key, suffix count) per group in chunk order.
-        row_spans: (arena key, first row, first suffix row, end row) per
-            group in chunk order; a pipeline's forward hook reads them.
-        temporary_keys: Arena keys the loop frees after the forward pass.
-        fresh_keys: Keys whose prefix this chunk computes; the loop
-            trims their sliding pages after the pass.
-        rows_per_answer: Rows of final_indices each answer takes, one
-            entry per suffix in chunk order, when some suffix reads
-            more than its last row; None when every answer is one row.
-        decode_rows: The DecodeRows packed after the groups, or None.
-            Their rows come last in the chunk and in final_indices.
-        rotary: Each row's rotary position where it is not its
-            position: (3, rows) for a chunk with image tokens, or
-            (rows,) for rows after an image; None otherwise.
-        host_ids: The token ids on the host, when the packer kept them;
-            decode rows hold placeholders.
-        host_positions: The positions on the host, likewise.
-    """
-
     input_ids: Any
     positions: Any
     final_indices: Any
@@ -78,34 +40,6 @@ class Chunk:
 
 @dataclass
 class DecodeRows:
-    """Running answers' token and copy-draft rows after a chunk's groups.
-
-    Each row feeds a chosen or drafted token, writes its KV into the
-    answer's own pages, and reads those pages through its position in
-    one causal paged attention call. Slots repeat for copy drafts.
-
-    The branches of one document may read its shared pages together:
-    then each such row reads only its own pages in the causal call,
-    and its group's rows read the shared pages once, stacked, in a
-    second call whose result is merged into theirs.
-
-    Attributes:
-        positions: Rotary position of each row, which is also where its
-            KV is written in the answer's sequence.
-        write_rows: Arena row each row's KV is written to.
-        page_table: Per row, the answer's page ids in logical order,
-            padded on the right.
-        slots: Per row, where its input token sits in the token buffer.
-        own_table: Per row, the pages its causal call reads: its pages
-            past the shared ones, or all of them.
-        own_lengths: Per row, the KV tokens its causal call reads.
-        shared_rows: The rows that read shared pages, grouped, or an
-            empty array.
-        shared_cu: Cumulative row counts of the groups, from 0.
-        shared_table: Per group, its shared pages.
-        shared_used: Per group, its shared tokens.
-    """
-
     positions: np.ndarray
     write_rows: np.ndarray
     page_table: np.ndarray
@@ -123,7 +57,6 @@ class DecodeRows:
 
     @property
     def sequence_offsets(self) -> np.ndarray:
-        """Return bounds of consecutive positions belonging to the same slot."""
         if not len(self):
             return np.zeros(1, dtype=np.int64)
         starts = np.flatnonzero(
@@ -134,15 +67,10 @@ class DecodeRows:
 
 
 class ArenaFullError(RuntimeError):
-    """The KV arena has too few free pages to pack the chunk."""
+    pass
 
 
 class BorrowStateMissingError(ArenaFullError):
-    """A borrower's parent holds no state at the length it borrows.
-
-    The borrower can compute its whole prefix instead.
-    """
-
     def __init__(self, key, message):
         super().__init__(message)
         self.key = key
@@ -155,7 +83,6 @@ def _tick(timing, key, t0):
 
 
 def _concatenate(parts):
-    """Join int64 arrays, or give an empty one when there is nothing to join."""
     return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
 
 
@@ -163,13 +90,6 @@ _ONE = np.ones(1, dtype=np.int64)
 
 
 class _Rows:
-    """Row numbers gathered in order as runs and arrays, joined once.
-
-    A run is first, first + 1, ..., first + count - 1. Consecutive runs
-    are expanded together when the rows are joined, so a chunk of many
-    groups makes one array, not one per group.
-    """
-
     def __init__(self):
         self.parts = []
 
@@ -177,15 +97,12 @@ class _Rows:
         return bool(self.parts)
 
     def run(self, first, count):
-        """Add the count rows that start at first."""
         self.parts.append((first, count))
 
     def append(self, rows):
-        """Add an array of rows."""
         self.parts.append(rows)
 
     def joined(self):
-        """Return every row added so far, in order, as one int64 array."""
         arrays, firsts, counts = [], [], []
 
         def expand():
@@ -212,11 +129,6 @@ class _Rows:
 
 
 def _staged(torch, data, dtype, pinned=True):
-    """Copy host data to the device.
-
-    With pinned=True the copy goes through pinned memory and does not
-    block; with pinned=False it is a pageable, blocking copy.
-    """
     if isinstance(data, np.ndarray):
         data = torch.as_tensor(data, dtype=dtype)
     if torch.is_tensor(data):
@@ -239,7 +151,6 @@ def _token_parts(sequence):
 
 
 def _int64(part):
-    """Convert token values to an int64 array, avoiding copies when possible."""
     if hasattr(part, "arrow_array"):
         part = part.arrow_array.to_numpy(zero_copy_only=False)
     elif hasattr(part, "numpy") and not isinstance(part, np.ndarray):
@@ -248,15 +159,6 @@ def _int64(part):
 
 
 class Suffixes:
-    """Flattened suffix token sequences with their lengths and offsets.
-
-    Attributes:
-        ids: Every suffix's tokens back to back.
-        lengths: Tokens per suffix.
-        offsets: Where each suffix starts in ids, with a final entry
-            equal to the total.
-    """
-
     __slots__ = ("ids", "lengths", "offsets")
 
     def __init__(self, ids, lengths):
@@ -271,7 +173,6 @@ class Suffixes:
 
     @classmethod
     def of(cls, sequences):
-        """Flatten token sequences, each possibly made of parts."""
         lengths = [len(sequence) for sequence in sequences]
         arrays = [_int64(part) for sequence in sequences
                   for part in _token_parts(sequence) if len(part)]
@@ -287,13 +188,11 @@ class Suffixes:
             yield self.ids[start:end]
 
     def lengths_at(self, indices):
-        """Return suffix lengths at the given indices, in index order."""
         if isinstance(indices, range) and indices.step == 1:
             return self.lengths[indices.start:indices.stop]
         return self.lengths[np.asarray(indices, dtype=np.int64)]
 
     def take(self, indices):
-        """Return suffix token sequences at the given indices, in index order."""
         if isinstance(indices, range) and indices.step == 1:
             return Suffixes(
                 self.ids[self.offsets[indices.start]:self.offsets[indices.stop]],
@@ -311,16 +210,6 @@ STAGING_DEPTH = 4
 
 
 class InputStaging:
-    """Reuse CPU and GPU input buffers on the current CUDA stream.
-
-    Each name rotates through STAGING_DEPTH buffers. The CPU must not
-    overwrite a pinned buffer while its upload is pending, so it waits on
-    the buffer's last upload; with one buffer that upload belongs to the
-    pass just queued, and the host could never build more than one pass
-    ahead of the GPU. With a ring, the wait falls on an upload several
-    passes back, which has landed unless the host is that far ahead.
-    """
-
     def __init__(self, torch, device="cuda"):
         self.torch = torch
         self.device = device
@@ -356,11 +245,6 @@ class InputStaging:
 
 
 def _staged_token_parts(torch, sequences, total, pinned=True, staging=None):
-    """Copy the chunk's token parts into one GPU input tensor.
-
-    The parts are joined on the host first, so the chunk takes one
-    copy into pinned memory however many suffixes it packs.
-    """
     host = (torch.empty(total, dtype=torch.int64, pin_memory=pinned)
             if staging is None else staging.host("tokens", total, torch.int64))
     ids = joined_ids(sequences)
@@ -374,20 +258,12 @@ def _staged_token_parts(torch, sequences, total, pinned=True, staging=None):
 
 
 def joined_ids(sequences) -> np.ndarray:
-    """A chunk's token parts as one int64 array on the host."""
     arrays = [_int64(part) for sequence in sequences
               for part in _token_parts(sequence) if len(part)]
     return np.concatenate(arrays) if arrays else np.empty(0, dtype=np.int64)
 
 
 class _PoolView:
-    """Rows and pages owned by one KV key in one arena pool.
-
-    start is the logical row the pool's first page holds: 0 on the
-    every-token pool, the window origin on a trimmed key's sliding
-    pool.
-    """
-
     __slots__ = ("rows", "pages", "start")
 
     def __init__(self, rows, pages, start):
@@ -397,8 +273,6 @@ class _PoolView:
 
 
 class _PoolBuilder:
-    """KV scatter indices, block tables, and sequence lengths for one pool."""
-
     def __init__(self):
         self.page_rows = []
         self.lengths = []
@@ -413,7 +287,6 @@ class _PoolBuilder:
         self.lengths.append(kv_tokens)
 
     def add_block(self, rows: DecodeRows, r0: int):
-        """Add consecutive decode sequences, starting at input row r0."""
         offsets = rows.sequence_offsets
         first, last = offsets[:-1], offsets[1:] - 1
         if rows.own_table is None:
@@ -424,10 +297,6 @@ class _PoolBuilder:
         self.dst.append(rows.write_rows)
 
     def scatter_direct(self, view, r0, r1, logical_start):
-        """Map input rows to the key's KV pages at the given logical position.
-
-        Rows before the pool's start are not stored there.
-        """
         first = max(logical_start, view.start)
         skip = first - logical_start
         if r0 + skip >= r1:
@@ -437,7 +306,6 @@ class _PoolBuilder:
         self.dst.append(view.rows[offset:offset + (r1 - r0 - skip)].numpy())
 
     def scatter_suffix(self, view, temp, s0, s1, f, remainder, page_tokens):
-        """Map suffix rows to temporary pages and copy any retained partial page."""
         suffix_tokens = s1 - s0
         self.src.append(np.arange(s0, s1, dtype=np.int64))
         self.dst.append(temp.rows[remainder:remainder + suffix_tokens].numpy())
@@ -494,54 +362,6 @@ class _PoolBuilder:
 def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
                attention_mode, staging=None, canvas=(), answer_row=0,
                decode=None, mask="causal"):
-    """Pack scheduled document groups into tensors for one forward pass.
-
-    Groups remain in scheduler order. Each group contains key, prefix, f
-    (retained context length), and suffixes. Optional group fields are:
-
-    * start: First fresh token position, after any borrowed prefix KV.
-    * read_key: Parent key read by a single-suffix tree-attention group.
-    * write_suffix_tokens: Leading suffix tokens to retain in the key's KV.
-    * read_all_rows: Whether every suffix row feeds the answer readout.
-    * read_rows: Number of trailing rows to read from each suffix.
-    * single: Whether the prefix and sole suffix form one request.
-    * paths: Trie paths and ancestor rows from trie_paths(). The document
-      KV must already be resident.
-    * canvas: Per-group answer canvas tokens, overriding the default canvas.
-
-    Fresh groups without arena pages must have at most one suffix. Unified
-    attention cannot mix paged and unpaged groups. Canvas rows use unified
-    attention and their KV is not retained.
-
-    A non-causal mask (see attention.MASKS) reads each document whole:
-    no group borrows a prefix or keeps suffix KV, and a document and each
-    suffix are their own sequences, each row reading every row of its
-    sequence. It runs the unified path over paged groups only, with no
-    decode rows.
-
-    Args:
-        torch: Torch module.
-        arena: KV arena holding document pages.
-        groups: Scheduled group mappings with the fields described above.
-        timing: Optional mapping receiving elapsed packing times.
-        pinned: Whether host-to-device copies use pinned memory.
-        attention_mode: Attention path, either tree or unified.
-        staging: Optional reusable host and device transfer buffers.
-        canvas: Default diffusion answer canvas token IDs.
-        answer_row: Canvas row used for the answer when not reading all rows.
-        decode: DecodeRows to pack after the groups, or None. They run
-            the unified path; their input ids are placeholders the
-            caller fills on the GPU.
-        mask: The keys each row reads, one of attention.MASKS.
-
-    Returns:
-        A Chunk containing token tensors, attention metadata, and readout rows.
-
-    Raises:
-        ValueError: The attention path, mask, canvas row, or group layout
-            is invalid.
-        ArenaFullError: The arena has too few free pages for suffixes.
-    """
     def stage(name, values, dtype):
         if staging is not None:
             return staging.copy(name, values, dtype)

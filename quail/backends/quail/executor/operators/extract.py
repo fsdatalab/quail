@@ -1,6 +1,3 @@
-"""Run a chain's extractions and build their answer tables."""
-
-
 import numpy as np
 
 from quail.backends.quail.executor.extract.stages import ExtractionInputs
@@ -11,13 +8,6 @@ from quail.physical import AiExtract
 
 
 class ExtractOperator(MapOperator):
-    """Extraction fields decoded as document branches by MapDecoder.
-
-    Extractions alone show each document as the vocabulary encodes its
-    text, under the extraction's head; after other operators, under the
-    chain's head, so they read the KV those operators wrote.
-    """
-
     word = "extract"
 
     @classmethod
@@ -38,7 +28,6 @@ class ExtractOperator(MapOperator):
         return operator
 
     def layout(self, region):
-        """Extractions alone show their documents in their own prompts."""
         if not region.one_family:
             return None
         from quail.backends.quail.executor.region import RegionDocuments
@@ -77,7 +66,6 @@ class ExtractOperator(MapOperator):
                                [node.spec for node in self.nodes])
 
     def answer_rows(self, q, positions):
-        """The Rows of field q's answers and spans over documents, by position."""
         spec = self.nodes[q].spec
         values, spans = self.answers(q, positions)
         return extraction_rows(spec.alias, spec.name, spec.span_name,
@@ -88,11 +76,9 @@ class ExtractOperator(MapOperator):
         return self.decoder.output_answers(self.first + q, slots)
 
     def answered_positions(self, q):
-        """Return the documents the first field was asked: every field's rows."""
         return np.flatnonzero(self.asked[0])
 
     def answer_counts(self, q) -> dict:
-        """Return field q's unanswered documents, rounds, and draft counts."""
         index = self.first + q
         lengths = self.decoder.lengths[index][self.slots[q]]
         steps = self.decoder.steps[index][self.slots[q]]

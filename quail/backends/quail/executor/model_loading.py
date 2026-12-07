@@ -1,21 +1,3 @@
-"""Weight loading through vLLM's public surface.
-
-The checkpoint becomes vLLM's processed module - merged qkv and
-gate_up, fp8 weights and block scales laid out for DeepGEMM. No
-engine, no scheduler, no KV pool. vLLM is a library here (loader and
-kernels), nothing more.
-
-After load, only the TRUE/FALSE output rows are retained. The full
-output head is discarded; shared input embeddings remain available.
-
-A Decision 2.0 checkpoint keeps its Qwen3 backbone in a subfolder
-under its own tensor names; `engine_args` points vLLM at it.
-
-get_model reads tensor-parallel group objects. Those collectives are
-no-ops at world size 1, so this path installs single-rank stubs
-instead of starting NCCL or gloo.
-"""
-
 import json
 from pathlib import Path
 
@@ -25,36 +7,18 @@ from quail.specs.files import resolve_model_path
 
 
 def is_decision2(path) -> bool:
-    """Whether a checkpoint directory holds a Decision 2.0 package."""
     config = Path(path) / "config.json"
     return (config.is_file()
             and json.loads(config.read_text()).get("model_type") == "decision2")
 
 
 def is_qwen4(path) -> bool:
-    """Whether a checkpoint directory holds a Qwen4 MoE model."""
     config = Path(path) / "config.json"
     return (config.is_file()
             and json.loads(config.read_text()).get("model_type") == "qwen4_moe")
 
 
 def engine_args(path, architecture: str = "") -> dict:
-    """Return the vLLM EngineArgs that load the checkpoint at path.
-
-    A Decision 2.0 package keeps its Qwen3 backbone in backbone/, in
-    fp32 and without the `model.` tensor prefix; vLLM loads it as bf16
-    through a class that maps the names, which the caller registers
-    with `decision2.register_backbone()`. The tokenizer stays at the
-    package root.
-
-    A checkpoint whose text config names another dtype than its top
-    level loads in the text config's dtype.
-
-    Args:
-        path: The local checkpoint directory.
-        architecture: The registered class for a Decision 2.0 package;
-            empty uses the generative backbone class.
-    """
     if is_decision2(path):
         from quail.backends.quail.executor.models.decision2 import (
             BACKBONE_ARCHITECTURE,
@@ -80,8 +44,6 @@ def engine_args(path, architecture: str = "") -> dict:
 
 
 class _SingleRank:
-    """The group object get_model reads. Collectives are identity."""
-
     world_size = 1
     rank = 0
     rank_in_group = 0
@@ -157,15 +119,6 @@ def _install_single_rank_groups(torch):
 
 
 def retain_answer_head(torch, model, token_ids, head=None):
-    """Keep the TRUE/FALSE answer rows and the full output head in bf16.
-
-    Args:
-        torch: The torch module.
-        model: The loaded model.
-        token_ids: The answer token ids whose rows to keep.
-        head: The output head's weights, for a head the loaded module
-            stores packed; None reads the module's weight.
-    """
     allowed = tuple(sorted(set(token_ids)))
     if not allowed:
         raise ValueError("TRUE/FALSE token ids must not be empty")
@@ -188,17 +141,6 @@ NVFP4_GROUP = 16
 
 
 def dequantize_nvfp4(torch, packed, scale, global_scale, rows_per_step=8192):
-    """Return NVFP4 weights in bf16.
-
-    Args:
-        torch: The torch module.
-        packed: The (rows, columns / 2) uint8 weights, two E2M1 codes
-            per byte, the even column in the low four bits.
-        scale: The (rows, columns / 16) fp8 scale of each 16 columns.
-        global_scale: The weight's float32 scale.
-        rows_per_step: Rows dequantized at once, which bounds the
-            float32 scratch.
-    """
     rows = packed.shape[0]
     columns = 2 * packed.shape[1]
     values = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=packed.device)
@@ -215,17 +157,6 @@ def dequantize_nvfp4(torch, packed, scale, global_scale, rows_per_step=8192):
 
 
 def nvfp4_output_head(torch, model_path, device="cuda"):
-    """Return a ModelOpt checkpoint's NVFP4 output head in bf16.
-
-    Args:
-        torch: The torch module.
-        model_path: The local checkpoint directory.
-        device: The device to read and dequantize the head on.
-
-    Returns:
-        The (vocab, hidden) head, or None when the checkpoint does not
-        store its head in NVFP4.
-    """
     from safetensors import safe_open
 
     model_path = Path(model_path)
@@ -244,11 +175,6 @@ def nvfp4_output_head(torch, model_path, device="cuda"):
 
 
 def full_output_head(model):
-    """Return the whole output head for full-vocabulary log probabilities.
-
-    Raises:
-        ValueError: The model booted without keeping its head.
-    """
     head = getattr(model, "quail_full_head", None)
     if head is None:
         raise ValueError("this model's full output head was not kept")
@@ -256,7 +182,6 @@ def full_output_head(model):
 
 
 def answer_weights(model, token_ids):
-    """Return the retained rows for a query's answer token ids."""
     if tuple(token_ids) != model.quail_answer_token_ids:
         raise ValueError("Query answer token ids differ from the loaded "
                          "model's retained rows")
@@ -264,18 +189,6 @@ def answer_weights(model, token_ids):
 
 
 def keep_layers(torch, model, num_layers: int):
-    """Keep the first num_layers decoder layers in the forward pass.
-
-    The whole checkpoint is loaded first, then the module list is cut:
-    vLLM's load_weights maps every checkpoint tensor onto a parameter,
-    so a module list shorter than the checkpoint fails the load. The
-    cut does not release the dropped layers' memory: measured on
-    Qwen3.5-2B-Base, the memory after the cut is the full model's, so
-    something still references their weights.
-
-    Raises:
-        ValueError: The checkpoint has fewer than num_layers layers.
-    """
     text = getattr(model, "language_model", model)
     layers = text.model.layers
     if len(layers) < num_layers:
@@ -292,19 +205,6 @@ def load_model(model_name: str, revision: str | None = None, *,
                answer_token_ids, max_batched_tokens=None,
                moe_backend=None, text_only=False, images=False,
                num_layers=None, quantize_fp8=False):
-    """Load model weights and retain the answer rows and the full output head.
-
-    max_batched_tokens is the largest chunk the model will see. vLLM's
-    fused MoE kernels size their scratch buffers from it; a dense model
-    ignores it. moe_backend is passed through as vLLM's moe_backend
-    setting (see ModelSpec.moe_backend); None lets vLLM pick. text_only
-    takes no video input, for a checkpoint with a vision tower, and no
-    image input unless images is True, which loads its vision encoder.
-    num_layers keeps only the first decoder layers after the load, for a
-    spec that reads an intermediate layer's residual stream.
-    quantize_fp8 quantizes a bf16 LFM3 checkpoint's linear weights to fp8
-    as they load; vLLM's checkpoints carry their own precision.
-    """
     import os
     import tempfile
 
@@ -333,7 +233,6 @@ def load_model(model_name: str, revision: str | None = None, *,
 
 def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
                      images=False):
-    """Load a checkpoint through vLLM's model loader, with no engine."""
     import torch
     from vllm.config import set_current_vllm_config
     from vllm.engine.arg_utils import EngineArgs

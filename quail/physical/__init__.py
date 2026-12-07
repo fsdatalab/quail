@@ -1,11 +1,3 @@
-"""Quail's physical plan types: Rust's, from ``_quail_native``.
-
-A plan's nodes, their specs and ports, and the graph that holds them are
-the Rust types the planner writes. Each class takes its fields as
-keyword arguments, or in order, and refuses a missing or unknown one;
-an instance is immutable, and ``replace(**changes)`` returns a copy.
-"""
-
 from _quail_native import (
     AiClassify,
     AiExtract,

@@ -1,15 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright contributors to the vLLM project.
-"""Registration entry point for vendored Qwen4 MoE config and model loader.
-
-Vendored from:
-- vllm-project/vllm@937ab3837e (PR #71659)
-- huggingface/transformers@08641c5b43
-
-Remove this package once Quail updates its vLLM and transformers pins to
-releases with native Qwen4 MoE support.
-"""
-
 from __future__ import annotations
 
 MODEL_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
@@ -19,7 +9,6 @@ _REGISTERED = False
 
 
 def register_qwen4() -> None:
-    """Register vendored Qwen4 MoE configs and model with transformers and vLLM."""
     global _REGISTERED
     if _REGISTERED:
         return

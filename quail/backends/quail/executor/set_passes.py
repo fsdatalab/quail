@@ -1,14 +1,3 @@
-"""Set-attention passes: splitting questions into passes, and running them.
-
-Under set attention a pass is a state, a document and the text after
-it, then up to the model's set size of questions. Each operator builds
-its questions; these helpers split questions into passes. The state
-ends each document as the plan joined it (JoinDocumentEnds).
-
-run_passes asks one step's passes in one GPU loop: each pass is an
-anchor of one StageExecutor, which asks it at its stage only.
-"""
-
 from dataclasses import dataclass, field
 
 from quail.backends.quail.executor.model_operator import gpu_seconds, input_staging
@@ -17,15 +6,6 @@ from quail.backends.quail.executor.stages import Stage
 
 def split_passes(state: int, members, lengths, header: int, set_size: int,
                  budget: int) -> list[list]:
-    """Split an anchor's members into passes, in order.
-
-    A pass holds at most set_size questions and fits the chunk budget
-    with the state; every question after a pass's first carries the
-    header.
-
-    Raises:
-        ValueError: One question does not fit a chunk with the state.
-    """
     passes, current, used = [], [], state
     for member in members:
         tokens = int(lengths[member])
@@ -45,22 +25,6 @@ def split_passes(state: int, members, lengths, header: int, set_size: int,
 
 
 def group_passes(state: int, questions, header, set_size: int, budget: int) -> list:
-    """Split a pass group's questions, asked of every document, into passes.
-
-    Every document is asked the same questions, so the passes are the
-    same for each; the longest state decides what fits a chunk.
-
-    Args:
-        state: The tokens of the longest document's state.
-        questions: Each question's tokens, in order.
-        header: The tokens that open a question after another.
-        set_size: The most questions in one pass.
-        budget: The chunk token budget.
-
-    Returns:
-        Per pass: its question indices, its suffix tokens, and each
-        question's length in the suffix.
-    """
     passes = split_passes(state, range(len(questions)),
                           [len(question) for question in questions], len(header),
                           set_size, budget)
@@ -77,23 +41,6 @@ def group_passes(state: int, questions, header, set_size: int, budget: int) -> l
 
 @dataclass
 class Passes:
-    """The passes one step asks, and their answers once they ran.
-
-    Attributes:
-        stages: Per pass, its stage in the step's stage list.
-        states: Per pass, its state tokens.
-        suffix_tokens: Per pass, the tokens of its questions.
-        owners: Per pass, the document or anchor it asks about.
-        requests: Per pass, its StageRequests at a stage whose suffixes
-            are each pass's own (own_stage), or None.
-        stop_groups: Per pass, its stop key group, or None.
-        values: Per pass, its answer, or None for a pass that never ran.
-        tokens: The fresh tokens of the passes that ran.
-        gpu_s: Their forward-pass GPU seconds.
-        chunks: Their forward passes.
-        spans: Their forward passes' timing spans.
-    """
-
     stages: list = field(default_factory=list)
     states: list = field(default_factory=list)
     suffix_tokens: list = field(default_factory=list)
@@ -108,7 +55,6 @@ class Passes:
 
 
 def own_stage(state, readout, label: str, passes: Passes) -> Stage:
-    """A stage whose one request is each pass's own, from passes.requests."""
     return Stage(suffixes=passes.requests.__getitem__,
                  suffix_tokens=state.chunk_tokens, readout=readout,
                  decide=lambda _, row: True, label=label)
@@ -116,19 +62,6 @@ def own_stage(state, readout, label: str, passes: Passes) -> Stage:
 
 def run_passes(state, stages, passes: Passes, *, label: str, limit=None,
                num_key_survivors=1) -> Passes:
-    """Ask a step's passes in one GPU loop; fill in their answers and costs.
-
-    Each pass is one anchor that asks only its stage, settling there.
-
-    Args:
-        state: The query's execution state.
-        stages: The step's stages; passes.stages indexes them.
-        passes: The step's Passes.
-        label: The progress label.
-        limit: Stop once this many passes survived the last stage, or None.
-        num_key_survivors: How many passes of a stop key group must
-            survive before the rest of the group is skipped.
-    """
     from quail.backends.quail.executor.stage_executor import StageExecutor
 
     passes.values = [None] * len(passes.states)

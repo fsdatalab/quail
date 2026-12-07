@@ -1,20 +1,3 @@
-"""Gated DeltaNet layers over packed rows, with per-sequence checkpoints.
-
-A chunk's rows form sequences: a document's fresh prefix, and each
-question that follows a document. A prefix starts from zero state and
-leaves a checkpoint (the recurrent matrix and the convolution columns)
-in its document's slot. A question starts from that checkpoint and
-leaves nothing, so any number of questions read one document without
-rewinding. A chain's retained tokens, such as a stage frame, advance
-the checkpoint in place, so the next stage asks at the longer length.
-
-Each phase runs every sequence of one kind in one pass over its rows,
-in the order plan_phases documents: a phase reads the slots the ones
-before it wrote.
-
-The convolution and recurrence run vLLM's kernels.
-"""
-
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -25,29 +8,6 @@ from quail.common.budgets import CHECKPOINT_PASS_QUESTIONS
 
 @dataclass
 class GdnPhase:
-    """Sequences of one kind inside a chunk.
-
-    Attributes:
-        rows: Chunk rows of every sequence, back to back, on the GPU.
-        cu_seqlens: Sequence bounds over rows, int32, on the GPU.
-        lengths: Rows per sequence, on the host.
-        read_slots: Checkpoint slot each sequence starts from, or None
-            when every sequence starts from zero state.
-        write_slots: Checkpoint slot each sequence leaves its final
-            state in, or None when none is kept.
-        output: Whether the sequences' outputs feed the next layer;
-            False for rows another phase already produced.
-        conv_metadata: vLLM convolution metadata shared by all layers.
-            A phase consistently starts from zero or from saved state.
-        state_rows: For a phase of one-token sequences, the arena's
-            state row of each write slot (the slot plus one); the
-            recurrent kernel updates those rows in place. None runs the
-            chunked kernel on gathered state.
-        copy_reads: Read slots whose state first moves to a different
-            write slot, or None.
-        copy_writes: The write slots those states move to, or None.
-    """
-
     rows: object
     cu_seqlens: object
     lengths: tuple
@@ -68,53 +28,6 @@ class GdnPhase:
 
 
 def plan_phases(arena, groups, stage):
-    """Lay a chunk's groups out as the phases of every Gated DeltaNet layer.
-
-    Each layer runs the phases in this order, and a phase reads the
-    slots the ones before it wrote:
-
-    1. level 0: a fresh document's rows from zero state, writing its
-       slot, and its state after each point a borrower starts from.
-    2. levels 1 and up: rows that start from a slot a lower level wrote,
-       in this chunk or an earlier one. A document that borrows a
-       prefix starts from its parent's state at the shared point; the
-       retained tokens of a group whose whole first suffix is kept (a
-       stage frame) run from its slot back into it.
-    3. suffix: every question from its document's slot, writing nothing.
-    4. extension: the leading retained tokens of a suffix that also
-       holds a question, from the slot back into it. The suffix ran
-       from the state before them, so the slot advances after it.
-
-    Allocates a checkpoint slot for each fresh document and records the
-    tokens it covers, and a slot for each shared point. Retained suffix
-    tokens advance a second slot, so the document-end checkpoint
-    survives for an operator that asks at the document's length after
-    the KV rewinds. A group must be asked at one of the two lengths
-    exactly, since a state cannot rewind.
-
-    Args:
-        arena: KVArena with checkpoint slots.
-        groups: One mapping per group in chunk order, with key, fresh,
-            f, start, row0, prefix_end, keeps, kept, suffix_spans (the
-            begin and end rows of each suffix), borrow_key (the parent
-            of a borrowed prefix), and share_points (the token counts
-            a borrower starts from).
-        stage: Callable (name, values, dtype) that copies host values to
-            the GPU.
-
-    Returns:
-        The phases in run order, each a GdnPhase.
-
-    Raises:
-        BorrowStateMissingError: A group borrows a prefix no state covers.
-        ValueError: A group keeps more
-            tokens than its first suffix holds, follows a group of
-            its key that extends the checkpoint after its suffix,
-            advances a checkpoint in place that a question of the chunk
-            reads at its current length, is an empty document, or has
-            a suffix that holds no tokens.
-        ArenaFullError: Every checkpoint slot belongs to a pinned key.
-    """
     undo = []
     parents = [group["borrow_key"] for group in groups
                if group["fresh"] and group["start"]
@@ -149,7 +62,6 @@ def plan_phases(arena, groups, stage):
 
 
 def _plan_phases(arena, groups, stage, undo):
-    """Plan a chunk's phases, logging each record and slot it takes in `undo`."""
     import torch
 
     from quail.backends.quail.executor.chunk import (
@@ -162,7 +74,6 @@ def _plan_phases(arena, groups, stage, undo):
     lists = {name: ([], [], []) for name in ("suffix", "extension")}
 
     def segment(rows, read, write):
-        """Queue rows that start from slot `read` and leave state in `write`."""
         level = 0 if read is None else max(1, ready.get(read, -1) + 1)
         rows_list, lengths, slots = levels.setdefault(level, ([], [], []))
         rows_list.append(rows)
@@ -411,11 +322,6 @@ def _plan_phases(arena, groups, stage, undo):
 
 
 def gdn_prefill_backend():
-    """Return "flashinfer" or "triton" for the chunked recurrence.
-
-    QUAIL_GDN_PREFILL is "auto" (default), "triton", or "flashinfer".
-    "auto" picks FlashInfer on Hopper and Blackwell, as vLLM's layer does.
-    """
     import os
 
     import torch
@@ -441,7 +347,6 @@ def _flashinfer_delta_rule(q, k, v, g, beta, state, cu_seqlens,
                            output_final_state, *, g_is_exp=False,
                            output=None, output_state=None, state_indices=None,
                            cu_seqlens_cpu=None):
-    """The same rule through FlashInfer's prefill kernel."""
     import torch
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
@@ -481,12 +386,6 @@ def _flashinfer_delta_rule(q, k, v, g, beta, state, cu_seqlens,
 
 def gated_delta_kernel(q, k, v, g, beta, state, cu_seqlens, scale, *,
                        output_final_state, g_is_exp=False):
-    """Return the recurrence outputs and optional final state.
-
-    Inputs q and k are already normalized; g is the log decay unless
-    g_is_exp is True. The kernel takes key heads fewer than value heads
-    without repeating them. The backend is chosen by gdn_prefill_backend().
-    """
     if gdn_prefill_backend() == "flashinfer":
         return _flashinfer_delta_rule(
             q, k, v, g, beta, state, cu_seqlens, output_final_state,
@@ -507,23 +406,6 @@ def gated_delta_kernel(q, k, v, g, beta, state, cu_seqlens, scale, *,
 
 def causal_conv_kernel(x, weight, phase, history, bias=None, activate=True,
                        *, state_pool=None):
-    """Run vLLM's convolution and return outputs and updated private history.
-
-    Args:
-        x: Packed inputs with shape (rows, channels).
-        weight: Convolution weights with shape (channels, width).
-        phase: Sequence lengths and cached convolution metadata.
-        history: Private state with shape (capacity, width - 1, channels),
-            updated in place. None starts each sequence from zero.
-        bias: Optional per-channel bias.
-        activate: Whether SiLU follows the convolution.
-        state_pool: Optional (slots, width - 1, channels) arena slice
-            updated directly through phase.write_slots_i32.
-
-    Returns:
-        The outputs and each sequence's final convolution state (None when
-        state_pool is updated in place).
-    """
     import torch
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
     from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
@@ -561,7 +443,6 @@ def causal_conv_kernel(x, weight, phase, history, bias=None, activate=True,
 
 
 def _conv_history(arena, phase, layer_slot):
-    """Gather a layer's convolution history into private state."""
     import torch
 
     if phase.read_slots is None:
@@ -580,12 +461,6 @@ SEQUENCES_PER_LAUNCH = CHECKPOINT_PASS_QUESTIONS // 2
 
 def _kernel_in_batches(spec, q, k, v, g, beta, load, store, phase, scale, *,
                        g_is_exp=False):
-    """Run the chunked kernel over as many sequences as one launch holds.
-
-    A launch gathers its sequences' state with load(first, last).
-    When store is supplied, store(first, last, state) saves the final
-    state. Temporary state is bounded by the launch size.
-    """
     import torch
 
     count = len(phase.lengths)
@@ -614,7 +489,6 @@ def _kernel_in_batches(spec, q, k, v, g, beta, load, store, phase, scale, *,
 
 def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
                      output=None):
-    """Run FlashInfer GDN prefill against the arena state pool."""
     import torch
 
     count = len(phase.lengths)
@@ -674,10 +548,6 @@ def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
 
 
 def _decode_conv_kernel(x, weight, bias, arena, phase, layer_slot):
-    """Advance each one-token sequence's convolution state in place.
-
-    The caller has already moved each read slot's state to its write slot.
-    """
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
         causal_conv1d_update,
     )
@@ -694,7 +564,6 @@ _GDN_KERNELS = {}
 
 
 def _gdn_kernels() -> dict:
-    """Compile the Gated DeltaNet Triton kernels on first use."""
     if _GDN_KERNELS:
         return _GDN_KERNELS
     import triton
@@ -805,7 +674,6 @@ def _gdn_kernels() -> dict:
 
 
 def gather_gdn_inputs(qkv, a, b, rows):
-    """Gather qkv, a, and b at selected row indices in one vectorized launch."""
     import torch
 
     from quail.backends.quail.executor.attention import launch_triton
@@ -830,7 +698,6 @@ def gather_gdn_inputs(qkv, a, b, rows):
 
 
 def scatter_gdn_rows(core, rows, out):
-    """Scatter 3D core recurrence outputs into out at selected row indices."""
     from quail.backends.quail.executor.attention import launch_triton
 
     count = rows.shape[0]
@@ -847,7 +714,6 @@ def scatter_gdn_rows(core, rows, out):
 
 
 def copy_slots(pool, src, dst, *, dst_pool=None):
-    """Copy pool[src[i]] into dst_pool[dst[i]]; within one pool no dst is a src."""
     from quail.backends.quail.executor.attention import launch_triton
 
     target = pool if dst_pool is None else dst_pool
@@ -866,7 +732,6 @@ def copy_slots(pool, src, dst, *, dst_pool=None):
 def gdn_decode_step(conv_out, a, b, a_log, dt_bias, state_pool, state_rows, out,
                     *, num_key_heads, scale, out_rows=None, block_v=8,
                     num_warps=1):
-    """Advance one-token Gated DeltaNet sequences and write their outputs."""
     from quail.backends.quail.executor.attention import launch_triton, pdl_enabled
 
     count = state_rows.shape[0]
@@ -893,7 +758,6 @@ def gdn_decode_step(conv_out, a, b, a_log, dt_bias, state_pool, state_rows, out,
 
 
 def _move_states(arena, phase, layer_slot):
-    """Copy each moved sequence's read-slot state into its write slot."""
     if phase.copy_reads is None:
         return
     if phase.moves_in_place and arena.gdn_state.is_cuda:
@@ -909,18 +773,6 @@ def _move_states(arena, phase, layer_slot):
 
 
 def short_conv_core(inputs, weight, phases, arena, layer_slot):
-    """Run one short convolution layer's causal convolution.
-
-    Args:
-        inputs: (rows, channels) gated input, B times x.
-        weight: (channels, width) filter taps; the last is the current row.
-        phases: The chunk's phases from plan_phases.
-        arena: KVArena holding the checkpoint pools.
-        layer_slot: Index of this layer among the state layers.
-
-    Returns:
-        (rows, channels) convolution outputs, with no activation.
-    """
     import torch
 
     out = torch.zeros_like(inputs)
@@ -939,20 +791,6 @@ def short_conv_core(inputs, weight, phases, arena, layer_slot):
 
 
 def gdn_core(geometry, tensors, phases, arena, layer_slot, *, output=None):
-    """Run one Gated DeltaNet layer's convolution and recurrence.
-
-    Args:
-        geometry: The model spec, for its head counts and dimensions.
-        tensors: Dict with qkv (rows, conv channels), b, a, conv_weight,
-            conv_bias, A_log, and dt_bias.
-        phases: The chunk's phases from plan_phases.
-        arena: KVArena holding the checkpoint pools.
-        layer_slot: Index of this layer among the Gated DeltaNet layers.
-        output: Optional (rows, value heads, value dim) tensor to write.
-
-    Returns:
-        (rows, value heads, value dim) recurrence outputs.
-    """
     import torch
     from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
 

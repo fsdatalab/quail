@@ -1,34 +1,3 @@
-"""The speed of light estimate for one query.
-
-The estimate prices the ideal execution of a query on one device: every
-distinct document prefix computed once and kept in KV without limit,
-forward passes packed across the whole query, and no host, scheduling,
-or kernel overhead. On each alias the AI.IF filters run first in the
-planner's order, then its classifications, each followed by the label
-filters that test it. A filter under a DISTINCT over its table's
-columns, which the executor stops at each key's first survivor, reads
-only each key's shortest survivor, or every document of a key with
-none. Joins are searched over every feasible eager binary full left
-deep plan and anchor choice, with exact survivors from caller supplied
-answer and label oracles at every step. A classification of joined
-rows follows its join on the join's anchor.
-
-A classification is priced as one question per live document: the
-reference prompt's tail (the question, the labels by name, and the
-answer cue) over the document's prefix, and one readout row at the cue
-that confirms the reference label. An extraction's reference answer is
-verified in one pass after the cue, each of its tokens a readout row.
-
-Every operator in the plan is priced or refused: an AI.SCORE
-predicate or column, a LIMIT, or a join without full semantics raises
-NotImplementedError.
-
-The Rust planner in ``_quail_native`` runs the search, calling back
-into the oracles for each answer; the work counting and component
-pricing are the planner's own, and the search does not call or simulate
-the production planner.
-"""
-
 from __future__ import annotations
 
 import json
@@ -58,8 +27,6 @@ _ERRORS = {"NotImplementedError": NotImplementedError, "ValueError": ValueError}
 
 @dataclass(frozen=True)
 class ComponentLatency:
-    """One model component's share of the estimate, as Rust priced it."""
-
     name: str
     precision: str
     flops: float
@@ -72,14 +39,11 @@ class ComponentLatency:
 
 @dataclass(frozen=True)
 class SpeedOfLight:
-    """The estimate's work, forward passes, and component breakdown."""
-
     work: Work
     passes: int
     components: tuple[ComponentLatency, ...]
 
     def component(self, name: str) -> ComponentLatency:
-        """Return one named component result."""
         return next(component for component in self.components
                     if component.name == name)
 
@@ -107,14 +71,6 @@ class SpeedOfLight:
 
 @dataclass(frozen=True)
 class SpeedOfLightEstimate:
-    """The ideal time of one query and how it was reached.
-
-    seconds is a lower bound on any schedule of the work: the larger of
-    its summed memory time, with the weights read once per pass, and its
-    summed compute time, at the device's peak rates. latency prices the
-    same work by model component.
-    """
-
     model: str
     device: str
     chunk_tokens: int
@@ -151,7 +107,6 @@ class SpeedOfLightEstimate:
 
     @property
     def classification_evaluations(self) -> int:
-        """Return the number of documents and joined rows classified."""
         return sum(stage["evaluated"] for stage in self.filter_stages
                    if stage["operator"] == CLASSIFY) + sum(
             classification["pairs"]
@@ -160,7 +115,6 @@ class SpeedOfLightEstimate:
 
     @property
     def extraction_evaluations(self) -> int:
-        """Return the number of documents an answer was copied from."""
         return sum(stage["evaluated"] for stage in self.filter_stages
                    if stage["operator"] == EXTRACT)
 
@@ -169,7 +123,6 @@ class SpeedOfLightEstimate:
         return sum(stage["evaluated_pairs"] for stage in self.join_stages)
 
     def assumptions(self) -> dict:
-        """Return what the estimate takes as given, for a report."""
         return {
             "persistent_kv_capacity": "unlimited",
             "gpus": 1,
@@ -207,7 +160,6 @@ class SpeedOfLightEstimate:
         }
 
     def as_dict(self) -> dict:
-        """Return a JSON friendly record of the estimate."""
         latency = self.latency
         return {
             "model": self.model,
@@ -259,7 +211,6 @@ class SpeedOfLightEstimate:
 
 
 def _plain(value):
-    """A value with its NumPy scalars as Python ones."""
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, (list, tuple)):
@@ -268,11 +219,6 @@ def _plain(value):
 
 
 def _shared_tokens(store, rows=None) -> list[int]:
-    """Per document, the prefix tokens an earlier computed document also has.
-
-    With rows, only those documents compute: a document outside rows
-    shares nothing, and one in rows shares only with earlier ones in rows.
-    """
     if rows is None:
         return [int(tokens) for tokens in prefix_tree(store, 1).shared]
     rows = list(rows)
@@ -284,8 +230,6 @@ def _shared_tokens(store, rows=None) -> list[int]:
 
 
 class _Oracles:
-    """The estimate's oracles, as the native module calls them."""
-
     def __init__(self, answer, label, stores):
         self.has_label = label is not None
         self._answer, self._label, self._stores = answer, label, stores
@@ -308,13 +252,6 @@ class _Oracles:
 
 
 def _estimate_inputs(query, stores, chunk: int, credit: bool) -> dict:
-    """What the estimate reads from the query's tables.
-
-    Returns:
-        Each scanned table's column, token lengths, and shared prefix
-        tokens; each stop key's values per row; and each join's allowed
-        pairs, by the rows of each side.
-    """
     facts = query.facts()
     aliases = []
     for scan in facts["scans"]:
@@ -364,38 +301,6 @@ def speed_of_light_estimate(
     chunk_tokens: int | None = None,
     credit_shared_prefixes: bool | None = None,
 ) -> SpeedOfLightEstimate:
-    """Return the ideal time of one query on one device.
-
-    Args:
-        query: A query built through a session. Its session tokenizes
-            the scanned columns; the query is not planned or run.
-        answer: Callable (prompt, assignment) -> bool giving the exact
-            answer of a filter or join prompt for one row assignment,
-            where assignment maps each alias in the prompt to a row
-            index. Survivors at every stage come from it.
-        label: Callable (prompt, assignment) -> str giving the reference
-            label of an AI.CLASSIFY prompt for one row assignment. A
-            label filter keeps the rows whose label it accepts. Required
-            when the query classifies.
-        model: Model to price; the session's model by default.
-        device: Device to price; the session's device by default.
-        chunk_tokens: Forward pass size; the planner's chunk budget for
-            the model and device by default.
-        credit_shared_prefixes: True computes each distinct token
-            prefix once across documents and aliases of one column.
-            False computes each alias's document once and reuses it
-            only across that document's own questions. None, the
-            default, is False for a bidirectional model, which reads
-            each document as one block of all-pairs attention, and True
-            otherwise.
-
-    Raises:
-        NotImplementedError: The plan holds an operator the estimate
-            does not price, named in the message.
-        ValueError: The query classifies and no label oracle was
-            given, or credit_shared_prefixes is True for a
-            bidirectional model.
-    """
     model = model or query.session.model
     device = device or query.session.device
     if credit_shared_prefixes is None:

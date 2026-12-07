@@ -1,5 +1,3 @@
-"""Per-document feature maxima for the pooling 'max'."""
-
 import numpy as np
 
 from quail.backends.quail.executor.chunk import InputStaging
@@ -7,8 +5,6 @@ from quail.backends.quail.executor.sae.encoder import SaeEncoder
 
 
 class SaeMaxReadout:
-    """Wait for the forward hook's maxima without encoding the final token again."""
-
     dtype = None
     trailing_rows = 1
     normalize = False
@@ -29,14 +25,6 @@ class SaeMaxReadout:
 
 
 class _PinnedSlabs:
-    """Pinned host rows handed out from slab allocations.
-
-    A settle runs on the thread that feeds the GPU, and allocating
-    pinned memory there costs milliseconds per call, so one slab serves
-    many settles. A handle names its slab and row, and the harvest
-    reads a slab's rows in one pass over a view of it.
-    """
-
     def __init__(self, torch, width: int, rows_per_slab: int = 256):
         self.torch = torch
         self.width = width
@@ -46,7 +34,6 @@ class _PinnedSlabs:
         self._next = rows_per_slab
 
     def take(self) -> tuple:
-        """Return (slab, row) of a fresh pinned row."""
         if self._next == self.rows_per_slab:
             self.slabs.append(self.torch.empty(
                 (self.rows_per_slab, self.width), dtype=self.torch.float32,
@@ -57,22 +44,11 @@ class _PinnedSlabs:
         return len(self.slabs) - 1, self._next - 1
 
     def complete(self, slab: int) -> bool:
-        """Whether the slab is full and its latest copy has landed.
-
-        Copies queue on one stream, so the latest event's completion
-        covers every row of the slab.
-        """
         full = slab < len(self.slabs) - 1 or self._next == self.rows_per_slab
         return full and self.last_event[slab].query()
 
 
 class _SlotMatrix:
-    """Per-document maxima as rows (slots) of one GPU matrix.
-
-    One matrix lets a chunk fold every span in one scatter, and lets
-    the slots that settles freed re-zero in one index_fill per chunk.
-    """
-
     def __init__(self, torch, width: int, capacity: int = 512):
         self.torch = torch
         self.width = width
@@ -97,27 +73,7 @@ class _SlotMatrix:
 
 
 class SaeMaxAccumulator:
-    """Per-document maxima of per-token top-k strengths, for the pooling 'max'.
-
-    observe() runs inside forward_chunk over every chunk row. A row
-    whose position is inside its document's prefix folds into the
-    document's slot, which the pipeline's feature calls share; the
-    other rows belong to the running call's question and fold into a
-    slot consumed when the document's stage settles. A document's slot
-    is freed once it has settled every registered feature call. Every
-    step is one operation over the whole chunk, or over all settled
-    documents, so the host work does not grow with the document count.
-    """
-
     def __init__(self, torch, encoder: SaeEncoder, document_tokens):
-        """Hold the encoder and the key-to-document-length lookup.
-
-        Args:
-            torch: The torch module.
-            encoder: The model's SAE encoder.
-            document_tokens: Callable from arena key to the document
-                prefix's token count (the head and the document).
-        """
         self.torch = torch
         self.encoder = encoder
         self.document_tokens = document_tokens
@@ -131,7 +87,6 @@ class SaeMaxAccumulator:
         self._pinned = _PinnedSlabs(torch, encoder.num_features)
 
     def register_call(self) -> None:
-        """Count one feature call of the pipeline, before execution."""
         self.calls += 1
 
     def _slot(self, slots: dict, key) -> int:
@@ -141,14 +96,6 @@ class SaeMaxAccumulator:
         return slot
 
     def observe(self, stream, chunk) -> None:
-        """Fold one chunk's rows into the document and question maxima.
-
-        The chunk encodes in one call. numpy builds each row's document
-        and question slot from the spans, one pinned copy carries them
-        to the GPU, and one scatter folds every row's strengths into the
-        slot its position selects. Nothing reads a data-dependent
-        shape, so the hook never synchronizes with the forward pass.
-        """
         spans = [span for span in chunk.row_spans if span[3] > span[1]]
         if not spans:
             return
@@ -204,17 +151,6 @@ class SaeMaxAccumulator:
                                         reduce="amax")
 
     def settle(self, key, *, collect: bool = True) -> tuple | None:
-        """Return the handle of one document's combined maxima for one call.
-
-        The question's slot is consumed; the document's stays for the
-        pipeline's later feature calls and is freed after the last one.
-        The handle names the pinned slab and row the maxima copy into.
-
-        Args:
-            key: The document's arena key.
-            collect: Whether this call reads maxima. False discards the
-                question's maxima after a call with last-token pooling.
-        """
         torch = self.torch
         matrix = self._slots.matrix
         tail = self.tail_slot.pop(key, None)
@@ -242,17 +178,6 @@ class SaeMaxAccumulator:
         return handle
 
     def harvest(self, handles, *, completed_only: bool) -> tuple:
-        """Return (taken, lengths, indices, strengths) of settled handles.
-
-        Each slab's rows unpack in one pass over a view of the slab, so
-        the results come out slab by slab: ``taken`` lists the handle
-        positions in that sequence, and ``lengths`` gives each one's
-        feature count in the same sequence. With ``completed_only``,
-        only slabs that are full and whose copies have landed are read,
-        so the call never waits and can run while chunks are in
-        flight; without it, every handle is read, waiting on each
-        slab's latest copy.
-        """
         count = len(handles)
         slabs = np.fromiter((handle[1] for handle in handles), np.int64, count)
         rows = np.fromiter((handle[2] for handle in handles), np.int64, count)

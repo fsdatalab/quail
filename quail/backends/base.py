@@ -1,5 +1,3 @@
-"""Model backend contracts."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,8 +9,6 @@ from quail.specs import DeviceSpec, ModelSpec, SupportResult
 
 @dataclass(frozen=True)
 class GpuContext:
-    """Configuration for one GPU executor."""
-
     gpu_index: int
     gpus: int
     model: ModelSpec
@@ -22,8 +18,6 @@ class GpuContext:
 
 @dataclass(frozen=True)
 class BackendExecutionContext:
-    """Values available to a backend inside a compute process."""
-
     request: Any
     graph: Any
     registry: Any
@@ -32,8 +26,6 @@ class BackendExecutionContext:
 
 
 class ModelExecution(Protocol):
-    """Shared model state for one query on one GPU executor."""
-
     def execute(
         self,
         node: PhysicalNode,
@@ -42,25 +34,6 @@ class ModelExecution(Protocol):
 
 
 class ModelBackend(Protocol):
-    """Execution factory for one model backend; Rust's planner plans for it.
-
-    A backend may leave out engine_name, which then equals name, and
-    the prepare_request and release_request methods; without
-    release_request its runtime state lives until the process ends.
-
-    Attributes:
-        name: The registered backend name.
-        engine_name: The engine the backend loads; backends with the
-            same engine name share a loaded model.
-        reads_document_text: Whether the backend reads each scanned
-            document as text, so the scan carries its text column.
-        locates_answers_in_text: Whether the backend locates extracted
-            answers by character offsets, so tokenization keeps them.
-        request_settings: For a request backend, such as stock vLLM, how
-            its operators are submitted, which Rust's planner reads; a
-            backend without it runs Quail's plan.
-    """
-
     name: str
     engine_name: str
     reads_document_text: bool
@@ -79,9 +52,7 @@ class ModelBackend(Protocol):
         self,
         context: BackendExecutionContext,
     ) -> Any:
-        """Execute one request inside a compute process."""
         ...
 
     def release_request(self, state: dict[Any, Any]) -> None:
-        """Release the engine this backend loaded into state."""
         ...

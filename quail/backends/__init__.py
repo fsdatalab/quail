@@ -1,5 +1,3 @@
-"""Model backend interfaces and the Quail engine backend."""
-
 from .base import (
     BackendExecutionContext,
     GpuContext,

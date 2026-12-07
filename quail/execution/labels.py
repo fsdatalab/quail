@@ -1,12 +1,3 @@
-"""Score label tokens and match decoded text to labels.
-
-The letters rule reads one token per label. The trie_tree rule scores
-each label up to the trie node that tells it apart, and gives a label
-that starts another the answers whose longest matching label it is.
-The trie_decode rule (GreedyDecoder) picks one allowed token at each
-node where the labels split and never compares complete label scores.
-"""
-
 import math
 
 import numpy as np
@@ -15,19 +6,6 @@ from quail.labels import decode_runs, fed_nodes, label_trie
 
 
 def match_label(text: str, labels) -> str | None:
-    """Match the first answer line to a label.
-
-    A leading "thought" line and "ANSWER:" prefix are removed before matching.
-    Matching ignores case and accepts text that starts with a label. When
-    several labels match, the longest wins, then the first in the list.
-
-    Args:
-        text: Decoded model answer.
-        labels: Label strings in query order.
-
-    Returns:
-        The matching label, or None if no label matches.
-    """
     answer = text.strip()
     first, _, rest = answer.partition("\n")
     if first.strip().casefold() == "thought":
@@ -45,44 +23,16 @@ def match_label(text: str, labels) -> str | None:
 
 
 def letter_scores(label_ids, targets, logprobs) -> np.ndarray:
-    """Return each label letter's log probability at the answer position.
-
-    Args:
-        label_ids: One single-token sequence per label.
-        targets: Token IDs in readout-column order.
-        logprobs: One value per target token.
-
-    Returns:
-        Scores in label order, on the same scale as logprobs.
-    """
     column = {token: index for index, token in enumerate(targets)}
     return np.asarray([float(logprobs[column[ids[0]]]) for ids in label_ids],
                       dtype=np.float64)
 
 
 def best_label(scores) -> int:
-    """Return the first index with the highest score."""
     return int(np.argmax(scores))
 
 
 class GreedyDecoder:
-    """Per-document state for choosing one allowed label token per read.
-
-    Each read selects the highest-scoring child of a choice node and
-    feeds the run to the next choice node. Decoding finishes when a
-    choice leads to a label.
-
-    Args:
-        label_ids: Token sequence for each label. No label's sequence may
-            be a proper prefix of another label's sequence.
-        targets: Token IDs corresponding to the readout columns.
-        documents: Number of documents to track.
-        cue: The answer cue token.
-
-    Raises:
-        ValueError: One label's token sequence is a proper prefix of another.
-    """
-
     def __init__(self, label_ids, targets, documents, cue):
         self.label_ids = [tuple(ids) for ids in label_ids]
         self.trie = label_trie(label_ids)
@@ -105,19 +55,6 @@ class GreedyDecoder:
         self.tokens = 0
 
     def requests(self, document):
-        """Return the request that feeds the document's next run.
-
-        The first request feeds the answer cue and the forced tokens
-        to the first choice node. Each later request feeds the run the
-        last choice picked; the earlier path is already in KV.
-
-        Args:
-            document: Document index.
-
-        Returns:
-            A one-element list holding the run's suffix index, or None
-            if the document already has a label.
-        """
         if self.label[document] >= 0:
             return None
         index = self.pending[document]
@@ -125,13 +62,6 @@ class GreedyDecoder:
         return [index]
 
     def update(self, document, row):
-        """Advance a document to its highest-scoring allowed token.
-
-        Args:
-            document: Document index.
-            row: Token log probabilities in target-column order, read at
-                the document's current choice node.
-        """
         node = self.node[document]
         if node in self.leaf:
             self.label[document] = self.leaf[node]
@@ -148,26 +78,6 @@ class GreedyDecoder:
 
 
 def trie_paths(label_ids, read=None) -> list:
-    """Split the fed trie nodes into paths that together hold each once.
-
-    The fed nodes are the read nodes and their ancestors. The first
-    path starts at the root, the answer cue's row, and follows each
-    node's first fed child; every other fed child starts a new path.
-    A path is one causal segment of the forward pass, so a row sees
-    the path's earlier rows; the rows above the path's first node
-    lie in earlier paths and are gathered separately.
-
-    Args:
-        label_ids: One token id sequence per label.
-        read: The nodes whose rows are read, from ``read_nodes``.
-            None reads every node with children.
-
-    Returns:
-        One (nodes, start, gathers) per path: the trie nodes whose
-        rows the path holds, in order; the depth of its first node,
-        which is the position offset past the answer cue; and the
-        ancestor rows outside it as (path, leading rows) pairs.
-    """
     trie = label_trie(label_ids)
     if read is None:
         read = set(trie)
@@ -202,37 +112,11 @@ def trie_paths(label_ids, read=None) -> list:
 
 
 def path_reads(paths, read=None) -> list[bool]:
-    """Return which path rows, in path order, are read.
-
-    Args:
-        paths: The paths ``trie_paths`` built.
-        read: The read nodes, from ``read_nodes``; None reads every row.
-    """
     return [read is None or node in read
             for nodes, _, _ in paths for node in nodes]
 
 
 def tree_scores(label_ids, paths, targets, logprobs, read=None) -> np.ndarray:
-    """Return every label's log probability from packed trie paths.
-
-    A label's probability is the product of its tokens' probabilities
-    at the read nodes on its path. A label that starts another gets
-    that minus the probability of each label that extends it with no
-    label in between, as ``match_label`` gives decoded text to its
-    longest matching label.
-
-    Args:
-        label_ids: One token id sequence per label.
-        paths: The paths ``trie_paths`` built.
-        targets: The token ids, one per column of ``logprobs``.
-        logprobs: Shape (read rows, targets): the paths' read rows
-            back to back, each read after the trie node it holds.
-        read: The read nodes, from ``read_nodes``; None reads every row.
-
-    Returns:
-        One log probability per label, in label order. A label whose
-        extensions hold all of its probability scores minus infinity.
-    """
     row_of = {}
     for node, is_read in zip((node for nodes, _, _ in paths for node in nodes),
                              path_reads(paths, read)):

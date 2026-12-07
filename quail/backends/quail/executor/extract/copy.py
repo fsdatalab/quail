@@ -1,5 +1,3 @@
-"""Document continuations and the GPU constraint for copy decoding."""
-
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,13 +10,6 @@ from quail.backends.quail.executor.extract.trace import TRACE_WIDTH, trace_path
 
 def verification_blocks(counts, stream_width, num_streams, num_options, num_keys,
                         top_tokens, mask_words, workspace_bytes):
-    """Yield row indices, position block sizes, and workspace byte bounds.
-
-    The bound excludes resident inputs and the caller's final output. It includes
-    compaction, first-choice options, block outputs, and simultaneous token,
-    index, score and trace intermediates. Rows too wide for one position fail
-    before allocating device temporaries.
-    """
     widths = np.broadcast_to(stream_width, counts.shape)
     num_streams = np.maximum(1, np.broadcast_to(num_streams, counts.shape))
     order = np.lexsort((counts, num_streams, widths))
@@ -66,7 +57,6 @@ STREAM_STRIDE = 1 << 24
 
 
 def _flat_ranges(starts, counts):
-    """Return the ranges start to start + count, concatenated."""
     return (np.repeat(starts - (np.cumsum(counts) - counts), counts)
             + np.arange(int(counts.sum())))
 
@@ -76,23 +66,6 @@ def _concatenated(arrays):
 
 
 def copy_tables(documents) -> SimpleNamespace:
-    """Return the host arrays a CopyConstraint reads, for all documents at once.
-
-    A key is one distinct word key id within one document; keys are
-    numbered by document, then by key id. A key's anchor is the
-    document's token at the key's first position. Options are stored once
-    per distinct anchor token: the vocabulary's spellings of the anchor's
-    word, each followed by the rest of the anchor. A key reads its
-    anchor's options.
-
-    Args:
-        documents: The extraction inputs, with each document's token scan.
-
-    Returns:
-        The document positions and their keys, each document's range of
-        keys, each key's range of options, the options, and the lookup
-        from (anchor, token) to option, as numpy arrays.
-    """
     vocabulary = documents.vocabulary
     scans = [document.scan for document in documents.documents]
     lengths = np.array([len(scan.tokens) for scan in scans], dtype=np.int64)
@@ -153,18 +126,6 @@ def copy_tables(documents) -> SimpleNamespace:
 
 
 class StreamRows:
-    """The live document positions of the answers being written, one row each.
-
-    An answer holds no row before its first token is chosen: until then
-    its streams are every position of its document, which the constraint
-    builds on demand. Its row returns to the pool when the answer ends, so
-    the rows held follow the answers running, not the documents of a query.
-
-    Args:
-        constraint: The CopyConstraint of the answers' documents.
-        num_answers: The answers that may ever hold a row.
-    """
-
     def __init__(self, constraint, num_answers: int):
         self.constraint = constraint
         torch, device = constraint.torch, constraint.device
@@ -174,13 +135,6 @@ class StreamRows:
         self.alive = torch.zeros((0, 1), dtype=torch.bool, device=device)
 
     def read(self, answers, documents, width):
-        """Return the answers' streams and which are alive, `width` wide.
-
-        Args:
-            answers: The answers' indices.
-            documents: Each answer's document index, on the device.
-            width: The row width, at least each held row's live streams.
-        """
         constraint, torch = self.constraint, self.constraint.torch
         held = self.rows[answers] >= 0
         if not held.any():
@@ -200,7 +154,6 @@ class StreamRows:
         return streams, alive
 
     def write(self, answers, streams, alive):
-        """Keep the answers' streams, giving a row to each answer without one."""
         torch, constraint = self.constraint.torch, self.constraint
         new = answers[self.rows[answers] < 0]
         short = len(new) - len(self.unused)
@@ -223,19 +176,12 @@ class StreamRows:
         self.alive[rows, :alive.shape[1]] = alive
 
     def release(self, answers):
-        """Return the rows of ended answers to the pool."""
         held = answers[self.rows[answers] >= 0]
         self.unused.extend(self.rows[held].tolist())
         self.rows[held] = -1
 
 
 class CopyConstraint:
-    """Tokenized document positions shared by a pipeline's extraction fields.
-
-    Continuations are prepared after the first token is chosen, only for starts
-    it can reach. Fields and spellings share each prepared continuation.
-    """
-
     def __init__(self, torch, device, documents, spec):
         self.torch, self.device, self.spec = torch, torch.device(device), spec
         self.documents = documents
@@ -358,7 +304,6 @@ class CopyConstraint:
             self.num_fillers[selected] = self.tensor(lengths)
 
     def packed_positions(self, streams, alive, documents):
-        """Pack surviving document positions into 64-bit words for the host copy."""
         torch = self.torch
         positions = (
             (streams.clamp_min(0) // STREAM_STRIDE)
@@ -371,11 +316,6 @@ class CopyConstraint:
         return mask
 
     def prepare(self, documents, tokens, masks, written, drafts, sources):
-        """Prepare only continuations that can verify the next copy draft.
-
-        A row after a rejected draft is never accepted. Later verification rows
-        therefore need only positions matching the draft's earlier tokens.
-        """
         if not len(documents):
             return
         self._prepare_fillers(documents, tokens)
@@ -416,7 +356,6 @@ class CopyConstraint:
         self._upload()
 
     def live_positions(self, documents, masks):
-        """Expand only nonempty mask words into answer and document positions."""
         answers, words = np.nonzero(masks)
         bits = np.arange(64, dtype=np.uint64)
         member, columns = np.nonzero(
@@ -426,7 +365,6 @@ class CopyConstraint:
         return answers, self.position_offsets[documents[answers]] + positions
 
     def prepare_ahead(self, documents, masks, written):
-        """Extend live starts far enough for the next pass before its result lands."""
         answers, positions = self.live_positions(documents, masks)
         limits = np.minimum(
             written + 2 * self.spec.draft_tokens + 1,
@@ -487,7 +425,6 @@ class CopyConstraint:
             self._extend_windows(positions)
 
     def prepare_documents(self):
-        """Index normalized text while the documents' prefill is in flight."""
         if self.windows is None:
             self.windows = TextWindows([
                 document.text for document in self.documents.documents])
@@ -543,12 +480,6 @@ class CopyConstraint:
         self.changed[positions] = False
 
     def initial_streams(self, documents, width):
-        """Return every position of each document as a row of streams.
-
-        Args:
-            documents: The documents' indices, on the device.
-            width: The row width; positions past a document's last are -1.
-        """
         starts = self.position_offsets_device[documents][:, None]
         ends = self.position_offsets_device[documents + 1][:, None]
         columns = self.torch.arange(width, device=self.device)
@@ -562,7 +493,6 @@ class CopyConstraint:
         return host.to(self.device, non_blocking=True)
 
     def tokens_at(self, streams, at):
-        """Gather a stream's token at each answer index, or -1 past its end."""
         torch = self.torch
         valid = streams >= 0
         streams = streams.clamp_min(0)
@@ -589,7 +519,6 @@ class CopyConstraint:
         )
 
     def choose(self, logits, streams, alive, at, documents, first=True):
-        """Choose allowed tokens, stopping before a token leaves the document."""
         torch = self.torch
         logits = logits.float()
         logits = logits - torch.logsumexp(logits, dim=1, keepdim=True)
@@ -599,16 +528,11 @@ class CopyConstraint:
             top_values, top_ids, stop, streams, alive, at, documents, first)
 
     def choose_readout(self, values, streams, alive, at, documents, first=True):
-        """Apply the token rule to an already projected top-k readout."""
         k = self.spec.top_tokens
         return self._choose(values[:, 1 + k:], values[:, 1:1 + k].to(self.torch.int64),
                             values[:, 0], streams, alive, at, documents, first)
 
     def _document_options(self, documents):
-        """Return each row's document options, padded with -1, and their keys.
-
-        A key is the option's key index within its document.
-        """
         torch = self.torch
         keys = (self.document_key_starts_device[documents, None]
                 + torch.arange(self.num_keys, device=self.device))
@@ -713,7 +637,6 @@ class CopyConstraint:
         return chosen, ended, keep
 
     def compact(self, streams, alive, num_streams):
-        """Keep live columns first, preserving their original order."""
         torch = self.torch
         columns = torch.arange(streams.shape[1], device=self.device)
         ranks = alive.to(torch.int64).cumsum(dim=1)
@@ -725,7 +648,6 @@ class CopyConstraint:
 
     def verify(self, projected, streams, alive, source, at, documents, limits,
                valid, first, active):
-        """Verify every draft position, retaining the first rejected choice."""
         torch = self.torch
         chosen, ended, keep = self.choose_readout(
             projected[:, 0], streams, alive, at[:, 0], documents, first=first)
@@ -804,13 +726,11 @@ class CopyConstraint:
         return runner, score
 
     def source(self, streams, alive):
-        """Return the first surviving position in document order."""
         chars = self.characters_device[(streams.clamp_min(0) // STREAM_STRIDE)]
         chars = self.torch.where(alive, chars, np.iinfo(np.int64).max)
         return streams.gather(1, chars.argmin(dim=1)[:, None]).squeeze(1)
 
     def output_answers(self, documents, sources, lengths):
-        """Map chosen streams and answer lengths back to original text spans."""
         values, spans = [], []
         for document, source, length in zip(documents, sources, lengths):
             if length <= 0 or source < 0:
@@ -829,7 +749,6 @@ class CopyConstraint:
         return values, spans
 
     def _span(self, position, option, length):
-        """Return the characters an answer of length tokens covers, unstripped."""
         start = int(self.characters[position])
         index = max(0, length - 1 - max(0, self.filler_lengths[option]))
         end = int(
@@ -840,19 +759,6 @@ class CopyConstraint:
         return start, end
 
     def live_spans(self, document, mask, first_token, length):
-        """Return the span each live position's answer covers so far.
-
-        Args:
-            document: The answer's document index.
-            mask: The answer's packed live positions.
-            first_token: The answer's first token, which picks each
-                position's option.
-            length: The answer's tokens so far.
-
-        Returns:
-            Each live position's (start, end) characters, unstripped, or
-            None when no position is live or one's span is not known.
-        """
         _, positions = self.live_positions(np.array([document]), mask[None])
         if not len(positions):
             return None

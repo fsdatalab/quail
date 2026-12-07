@@ -1,5 +1,3 @@
-"""AI.CLASSIFY under set attention: option-code questions packed in passes."""
-
 from dataclasses import dataclass
 
 import numpy as np
@@ -29,18 +27,6 @@ from quail.progress import answer_sink
 
 @dataclass
 class SetLabels:
-    """One classification's labels from set-attention passes.
-
-    Attributes:
-        labels: Per row, its label, or None for a row no pass reached.
-        probabilities: Per row, each label's probability.
-        tokens: The fresh tokens of the passes this classification led.
-        gpu_s: Their forward-pass GPU seconds.
-        chunks: Their forward passes.
-        suffix_tokens: The tokens of this classification's question, summed
-            over the rows it labeled.
-    """
-
     labels: np.ndarray
     probabilities: np.ndarray
     tokens: int = 0
@@ -51,19 +37,6 @@ class SetLabels:
 
 def labeled_result(node, rows, values, priors=(), value_type=None,
                    probabilities=None, **metrics) -> NodeResult:
-    """A set-attention score's or classification's NodeResult.
-
-    Args:
-        node: The AiScore or AiClassify.
-        rows: The rows answered, one column per alias.
-        values: Their scores or labels.
-        priors: The Rows of each of its rows inputs.
-        value_type: The values' Arrow type; None for float64.
-        probabilities: A classification's label probabilities per row,
-            or None.
-        **metrics: The NodeMetrics fields; extension gets the output name
-            and aliases.
-    """
     spec = node.spec
     scored = score_rows(rows, spec.aliases, spec.name, values, value_type)
     if probabilities is not None:
@@ -80,14 +53,6 @@ def labeled_result(node, rows, values, priors=(), value_type=None,
 
 
 def classify_result(node, ids, labels: SetLabels, priors) -> NodeResult:
-    """A classification's NodeResult: the labeled rows joined with its inputs.
-
-    Args:
-        node: The AiClassify.
-        ids: The document ids it was asked about.
-        labels: Its SetLabels.
-        priors: The Rows of each of its rows inputs.
-    """
     spec = node.spec
     labeled = [index for index, label in enumerate(labels.labels)
                if label is not None]
@@ -103,16 +68,6 @@ def classify_result(node, ids, labels: SetLabels, priors) -> NodeResult:
 
 
 def score_result(node, ids, scores, priors, cost, suffix_tokens) -> NodeResult:
-    """A score's NodeResult: the scored rows joined with its inputs.
-
-    Args:
-        node: The AiScore.
-        ids: The document ids it scored.
-        scores: Their scores, in order.
-        priors: The Rows of each of its rows inputs.
-        cost: The fresh tokens, GPU seconds, and forward passes it led.
-        suffix_tokens: Its question's tokens, summed over the rows.
-    """
     return labeled_result(
         node, np.asarray(ids, dtype=np.int32).reshape(-1, 1), scores, priors,
         input_rows=len(ids), output_rows=len(ids), evaluated_documents=len(ids),
@@ -121,17 +76,6 @@ def score_result(node, ids, scores, priors, cost, suffix_tokens) -> NodeResult:
 
 
 def joined_labels(state, node, join) -> NodeResult:
-    """Classify the pairs a join kept, as option-code questions in each anchor's passes.
-
-    Each anchor document is the state again; each partner the join kept
-    for it is one question: the partner's label and document, then the
-    classification's question and options.
-
-    Args:
-        state: The query's execution state.
-        node: The AiClassify over the join's pairs.
-        join: The JoinOperator that ran the join, under set attention.
-    """
     spec = node.spec
     (join_node,) = [member for member in join.nodes if node.classifies_join(member)]
     answer = join.results()[join_node.node_id].outputs[

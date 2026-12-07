@@ -1,5 +1,3 @@
-"""A compiled query: its plan, its explain text, and its run."""
-
 from __future__ import annotations
 
 import json
@@ -30,7 +28,6 @@ if TYPE_CHECKING:
 
 
 def backend_refusal(session) -> Refusal | None:
-    """Return why the session's backend cannot run its configuration, or None."""
     config = session.config
     if config.canvas_draws < 1:
         return Refusal(
@@ -52,12 +49,6 @@ def backend_refusal(session) -> Refusal | None:
 
 
 def planning_settings(session, order: str | None) -> dict:
-    """The configuration Rust plans a region for.
-
-    Args:
-        session: The session whose model, device, and backend plan it.
-        order: The stage order rule, 'by_cost' or 'as_written', or None.
-    """
     config = session.config
     backend = session.registry.backend(config.backend)
     return {
@@ -75,13 +66,6 @@ def planning_settings(session, order: str | None) -> dict:
 
 @runtime_checkable
 class QueryLike(Protocol):
-    """What ``Session.sql`` returns, whether the query runs here or remotely.
-
-    ``Query`` runs in this process; ``quail.remote.client.RemoteQuery``
-    sends the SQL to Quail Server. Both offer these methods, so code
-    written against one works with the other.
-    """
-
     def run(self, plan=None) -> QueryResult: ...
 
     def submit(self, **options): ...
@@ -98,20 +82,6 @@ class QueryLike(Protocol):
 
 
 class Query:
-    """A SQL query that DataFusion plans and runs, with Quail running its model regions.
-
-    Rust's session parses and binds the SQL, plans each model region in
-    Rust, and runs every operator outside the regions; the Python
-    executor runs each planned region. A query of one model region also
-    offers that region's ``RegionQuery`` attributes, such as ``facts()``.
-
-    Args:
-        session: The session whose tables and model the query uses.
-        text: The SQL statement.
-        dialect: "snowflake" or "bq".
-        order: The stage order rule each region is planned with.
-    """
-
     def __init__(self, session: "Session", text: str, dialect: str = "snowflake",
                  order: str | None = None):
         self.session = session
@@ -134,11 +104,6 @@ class Query:
         return DATAFUSION_DIALECTS[self.dialect]
 
     def bound_whole(self) -> bool:
-        """Bind the SQL and return whether one model region is the whole query.
-
-        Raises:
-            CompileError: The SQL does not bind.
-        """
         if self._whole is None:
             native = self._native()
             model = self.session.model
@@ -159,17 +124,14 @@ class Query:
 
     @property
     def whole(self) -> bool:
-        """Whether the query is one model region, with no SQL around it."""
         return self.bound_whole()
 
     @property
     def num_regions(self) -> int:
-        """The model regions DataFusion hands Quail, before any is planned."""
         self.bound_whole()
         return len(self._bound)
 
     def _bound_region(self) -> dict:
-        """The one model region as derived, before planning."""
         self.bound_whole()
         if len(self._bound) != 1:
             raise AttributeError(
@@ -182,20 +144,13 @@ class Query:
 
     @property
     def logical(self) -> str:
-        """DataFusion's plan of the one model region, before planning."""
         return self._bound_region()["logical"]
 
     @property
     def operators(self) -> str:
-        """The one model region's operators as JSON, before planning."""
         return self._bound_region()["operators"]
 
     def regions(self) -> list["RegionQuery"]:
-        """Plan each model region once and return them, in plan order.
-
-        Raises:
-            CompileError: The SQL does not bind.
-        """
         if self._regions is None:
             from quail.api.region_inputs import region_query
 
@@ -232,23 +187,10 @@ class Query:
         return getattr(self._region(), name)
 
     def plan(self):
-        """Return the physical plan, or Refusal, of the query's model region.
-
-        A query with several model regions returns each one's, in a tuple.
-        """
         plans = tuple(region.plan() for region in self.regions())
         return plans[0] if len(plans) == 1 else plans
 
     def explain(self, *, verbose: bool = False, analyze: bool = False) -> str:
-        """Return DataFusion's plan around the regions, then each region's plan.
-
-        Args:
-            verbose: Include runtime settings and internal node fields.
-            analyze: Run the query first, like EXPLAIN ANALYZE, and show
-                each node's measured rows, time, and tokens beside the
-                planner's estimates. Regions SQL did not read are labeled
-                not executed and show estimates only.
-        """
         regions = self.regions()
         result = self.run() if analyze else None
         if result is not None:
@@ -276,42 +218,15 @@ class Query:
                                        for index, text in enumerate(texts))])
 
     def run(self, *, physical_executor=None) -> QueryResult:
-        """Execute the query in the current process.
-
-        Args:
-            physical_executor: Optional callable(PhysicalRequest) that
-                returns the PhysicalResponse, for tests without a GPU.
-        """
         return execute_query(self, physical_executor=physical_executor)
 
     def submit(self, **_options):
-        """Submitting needs Quail Server; local queries use run()."""
         raise RuntimeError(
             "submit() needs a Session with an endpoint; this session runs "
             "queries in the current process, so call run() or collect()")
 
     def execute_stream(self, batch_rows: int = 65_536, limit: int | None = None,
                        *, physical_executor=None) -> pa.RecordBatchReader:
-        """Execute the query and stream its rows as Arrow record batches.
-
-        On Quail's backend, the rows arrive as DataFusion produces them:
-        the rows an AI filter keeps arrive while the model still answers
-        about the others. An aggregate, a sort, or a join above a model
-        region holds its rows until the region ends. Another backend runs
-        the whole query first. Unlike ``collect()``, a stream holds only
-        the query's SQL columns, without the columns Quail adds to a
-        whole-query region's rows, such as a label's probabilities.
-
-        Args:
-            batch_rows: The most rows of each batch.
-            limit: The most rows to return, or None for every row.
-            physical_executor: Optional stand-in for the GPU workers,
-                for tests, as ``run`` takes it.
-
-        Returns:
-            A reader to exhaust or close. Closing it early stops reading;
-            a running model region still runs to its end.
-        """
         if batch_rows <= 0:
             raise ValueError("batch_rows must be positive")
         if limit is not None and limit < 0:
@@ -323,13 +238,10 @@ class Query:
 
     def collect(self, limit: int | None = None,
                 batch_rows: int = 65_536) -> pa.Table:
-        """Execute the query and collect one Arrow table."""
         return self.run().collect(limit=limit, batch_rows=batch_rows)
 
 
 class RegionQuery:
-    """One model region of a query: its plan, and its run in this process."""
-
     def __init__(self, session: "Session", operators: str,
                  order: str | None = None, *, logical: str = "", catalog=None,
                  region_id: int | None = None):
@@ -348,33 +260,16 @@ class RegionQuery:
         self.source_rows = {}
 
     def facts(self, operators: str | None = None) -> dict:
-        """Return what Rust reads from the region's operators, once per value.
-
-        Args:
-            operators: Operators as JSON; the query's chosen operators
-                when omitted.
-
-        Returns:
-            The operators' scans, value columns, stop keys, join
-            equalities, and whether they ask the model; see
-            ``region_facts`` in Rust.
-        """
         operators = self.operators if operators is None else operators
         if operators not in self._facts:
             self._facts[operators] = json.loads(_quail_native.region_facts(operators))
         return self._facts[operators]
 
     def token_inputs(self) -> dict:
-        """Return the token store of every scanned alias, as Rust planned with it."""
         self.plan()
         return self._token_inputs
 
     def plan(self):
-        """Return the physical plan Rust made for the region, or its refusal.
-
-        Returns:
-            The physical plan, or a Refusal when no backend can run it.
-        """
         if self._plan is not None:
             return self._plan
         refusal = backend_refusal(self.session)
@@ -384,17 +279,6 @@ class RegionQuery:
         return refusal
 
     def adopt_plan(self, found: dict, scans: dict):
-        """Take the plan Rust made, and its scans' tokens and columns as the inputs.
-
-        Args:
-            found: A planned or refused region, read from the JSON Rust
-                planned it as.
-            scans: By alias, (the token store, the value columns) of each
-                scan, as pyarrow Tables over Rust's buffers.
-
-        Returns:
-            The physical plan, or the Refusal.
-        """
         self._planning_s = found.pop("planning_s", 0.0)
         self._token_inputs, self._document_tokens = {}, {}
         for alias, (tokens, columns) in scans.items():
@@ -413,29 +297,14 @@ class RegionQuery:
 
     @property
     def planning_s(self) -> float:
-        """Return the seconds Rust took to tokenize the inputs and plan the region."""
         return self._planning_s
 
     def explain(self, *, verbose: bool = False,
                 analyze: bool = False) -> str:
-        """Return the optimized plan, optionally measured by running it.
-
-        Args:
-            verbose: Include runtime settings and internal node fields.
-            analyze: Run the query first, like EXPLAIN ANALYZE, and show
-                each node's measured rows, time, and tokens beside the
-                planner's estimates, then the measured totals.
-        """
         result = self.run() if analyze else None
         return self._explain(result, verbose)
 
     def _explain(self, result, verbose: bool) -> str:
-        """Return the plan text, with the measurements of result when given.
-
-        Args:
-            result: The QueryResult of running the plan, or None.
-            verbose: Include runtime settings and internal node fields.
-        """
         physical = (result.physical_plan if result is not None
                     and result.physical_plan is not None else self.plan())
         if result is not None:
@@ -457,16 +326,13 @@ class RegionQuery:
         return text
 
     def has_inputs(self) -> bool:
-        """Whether the region reads a table the session did not register."""
         return bool(input_scans(self.facts(self._operators_input),
                                 self.session.catalog))
 
     def run(self) -> QueryResult:
-        """Execute the query in the current process."""
         return execute_query(self)
 
     def _prepare_physical(self):
-        """Bind the query's tokenized inputs to its physical plan."""
         self.plan()
         plan = self.plan()
         if isinstance(plan, Refusal):
@@ -491,39 +357,21 @@ class RegionQuery:
                                self._alias_source_rows())
 
     def scan_tables(self) -> dict:
-        """Each scan's token store and the columns of its rows, by alias."""
         return {alias: (store.tokens.table, store.columns)
                 for alias, store in self._token_inputs.items()}
 
     def _alias_source_rows(self) -> dict:
-        """Each filtered input's rows in its registered table, by scan alias."""
         return {scan["alias"]: self.source_rows[scan["provider"]]
                 for scan in self.facts()["scans"]
                 if scan["provider"] in self.source_rows}
 
     def finished_rows(self, on_rows=None):
-        """Return the FinishedRows that builds the region's rows from its run.
-
-        Args:
-            on_rows: Optional callable(pyarrow Table) handed each batch
-                of rows as it is built, each row once.
-        """
         request = self._answer_request(self.plan(), returned=True)
         return _quail_native.FinishedRows(json.dumps(request), self._source_values,
                                           on_rows)
 
     def finish(self, response, coordinator_wall: float = 0.0,
                finished=None, relation: pa.Table | None = None) -> QueryResult:
-        """Return the region's result: its rows and the run's report.
-
-        Args:
-            response: The run's PhysicalResponse.
-            coordinator_wall: Seconds the run took, as the caller saw it.
-            finished: The FinishedRows the run reported to, or None for
-                a new one. Every returned output is reported to it, so it
-                builds each row the run's operators did not report.
-            relation: The region's rows, when the run built them.
-        """
         plan = self.plan()
         out = response.metrics
         report = json.loads(_quail_native.execution_report(
@@ -560,7 +408,6 @@ class RegionQuery:
         return result
 
     def _built_rows(self, tables: dict, finished=None) -> pa.Table:
-        """Build the region's rows from a run's output tables."""
         if finished is None:
             finished = self.finished_rows()
         for node in self.plan().graph.topological_nodes():
@@ -572,12 +419,6 @@ class RegionQuery:
         return finished.rows()
 
     def _source_values(self, name: str, expression: str) -> pa.Table:
-        """Return a source column's values for each document of its table.
-
-        Args:
-            name: The column's name in the region's rows.
-            expression: The column's source expression, as Rust's JSON.
-        """
         source = decode_plan_value(expression)
         alias = source.references[0].alias
         store = self._token_inputs[alias]
@@ -590,15 +431,6 @@ class RegionQuery:
         return pa.table({name: source.evaluate(store)})
 
     def _answer_request(self, plan, returned: bool = False) -> dict:
-        """Return what Rust reads besides the output relations.
-
-        The operators, every output port, and each scan's documents.
-
-        Args:
-            plan: The physical plan.
-            returned: List only the ports of the nodes the run returns:
-                the model nodes and the inputs they read.
-        """
         nodes = plan.graph.topological_nodes()
         if returned:
             try:
@@ -622,17 +454,6 @@ class RegionQuery:
             "source_rows": source_rows}
 
     def _collect_answers(self, result, plan, tables) -> None:
-        """Attach the answers, survivors, and stages Rust reads from outputs.
-
-        Each model operator's answers, the surviving documents, and each
-        predicate's measured selectivity; documents are numbered by their
-        row in the registered table.
-
-        Args:
-            result: The QueryResult to attach them to.
-            plan: The executed physical plan.
-            tables: Each output relation, by (node id, port).
-        """
         answers, survivors, true_joins, stages = _quail_native.collect_answers(
             json.dumps(self._answer_request(plan)), tables)
         result.answer_tables = {kind: {} for kind in (
@@ -648,7 +469,6 @@ class RegionQuery:
 
 
 def _output_tables(outputs) -> dict:
-    """Return each output relation that is an Arrow table, by (node id, port)."""
     tables = {}
     for ref, value in outputs.items():
         table = as_table(value)
@@ -658,7 +478,6 @@ def _output_tables(outputs) -> dict:
 
 
 def _observe(graph, outputs, metrics, observers) -> None:
-    """Show each observer every node whose outputs the run returned."""
     if not observers:
         return
     values = {(ref.node_id, ref.port): value for ref, value in outputs.items()}

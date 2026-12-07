@@ -1,23 +1,9 @@
-"""LFM2 forward pass over vLLM's loaded LFM2 text model.
-
-Each layer is an operator RMSNorm, a token mixer, an FFN RMSNorm, and a
-gated MLP. The mixer is a short convolution in 22 layers and grouped
-query attention in 8. A short convolution projects to B, C, and x in
-one GEMM, convolves B times x with a depthwise causal filter of three
-taps, multiplies by C, and projects out. It keeps the last two columns
-of its convolution input as the layer's state, which the chunk's
-checkpoint phases (executor/gdn.py) save and restore. An attention
-mixer norms and rotates q and k per head and runs paged attention.
-"""
-
 from quail.backends.quail.executor.attention import Engine
 from quail.backends.quail.executor.gdn import short_conv_core
 from quail.backends.quail.executor.models.base import ModelPipeline
 
 
 class Lfm2Pipeline(ModelPipeline):
-    """Forward passes for LFM2 checkpoints loaded by vLLM."""
-
     needs_pages = True
     tree_attention = False
     warm_row_classes = False
@@ -55,7 +41,6 @@ class Lfm2Pipeline(ModelPipeline):
                 mlp.w13, mlp.w2)
 
     def convolutions(self):
-        """Return the convolution weights and activation used by this model."""
         conv = self.conv_layer.short_conv.conv
         weight = conv.weight.view(conv.weight.shape[0], conv.weight.shape[2])
         return ((weight, None, False),)

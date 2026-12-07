@@ -1,11 +1,3 @@
-"""Decision 2.0 checkpoints on vLLM's pooling runner.
-
-The package's Qwen3 backbone runs as a vLLM pooling model. Its pooler
-keeps each request's trailing rows across prefill chunks and, when the
-prompt finishes, returns the decision head's fp32 option scores. The
-backend reads an answer from the scores as the Quail readout does.
-"""
-
 from __future__ import annotations
 
 import math
@@ -20,7 +12,6 @@ OFFSETS_KEY = "decision_offsets"
 
 
 def register() -> None:
-    """Register the Decision 2.0 model classes with vLLM's model registry."""
     from vllm import ModelRegistry
 
     register_backbone()
@@ -30,13 +21,6 @@ def register() -> None:
 
 
 def pooling_params(offsets, *, read_cache: bool = True):
-    """Build the parameters of one request whose head reads rows at offsets.
-
-    Args:
-        offsets: Distances before the last row: one per option, then 0.
-        read_cache: Whether the request may start from prefix-cached KV.
-            vLLM skips the cache for token pooling unless told otherwise.
-    """
     from vllm import PoolingParams
 
     return PoolingParams(task=TASK, skip_reading_prefix_cache=not read_cache,
@@ -44,24 +28,6 @@ def pooling_params(offsets, *, read_cache: bool = True):
 
 
 def pool_decision_rows(torch, head, chunks, finished, params, states) -> list:
-    """Score each finished request's options from its trailing rows.
-
-    Each request keeps its last rows across prefill chunks. When its
-    prompt finishes, the head scores the rows at the request's offsets
-    (one per option, then the last row). A request whose rows came from
-    the prefix cache gets NaN scores, so the caller reruns it.
-
-    Args:
-        torch: The torch module.
-        head: The model's DecisionHead.
-        chunks: Per request, the hidden rows this step computed.
-        finished: Per request, whether its prompt is complete.
-        params: Per request, its PoolingParams.
-        states: Per request, vLLM's PoolingStates.
-
-    Returns:
-        Per request, float32 option scores, or None while it prefills.
-    """
     out = [None] * len(chunks)
     groups = {}
     for index, (chunk, param, state, done) in enumerate(zip(
@@ -96,28 +62,19 @@ def pool_decision_rows(torch, head, chunks, finished, params, states) -> list:
 
 
 def missing_rows(output) -> bool:
-    """Whether the request's trailing rows came from the prefix cache."""
     return bool(output.outputs.data.isnan().any())
 
 
 def decision_bit(output) -> int:
-    """Read a yes/no answer: 1 when Yes scores above No."""
     scores = output.outputs.data
     return int(scores[1] > scores[0])
 
 
 def choice_index(output) -> int:
-    """Read the index of the highest-scoring option; ties go to the first."""
     return int(output.outputs.data.argmax())
 
 
 class _RetryingEngine:
-    """An LLMEngine view that reruns a request missing its trailing rows.
-
-    A rerun skips the prefix cache and is returned under the original
-    request id.
-    """
-
     def __init__(self, client):
         self.client = client
         self.engine = client.llm.llm_engine
@@ -165,12 +122,6 @@ def _uncached(params):
 
 
 class VLLMDecisionClient:
-    """The request operations of a decision model on one vLLM LLM.
-
-    Prompts are token ids: the layout tokenizes each segment apart, so
-    rendering text and tokenizing it again would change the prompt.
-    """
-
     accepts_text = False
 
     def __init__(self, llm, capacity: dict):
@@ -180,7 +131,6 @@ class VLLMDecisionClient:
         self._counter = 0
 
     def generate(self, prompts, params, use_tqdm=False):
-        """Pool each prompt; return the outputs in prompt order."""
         del use_tqdm
         engine = _RetryingEngine(self)
         ids = []
@@ -198,13 +148,11 @@ class VLLMDecisionClient:
         return self.llm.reset_prefix_cache()
 
     def close(self):
-        """Stop the engine and its workers."""
         self.llm.llm_engine.engine_core.shutdown()
         self.llm = None
 
     def run_filter_sequence(self, params, body_ids, question_ids, read_answer, *,
                          tag="q", body_texts=None, question_texts=None):
-        """Pipeline filter stages through the engine's step loop."""
         from quail.baselines.request_scheduling import run_filter_sequence
 
         if body_texts is not None or question_texts is not None:
@@ -218,19 +166,6 @@ class VLLMDecisionClient:
 
 def boot_decision(spec, llm_kwargs: dict, *,
                   resources: ExitStack) -> tuple[dict, dict]:
-    """Load a decision checkpoint on the pooling runner.
-
-    Each query sets its own pooling parameters from its plan. Prompts
-    arrive as token ids, so vLLM's own tokenizer is never used.
-
-    Args:
-        spec: The decision model's ModelSpec.
-        llm_kwargs: LLM constructor arguments beyond the model.
-        resources: Owns the engine; closing it stops the engine.
-
-    Returns:
-        The engine settings and the boot record.
-    """
     from vllm import LLM
 
     from quail.backends.quail.executor.model_loading import engine_args

@@ -1,18 +1,3 @@
-"""Qwen hybrid forward pass over vLLM's loaded dense or MoE text model.
-
-Layers alternate three Gated DeltaNet layers and one gated attention
-layer. Each is input RMSNorm, token mixer, post-attention RMSNorm,
-dense or expert feed-forward block. Both RMSNorms are Gemma-style (weight + 1).
-
-A Gated DeltaNet mixer projects to q, k, v, and z in one GEMM and to
-b and a in a small bf16 one, runs the convolution and recurrence from
-the chunk's checkpoint phases (executor/gdn.py), norms the result
-gated by z, and projects out. An attention mixer projects to the
-queries with a per-head output gate, norms and rotates q and k, runs
-paged attention, scales the result by sigmoid of the gate, and
-projects out.
-"""
-
 from functools import partial
 
 from quail.backends.quail.executor.attention import Engine
@@ -35,8 +20,6 @@ from quail.common.budgets import kernel_index_cap
 
 
 class Qwen35Pipeline(ModelPipeline):
-    """Forward passes for dense and MoE Qwen hybrid checkpoints."""
-
     needs_pages = True
     tree_attention = False
     warm_row_classes = False
@@ -79,13 +62,11 @@ class Qwen35Pipeline(ModelPipeline):
         self.max_chunk_tokens = kernel_index_cap(spec)
 
     def convolutions(self):
-        """Return the convolution weights and activation used by this model."""
         conv = self.gdn_layer.linear_attn.conv1d
         weight = conv.weight.view(conv.weight.shape[0], conv.weight.shape[2])
         return ((weight, conv.bias, True),)
 
     def _linear(self, x, module):
-        """Apply the projection using its loaded quantization method."""
         bias = getattr(module, "bias", None)
         if x.is_cuda and is_static_fp8(module) and x.dtype != module.weight.dtype:
             from vllm._custom_ops import scaled_fp8_quant
@@ -95,7 +76,6 @@ class Qwen35Pipeline(ModelPipeline):
         return module.quant_method.apply(module, x, bias)
 
     def _gdn_inputs(self, mixer, x, *, x_fp8=None):
-        """Project rows to the convolution input, the gate z, and b and a."""
         if x_fp8 is not None:
             mixed = fp8_linear(
                 x_fp8, mixer.in_proj_qkvz,
@@ -108,7 +88,6 @@ class Qwen35Pipeline(ModelPipeline):
         return dict(qkv=qkv, z=z, b=b, a=a)
 
     def _gdn_core(self, mixer, inputs, phases, slot, output=None):
-        """Run the convolution and recurrence of one Gated DeltaNet layer."""
         conv_weight = mixer.conv1d.weight
         tensors = {
             "qkv": inputs["qkv"], "b": inputs["b"], "a": inputs["a"],
@@ -121,7 +100,6 @@ class Qwen35Pipeline(ModelPipeline):
                         output=output)
 
     def _gdn_output(self, mixer, core, z):
-        """Norm the recurrence output gated by z, then project it out."""
         if core.is_cuda and hasattr(mixer.norm, "weight"):
             out_proj = mixer.out_proj
             activation = getattr(mixer.norm, "activation", "silu")
@@ -140,7 +118,6 @@ class Qwen35Pipeline(ModelPipeline):
         return self._linear(gated.reshape(rows, heads * width), mixer.out_proj)
 
     def _attention_inputs(self, attn, x, positions, *, x_fp8=None, targets=None):
-        """Project rows to normed, rotated q and k, v, and the output gate."""
         if x_fp8 is not None:
             qkv = fp8_linear(
                 x_fp8, attn.qkv_proj, getattr(attn.qkv_proj, "bias", None))
@@ -162,7 +139,6 @@ class Qwen35Pipeline(ModelPipeline):
         return dict(q=q, k=k, v=v.contiguous(), gate=gate.reshape(rows, -1))
 
     def _attention_core(self, attn, inputs, meta, output=None):
-        """Paged attention over the rows and the arena, as (rows, heads * dim)."""
         rows = inputs["q"].shape[0]
         return self.engine.attention_unified(
             inputs["q"].view(rows, attn.num_heads, attn.head_dim),
@@ -172,7 +148,6 @@ class Qwen35Pipeline(ModelPipeline):
                 rows, attn.num_heads, attn.head_dim))
 
     def _attention_output(self, attn, out, gate):
-        """Scale attention by sigmoid of its gate, then project it out."""
         if out.is_cuda:
             o_proj = attn.o_proj
             if is_static_fp8(o_proj):
@@ -186,7 +161,6 @@ class Qwen35Pipeline(ModelPipeline):
         return self._linear(out * torch.sigmoid(gate), attn.o_proj)
 
     def _norm_and_inputs(self, layer, hidden, residual, positions, targets=None):
-        """Normalize hidden into residual and project the layer's mixer inputs."""
         norm = layer.input_layernorm
         if hasattr(layer, "linear_attn"):
             mixer = layer.linear_attn
@@ -210,7 +184,6 @@ class Qwen35Pipeline(ModelPipeline):
             attn, x, positions, targets=targets), residual
 
     def _mixer_from_inputs(self, index, inputs, chunk):
-        """Run one layer's token mixer and output projection from its inputs."""
         layer = self.layers[index]
         if hasattr(layer, "linear_attn"):
             core = self._gdn_core(layer.linear_attn, inputs, chunk.meta["gdn"],
@@ -220,7 +193,6 @@ class Qwen35Pipeline(ModelPipeline):
         return self._attention_output(layer.self_attn, out, inputs["gate"])
 
     def _mixer(self, index, x, positions, chunk):
-        """One layer's token mixer over the rows, eagerly."""
         layer = self.layers[index]
         if hasattr(layer, "linear_attn"):
             inputs = self._gdn_inputs(layer.linear_attn, x)
@@ -236,7 +208,6 @@ class Qwen35Pipeline(ModelPipeline):
         return self._linear(act, mlp.down_proj)
 
     def _norm(self, norm, x, residual, *, inplace_x=False):
-        """One Gemma-style norm with the residual add, as (normed, residual)."""
         if x.is_cuda:
             _, normed, residual = gemma_add_norm(
                 x, residual, norm.weight, norm.variance_epsilon,
@@ -246,7 +217,6 @@ class Qwen35Pipeline(ModelPipeline):
             x, residual, norm.weight, norm.variance_epsilon)
 
     def forward_context(self, num_tokens):
-        """Enter vLLM's config, and for experts its forward context and stream."""
         from contextlib import ExitStack
 
         stack = ExitStack()
@@ -302,13 +272,6 @@ class Qwen35Pipeline(ModelPipeline):
         return normed
 
     def boundary(self, num_tokens, device):
-        """Each mixer kind's inputs, and its output before the out projection.
-
-        A pass runs one layer at a time, so a Gated DeltaNet layer's
-        tensors and an attention layer's share storage: the mixer
-        inputs, the output gates (z and gate), which the next piece
-        reads, and the mixer outputs.
-        """
         import torch
 
         spec, attn = self.spec, self.attention_layer.self_attn
@@ -330,12 +293,6 @@ class Qwen35Pipeline(ModelPipeline):
                     q=q, k=k, v=v, gate=gate, attention=attention)
 
     def piece(self, index, buffers):
-        """Finish the previous layer, then project the next mixer's inputs.
-
-        The previous mixer's output projection and MLP, then the next
-        layer's norm and input projections; an attention layer's KV is
-        written here, inside the graph.
-        """
         if index == 0:
             hidden, residual = self.embed(buffers.ids), None
         else:
@@ -368,7 +325,6 @@ class Qwen35Pipeline(ModelPipeline):
             buffers.write_kv(self.engine, buffers.k, buffers.v, index)
 
     def mixer(self, index, buffers, chunk):
-        """The layer's recurrence or attention over real rows, into buffers."""
         n = chunk.tokens
         layer = self.layers[index]
         if hasattr(layer, "linear_attn"):

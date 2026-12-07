@@ -1,17 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
 # Copyright contributors to the vLLM project.
-"""Vendored Qwen4 MoE configuration classes for transformers 5.15 and vLLM 0.29.
-
-Adapted from:
-- huggingface/transformers@08641c5b43
-  (src/transformers/models/qwen4_moe/configuration_qwen4_moe.py)
-- vllm-project/vllm@937ab3837e (PR #71659, vllm/transformers_utils/config.py)
-
-Delete this package once Quail pins transformers and vLLM releases that
-include native Qwen4MoeConfig and Qwen4MoeForConditionalGeneration support.
-"""
-
 from __future__ import annotations
 
 from typing import Any, ClassVar
@@ -32,15 +21,11 @@ _QSA_FIELDS = (
 
 
 class Qwen4MoeVisionConfig(Qwen3VLVisionConfig):
-    """Vision encoder configuration for Qwen4 MoE checkpoints."""
-
     model_type = "qwen4_moe_vision"
     base_config_key = "vision_config"
 
 
 class Qwen4MoeTextConfig(Qwen3NextConfig):
-    """Language backbone configuration for Qwen4 MoE checkpoints."""
-
     model_type = "qwen4_moe_text"
     base_config_key = "text_config"
     keys_to_ignore_at_inference = ["past_key_values"]
@@ -179,8 +164,6 @@ class Qwen4MoeTextConfig(Qwen3NextConfig):
 
 
 class Qwen4MoeConfig(PretrainedConfig):
-    """Top-level multimodal configuration for Qwen4 MoE checkpoints."""
-
     model_type = "qwen4_moe"
     sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
         "vision_config": Qwen4MoeVisionConfig,

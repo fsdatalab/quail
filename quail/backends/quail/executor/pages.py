@@ -1,18 +1,9 @@
-"""Page accounting for the KV arena: a free list, page lists per key, retention."""
-
 import heapq
 
 import numpy as np
 
 
 class PageArena:
-    """Page accounting: a free list and per-document page lists.
-
-    A key may borrow the leading pages of another resident key's
-    prefix: it reads them and never writes them. A page returns to
-    the free list when its last holder frees it.
-    """
-
     def __init__(self, num_pages: int, page_tokens: int, num_slots: int = 0):
         self.num_pages = num_pages
         self.page_tokens = page_tokens
@@ -41,13 +32,6 @@ class PageArena:
 
     def alloc(self, key, tokens: int, capacity_tokens: int | None = None,
               borrowed=()):
-        """The document's own pages, or None when the free list is short.
-
-        The admission scheduler treats None as "wait". borrowed are
-        resident pages of another key the new key reads as its
-        leading pages (see shared_pages); tokens and capacity_tokens
-        count them.
-        """
         if key in self.owned:
             raise KeyError(f"{key!r} already resident")
         capacity_tokens = tokens if capacity_tokens is None else capacity_tokens
@@ -67,11 +51,6 @@ class PageArena:
         return pages
 
     def shared_pages(self, parent, shared: int, start: int = 0) -> list:
-        """The parent's pages for its tokens [start, shared), to borrow.
-
-        Both bounds are whole pages. The parent's first page must hold
-        token `start` or an earlier one.
-        """
         if (shared - start) % self.page_tokens or start % self.page_tokens:
             raise ValueError("a borrowed prefix is a whole number of pages")
         if parent not in self.owned:
@@ -82,7 +61,6 @@ class PageArena:
         return self.table_pages(parent)[first:shared // self.page_tokens]
 
     def drop_leading(self, key, pages: int) -> int:
-        """Drop a key's first pages, borrowed ones first; returns pages freed."""
         borrowed = self.borrowed[key]
         from_borrowed = min(pages, len(borrowed))
         dropped = borrowed[:from_borrowed] + self.owned[key][:pages - from_borrowed]
@@ -91,14 +69,12 @@ class PageArena:
         return self.release_pages(dropped)
 
     def table_pages(self, key) -> list:
-        """The pages a key's block table reads: borrowed, then its own."""
         return self.borrowed[key] + self.owned[key]
 
     def borrowed_tokens(self, key) -> int:
         return len(self.borrowed[key]) * self.page_tokens
 
     def release_pages(self, pages) -> int:
-        """Drop one hold on each page; returns how many went free."""
         pages = np.asarray(pages, dtype=np.int64)
         self.holds[pages] -= 1
         freed = pages[self.holds[pages] == 0]
@@ -106,10 +82,6 @@ class PageArena:
         return len(freed)
 
     def alloc_slot(self, key):
-        """A checkpoint slot for a resident key, or None when none is free.
-
-        A key that already holds a slot keeps it.
-        """
         if key not in self.owned:
             raise KeyError(key)
         if key in self.slots:
@@ -120,12 +92,6 @@ class PageArena:
         return self.slots[key]
 
     def alloc_extension(self, key):
-        """A second checkpoint slot for a resident key, or None when none is free.
-
-        Holds the state past tokens the key's KV retains beyond its
-        document, so the document-end checkpoint stays for a later
-        operator that asks at the document's length.
-        """
         if key not in self.owned:
             raise KeyError(key)
         if key in self.ext_slots:
@@ -136,11 +102,6 @@ class PageArena:
         return self.ext_slots[key]
 
     def alloc_share(self, key, tokens: int):
-        """A slot for the key's state after `tokens` tokens, or None.
-
-        A borrower of the key's first `tokens` tokens starts from it.
-        The slot lives until the key is freed.
-        """
         if key not in self.owned:
             raise KeyError(key)
         point = (key, tokens)
@@ -152,14 +113,12 @@ class PageArena:
         return self.share_slots[point]
 
     def drop_extension(self, key) -> None:
-        """Free the key's second checkpoint slot, if it has one."""
         slot = self.ext_slots.pop(key, None)
         self.ext_tokens.pop(key, None)
         if slot is not None:
             self.free_slots.append(slot)
 
     def free_key(self, key) -> int:
-        """Drop a document's pages and slots; returns the pages that went free."""
         slot = self.slots.pop(key, None)
         self.slot_tokens.pop(key, None)
         self.drop_extension(key)
@@ -175,7 +134,6 @@ class PageArena:
         return self.release_pages(borrowed + pages)
 
     def pin(self, key) -> None:
-        """Protect a resident key while an operator uses it."""
         if key not in self.owned:
             raise KeyError(key)
         self._forget_retained(key)
@@ -186,7 +144,6 @@ class PageArena:
         self._retained_versions.pop(key, None)
 
     def retain(self, key, priority=None) -> None:
-        """Make a resident key evictable after its current use."""
         if key not in self.owned:
             raise KeyError(key)
         self.pinned.discard(key)
@@ -208,7 +165,6 @@ class PageArena:
         )
 
     def configure_retention(self, policy, cap_pages: int) -> None:
-        """Update priorities without making active prefixes evictable."""
         if not 0 <= cap_pages <= self.num_pages:
             raise ValueError("retention capacity must fit inside the arena")
         self.retention_policy = policy
@@ -219,10 +175,6 @@ class PageArena:
             self.retain(key)
 
     def pop_retained_victim(self, keep=frozenset()):
-        """Remove the retained prefix with the lowest planned reuse priority.
-
-        Keys in keep stay retained and are passed over.
-        """
         passed = []
         victim = None
         while self._retained_heap:
@@ -241,7 +193,6 @@ class PageArena:
         return victim
 
     def rewind(self, key, tokens: int) -> int:
-        """Keep the first tokens and return unused trailing pages."""
         if key not in self.owned:
             raise KeyError(key)
         borrowed = self.borrowed_tokens(key)
@@ -258,7 +209,6 @@ class PageArena:
         return freed
 
     def grow(self, key, capacity_tokens: int) -> int | None:
-        """Add pages for capacity_tokens without changing logical tokens."""
         if key not in self.owned:
             raise KeyError(key)
         need = (self.pages_needed(capacity_tokens) - len(self.borrowed[key])
@@ -273,7 +223,6 @@ class PageArena:
         return need
 
     def grow_pages(self, keys) -> list | None:
-        """Give each key one more page; None when the free list is short."""
         if len(keys) > len(self.free):
             return None
         added = self.free[len(self.free) - len(keys):][::-1]
@@ -284,11 +233,6 @@ class PageArena:
         return added
 
     def row_indices(self, key, tokens=None):
-        """Flat row positions of the document's tokens inside a pool.
-
-        The pool is viewed as (num_pages * page_tokens, ...): page p holds
-        rows p*page_tokens .. p*page_tokens + page_tokens.
-        """
         rows = []
         left = self.tokens[key] if tokens is None else tokens
         for p in self.table_pages(key):
@@ -319,10 +263,6 @@ class PageArena:
 
 
 def _evict_event(key, prefix_tokens):
-    """The answer-sink entry for one evicted document prefix.
-
-    Returns None when the key is not an alias and a document index.
-    """
     if not (isinstance(key, tuple) and len(key) == 2):
         return None
     alias, document = key

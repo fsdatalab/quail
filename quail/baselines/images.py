@@ -1,12 +1,3 @@
-"""Image documents in prompts for stock vLLM.
-
-Quail's token stores hold an image as one token id per image token
-(executor/images.py). vLLM takes an image as a picture beside the
-prompt and one ``<|image_pad|>`` token in it, which its processor
-expands to the image's tokens. ``ImagePrompts.prompt`` rewrites a
-prompt of token ids that way, so both engines read the same pixels.
-"""
-
 from __future__ import annotations
 
 import io
@@ -17,19 +8,11 @@ from quail.backends.quail.executor.images import RegionImages
 
 
 class ImagePrompts:
-    """Rewrites prompts that hold image tokens for vLLM's processor.
-
-    Args:
-        images: The region's images.
-        pad_id: The id of the model's ``<|image_pad|>`` token.
-    """
-
     def __init__(self, images: RegionImages, pad_id: int):
         self.images = images
         self.pad_id = pad_id
 
     def prompt(self, prompt):
-        """The prompt with each image as one pad token and its picture."""
         if not isinstance(prompt, dict) or "prompt_token_ids" not in prompt:
             return prompt
         ids, pictures = [], []

@@ -1,5 +1,3 @@
-"""Deduplicate a group of model operators' inputs, and answer every copy."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -28,18 +26,6 @@ MODEL_NODES = (AiFilter, AiJoin, AiInference)
 
 @dataclass
 class Deduplicated:
-    """One group's inputs over key documents, and the expansion of its results.
-
-    Attributes:
-        inputs: Node id -> port name -> value, the group's outside
-            inputs with one document, or pair, per key.
-        keys: Alias -> each document's key document, as int64.
-        every: Alias -> the documents the group read from outside.
-        pairs: Node id -> the pairs the node read from outside.
-        inside: The ids of the group's nodes.
-        nodes: The group's nodes, in the order they run.
-    """
-
     inputs: dict
     keys: dict
     every: dict
@@ -48,11 +34,6 @@ class Deduplicated:
     nodes: tuple
 
     def expanded(self, results: dict) -> dict:
-        """Give every document, or pair, the answers of its key documents.
-
-        Args:
-            results: Node id -> NodeResult over the key documents.
-        """
         current = dict(self.every)
         expanded = {}
         earlier_outputs = {}
@@ -109,21 +90,6 @@ class Deduplicated:
         return expanded
 
     def reported(self, table: pa.Table) -> pa.Table | None:
-        """Give a table an operator reports over key documents to every copy.
-
-        Each row of a key document becomes one row per copy the group
-        read, with the same values.
-
-        Args:
-            table: A table of finished rows, its id columns tagged with
-                their alias.
-
-        Returns:
-            The table over the region's rows, or None when only the
-            expanded result gives its rows: a group that reads pairs or
-            joins, which name a document beside its partner, or a group
-            with a stop key, which keeps some copies only.
-        """
         if self.pairs or any(
                 isinstance(node, AiJoin)
                 or (isinstance(node, AiFilter) and node.stop_key)
@@ -155,7 +121,6 @@ class Deduplicated:
             pa.array(every[copies], table.schema.field(index).type))
 
     def _keys(self, aliases, pairs) -> dict:
-        """Each alias's key documents; a table without copies is its own key."""
         keys = {}
         for alias in aliases:
             if alias in self.keys:
@@ -170,7 +135,6 @@ class Deduplicated:
         return keys
 
     def _pairs_read(self, node, earlier_outputs):
-        """The pairs a node stands for: read from outside, or a join's inside."""
         if node.node_id in self.pairs:
             return self.pairs[node.node_id]
         for port in node.inputs:
@@ -204,21 +168,6 @@ class Deduplicated:
 
 
 def deduplicate(graph, nodes, inputs, context) -> Deduplicated | None:
-    """Reduce a group's outside inputs to one document, or pair, per key.
-
-    Args:
-        graph: The physical graph the group belongs to.
-        nodes: The group's nodes, a pipeline or one node.
-        inputs: Node id -> port name -> value, the group's outside inputs.
-        context: The execution context; its ``deduplicate`` names, per
-            alias, the row columns documents are grouped by beside their
-            tokens.
-
-    Returns:
-        The reduced inputs and their expansion, or None when the group
-        reads no deduplicated table, or reads an input the
-        expansion cannot give back to every copy.
-    """
     if not context.deduplicate or not any(
             isinstance(node, MODEL_NODES) for node in nodes):
         return None
@@ -273,13 +222,11 @@ def deduplicate(graph, nodes, inputs, context) -> Deduplicated | None:
 
 
 def _is_pairs(port, value) -> bool:
-    """Whether an input holds pairs: a pair table, or rows over two tables."""
     return port.value_type is ValueType.PAIRS or (
         isinstance(value, Rows) and len(value.aliases) == 2)
 
 
 def _key(context, alias: str, keys: dict) -> bool:
-    """Load an alias's key documents into keys; False when it has none."""
     if alias not in context.deduplicate:
         return False
     if alias not in keys:
@@ -291,17 +238,6 @@ def _key(context, alias: str, keys: dict) -> bool:
 
 
 def _split_keys(keys, ids, values: pa.Table) -> np.ndarray:
-    """Give the copies of a document that differ in values key documents of their own.
-
-    Args:
-        keys: Each document's key document.
-        ids: The documents read.
-        values: One row per document read.
-
-    Returns:
-        Each document's key document: a document read, one per key
-        document and distinct row of values.
-    """
     if not values.num_columns:
         return keys
     codes = [keys[ids]]
@@ -323,12 +259,6 @@ def _split_keys(keys, ids, values: pa.Table) -> np.ndarray:
 
 
 def _reduced_rows(value, alias: str, ids, keys):
-    """One row per key document, or None when copies carry different values.
-
-    Every copy gets its key document's row back, so a value column is
-    only kept when each copy holds the same value as its key's row.
-    Otherwise the group runs without deduplication.
-    """
     kept, first, inverse = np.unique(keys[ids], return_index=True,
                                      return_inverse=True)
     if isinstance(value, Rows) and value.values.num_columns:
@@ -341,11 +271,6 @@ def _reduced_rows(value, alias: str, ids, keys):
 
 
 def _with_copies(value, alias: str, ids, keys) -> Rows:
-    """Reduced rows with a COPIES column: the documents each key stands for.
-
-    An AI filter's stop key counts a key document's survival once for
-    each copy, in the copy's own stop key group.
-    """
     rows = value if isinstance(value, Rows) else Rows({alias: value})
     ids = np.asarray(ids, dtype=np.int64)
     order = np.argsort(keys[ids], kind="stable")
@@ -360,7 +285,6 @@ def _with_copies(value, alias: str, ids, keys) -> Rows:
 
 def _read_pairs(context, aliases, table, keys, every, pairs, node, port,
                 reduced) -> None:
-    """Record a pair input and reduce it to one pair of key documents each."""
     left, right = aliases
     for alias in aliases:
         if alias not in every:
@@ -382,16 +306,6 @@ def _read_pairs(context, aliases, table, keys, every, pairs, node, port,
 
 
 def _expanded(table: pa.Table, aliases, every, keys, pairs) -> pa.Table:
-    """Give each answer row to every document whose key document it names.
-
-    Args:
-        table: Answer rows, one int32 id column per alias.
-        aliases: The id columns to expand.
-        every: alias -> the documents the answers stand for.
-        keys: alias -> each document's key document.
-        pairs: The pairs the answers stand for when they cover two
-            tables, or None for every combination of their documents.
-    """
     answered = {alias: table.column(alias).to_numpy() for alias in aliases}
     if pairs is not None and len(aliases) == 2:
         kept = np.ones(pairs.num_rows, dtype=bool)
@@ -421,13 +335,11 @@ def _expanded(table: pa.Table, aliases, every, keys, pairs) -> pa.Table:
 
 
 def _pair_keys(anchors, partners) -> np.ndarray:
-    """One int64 per pair: the anchor's id, then the partner's."""
     return pair_keys(pa.array(anchors, pa.int64()),
                      pa.array(partners, pa.int64())).to_numpy()
 
 
 def _matches(wanted, answered) -> tuple[np.ndarray, np.ndarray]:
-    """Return positions (i, j) with wanted[i] == answered[j], ordered by i."""
     if not len(answered) or not len(wanted):
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
     common = np.result_type(wanted, answered)

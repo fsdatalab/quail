@@ -1,9 +1,3 @@
-"""One forward pass per model architecture.
-
-ModelSpec.arch names the file; build_pipeline picks it. Adding an
-architecture is adding a file here and a registry line.
-"""
-
 from quail.backends.quail.executor.models.base import ModelPipeline
 from quail.backends.quail.executor.models.diffusion_gemma import (
     DiffusionGemmaPipeline,
@@ -27,7 +21,6 @@ def supported_archs() -> frozenset:
 
 
 def build_pipeline(spec, model, arena, **kwargs) -> ModelPipeline:
-    """Build the forward pass for spec.arch over a loaded model and arena."""
     try:
         cls = PIPELINES[spec.arch]
     except KeyError:

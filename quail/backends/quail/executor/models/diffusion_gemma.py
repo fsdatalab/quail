@@ -1,12 +1,3 @@
-"""Run one DiffusionGemma forward pass with Quail's batching and KV.
-
-A filter's or join's prompt ends with a fixed canvas token, and the
-answer comes from TRUE/FALSE scores at that position. A classification
-packs a seeded answer canvas and reads its first row. Canvas rows run
-one denoising step with zero self-conditioning input, as vLLM's first
-step does, through the self-conditioning module's output norm.
-"""
-
 import numpy as np
 
 from quail.backends.quail.executor.attention import Engine
@@ -17,30 +8,11 @@ from quail.specs.base import CANVAS_SEED
 
 
 def canvas_token_ids(vocab: int, tokens: int, seed: int = CANVAS_SEED) -> tuple:
-    """Return fixed random canvas tokens for filter and join requests.
-
-    The same tokens are reused for every document to keep answers reproducible.
-    """
     rng = np.random.default_rng(seed)
     return tuple(int(i) for i in rng.integers(0, vocab, tokens))
 
 
 class DiffusionGemmaPipeline(ModelPipeline):
-    """Forward passes for DiffusionGemma checkpoints loaded by vLLM.
-
-    The full-attention layers read paged KV through FlashAttention 4
-    on H100 and FlashInfer on B200, so every chunk carries pages.
-
-    Args:
-        model: vLLM's DiffusionGemmaForConditionalGeneration module.
-        arena: KVArena with one pool per layer at that layer's KV
-            geometry (spec.kv_shapes).
-        spec: The ModelSpec, for the vocabulary size, the canvas
-            length, and the denoising settings, which must match the
-            checkpoint's.
-        engine_class: Engine class, replaceable by tests.
-    """
-
     needs_pages = True
     tree_attention = False
     gemm_warmup = False
@@ -92,7 +64,6 @@ class DiffusionGemmaPipeline(ModelPipeline):
                         for layer in self.layers]
 
     def _norm(self, x, module):
-        """One of the model's RMS norms, through the engine's kernel."""
         weight = module.weight if module.has_weight else self._ones_like(module, x)
         return self.engine.norm_rows(x, weight, module.variance_epsilon)
 
@@ -104,14 +75,6 @@ class DiffusionGemmaPipeline(ModelPipeline):
         return self._ones[key]
 
     def _fold_layer_scalars(self, model):
-        """Fold each layer's output scalar into its post-feedforward norm.
-
-        Layer l multiplies its output, the norm of its feedforward
-        branch plus the residual, by s_l. Scaling that norm's weight by
-        s_l leaves only the residual to scale, which the fused path does
-        in place. The scalars are far below one (0.07 to 0.5), so a
-        cumulative fold across layers would overflow the weights.
-        """
         if getattr(model, "quail_scalars_folded", False):
             return
         for layer in self.layers:
@@ -125,7 +88,6 @@ class DiffusionGemmaPipeline(ModelPipeline):
                           self.final_norm)
 
     def backbone_rows(self, chunk):
-        """Every row's hidden state after the last layer, before the final norm."""
         from vllm.forward_context import set_forward_context
 
         meta = chunk.meta
@@ -198,7 +160,6 @@ class DiffusionGemmaPipeline(ModelPipeline):
         return out
 
     def _attend(self, attn, q3, k3, v3, meta):
-        """One layer's attention: the unified paged call."""
         window = self.window if attn.is_sliding else None
         return self.engine.attention_unified(q3, k3, v3, meta,
                                              softmax_scale=1.0, window=window)

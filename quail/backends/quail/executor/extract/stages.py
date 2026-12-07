@@ -1,5 +1,3 @@
-"""Documents and prompts for copy-constrained answer decoding."""
-
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -12,8 +10,6 @@ from quail.common.tokens import concat_tokens
 
 @dataclass
 class Document:
-    """One document's prompt and copy candidates."""
-
     index: int
     text: str
     prefix: Sequence
@@ -23,28 +19,6 @@ class Document:
 
 
 class ExtractionInputs:
-    """The documents and prompts of one pipeline's extractions.
-
-    Args:
-        state: The loaded model and current query state.
-        specs: The ExtractSpecs, in order; they share a table and a
-            prompt head.
-        vocabulary: The model's vocabulary index.
-        document_ids: The documents' ids in their table.
-        documents: The table's tokenized documents.
-        texts: The table's document texts.
-        readout: Optional readout in place of the model's. Its one
-            extra is the stop tokens as a group.
-        pipeline_head: The token ids the pipeline shows the documents
-            under; an extraction under the same head reads the KV the
-            operators before it wrote.
-        document_positions: Positions in the supplied documents and texts.
-            None uses document_ids.
-
-    Raises:
-        ValueError: The specs differ in their table, head, or decoding settings.
-    """
-
     def __init__(self, state, specs, vocabulary: Vocabulary, document_ids,
                  documents, texts, readout=None, pipeline_head=None,
                  document_positions=None):
@@ -82,14 +56,6 @@ class ExtractionInputs:
         self.keys = [document.key for document in self.documents]
 
     def _prepare(self, index, document_id, text, ids, stored) -> Document:
-        """Build a document's prefix: the head and its text.
-
-        The key names the document under the extraction's head, so a
-        later extraction of the same table reads the KV this one
-        leaves resident. A document shown under the query's shared
-        head, whose tokens are the table's, keeps the table's key, so
-        the KV a filter wrote is read.
-        """
         alias = self.specs[0].alias
         key = (("extract", alias), int(document_id))
         shared = self.head == self.pipeline_head

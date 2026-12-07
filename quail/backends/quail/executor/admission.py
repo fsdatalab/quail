@@ -1,12 +1,3 @@
-"""Schedule document requests within token and KV page budgets.
-
-JoinAdmission serves joins, filter sequences, and classifications.
-It prioritizes unfinished requests, then documents entering their next
-stage, then the chunked prefills of documents too long for one forward
-pass, then new documents. Suffix requests are never split across chunks.
-Tensor construction is handled by chunk.py.
-"""
-
 from bisect import bisect_right
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -15,26 +6,12 @@ import numpy as np
 
 
 class OwnRequests(list):
-    """A document's requests at a stage whose suffixes are its own.
-
-    The indices run over the document's own sequences, and lengths
-    holds their token counts, which the admission prices in place of
-    the stage's shared list.
-    """
-
     def __init__(self, lengths):
         super().__init__(range(len(lengths)))
         self.lengths = np.asarray(lengths, dtype=np.int64)
 
 
 class OversizedDocumentError(ValueError):
-    """A document too large for the whole arena, or, unpaged, for one forward pass.
-
-    Attributes:
-        anchor: The document's anchor index.
-        reason: What it exceeds.
-    """
-
     def __init__(self, anchor: int, reason: str):
         super().__init__(f"document {anchor}: {reason}")
         self.anchor = anchor
@@ -42,7 +19,6 @@ class OversizedDocumentError(ValueError):
 
 
 def pages_for(tokens: int, page_tokens: int) -> int:
-    """Pages needed for `tokens` rows (suffix KV is never paged)."""
     return -(-tokens // page_tokens)
 
 
@@ -51,34 +27,11 @@ _DONE = -2
 
 def partner_pages(page_cost, page_tokens, prefix_tokens, frame_tokens,
                   suffix_rows):
-    """Temporary pages one partner's rows take on the unified path.
-
-    They follow the anchor's last partial page, whose rows are copied
-    in first.
-    """
     return page_cost((prefix_tokens + frame_tokens) % page_tokens
                      + suffix_rows, 0)
 
 
 class Borrowing:
-    """Which parent each document borrows its KV prefix from, as admitted.
-
-    The prefix tree names each document's parent and shared tokens.
-    decide() makes the choice when the document is admitted: wait
-    while the parent is still queued, borrow the parent's first shared
-    tokens, or pack the whole document when the arena cannot serve the
-    borrow (the parent has left, or trimmed its window below the
-    shared tokens) or the parent never runs (see skip()). record()
-    keeps the choice. Filter and join admission both use it.
-
-    Args:
-        n: Documents.
-        tree: A PrefixTree over the documents, or None.
-        can_borrow: Callable(document, parent, same_chunk) -> bool, asked
-            before a borrow; same_chunk says the parent is admitted in
-            the chunk being built. None allows every borrow.
-    """
-
     WAIT = "wait"
 
     def __init__(self, n, tree=None, can_borrow=None):
@@ -94,23 +47,16 @@ class Borrowing:
 
     @property
     def order(self):
-        """Document positions in admission order, or None for position order.
-
-        A tree that shares nothing leaves the documents in position order.
-        """
         return None if self.tree is None else self.tree.order
 
     def detach(self, document):
-        """The document's KV is already resident, so it borrows nothing."""
         self.tree_parent[document] = None
         self.tree_shared[document] = 0
 
     def skip(self, document):
-        """The document never runs a chunk, so its borrowers pack whole."""
         self.skipped.add(document)
 
     def borrowers(self):
-        """Per document, how many documents the tree has borrow from it."""
         counts = [0] * len(self.tree_parent)
         for parent in self.tree_parent:
             if parent is not None:
@@ -118,7 +64,6 @@ class Borrowing:
         return counts
 
     def decide(self, document, chunk):
-        """WAIT, None to pack the whole document, or (parent, shared)."""
         parent = self.tree_parent[document]
         if parent is None or parent in self.skipped:
             return None
@@ -130,18 +75,15 @@ class Borrowing:
         return parent, self.tree_shared[document]
 
     def record(self, document, choice):
-        """The document was admitted with decide()'s choice."""
         self.admitted.add(document)
         if choice is not None:
             self.chosen[document] = choice
             self.borrowed_tokens += choice[1]
 
     def parent(self, document):
-        """The parent an admitted document borrows from, or None."""
         return self.chosen.get(document, (None, 0))[0]
 
     def shared(self, document):
-        """The tokens an admitted document borrows; 0 when it packs whole."""
         return self.chosen.get(document, (None, 0))[1]
 
 
@@ -151,8 +93,6 @@ SKIP = object()
 
 @dataclass(frozen=True)
 class Settlement:
-    """Completion record indicating whether a document survived the last stage."""
-
     kind: str
     anchor: int
     survived: bool
@@ -160,139 +100,17 @@ class Settlement:
 
 @dataclass(frozen=True)
 class AdmissionReport:
-    """Stage transitions and document completions caused by a group's answers.
-
-    Each transition is (anchor, reported stage, passed). Passing a stage
-    remains true when requests at the next stage drop the document.
-    Skipped stages do not add transitions, and late answers for a stage
-    that already advanced do not repeat its transition.
-    """
-
     settlements: tuple[Settlement, ...] = ()
     transitions: tuple[tuple[int, int, bool], ...] = ()
 
 
 def _stop_counts(group) -> Counter:
-    """An anchor's copies in each stop key group; empty for None."""
     if group is None:
         return Counter()
     return Counter(group if isinstance(group, tuple) else (group,))
 
 
 class JoinAdmission:
-    """Scheduler that mixes documents at different stages within each chunk.
-
-    Args:
-        prefix_tokens: Per-anchor prefix token counts.
-        stage_suffixes: Per stage, the partner suffix token counts of
-            every partner tuple at that stage.
-        chunk_budget: Tokens per forward pass.
-        arena_pages: Pages in the KV arena.
-        page_tokens: Tokens per arena page.
-        frame_tokens: Per stage, tokens of the framing written into
-            the anchor's KV ahead of its first suffix.
-        resident: anchor -> pages already held. A resident anchor's
-            prefix KV is in the arena, so it packs no prefix tokens.
-        anchor_partners: anchor -> per stage, the indices into that
-            stage's partner list the anchor streams, or None for the
-            whole list. Omitted anchors stream the whole list at every
-            stage. An anchor's value may instead be a callable(stage)
-            -> list, None, DROP, or SKIP, asked when the anchor enters
-            the stage; DROP takes the anchor out of the run there,
-            SKIP passes it to the next stage with nothing asked (a
-            stage after the first only).
-        frame_canvas_tokens: Rows a diffusion model adds after a frame
-            entry. They take chunk room and page room but are never
-            kept in the anchor's KV. A suffix's canvas rows are part of
-            its count in stage_suffixes.
-        page_cost: Callable(tokens, base_tokens) giving the pages a
-            key of that many rows takes, in the arena's every-token pages; None
-            prices one pool of page_tokens pages.
-        tree: A PrefixTree over the anchors given at construction, or
-            None. Fresh anchors are admitted in tree order; one whose
-            parent is still queued waits, one whose parent's pages can
-            be borrowed packs and pays for only the tokens past its
-            shared length, and one whose parent has left packs whole.
-        can_borrow: Callable(anchor, parent, same_chunk) -> bool, asked
-            before a borrow; same_chunk says the parent is admitted in
-            the chunk being built. None allows every borrow.
-        advance: Callable(anchor, stage, row) -> bool deciding, once an
-            anchor's whole row at a stage is in, whether it goes on to
-            the next stage, or at the last stage whether it survives.
-            None advances an anchor as soon as one answer in the row
-            is true.
-        frame_writes: Per stage, whether its frame is written; a stage
-            whose frame is already in the anchor's KV from the stage
-            before packs no frame rows. None writes every frame.
-        limit: Stop admitting anchors once this many survived the last
-            stage; None runs every anchor. An anchor that launched part
-            of its stream at a stage finishes that stream, so no answer
-            row is cut short.
-        survival: The fraction of anchors expected to survive every
-            stage, or None. Under a limit, anchors are admitted only
-            while the ones in flight are expected to fall short of it;
-            None admits every anchor that fits.
-        stop_groups: Per anchor, its stop key group, or None. An anchor
-            that stands for copies in several groups gives a tuple with
-            one group per copy, so a group may repeat; an anchor whose
-            entry is None has no stop key and is never held or skipped
-            for one. An anchor is
-            admitted while one of its groups has fewer than stop_width
-            anchors in flight. A surviving anchor counts once for each
-            of its copies in a group; once a group has num_key_survivors
-            survivors, a queued anchor whose groups are all done is
-            skipped: it never runs and take_skipped() lists it.
-        stop_width: Anchors of one group in flight at once; the caller
-            widens it when the groups are too few to fill a chunk.
-        num_key_survivors: How many anchors of a stop key group must
-            survive before its queued anchors are skipped.
-        skip: Optional callable(anchor) -> bool asked each time a fresh
-            anchor would be admitted; True skips it: it never runs and
-            take_skipped() lists it.
-        extra_tokens: Rows past the prefix an anchor's pages must
-            cover, when more than its largest frame: a stage whose
-            one suffix is written into the anchor's own pages.
-        answer_dtype: The answer array type, one for every stage or a
-            list per stage; None records 0/1 lists.
-        gated: The stages whose conditions decide the anchors entering
-            them together. An anchor entering one waits in the ready
-            queue, in its place, until decide_waiting runs the stage's
-            request for it.
-        reserve: Optional callable(anchor, borrow, rows) that reserves storage
-            before admission. borrow is None or (parent, shared tokens); rows
-            counts work already packed in this pass. False leaves the anchor
-            queued; True commits the reservation.
-        dependencies: Dependent anchor -> (parent anchor, start stage). A
-            dependent waits for its parent's launch at that stage, runs only
-            that stage, and is excluded from limits and survival estimates.
-        chunked_prefill: Whether a fresh anchor whose prefix and first
-            request exceed the chunk budget writes its prefix over
-            several passes (see take_prefills); otherwise it raises
-            OversizedDocumentError.
-        start_stages: Per anchor, the stage it starts at, or None to
-            start every anchor at the first stage.
-        one_stage: Whether each anchor asks only its start stage and
-            settles there, as a whole-sequence pass does; a limit then
-            counts the anchors that survive the last stage.
-
-    Each chunk fills in priority order: partner streams cut by the
-    previous chunk, then anchors starting their next stage, then the
-    next pieces of chunked prefills, then fresh anchors whose pages
-    fit the free list. A fresh anchor too long for one pass is
-    admitted like any other, its pages reserved whole, and writes its
-    prefix in pieces that fill the room left in each pass, as vLLM's
-    chunked prefill does; its first request runs in the pass after the
-    last piece, as a resident anchor's would, and its borrowers wait
-    for that pass. Requests skipped for token
-    space take priority in the next chunk. Pages are granted in queue order.
-    An anchor advances to its next stage once its whole stream is launched
-    and one partner has answered TRUE; the remaining answers fill in
-    while the next stage runs. It drops out when every partner
-    answered FALSE. An anchor with no partner at a stage settles
-    without a chunk: finished with an empty row at the last stage,
-    dropped at any earlier one.
-    """
-
     def __init__(self, prefix_tokens, stage_suffixes, chunk_budget,
                  arena_pages, page_tokens, frame_tokens=None,
                  resident=None, anchor_partners=None, temporary_suffix_pages=False,
@@ -422,28 +240,10 @@ class JoinAdmission:
                     self._group_members.setdefault(group, set()).add(a)
 
     def num_partners(self, a, j):
-        """Return the number of partner requests anchor a streams at stage j.
-
-        A lazy stage not yet entered counts its full suffix list.
-        """
         lst = self._lists[a][j]
         return len(self.stages[j]) if lst is None else len(lst)
 
     def _enter(self, a, j, decided=False):
-        """Advance a document past skipped stages to its next request.
-
-        Args:
-            a: Anchor document index.
-            j: Stage index to enter.
-            decided: Whether the conditions of stage j decided the
-                document already, so it asks the stage now.
-
-        Returns:
-            None if the document has requests to run or waits at a
-            gated stage. Otherwise, the completion event: "dropped"
-            for removal or an empty intermediate stage, and "finished"
-            when the document completes its final stage.
-        """
         k = len(self.stages)
         ask = self._lazy[a]
         while True:
@@ -474,11 +274,6 @@ class JoinAdmission:
             return "finished" if j + 1 == k else "dropped"
 
     def _partner_list(self, a, j, lst):
-        """Return partner indices and cumulative request token counts for a stage.
-
-        A list carrying its own lengths (OwnRequests) prices those in
-        place of the stage's shared list.
-        """
         if lst is None:
             return None, None
         lengths = lst.lengths if isinstance(lst, OwnRequests) else None
@@ -496,12 +291,10 @@ class JoinAdmission:
         return self._cum[j] if self._lists[a][j] is None else self._cums[a][j]
 
     def partner_indices(self, a, j, start, end):
-        """Indices into stage j's partner list for one launched group."""
         lst = self._lists[a][j]
         return range(start, end) if lst is None else lst[start:end]
 
     def _register(self, prefix, resident_pages, partners, start=0):
-        """Record one anchor's costs; returns its index."""
         a = len(self.prefix)
         k = len(self.stages)
         self._starts.append(start)
@@ -598,18 +391,10 @@ class JoinAdmission:
         return a
 
     def take_prefills(self):
-        """Remove and return this pass's chunked prefill pieces.
-
-        Returns:
-            (anchor, start, end) per piece: the anchor's prefix tokens
-            start to end, written into its pages after the tokens
-            before start.
-        """
         prefills, self.prefills = self.prefills, []
         return prefills
 
     def _continue_prefills(self, room):
-        """Add the next piece of each chunked prefill; returns the room left."""
         for a in list(self._prefill):
             if not room:
                 break
@@ -617,7 +402,6 @@ class JoinAdmission:
         return room
 
     def _prefill_piece(self, a, room):
-        """Add the anchor's next prefill piece within room; returns the room left."""
         start = self._prefill[a]
         end = min(self.prefix[a], start + room)
         self.prefills.append((a, start, end))
@@ -633,11 +417,6 @@ class JoinAdmission:
         return cum[i + 1] - cum[i]
 
     def take_settled(self):
-        """Remove and return documents settled without a forward pass.
-
-        Returns:
-            Settlement records, using the same format as report().settlements.
-        """
         events = []
         while self._settled:
             pending, self._settled = self._settled, []
@@ -654,7 +433,6 @@ class JoinAdmission:
                              self.frames[j], self._suffix(a, j, i))
 
     def _take(self, a, j, i, room, page_room):
-        """Return the partner run that fits the token and temporary page budgets."""
         cum = self._cum_of(a, j)
         frame = self.frame_rows[j] if i == 0 else 0
         end = bisect_right(cum, cum[i] + room - frame) - 1
@@ -672,7 +450,6 @@ class JoinAdmission:
         return end, frame + cum[end] - cum[i], pages
 
     def _launch(self, a, j, end):
-        """Record a launched group; True when the stream continues."""
         self._next[a] = end
         if (a, j) in self.dependents:
             released = set(self.dependents[(a, j)]) - self._released
@@ -682,16 +459,6 @@ class JoinAdmission:
         return end < self.num_partners(a, j)
 
     def next_chunk(self, free_pages, room=None):
-        """Groups for the next chunk: [(anchor, stage, start, end, carried)].
-
-        start and end index the anchor's own partner list at the
-        stage; partner_indices() maps them to the stage's list.
-        carried means the anchor's prefix tokens are packed and its KV
-        written to its pages. free_pages is the arena's free list;
-        fresh anchors admit against it. room is the chunk's tokens left
-        for groups, the chunk budget when None. Returns [] when nothing
-        is buildable.
-        """
         self.blocked_pages = 0
         for a in self._prefilled:
             self.borrowing.prefilling.discard(a)
@@ -842,18 +609,9 @@ class JoinAdmission:
 
 
     def stage_of(self, a) -> int:
-        """The stage the document is at, or a negative number once it is done."""
         return self._stage[a]
 
     def report(self, a, j, start, end, bits):
-        """Record a group's answers and update document progress.
-
-        Returns:
-            An AdmissionReport containing stage transitions and document
-            settlements. A transition records the stage's decision even if the
-            next stage immediately removes the document. Settlements record
-            whether the document survived its final stage.
-        """
         dtype = self.answer_dtypes[j]
         if dtype is None:
             row = self.answers[j].setdefault(a, [])
@@ -909,19 +667,6 @@ class JoinAdmission:
         return AdmissionReport(tuple(settlements), tuple(transitions))
 
     def decide_waiting(self, prepare):
-        """Ask the gated stages for the anchors waiting at them.
-
-        Each stage's conditions first decide its waiting anchors
-        together. An anchor kept keeps its place in the ready queue; one
-        dropped, or settled past skipped stages, leaves it.
-
-        Args:
-            prepare: Callable(stage, anchors), run before the stage asks
-                those anchors.
-
-        Returns:
-            The settlements, as report gives them.
-        """
         settlements = []
         while self._waiting:
             waiting, self._waiting = self._waiting, []
@@ -944,11 +689,6 @@ class JoinAdmission:
         return settlements
 
     def _settle_group(self, a, survived):
-        """Free the anchor's group for its next anchor, or skip the rest.
-
-        A skipped anchor stays in the pending deque until the admission
-        pops it, so a skip costs the group's size, not the queue's.
-        """
         for stage in range(len(self.stages)):
             for dependent in self.dependents.get((a, stage), ()):
                 if self._stage[dependent] != -1 or dependent in self._released:
@@ -987,7 +727,6 @@ class JoinAdmission:
         self._skipped.extend(skipped)
 
     def _skip_queued(self, a):
-        """Skip a fresh anchor taken off the queue: it never runs."""
         self._stage[a] = _DONE
         if not self._page_cost[a]:
             self._zero_cost -= 1
@@ -997,22 +736,14 @@ class JoinAdmission:
         self._skipped.append(a)
 
     def take_skipped(self):
-        """Remove and return the queued anchors a done group skipped."""
         skipped, self._skipped = self._skipped, []
         return skipped
 
     def _live(self) -> int:
-        """Anchors admitted and not yet settled."""
         return sum(1 for a, stage in enumerate(self._stage)
                    if stage >= 0 and a not in self.dependencies)
 
     def _count_survivor(self, document) -> None:
-        """Count a document toward the limit once it and its branches ended.
-
-        Each branch settles and frees its pages at its own end; only the
-        count waits, so a limit never takes a document with an answer
-        still being written.
-        """
         if (self._stage[document] != _DONE or not self._true[document][-1]
                 or document in self._counted):
             return
@@ -1022,20 +753,12 @@ class JoinAdmission:
             self.survivors += 1
 
     def _cut_streams(self) -> bool:
-        """Whether an anchor in the ready queue has launched part of its stream."""
         return any(self._next[a] and self._stage[a] != _DONE for a in self.ready)
 
     def limit_reached(self) -> bool:
-        """Return whether enough documents survived to stop new admissions."""
         return self.limit is not None and self.survivors >= self.limit
 
     def drain(self):
-        """Remove queued documents after the result limit is reached.
-
-        Returns:
-            Document indices whose KV the caller must release. These documents
-            have not run through the remaining stages.
-        """
         out = [a for a in self.ready if self._stage[a] != _DONE]
         out.extend(a for a in self.pending if self._stage[a] != -1)
         out.extend((*self._prefill, *self._prefilled))

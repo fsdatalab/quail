@@ -1,13 +1,4 @@
-"""The comparison backends: stock vLLM, one request per prompt.
-
-These backends exist to measure Quail against; a user runs the
-``quail`` backend. ``register_baselines`` adds them to a registry.
-"""
-
-
-
 def register_baselines(registry):
-    """Register the comparison backends and their node's runtime."""
     from .request import request_runtimes
     from .vllm import (
         dumb_vllm_backend,

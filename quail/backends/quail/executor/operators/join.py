@@ -1,5 +1,3 @@
-"""Run join predicates, retain matching pairs, and collect predicate results."""
-
 import itertools
 from dataclasses import dataclass, replace
 from functools import partial
@@ -45,24 +43,11 @@ from quail.progress import answer_sink
 
 
 class JoinOperator(ModelOperator):
-    """A group of join predicates over one anchor alias, and the anchors' KV.
-
-    Each predicate is one stage over the anchor's partner tuples. The
-    partner documents are the join's build side: they are complete
-    before the anchors run. The operator owns the anchors' KV once they
-    settle: it retains or frees each by the join's retention.
-    """
-
     combine = True
     settles_kv = True
 
     @classmethod
     def build(cls, region, nodes, chain):
-        """Bind partner inputs to the documents of the operators before it.
-
-        A group of joins alone reads its anchors' KV as the arena holds
-        it; after other operators, the anchors arrive with their KV.
-        """
         if region.one_family:
             inputs = prepare_join_inputs(nodes, region.inputs, region.context)
             return cls(region.query, nodes, inputs, inputs["anchor_ids"])
@@ -75,7 +60,6 @@ class JoinOperator(ModelOperator):
         return replace(settings, label=f"join ({len(operator.nodes)} predicates)")
 
     def layout(self, region):
-        """A group of joins alone shows its anchors as its inputs prepared them."""
         if self.inputs.get("upstream") is not None:
             return None
         from quail.backends.quail.executor.region import RegionDocuments
@@ -109,7 +93,6 @@ class JoinOperator(ModelOperator):
         self._results = {}
 
     def add_reader(self, kept):
-        """Expose surviving pairs to a following classification."""
         self.readers.append(kept)
         for index in (kept.stage, len(self.stages) - 1):
             self.stages[index].decide = partial(self._record, index)
@@ -126,12 +109,6 @@ class JoinOperator(ModelOperator):
         return bool(any(row))
 
     def answered(self, anchor, stage, start, end, answers):
-        """Record the pairs one group of an anchor's partners answered true.
-
-        A pair is settled once answered: a true one is a row of the
-        join's answers, and its anchor survives a join that keeps
-        matched anchors.
-        """
         node = self.nodes[stage]
         anchor_id = int(self.inputs["anchor_keys"][anchor][1])
         lists_for = self.inputs.get("anchor_partners")
@@ -148,11 +125,6 @@ class JoinOperator(ModelOperator):
         return finished
 
     def settle_kv(self, anchor, survived, row):
-        """Settle anchor KV using join answers after all readers finish.
-
-        An anchor of a lone anti-join that matched nothing is one of its
-        rows from then on.
-        """
         self.settled[anchor] = True
         final = row if self.final_rows[anchor] is None else self.final_rows[anchor]
         self.inputs["anchor_done"](anchor, final)
@@ -165,7 +137,6 @@ class JoinOperator(ModelOperator):
                 Rows({node.anchor: np.asarray([anchor_id], dtype=np.int32)}).table()))
 
     def read_answers(self, every) -> int:
-        """Map predicate answers to reached anchors and count suffix work."""
         self.own_tokens = _predicate_tokens(
             self.stages, every, self.inputs.get("anchor_partners"),
             self.inputs["anchor_keys"], self.canvas_tokens)
@@ -190,7 +161,6 @@ class JoinOperator(ModelOperator):
         return sum(self.own_tokens)
 
     def close(self, tokens, spans, stats, offset) -> dict:
-        """Build each join predicate's answers and measured costs."""
         nodes, inputs = self.nodes, self.inputs
         node = self.node
         anchor_ids, answers = self.anchor_ids, self.answers
@@ -249,7 +219,6 @@ class JoinOperator(ModelOperator):
         return results
 
     def results(self) -> dict:
-        """Return results for every join predicate in the group."""
         return self._results
 
     def keep_results(self, results) -> None:
@@ -257,17 +226,6 @@ class JoinOperator(ModelOperator):
 
 
 def settled_pairs(node, anchor_id, partner_tuples) -> list:
-    """The finished rows of an anchor's pairs a join answered true.
-
-    Args:
-        node: The AiJoin.
-        anchor_id: The anchor's document id.
-        partner_tuples: Each true pair's partner ids, one per partner alias.
-
-    Returns:
-        The pairs as rows of the join's answers, and, for a join that
-        keeps matched anchors, the anchor as a row of its rows port.
-    """
     if not partner_tuples or finished_rows() is None:
         return []
     count = len(partner_tuples)
@@ -286,24 +244,6 @@ def settled_pairs(node, anchor_id, partner_tuples) -> list:
 
 @dataclass(frozen=True)
 class JoinQuestions:
-    """What a set-attention pass over an anchor asks about its partners.
-
-    An AiJoin has these fields; a classification of a join's pairs
-    builds them from its spec.
-
-    Attributes:
-        partners: The partner aliases, in question order.
-        label_token_ids: Per partner alias, its record label's tokens.
-        tail_token_ids: The tokens after the last partner document.
-        separator_tokens: The tail's first tokens: the blank line after
-            each partner document.
-        frame_token_ids: The state tail after the anchor document.
-        question_header_token_ids: The tokens that open a later question.
-        anchor: The anchor alias.
-        document_ends: The plan's document ends (JoinDocumentEnds) for
-            the anchor's frame and each partner's separator.
-    """
-
     partners: tuple
     label_token_ids: tuple
     tail_token_ids: tuple
@@ -315,17 +255,6 @@ class JoinQuestions:
 
 
 def set_join_questions(node, documents) -> list:
-    """Each partner tuple's question tokens, in member order.
-
-    A question is every partner's label and document, each document
-    followed by the blank line that opens the tail and joined to it as
-    the model's tokenizer joins them, then the rest of the tail.
-
-    Args:
-        node: The AiJoin.
-        documents: alias -> the partner documents' token ids, by local
-            position.
-    """
     labels = dict(node.label_token_ids)
     tail = list(node.tail_token_ids)
     separator, rest = tail[:node.separator_tokens], tail[node.separator_tokens:]
@@ -347,22 +276,6 @@ def set_join_questions(node, documents) -> list:
 
 def join_passes(node, prefixes, anchors, members_of, documents, set_size: int,
                 budget: int) -> Passes:
-    """One join's passes over the anchors, each pass's questions its own request.
-
-    Args:
-        node: The AiJoin, or the JoinQuestions of a classification.
-        prefixes: Per anchor, its head and document token ids.
-        anchors: The anchors to ask, by index into prefixes.
-        members_of: Callable(anchor) -> the member indices it asks, or
-            None for every member.
-        documents: alias -> the partner documents' token ids.
-        set_size: The most questions in one pass.
-        budget: The chunk token budget a pass fits.
-
-    Returns:
-        The Passes, each owned by its anchor, with no stages yet; an
-        anchor that asks no member has none.
-    """
     questions = set_join_questions(node, documents)
     lengths = [len(question) for question in questions]
     header = list(node.question_header_token_ids)
@@ -390,16 +303,6 @@ def join_passes(node, prefixes, anchors, members_of, documents, set_size: int,
 
 
 def settled_rows(every, asked) -> dict:
-    """Each anchor's answers at the last join of the group it reached.
-
-    An anchor that reached a join but had no partner to ask there
-    settles with no answers, as unmatched, not with the answers of the
-    join before it.
-
-    Args:
-        every: Per join, anchor -> its answers.
-        asked: Per join, the anchors that reached it.
-    """
     last = {}
     for rows, anchors in zip(every, asked):
         last.update((anchor, rows.get(anchor, [])) for anchor in anchors)
@@ -407,21 +310,6 @@ def settled_rows(every, asked) -> dict:
 
 
 def set_joins(state, join) -> dict:
-    """Ask a group's joins under set attention, one GPU loop each.
-
-    Each anchor is the state of its passes, and each of its partner
-    tuples is one question; a pass asks up to the model's set size.
-    A later join of the group asks only the anchors with a match in
-    the join before it.
-
-    Args:
-        state: The query's execution state.
-        join: The group's JoinOperator, which turns the answers into
-            results.
-
-    Returns:
-        Node id -> NodeResult, for every join of the group.
-    """
     nodes, inputs = join.nodes, join.inputs
     readout = AsyncSlotMargins(state.torch, state.answer_rows)
     keys = inputs["anchor_keys"]
@@ -460,7 +348,6 @@ def set_joins(state, join) -> dict:
 
 def _predicate_tokens(join_stages, answers, lists_for, anchor_keys,
                       canvas_tokens) -> list[int]:
-    """Count each predicate's fresh frame and partner suffix tokens."""
     totals = []
     previous = None
     for j, (stage, rows) in enumerate(zip(join_stages, answers)):
@@ -498,13 +385,6 @@ def _tuple_suffix(join, documents, member):
 
 
 def join_suffixes(group, documents, indices):
-    """Build partner suffixes and their global document IDs in the same order.
-
-    Args:
-        group: Join request descriptions in execution order.
-        documents: Selected partner documents indexed by local position.
-        indices: Global document IDs for those local positions, by alias.
-    """
     suffixes, tuples = [], {}
     for join in group:
         partners = join["partners"]
@@ -518,12 +398,10 @@ def join_suffixes(group, documents, indices):
 
 
 def runs_over_pairs(join: dict) -> bool:
-    """Whether a stage streams each anchor's own pairs."""
     return bool(join.get("pairs_from"))
 
 
 def partner_maps(group, pair_tables) -> dict:
-    """Written position -> anchor row -> partner rows, per pair stage."""
     maps = {}
     for join in group:
         if not runs_over_pairs(join):
@@ -540,19 +418,6 @@ def partner_maps(group, pair_tables) -> dict:
 
 
 def partner_list_builder(group, tuples_by_stage, maps):
-    """Per-anchor partner member lists for the stages that run over pairs.
-
-    Args:
-        group: The stages' runtime specs.
-        tuples_by_stage: Per stage, its partner member tuples of global
-            document ids, in partner order.
-        maps: written position -> anchor row -> partner rows.
-
-    Returns:
-        callable(anchor global id, stage) -> the sorted member
-        indices the anchor streams, or None for every member; or None
-        when no stage runs over pairs.
-    """
     stage_maps = []
     for join, tuples in zip(group, tuples_by_stage):
         if not runs_over_pairs(join):
@@ -585,7 +450,6 @@ def partner_list_builder(group, tuples_by_stage, maps):
 
 
 def stage_partner_lists(group, lists_for, anchor_ids) -> list:
-    """Per stage, anchor local index -> member indices, or None."""
     out = []
     for index, join in enumerate(group):
         if lists_for is None or not runs_over_pairs(join):
@@ -597,16 +461,6 @@ def stage_partner_lists(group, lists_for, anchor_ids) -> list:
 
 
 def upstream_join(state, nodes, ids, chain, inputs, context):
-    """Build a group of joins whose anchors arrive from the operators before it.
-
-    Args:
-        state: The query's GPU state.
-        nodes: The group's AiJoin nodes.
-        ids: The anchors' document ids.
-        chain: The operators before the group.
-        inputs: Per node id, its input values from outside the chain.
-        context: The execution context.
-    """
     first = chain[0].node if chain else nodes[0]
     prefixes = DocumentPrefixes(
         first.document_head, context.state["documents"][nodes[0].anchor], ids)
@@ -617,15 +471,6 @@ def upstream_join(state, nodes, ids, chain, inputs, context):
 
 def prepare_join_inputs(nodes, inputs, context: ExecutionContext,
                         upstream=None) -> dict:
-    """Prepare join requests from graph ports and preceding operator state.
-
-    Args:
-        nodes: The group's AiJoin nodes.
-        inputs: Per node id, its input values by port name.
-        context: The execution context.
-        upstream: The anchors' prefixes, ids, and operators when they
-            arrive from operators before the group, or None.
-    """
     state = context.state
     node = nodes[0]
     by_alias = {}
@@ -677,7 +522,6 @@ def prepare_join_inputs(nodes, inputs, context: ExecutionContext,
 
 def join_inputs(nodes, documents, indices, prefixes, arena, retention, pair_tables,
                 *, upstream=None, report_answers=False) -> dict:
-    """Build join requests and KV settlement for local or worker execution."""
     node = nodes[0]
     group = [join_request(member) for member in nodes]
     stage_suffixes, tuple_indices = join_suffixes(group, documents, indices)
@@ -692,11 +536,6 @@ def join_inputs(nodes, documents, indices, prefixes, arena, retention, pair_tabl
     last_tuples = tuple_indices[last["written_position"]]
 
     def finished_answers(document, row) -> dict:
-        """The anchor's last-stage matches: partner tuples that answered true.
-
-        Every pair the anchor was asked about and is not listed answered
-        false; ``asked`` says how many pairs that covers.
-        """
         members = None
         if lists_for is not None and runs_over_pairs(last):
             members = lists_for(document, len(group) - 1)

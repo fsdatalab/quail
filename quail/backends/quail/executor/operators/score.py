@@ -1,12 +1,3 @@
-"""AI.SCORE of a table's documents, or of pairs of two tables' documents.
-
-A score of one table asks its question after each document's KV, as a
-filter or a classification does, so the operators before and after it
-in a pipeline read the same KV. A score of pairs reads a cross product
-of two tables or the pairs a hash join chose, and shares each left
-document's KV across its partners.
-"""
-
 from dataclasses import replace
 
 import numpy as np
@@ -54,12 +45,10 @@ def _ids(value, alias: str) -> np.ndarray:
 
 
 def value_type(spec) -> pa.DataType:
-    """Return the Arrow type for a label or a numeric score."""
     return pa.string() if isinstance(spec, ClassifySpec) else pa.float64()
 
 
 def scored_outputs(node, scored, priors) -> dict:
-    """The node's outputs for scored rows: their priors' values, labels kept."""
     for alias, prior in priors.items():
         scored = scored.joined(prior, alias)
     if isinstance(node.spec, ClassifySpec):
@@ -69,15 +58,6 @@ def scored_outputs(node, scored, priors) -> dict:
 
 
 def finished_scores(node, rows, values, probabilities=None) -> list:
-    """The finished rows of a score or classification: ids and answers.
-
-    Args:
-        node: The AiScore or AiClassify.
-        rows: The rows answered, one column per alias.
-        values: Their scores or labels.
-        probabilities: A classification's label probabilities per row,
-            or None.
-    """
     if not len(rows) or finished_rows() is None:
         return []
     scored = scored_rows(node, rows, values, probabilities)
@@ -87,7 +67,6 @@ def finished_scores(node, rows, values, probabilities=None) -> list:
 
 
 def scored_rows(node, rows, values, probabilities=None):
-    """The Rows of a score or classification, in row order, without priors."""
     spec = node.spec
     scored = score_rows(rows, spec.aliases, spec.name, values, value_type(spec))
     if isinstance(spec, ClassifySpec) and spec.probabilities:
@@ -102,23 +81,6 @@ def scored_rows(node, rows, values, probabilities=None):
 def scored_result(node, rows, values, priors, *, fresh_tokens, cached_tokens=0,
                   suffix_tokens=0, borrowed_tokens=0, pack_s=0.0, gpu_s=0.0,
                   chunks=0, probabilities=None) -> NodeResult:
-    """The NodeResult of a score or classification of rows, in row order.
-
-    Args:
-        node: The AiScore or AiClassify.
-        rows: The rows asked, one column per alias.
-        values: Their scores or labels.
-        priors: alias -> the Rows whose values the rows keep.
-        fresh_tokens: Token positions the model computed.
-        cached_tokens: Token positions read from KV.
-        suffix_tokens: A classification's tokens after the documents.
-        borrowed_tokens: Prefix tokens read from another document's KV.
-        pack_s: Host seconds spent building chunks.
-        gpu_s: Forward-pass GPU seconds.
-        chunks: Timed forward passes.
-        probabilities: A classification's label probabilities per row,
-            or None.
-    """
     spec = node.spec
     count = len(rows)
     outputs = scored_outputs(node, scored_rows(node, rows, values, probabilities),
@@ -141,7 +103,6 @@ def scored_result(node, rows, values, priors, *, fresh_tokens, cached_tokens=0,
 
 
 def score_readout(state) -> AsyncScores:
-    """Return the score readout for the current model."""
     if state.score_readout is not None:
         return state.score_readout
     answer_rows = state.answer_rows
@@ -155,33 +116,14 @@ def score_readout(state) -> AsyncScores:
 
 
 def _send(node, rows, values) -> None:
-    """Send scored rows to the answer sink."""
     sink = answer_sink()
     if sink is not None and len(rows):
         sink(scored_batch(node, rows, values))
 
 
 class ScoreOperator(ColumnOperator, SingleNodeOperator):
-    """AI.SCORE of one table: its question after each document's KV.
-
-    The score reads the documents the operator before it keeps, or the
-    region's documents when it is first, so a filter, a classification,
-    or another score shares each document's KV with it. The score keeps
-    every document it answers, and a condition after it reads its
-    column. A diffusion model's score averages reproducible draws.
-
-    Args:
-        region: The RegionExecution running the chain.
-        node: The AiScore.
-        chain: The operators before it, in order.
-
-    Raises:
-        ValueError: The prompt has no question after the document.
-    """
-
     @classmethod
     def build(cls, region, nodes, chain):
-        """Build the score of a table's documents, or of pairs."""
         node = nodes[0]
         if node.spec is None:
             raise ValueError("AI.SCORE needs a score specification")
@@ -229,12 +171,6 @@ class ScoreOperator(ColumnOperator, SingleNodeOperator):
                              label=f"score {spec.name}")]
 
     def _draw(self, state, question, readout) -> None:
-        """Score with reproducible diffusion draws.
-
-        A low-entropy first answer uses one draw. Other documents run the
-        remaining draws and use the mean TRUE probability. Draws share
-        each document's KV.
-        """
         spec = self.node.spec
         vocab = state.loaded_model.model_spec.vocab
         width = len(state.loaded_model.pipeline.canvas_ids)
@@ -287,17 +223,11 @@ class ScoreOperator(ColumnOperator, SingleNodeOperator):
         return ~np.isnan(self.scores)
 
     def _question_tokens(self) -> int:
-        """Tokens asked after the answered documents, draws included."""
         return (int(self._answered().sum())
                 * self.read_tokens
                 + self.extended * self.draw_tokens)
 
     def take_finished(self):
-        """Send newly scored rows to the answer sink; return their rows.
-
-        A score whose rows carry the columns of an operator before it in
-        the chain reports its rows with its result instead.
-        """
         finished, self.finished = self.finished, []
         positions = sorted({position for position in finished
                             if not self.sent[position]
@@ -315,14 +245,12 @@ class ScoreOperator(ColumnOperator, SingleNodeOperator):
                                scored.table())]
 
     def read_answers(self, every) -> int:
-        """Send the scores not yet sent; return the tokens asked after documents."""
         rest = np.flatnonzero(~self.sent & self._answered())
         self.sent[rest] = True
         _send(self.node, self.rows[rest], self.scores[rest].tolist())
         return self._question_tokens()
 
     def result(self, fresh_tokens, gpu_s, chunks, stats) -> NodeResult:
-        """The scored rows, with the columns of the rows the score reads."""
         asked = self._answered()
         total = int(self.document_tokens[asked].sum()) + self._question_tokens()
         found = scored_result(
@@ -338,26 +266,10 @@ class ScoreOperator(ColumnOperator, SingleNodeOperator):
 
 
 class PairScoreOperator(SingleNodeOperator):
-    """AI.SCORE over pairs of two tables' documents.
-
-    The score asks each left document's partners after the document's
-    KV: every right document, or the partners a hash join chose. It
-    reads the left documents the operator before it keeps, or its own
-    input when it is first, so a filter of the left table shares each
-    document's KV with it. Partners branch from the document under tree
-    attention, as a join's partners do.
-
-    Args:
-        region: The RegionExecution running the chain.
-        node: The AiScore.
-        chain: The operators before it, in order.
-    """
-
     attention = "tree"
 
     @classmethod
     def alone(cls, region, operators, table, settings):
-        """A score reads no limit."""
         return replace(settings, label=f"score {operators[0].node.spec.name}",
                        limit=None, attention=None)
 
@@ -412,7 +324,6 @@ class PairScoreOperator(SingleNodeOperator):
             decide=lambda anchor, row: True, label=f"score {spec.name}")]
 
     def _partners(self, anchor) -> np.ndarray:
-        """The partners an anchor asks, by candidate index, chosen once."""
         found = self.partners.get(anchor)
         if found is None:
             right = self.node.spec.aliases[1]
@@ -429,7 +340,6 @@ class PairScoreOperator(SingleNodeOperator):
         return found
 
     def _fill(self, anchor, start, answers) -> None:
-        """Store an anchor's scores from the answers of its requests."""
         if len(answers):
             self._partners(anchor)
             self.scores[anchor][start:start + len(answers)] = np.asarray(
@@ -441,13 +351,11 @@ class PairScoreOperator(SingleNodeOperator):
         self.finished.append(document)
 
     def answered(self, anchor, stage, start, end, answers):
-        """Score a left document's partners as their answers arrive."""
         self._fill(anchor, start, answers)
         self.finished.append(anchor)
         return True
 
     def _take(self, anchors):
-        """The scored rows of anchors not sent yet, and their scores."""
         rows, values = [], []
         for anchor in anchors:
             if anchor not in self.scores:
@@ -462,11 +370,6 @@ class PairScoreOperator(SingleNodeOperator):
         return rows.reshape(-1, 2), values
 
     def take_finished(self):
-        """Send newly scored rows to the answer sink; return their rows.
-
-        A score whose rows carry the columns of an operator before it in
-        the chain reports its rows with its result instead.
-        """
         finished, self.finished = self.finished, []
         rows, values = self._take(sorted(set(finished)))
         _send(self.node, rows, values)
@@ -475,7 +378,6 @@ class PairScoreOperator(SingleNodeOperator):
         return finished_scores(self.node, rows, values)
 
     def read_answers(self, every) -> int:
-        """Send the scores not yet sent; return the tokens asked after documents."""
         for answers in every[:1]:
             for anchor, row in answers.items():
                 if anchor not in self.scores or np.isnan(self.scores[anchor]).any():
@@ -486,7 +388,6 @@ class PairScoreOperator(SingleNodeOperator):
             for anchor, scores in self.scores.items() if len(scores))
 
     def result(self, fresh_tokens, gpu_s, chunks, stats) -> NodeResult:
-        """The scored pairs, with the columns of the rows the score reads."""
         left = self.node.spec.aliases[0]
         rows, values, total = [], [], 0
         for anchor in sorted(self.scores):

@@ -1,10 +1,7 @@
-"""Apply saved KV retention decisions to a GPU arena."""
-
 from quail.common.retention import RetentionPolicy
 
 
 def policy(config, uses):
-    """Build the priority rule for one planned execution boundary."""
     return RetentionPolicy(
         config["linear_seconds"], config["pair_seconds"], uses,
         sliding_pair_seconds=config.get("sliding_pair_seconds", 0.0),
@@ -13,7 +10,6 @@ def policy(config, uses):
 
 
 def apply_retention(arena, config, uses, survivors=None):
-    """Release expired prefixes and update priorities of retained KV."""
     if not config:
         return
     alive = {alias: set(documents) for alias, documents in (survivors or {}).items()}
@@ -27,7 +23,6 @@ def apply_retention(arena, config, uses, survivors=None):
 
 
 def join_settlement(arena, keys, prefixes, node, config):
-    """Return the callback that retains or frees a completed join anchor's KV."""
     uses = config.get("after", {}).get(node.node_id, {})
     priority = policy(config, uses) if config else None
 

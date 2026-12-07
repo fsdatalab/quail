@@ -1,12 +1,3 @@
-"""Compile SQL with DataFusion and Quail's rules.
-
-DataFusion parses and binds the statement, Quail's last optimizer rule
-claims its model regions, and Rust derives the region's operators from
-DataFusion's plan of it. A CTE or FROM subquery the region does not
-read through is its own region, whose rows the reading region takes as
-an input.
-"""
-
 from __future__ import annotations
 
 import re
@@ -14,8 +5,6 @@ from enum import StrEnum
 
 
 class SQLDialect(StrEnum):
-    """The SQL dialects Quail accepts."""
-
     SNOWFLAKE = "snowflake"
     BQ = "bq"
 
@@ -33,14 +22,12 @@ REGULAR_PREDICATES = (
 
 
 def _sql_text(expression: str) -> str:
-    """A DataFusion expression as SQL writes it: literals quoted, AI calls dotted."""
     expression = re.sub(r'Utf8\("((?:[^"\\]|\\.)*)"\)', r"'\1'", expression)
     expression = re.sub(r"Int64\((-?\d+)\)", r"\1", expression)
     return re.sub(r"\bai_(\w+)\(", lambda match: f"AI_{match[1].upper()}(", expression)
 
 
 def compile_message(error: Exception, sql: str) -> str:
-    """A DataFusion error's message, in the front end's words where it has them."""
     text = str(error).strip()
     text = re.split(r"\n\s*caused by\s*\n", text)[-1].strip()
     while prefix := next(

@@ -1,5 +1,3 @@
-"""Label scoring rules and the token trie shared by planning and execution."""
-
 from dataclasses import dataclass
 
 LETTERS_SCORING = "letters"
@@ -10,14 +8,6 @@ SET_CHOICE_SCORING = "set_choice"
 
 
 def label_trie(label_ids) -> dict[tuple[int, ...], list[int]]:
-    """Return each proper label prefix and the tokens that can follow it.
-
-    Args:
-        label_ids: One token id sequence per label.
-
-    Raises:
-        ValueError: A label has no tokens.
-    """
     children = {}
     for ids in label_ids:
         if not ids:
@@ -28,27 +18,11 @@ def label_trie(label_ids) -> dict[tuple[int, ...], list[int]]:
 
 
 def choice_nodes(label_ids) -> set:
-    """Return every trie node with two or more children.
-
-    These are the nodes where a greedy decode chooses between labels;
-    a node with one child is passed without a read.
-    """
     trie = label_trie(label_ids)
     return {node for node, tokens in trie.items() if len(tokens) > 1}
 
 
 def read_nodes(label_ids) -> set:
-    """Return the trie nodes whose rows the trie_tree rule reads.
-
-    The root is read, and so is every node where the labels split: two
-    or more children, or a label that ends where another continues.
-    Every other node has one possible next token, so a label is scored
-    only up to the node that tells it apart. Nodes after a read are fed
-    when a later read needs their KV, but never read.
-
-    Args:
-        label_ids: One token id sequence per label.
-    """
     trie = label_trie(label_ids)
     ends = {tuple(ids) for ids in label_ids}
     return {()} | {node for node, tokens in trie.items()
@@ -57,27 +31,6 @@ def read_nodes(label_ids) -> set:
 
 @dataclass(frozen=True)
 class DecodeRuns:
-    """The token runs a greedy decode feeds, one request each.
-
-    A choice node is a trie node with two or more children. Between
-    choice nodes every token is forced, so a run feeds a choice node's
-    chosen token and the forced tokens after it, up to the next choice
-    node, whose row the request reads. A label is decided at the last
-    choice node on its path; its tokens after that are never fed.
-
-    Attributes:
-        runs: Request token sequences, without the answer cue that the
-            first starts with. The first holds the forced tokens to the
-            first choice node; each later run starts at a choice node's
-            child.
-        first: The node the first request ends at: a choice node, or
-            the only label's leaf.
-        after: (choice node, chosen token) -> (the node the choice
-            leads to, the index of the run that feeds it, or None at a
-            leaf).
-        rounds: The most requests any label needs.
-    """
-
     runs: list
     first: tuple
     after: dict
@@ -85,14 +38,6 @@ class DecodeRuns:
 
 
 def decode_runs(label_ids) -> DecodeRuns:
-    """Split the label trie into the runs a greedy decode feeds.
-
-    Args:
-        label_ids: One token id sequence per label.
-
-    Raises:
-        ValueError: A label has no tokens.
-    """
     trie = label_trie(label_ids)
     choices = choice_nodes(label_ids)
 
@@ -119,5 +64,4 @@ def decode_runs(label_ids) -> DecodeRuns:
 
 
 def fed_nodes(read) -> set:
-    """Return the read nodes and their ancestors, whose tokens are fed."""
     return {node[:depth] for node in read for depth in range(len(node) + 1)}

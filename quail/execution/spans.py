@@ -1,32 +1,11 @@
-"""Reading a copied answer from decoded text and locating it in the document."""
-
 import re
 
 
 def read_phrase(decoded: str) -> str | None:
-    """Return the words the model wrote after the phrase cue.
-
-    The answer is the whole text, up to where the model ended its turn.
-
-    Args:
-        decoded: The text the model wrote after the phrase cue.
-
-    Returns:
-        The answer, or None for an empty answer.
-    """
     return decoded.strip() or None
 
 
 def locate_span(document: str, phrase: str) -> tuple[int, int] | None:
-    """Return the character span of the phrase's first occurrence in the document.
-
-    An exact match wins. Otherwise case is ignored and any run of
-    whitespace in the phrase matches any run of whitespace in the
-    document.
-
-    Returns:
-        (start, end), or None when the document does not hold the phrase.
-    """
     start = document.find(phrase)
     if start >= 0:
         return start, start + len(phrase)
@@ -39,11 +18,6 @@ def locate_span(document: str, phrase: str) -> tuple[int, int] | None:
 
 
 def _word_span(document: str, phrase: str) -> tuple[int, int] | None:
-    """Return the span where the document holds the phrase as whole words.
-
-    An exact match wins; otherwise case and runs of whitespace are
-    forgiven, as in locate_span.
-    """
     words = phrase.split()
     if not words:
         return None
@@ -59,15 +33,6 @@ def _word_span(document: str, phrase: str) -> tuple[int, int] | None:
 
 
 def held_prefix(document: str, phrase: str) -> tuple[str, tuple[int, int]] | None:
-    """Return the longest prefix of the phrase the document holds, and its span.
-
-    The prefix is whole words and marks of the phrase, and the document
-    holds it as whole words, as copy decoding copies them.
-
-    Returns:
-        (prefix, (start, end)), or None when the document holds no word
-        of the phrase.
-    """
     ends = [match.end() for match in re.finditer(r"\w+|[^\w\s]", phrase)]
     low, high = 0, len(ends)
     while low < high:

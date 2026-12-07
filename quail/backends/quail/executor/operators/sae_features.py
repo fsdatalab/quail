@@ -1,5 +1,3 @@
-"""AI.SAE_FEATURES in a region's GPU loop."""
-
 from contextlib import contextmanager
 
 import numpy as np
@@ -25,12 +23,6 @@ from quail.execution.rows import Rows
 
 
 def _feature_column(lengths, indices, strengths) -> pa.ListArray:
-    """Build the feature-list column from flat index and strength arrays.
-
-    ``lengths`` gives each row's feature count; the arrays hold every
-    row's features in sequence. The Arrow arrays wrap the numpy ones
-    without a copy.
-    """
     offsets = np.zeros(len(lengths) + 1, dtype=np.int64)
     np.cumsum(lengths, out=offsets[1:])
     values = pa.StructArray.from_arrays(
@@ -41,8 +33,6 @@ def _feature_column(lengths, indices, strengths) -> pa.ListArray:
 
 
 class SaeFeaturesOperator(ColumnOperator, SingleNodeOperator):
-    """One feature call's stage and result table within a chain."""
-
     @classmethod
     def build(cls, region, nodes, chain):
         node = nodes[0]
@@ -55,7 +45,6 @@ class SaeFeaturesOperator(ColumnOperator, SingleNodeOperator):
 
     @staticmethod
     def prepare_group(operators):
-        """Clear each question's maxima when its call finishes, for either pooling."""
         accumulator = next((operator.accumulator for operator in operators
                             if operator.accumulator is not None), None)
         if accumulator is not None:
@@ -65,7 +54,6 @@ class SaeFeaturesOperator(ColumnOperator, SingleNodeOperator):
 
     @contextmanager
     def execution_context(self):
-        """Attach the forward hook for the GPU loop's lifetime."""
         if self._pipeline is None:
             yield
             return
@@ -137,17 +125,11 @@ class SaeFeaturesOperator(ColumnOperator, SingleNodeOperator):
             [self.values[position] for position in positions], self.keep)),)
 
     def read_answers(self, every) -> int:
-        """Read the settled maxima that have landed; return the suffix tokens."""
         self._harvest(completed_only=True)
         head, tail = self.node.spec.prompt_token_parts
         return self.reached * len(tail)
 
     def _harvest(self, *, completed_only: bool, positions=None) -> None:
-        """Unpack settled handles, optionally waiting for their copies.
-
-        read_answers() reads completed slabs only. A condition reads its
-        requested positions; result() reads everything left.
-        """
         if self.accumulator is None or not self.pending:
             return
         anchors = np.asarray(list(self.pending) if positions is None else [

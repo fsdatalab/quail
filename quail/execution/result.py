@@ -1,5 +1,3 @@
-"""Query results, and the id relations the executor joins with Acero."""
-
 from __future__ import annotations
 
 import itertools
@@ -15,13 +13,6 @@ DEFAULT_BATCH_ROWS = 65_536
 
 def limited_batches(batches: Iterable[pa.RecordBatch], batch_rows: int,
                     limit: int | None):
-    """Yield the rows of ``batches`` in batches of at most ``batch_rows``.
-
-    Args:
-        batches: The rows, as record batches.
-        batch_rows: The most rows of each yielded batch.
-        limit: The most rows to yield, or None for every row.
-    """
     left = limit
     for found in batches:
         for batch in pa.Table.from_batches([found]).to_batches(
@@ -36,7 +27,6 @@ def limited_batches(batches: Iterable[pa.RecordBatch], batch_rows: int,
 
 
 def document_index_schema(aliases: Iterable[str], kind: str) -> pa.Schema:
-    """Return the shared schema for document-index relations."""
     fields = [
         pa.field(
             alias,
@@ -56,7 +46,6 @@ def document_index_schema(aliases: Iterable[str], kind: str) -> pa.Schema:
 
 def document_index_table(columns: dict[str, Iterable[int]],
                          kind: str) -> pa.Table:
-    """Build a document-index table with the shared relation schema."""
     schema = document_index_schema(columns, kind)
     arrays = [pa.array(columns[field.name], type=field.type)
               for field in schema]
@@ -64,7 +53,6 @@ def document_index_table(columns: dict[str, Iterable[int]],
 
 
 def free_name(base: str, taken: Iterable[str]) -> str:
-    """Return base, or base behind enough underscores to be unlike every taken name."""
     taken = set(taken)
     name = base
     while name in taken:
@@ -75,10 +63,6 @@ def free_name(base: str, taken: Iterable[str]) -> str:
 def answer_table(columns: dict[str, Iterable[int]],
                  answers: Iterable[bool], kind: str,
                  metadata: dict[str, str] | None = None) -> pa.Table:
-    """Build a filter or join answer table: the id columns, then the answers.
-
-    The answer column comes last, under a name no alias uses.
-    """
     schema = document_index_schema(columns, kind)
     fields = list(schema)
     fields.append(pa.field(free_name("answer", schema.names), pa.bool_(),
@@ -95,12 +79,10 @@ def answer_table(columns: dict[str, Iterable[int]],
 
 
 def answer_values(table: pa.Table) -> pa.ChunkedArray:
-    """Return the answers of an answer table: its last column."""
     return table.column(table.num_columns - 1)
 
 
 def filter_answer_table(alias, documents, positions, answers) -> pa.Table:
-    """Build filter answers: the ids, the predicate positions, then the answers."""
     predicate = free_name("predicate", (alias,))
     schema = pa.schema(
         [pa.field(alias, pa.int32(), nullable=False),
@@ -115,7 +97,6 @@ def filter_answer_table(alias, documents, positions, answers) -> pa.Table:
 
 
 def true_answer_rows(table: pa.Table) -> pa.Table:
-    """Select the document-index rows whose answer is true."""
     answers = answer_values(table)
     if not pa.types.is_boolean(answers.type):
         raise ValueError("answer table has no answer column")
@@ -134,7 +115,6 @@ def _inner_join(left: acero.Declaration, left_schema: pa.Schema,
                 right: acero.Declaration, right_schema: pa.Schema,
                 keys: Iterable[str] | None = None,
                 ) -> tuple[acero.Declaration, pa.Schema]:
-    """Join two Acero inputs and keep one copy of each shared key."""
     right_names = set(right_schema.names)
     shared = list(keys) if keys is not None else [
         name for name in left_schema.names if name in right_names]
@@ -166,18 +146,6 @@ def _inner_join(left: acero.Declaration, left_schema: pa.Schema,
 
 def joined_survivors(tables: Iterable[pa.Table],
                      survivors: dict[str, pa.Array]) -> dict[str, pa.Array]:
-    """Keep the ids that take part in a complete join of their relations.
-
-    Relations sharing an alias form one component, joined as a whole,
-    so an id survives only with a partner in every relation at once.
-
-    Args:
-        tables: Relations of the id pairs whose join predicates passed.
-        survivors: alias -> its ids before the joins, in order.
-
-    Returns:
-        alias -> the surviving ids, in their input order with duplicates.
-    """
     components = []
     for table in tables:
         aliases = set(table.column_names)
@@ -209,7 +177,6 @@ def build_result_declaration(
         survivor_indices: dict[str, pa.Array],
         base_alias: str,
         ) -> tuple[acero.Declaration, pa.Schema]:
-    """Build the Acero joins for the rows returned by the SQL query."""
     pending = list(true_join_tables)
     if pending:
         table = pending.pop(0)
@@ -256,21 +223,12 @@ def build_result_declaration(
 
 
 def iter_rows(table: pa.Table):
-    """Yield the rows of a table as tuples, by column position."""
     if table.num_columns == 0:
         return itertools.repeat((), table.num_rows)
     return zip(*(column.to_pylist() for column in table.columns))
 
 
 class QueryResult:
-    """A query's rows as one Arrow table, with its plan, report, and answers.
-
-    ``region_results`` maps query-local logical occurrence IDs to the model
-    regions that actually executed, including their rows and measurements.
-    Each region retains its full ``physical_plan`` as well as ``plan`` (the
-    executed graph). SQL can skip regions, for example under a LIMIT.
-    """
-
     def __init__(self, table: pa.Table, report: dict | None = None):
         self.columns = list(table.column_names)
         self.schema = table.schema
@@ -290,21 +248,11 @@ class QueryResult:
     @classmethod
     def from_table(cls, table: pa.Table,
                    report: dict | None = None) -> "QueryResult":
-        """Create a result over a table of rows."""
         return cls(table, report)
 
     def execute_stream(self, batch_rows: int = DEFAULT_BATCH_ROWS,
                        limit: int | None = None
                        ) -> pa.RecordBatchReader:
-        """Stream result rows as Arrow record batches.
-
-        Args:
-            batch_rows: Maximum rows in each returned batch.
-            limit: Maximum rows to return, or all rows when omitted.
-
-        Returns:
-            An Arrow reader that the caller should exhaust or close.
-        """
         if batch_rows <= 0:
             raise ValueError("batch_rows must be positive")
         if limit is not None and limit < 0:
@@ -315,15 +263,6 @@ class QueryResult:
     def collect(self, limit: int | None = None,
                 batch_rows: int = DEFAULT_BATCH_ROWS
                 ) -> pa.Table:
-        """Collect result rows into one Arrow table.
-
-        Args:
-            limit: Maximum rows to collect, or all rows when omitted.
-            batch_rows: Maximum rows read from the result at once.
-
-        Returns:
-            A table containing only the columns projected by the query.
-        """
         reader = self.execute_stream(batch_rows=batch_rows, limit=limit)
         try:
             return reader.read_all()
@@ -331,7 +270,6 @@ class QueryResult:
             reader.close()
 
     def attach_executed_plan(self) -> "QueryResult":
-        """Decode the executed plan and node metrics from a saved report."""
         from quail.execution.metrics import NodeMetrics
         from quail.physical import PhysicalGraph
 
@@ -346,7 +284,6 @@ class QueryResult:
         return self
 
     def explain(self, *, verbose: bool = False) -> str:
-        """Return the executed operator tree with measured rows and time."""
         from quail.explain import physical_tree
 
         if self.plan is None:
@@ -362,11 +299,6 @@ class QueryResult:
         return f"DataFusion:\n{self.datafusion_plan}\n\nmodel region:\n{tree}"
 
     def observer(self, observer) -> dict:
-        """Return the report one execution observer attached.
-
-        Args:
-            observer: The observer class or instance, or its name.
-        """
         name = observer if isinstance(observer, str) else observer.name
         reports = self.report.get("observers", {})
         if name not in reports:
@@ -376,11 +308,9 @@ class QueryResult:
         return reports[name]
 
     def to_rows(self, limit: int | None = None) -> list[tuple]:
-        """Collect result rows as Python tuples."""
         return list(iter_rows(self.collect(limit=limit)))
 
     def count(self) -> int:
-        """Return the result row count."""
         return self._table.num_rows
 
     def __len__(self) -> int:

@@ -1,5 +1,3 @@
-"""Quail: a declarative query engine for AI_FILTER and AI_JOIN."""
-
 import _quail_native
 
 from quail.api import Query, RefusalError, Session

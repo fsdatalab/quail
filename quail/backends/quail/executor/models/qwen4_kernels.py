@@ -1,19 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright contributors to the vLLM project.
-"""Fused Triton kernels for Qwen4 MoE layers.
-
-Kernels for 4-stream gated residuals (HyperConnections), host-offloaded
-per-layer N-gram embeddings (PLE) with dilated short convolution, and
-Qwen Sparse Attention (QSA) indexer and split-K sparse paged GQA are
-adapted from vllm-project/vllm@937ab3837e (PR #71659):
-- vllm/models/qwen4_exp/nvidia/ops/hc.py
-- vllm/models/qwen4_exp/common/ops/ple.py
-- vllm/models/qwen4_exp/common/ngram_embedding.py
-- vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-- vllm/models/qwen4_exp/nvidia/ops/qsa.py
-- vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -27,8 +13,6 @@ _MAX_INDEXER_LOGITS_BYTES = 128 * 1024 * 1024
 
 @dataclass(slots=True)
 class GatedSharedMoEOutput:
-    """MoE output combining routed experts and sigmoid-gated shared expert."""
-
     routed: object
     shared: object
     shared_gate: object
@@ -2104,7 +2088,6 @@ def _split_block_output(block_output):
 
 
 def grouped_gemma_rmsnorm(x, weight, eps: float, num_streams: int):
-    """Per-stream Gemma RMSNorm over (rows, num_streams * hidden)."""
     rows, width = x.shape
     y = x.new_empty(x.shape)
     if rows == 0:
@@ -2130,7 +2113,6 @@ def grouped_gemma_rmsnorm(x, weight, eps: float, num_streams: int):
 
 
 def hc_silu(x, num_streams: int):
-    """Compute silu(x / num_streams) on the low-rank HC projection."""
     rows, width = x.shape
     out = x.new_empty(x.shape)
     if rows == 0:
@@ -2155,7 +2137,6 @@ def hc_silu(x, num_streams: int):
 
 
 def hc_gate_mix(x, gate, num_streams: int):
-    """Apply sigmoid(gate) and average across the HC streams."""
     rows, width = gate.shape
     hc_dim = width // num_streams
     out = x.new_empty((rows, hc_dim))
@@ -2180,7 +2161,6 @@ def hc_gate_mix(x, gate, num_streams: int):
 
 
 def hc_up_gate_mix_triton(lowrank, xn, w_up, num_streams: int = 4):
-    """Fused HC up projection, sigmoid gating, and 4-stream weighted mean."""
     rows = xn.shape[0]
     hidden = xn.shape[1] // num_streams
     rank = lowrank.shape[1]
@@ -2234,7 +2214,6 @@ def hc_up_gate_mix_triton(lowrank, xn, w_up, num_streams: int = 4):
 
 
 def hc_combine(residual, block_output, injection_logits, num_streams: int):
-    """Inject a sublayer output (optionally with gated shared MoE) into streams."""
     routed, shared, shared_gate, stride_shared, stride_gate = _split_block_output(
         block_output
     )
@@ -2289,7 +2268,6 @@ def hc_combine_norm(
     inplace: bool = False,
     num_warps: int = 8,
 ):
-    """Fuse HC residual combine (with optional gated shared MoE) and Gemma norm."""
     routed, shared, shared_gate, stride_shared, stride_gate = _split_block_output(
         block_output
     )
@@ -2350,7 +2328,6 @@ def ple_ngram_ids(
     heads_per_ngram: int,
     output=None,
 ):
-    """Compute per-token hashed N-gram embedding IDs on GPU."""
     import torch
 
     flat_ids = input_ids.reshape(-1)
@@ -2397,7 +2374,6 @@ def ple_ngram_ids(
 
 
 def ple_lookup_uva(uva_weight, ids, weight_scale, head_dim: int):
-    """Gather host-pinned PLE rows over UVA and dequantize FP8 to BF16."""
     import torch
 
     num_tokens, num_heads = ids.shape
@@ -2429,7 +2405,6 @@ def ple_lookup_uva(uva_weight, ids, weight_scale, head_dim: int):
 def ple_gate(
     key, value, hidden, norm_key_weight, norm_query_weight, norm_conv_weight, eps: float
 ):
-    """Apply PLE per-stream gating and pre-convolution Gemma RMSNorm."""
     import torch
 
     num_tokens = hidden.shape[0]
@@ -2480,7 +2455,6 @@ def ple_conv_phase(
     *,
     dilation: int,
 ):
-    """Run one GdnPhase of PLE dilated depthwise convolution on GPU."""
     num_reqs = phase.cu_seqlens.numel() - 1
     num_tokens = int(sum(phase.lengths))
     if num_tokens == 0:
@@ -2568,7 +2542,6 @@ def ple_conv_phase(
 def qsa_index_q_norm_rope(
     raw_q, positions, q_norm_weight, rotary_emb, eps: float, *, out_dtype=None
 ):
-    """Apply Gemma RMSNorm and partial RoPE/MRoPE to QSA indexer queries."""
     import torch
 
     rows, num_heads, head_dim = raw_q.shape
@@ -2656,7 +2629,6 @@ def qsa_update_indexer_cache(
     *,
     compress_ratio: int = 4,
 ):
-    """Scatter raw indexer keys and compress completed 4-token blocks into cache."""
     head_dim = raw_k.shape[-1]
     block = 1 << (head_dim - 1).bit_length()
     if tail_src is not None and tail_src.numel() > 0:
@@ -2806,7 +2778,6 @@ def qsa_select_blocks(
     compress_ratio: int = 4,
     workspace_cache: dict | None = None,
 ):
-    """Score compressed blocks with paged MQA and select top-k block IDs."""
     import torch
 
     rows, num_heads, head_dim = q_index.shape
@@ -2892,7 +2863,6 @@ def qsa_select_blocks(
 
 
 def _qsa_split_config(base_programs: int, max_tiles: int) -> tuple[int, int, int, int]:
-    """Return (blocks_per_tile, num_splits, num_warps, num_stages) for SM90/SM100."""
     blocks_per_tile = 8
     num_warps = 2
     num_stages = 2
@@ -2925,7 +2895,6 @@ def qsa_sparse_paged_attention(
     softmax_scale: float | None = None,
     output=None,
 ):
-    """Run Triton split-K sparse paged GQA with optional fused sigmoid gate."""
     import torch
 
     rows, num_q_heads, head_dim = q.shape
@@ -3077,7 +3046,6 @@ def qsa_flashinfer_primts_prefill(
     meta: dict | None = None,
     group_size: int = 8,
 ):
-    """Run FlashInfer 0.7.6 PrimTS grouped-query block-sparse prefill on SM100."""
     import torch
     from flashinfer.attention.prims_ts import (
         QTokenKvBlockSparsePagedTSWrapper,
@@ -3215,7 +3183,6 @@ def qsa_grouped_sparse_paged_attention(
     cache_key: str = "_qsa_h100_groups",
     group_size: int = 8,
 ):
-    """Run grouped block-union sparse paged GQA on Hopper."""
     import torch
 
     rows, num_q_heads, head_dim = q.shape
@@ -3398,7 +3365,6 @@ def gdn_fused_gather_conv_prep(
     head_v_dim: int,
     conv_state_pool=None,
 ):
-    """Fuse GDN row gather, causal conv1d, Q/K L2-norm, and gate prep."""
     import torch
 
     num_seqs = len(phase.lengths)
@@ -3481,7 +3447,6 @@ def gdn_fused_gather_conv_prep(
 
 
 def gdn_scatter_gated_norm(core, rows, z, weight, eps: float, out):
-    """Scatter GDN core outputs, apply per-head RMSNorm, and sigmoid-gate by z."""
     count, heads, width = core.shape
     if count == 0:
         return out
@@ -3540,7 +3505,6 @@ def gdn_suffix1_readonly(
     head_v_dim: int,
     eps: float,
 ):
-    """Run read-only 1-token GDN conv, recurrence, and gated norm without state copy."""
     num_seqs = len(phase.lengths)
     if num_seqs == 0:
         return out
@@ -3593,7 +3557,6 @@ def gdn_suffix1_readonly(
 
 
 def qsa_store_nvfp4_cache(cache, slot_mapping, rows) -> None:
-    """Pack post-RoPE K or V as NVFP4 E2M1 nibbles plus per-16 E4M3 scales."""
     if not slot_mapping.numel():
         return
     launch_triton(

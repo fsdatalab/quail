@@ -1,5 +1,3 @@
-"""Registered tables and their providers."""
-
 from .providers import (
     INPUT_SEPARATOR,
     ArrowDatasetProvider,

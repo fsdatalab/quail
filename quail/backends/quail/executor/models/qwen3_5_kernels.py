@@ -1,5 +1,3 @@
-"""Fused Triton and SM100 kernels for Qwen3.5 and Qwen3.8 layers."""
-
 from quail.backends.quail.executor.attention import launch_triton, pdl_enabled
 
 _KERNELS = {}
@@ -10,7 +8,6 @@ ROW_TILE = 8_192
 
 
 def _kernels() -> dict:
-    """Compile the Qwen3.5 Triton kernels on first use inside a GPU process."""
     if _KERNELS:
         return _KERNELS
     import triton
@@ -231,7 +228,6 @@ def _kernels() -> dict:
 
 
 def is_static_fp8(module) -> bool:
-    """Return whether a linear module runs static per-tensor ModelOpt FP8."""
     return (type(getattr(module, "quant_method", None)).__name__
             == "ModelOptFp8LinearMethod"
             and getattr(module, "input_scale", None) is not None
@@ -241,7 +237,6 @@ def is_static_fp8(module) -> bool:
 
 
 def is_nvfp4(module) -> bool:
-    """Return whether a linear module runs SM100 ModelOpt NVFP4."""
     weight = getattr(module, "weight", None)
     if (type(getattr(module, "quant_method", None)).__name__
             != "ModelOptNvFp4LinearMethod"
@@ -263,7 +258,6 @@ def is_nvfp4(module) -> bool:
 
 
 def inv_input_scale(module):
-    """Return and cache the 1-element float32 inverse static FP8 input scale."""
     cached = getattr(module, "_quail_inv_input_scale", None)
     if cached is None:
         cached = module._quail_inv_input_scale = (
@@ -272,7 +266,6 @@ def inv_input_scale(module):
 
 
 def fp8_linear(x_fp8, module, bias=None):
-    """Run a static per-tensor FP8 GEMM via cuBLASLt, tiled above 16,384 rows."""
     import torch
 
     rows = x_fp8.shape[0]
@@ -296,7 +289,6 @@ def fp8_linear(x_fp8, module, bias=None):
 
 
 def nvfp4_quant(x, module):
-    """Quantize bf16 rows to swizzled NVFP4 for module."""
     from vllm._custom_ops import scaled_fp4_quant
 
     return scaled_fp4_quant(
@@ -306,7 +298,6 @@ def nvfp4_quant(x, module):
 
 
 def nvfp4_linear(x_fp4, x_scale, module, bias=None, *, out=None):
-    """Run an SM100 NVFP4 GEMM: CUTLASS at small M, CuTe-DSL at large M."""
     import torch
     from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
         slice_nvfp4_output,
@@ -347,7 +338,6 @@ def nvfp4_linear(x_fp4, x_scale, module, bias=None, *, out=None):
 
 
 def silu_mul_nvfp4(gate_up, module):
-    """Fuse SwiGLU and swizzled NVFP4 quantization in one SM100 CuTe-DSL launch."""
     import flashinfer
 
     return flashinfer.silu_and_mul_nvfp4_quantize(
@@ -355,7 +345,6 @@ def silu_mul_nvfp4(gate_up, module):
 
 
 def nvfp4_mlp(x, gate_up, down):
-    """Run a SwiGLU MLP of two NVFP4 linears, in row tiles above 16,384 rows."""
     import torch
 
     def tile(rows, out=None):
@@ -378,7 +367,6 @@ def nvfp4_mlp(x, gate_up, down):
 
 def gemma_add_norm(x, residual, weight, eps, *, inv_scale=None,
                    write_bf16=True, inplace_x=False):
-    """Add x into residual in place, normalize with (1 + weight), and quantize."""
     import torch
 
     rows, width = x.shape
@@ -406,7 +394,6 @@ def gemma_add_norm(x, residual, weight, eps, *, inv_scale=None,
 
 
 def gdn_gated_norm(core, z, weight, eps, *, inv_scale=None, activation="silu"):
-    """RMS-normalize per-head core outputs, gate by z, and optionally quantize."""
     import torch
 
     rows, heads, width = core.shape
@@ -436,7 +423,6 @@ def gdn_gated_norm(core, z, weight, eps, *, inv_scale=None, activation="silu"):
 
 def qkv_gemma_norm_rope_gate(qkv, positions, attn, *, q_out=None, k_out=None,
                              v_out=None, gate_out=None):
-    """Split qkv, apply Gemma Q/K RMSNorm and partial RoPE/MRoPE, and copy V/gate."""
     import torch
 
     rows = qkv.shape[0]
@@ -488,7 +474,6 @@ def qkv_gemma_norm_rope_gate(qkv, positions, attn, *, q_out=None, k_out=None,
 
 
 def sigmoid_gate(out, gate, *, inv_scale=None):
-    """Scale attention output by sigmoid(gate) and optionally quantize to FP8."""
     import torch
 
     rows, width = out.shape
@@ -509,7 +494,6 @@ def sigmoid_gate(out, gate, *, inv_scale=None):
 
 
 def silu_mul(gate_up):
-    """Apply SwiGLU over (rows, 2 * width)."""
     import torch
 
     rows, double_width = gate_up.shape

@@ -1,8 +1,3 @@
-"""The Decision 2.0 model class vLLM loads for the pooling runner.
-
-vLLM imports this module by name after `vllm_decision.register()`.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -21,14 +16,6 @@ from quail.baselines.vllm_decision import TASK, pool_decision_rows
 
 
 class DecisionPooler(Pooler):
-    """Option scores from the rows a decision head reads.
-
-    See `pool_decision_rows`.
-
-    Args:
-        head: The model's DecisionHead.
-    """
-
     def __init__(self, head: DecisionHead):
         super().__init__()
         self.head = head
@@ -46,12 +33,6 @@ class DecisionPooler(Pooler):
 
 
 class Qwen3DecisionModel(Decision2ForCausalLM, VllmModelForPooling):
-    """The Qwen3 backbone with a decision head pooler.
-
-    The output head is tied to the embeddings and holds no memory of
-    its own; the pooler never calls it.
-    """
-
     is_pooling_model = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):

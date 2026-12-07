@@ -123,8 +123,8 @@ target-version = "py312"
 
 [tool.ruff.lint]
 # E/W pycodestyle, F pyflakes, I import order, N naming, D docstrings
-# (Google style). D1xx (missing docstrings) stays off until the backlog
-# of undocumented public methods is written.
+# (Google style). D1xx (missing docstrings) stays off: `quail/` has no
+# docstrings.
 select = ["E", "F", "W", "I", "N", "D"]
 # N803/N806: Triton kernels take upper-case constexpr arguments and
 # shape variables (H, KH, D) by convention. N812: torch.nn.functional

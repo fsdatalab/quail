@@ -1,29 +1,3 @@
-"""Paged KV arena: preallocated per-layer buffers in fixed-size pages.
-
-Pages are handed out from a free list and reached through block tables.
-
-pages.PageArena is the accounting (pure Python, CPU-tested); KVArena is
-the tensor backing and runs only where torch and a GPU exist.
-
-KVArena is the whole surface the chunk loop, the packer, the attention
-paths, and the operator runtimes use. Everything they need is a method
-or property on it; nothing outside this module reads the accounting
-object or the K and V tensors directly. A replacement arena implements
-the same methods:
-
-- allocation: alloc, activate, alloc_temporary, free_key, pin, grow
-- retention: retain, evict_retained, evict_key, configure_retention,
-  retention_cap_pages, retained_keys, retained_pages,
-  retained_prefix_tokens
-- residency: is_resident, resident_keys, owned_pages, capacity_rows,
-  pages_needed, page_cost, page_tokens, num_pages, free_pages
-- the sliding window: has_sliding, origin, sliding_start, trim_window,
-  owned_sliding_pages, capacity_rows_sliding, num_sliding_pages, resize
-- attention inputs: layer_kv, paged_kv, block_table, block_table_rows
-- counters: reset_stats, evicted_keys, evicted_pages,
-  evicted_prefix_tokens
-"""
-
 import math
 
 import numpy as np
@@ -33,27 +7,6 @@ from quail.progress import answer_sink
 
 
 class KVArena:
-    """The tensor backing for the arena, plus the accounting in pages.py.
-
-    Per-layer K and V pools of shape (num_pages, page_tokens, num_kv_heads,
-    d_head). Torch is imported when the tensor pools are created.
-
-    layer_kv gives each layer its own (num_kv_heads, d_head) when the layers
-    differ, as Gemma 4's sliding and full-attention layers do.
-
-    Sliding layers (sliding_layers, with sliding_window tokens behind
-    each row) keep a second, smaller pool of num_sliding_pages. A key
-    holds pages in both: its whole prefix on the every-token pool, and
-    on the sliding pool only the rows from its window origin on. The
-    origin is the window's start below base_tokens (the document the
-    key may be rewound to), rounded down to a page. A fresh key takes
-    sliding pages for its whole prefix during its one pass, since the
-    prefix rows attend to each other; trim_window then releases the
-    pages before the origin. Page counts the schedulers see are in
-    every-token pages, with sliding pages converted at the pools' size
-    ratio, so a count that fits admits in both pools.
-    """
-
     def __init__(self, num_layers: int, num_pages: int, page_tokens: int,
                  num_kv_heads: int, d_head: int, dtype=None, device="cuda",
                  layer_kv=None, sliding_layers=(), sliding_window=0,
@@ -85,7 +38,6 @@ class KVArena:
         self.trace_files = []
 
     def bind_answers(self, group, keys):
-        """Own the answer slots' full-attention layout for this execution."""
         from quail.backends.quail.executor.groups import (
             SlidingAttentionGroup,
             StateGroup,
@@ -98,7 +50,6 @@ class KVArena:
         self.state_group = StateGroup(self, keys) if self.num_state_slots else None
 
     def answer_replays(self, rows):
-        """Return token spans needed to restore accepted answer state."""
         return (self.state_group.replays(rows)
                 if rows is not None and self.num_state_slots else [])
 
@@ -139,11 +90,6 @@ class KVArena:
 
     def resize(self, num_pages: int, num_sliding_pages: int = 0, *,
                free_resident: bool = False, num_state_slots: int = 0) -> None:
-        """Rebuild the pools at new sizes.
-
-        Nothing survives a rebuild; free_resident frees every resident
-        key first, and without it a resident key is an error.
-        """
         if free_resident:
             self.free_all()
         if self.accounting.owned:
@@ -162,12 +108,6 @@ class KVArena:
         return self.accounting.num_slots
 
     def checkpoint_slot(self, key):
-        """The key's checkpoint slot, evicting retained keys to free one.
-
-        Returns None when every slot belongs to a pinned or held key.
-        Evicting a retained key frees its KV pages and its slot
-        together.
-        """
         slot = self.accounting.alloc_slot(key)
         if slot is None:
             self._evict_until(lambda: bool(self.accounting.free_slots))
@@ -178,7 +118,6 @@ class KVArena:
         return key in self.accounting.slots
 
     def extension_slot(self, key):
-        """The key's second checkpoint slot, evicting retained keys to free one."""
         slot = self.accounting.alloc_extension(key)
         if slot is None:
             self._evict_until(lambda: bool(self.accounting.free_slots))
@@ -186,10 +125,6 @@ class KVArena:
         return slot
 
     def share_slot(self, key, tokens: int):
-        """The slot for the key's state after `tokens` tokens, evicting if short.
-
-        Returns None when every slot belongs to a pinned or held key.
-        """
         slot = self.accounting.alloc_share(key, tokens)
         if slot is None:
             self._evict_until(lambda: bool(self.accounting.free_slots))
@@ -197,31 +132,23 @@ class KVArena:
         return slot
 
     def shared_state(self, key, tokens: int):
-        """The slot holding the key's state after `tokens` tokens, or None.
-
-        The document-end checkpoint serves the key's own length.
-        """
         slot = self.accounting.share_slots.get((key, tokens))
         if slot is None and self.accounting.slot_tokens.get(key) == tokens:
             slot = self.accounting.slots.get(key)
         return slot
 
     def record_extension(self, key, tokens: int) -> None:
-        """Note that the key's second checkpoint covers `tokens` tokens."""
         self.accounting.ext_tokens[key] = tokens
 
     def extension(self, key):
-        """The key's second checkpoint as (slot, tokens), or None."""
         slot = self.accounting.ext_slots.get(key)
         tokens = self.accounting.ext_tokens.get(key)
         return None if slot is None or tokens is None else (slot, tokens)
 
     def record_checkpoint(self, key, tokens: int) -> None:
-        """Note that the key's checkpoint covers its first `tokens` tokens."""
         self.accounting.slot_tokens[key] = tokens
 
     def checkpoint_tokens(self, key) -> int:
-        """Tokens the key's checkpoint covers; 0 when it has none."""
         return self.accounting.slot_tokens.get(key, 0)
 
     def reset_stats(self):
@@ -235,7 +162,6 @@ class KVArena:
         self.events = []
 
     def write_trace_files(self) -> None:
-        """Write the trace files queries left, then forget them."""
         import json
 
         for path, payload in self.trace_files:
@@ -244,19 +170,11 @@ class KVArena:
         self.trace_files = []
 
     def log_event(self, kind: str, **detail) -> None:
-        """Record what the engine did, with the time it did it."""
         import time
 
         self.events.append((round(time.perf_counter(), 4), kind, detail))
 
     def sample_memory(self, tokens: int = 0, groups: int = 0) -> None:
-        """Append the arena's occupancy and the device's memory use.
-
-        Called after each forward pass; the rows are
-        (seconds, pages in use, retained pages, resident keys,
-        checkpoint slots in use, device MiB in use, torch MiB allocated,
-        tokens in the chunk, groups in the chunk, keys evicted so far).
-        """
         import time
 
         torch = getattr(self, "torch", None)
@@ -280,30 +198,18 @@ class KVArena:
         return self.sliding is not None
 
     def origin(self, base_tokens: int) -> int:
-        """The logical row a key's sliding pages start at once trimmed."""
         if not self.window or base_tokens <= self.window:
             return 0
         return (base_tokens - self.window) // self.page_tokens * self.page_tokens
 
     def sliding_start(self, key) -> int:
-        """The logical row of the key's first sliding page."""
         return self._sliding_start[key]
 
     def keep_window(self, key, shared: int) -> None:
-        """Keep the key's sliding rows a borrower of `shared` tokens reads.
-
-        trim_window never drops rows from the window origin below
-        `shared` on.
-        """
         row = self.origin(shared)
         self._window_floor[key] = min(self._window_floor.get(key, row), row)
 
     def trim_window(self, key) -> int:
-        """Release a key's sliding pages before its window origin.
-
-        Rows a borrower still reads (see keep_window) stay. Returns the
-        pages freed, in every-token pages.
-        """
         if self.sliding is None:
             return 0
         self._trimmed.add(key)
@@ -321,11 +227,6 @@ class KVArena:
         return self.free_pages - before
 
     def _lift_floor(self, key) -> None:
-        """The last borrower is admitted: rows kept for it may go.
-
-        A key that already trimmed for its own pass trims again; one
-        still to run trims after that pass.
-        """
         if self._window_floor.pop(key, None) is not None and key in self._trimmed:
             self.trim_window(key)
 
@@ -333,16 +234,6 @@ class KVArena:
     def alloc(self, key, tokens: int, capacity_tokens: int | None = None,
               base_tokens: int | None = None, sliding_tokens=None,
               borrow=None):
-        """Pages for a fresh key in both pools, or None when either is short.
-
-        sliding_tokens sizes the sliding pages when they differ from
-        capacity_tokens, as a temporary's do. borrow is (parent key,
-        shared tokens): the key reads the parent's pages for its first
-        `shared tokens`, a whole number of pages. On the sliding pool
-        it reads the parent's pages from the window origin below the
-        shared prefix, so the parent must still hold them (see
-        trim_window).
-        """
         capacity = tokens if capacity_tokens is None else capacity_tokens
         borrowed, borrowed_s, start_s = self._borrow_plan(borrow)
         pages = self.accounting.alloc(key, tokens, capacity, borrowed=borrowed)
@@ -361,13 +252,6 @@ class KVArena:
         return pages
 
     def can_borrow(self, parent, shared: int) -> bool:
-        """Whether a fresh key may borrow the parent's first `shared` tokens.
-
-        The sliding pool must still hold the parent's rows from the
-        window origin below the shared prefix: a parent that borrowed
-        most of its own prefix never had them, and a trimmed one
-        dropped them.
-        """
         if (parent not in self.accounting.owned
                 or shared > self.accounting.tokens[parent]):
             return False
@@ -376,12 +260,6 @@ class KVArena:
         return self._sliding_start[parent] <= self.origin(shared)
 
     def _borrow_plan(self, borrow):
-        """The pages a borrow takes from each pool, and the sliding start.
-
-        Returns (full pool pages, sliding pool pages, sliding start).
-        The sliding start is the window origin below the shared
-        tokens: the rows a sliding layer reads before the key's own.
-        """
         if borrow is None:
             return [], [], 0
         parent, shared = borrow
@@ -422,12 +300,6 @@ class KVArena:
         self.accounting.pin(key)
 
     def retain(self, key, tokens: int, priority=None):
-        """Rewind a prefix and make it available for a later operator.
-
-        Retention decisions are keyed by (alias, document), so only
-        such pairs may be retained; score and temporary keys cannot.
-        A key never rewinds below the base its window was anchored at.
-        """
         if not (isinstance(key, tuple) and len(key) == 2):
             raise TypeError(f"retained keys are (alias, document) pairs, "
                             f"got {key!r}")
@@ -448,21 +320,11 @@ class KVArena:
         return self.free_pages - before
 
     def evict_retained(self, pages_needed: int) -> tuple:
-        """Evict retained prefixes in planned reuse priority order.
-
-        Stops once pages_needed have come free, counted in every-token
-        pages. Returns the evicted keys.
-        """
         start = self.free_pages
         return self._evict_until(
             lambda: self.free_pages - start >= pages_needed)
 
     def _evict_until(self, satisfied) -> tuple:
-        """Evict retained prefixes in priority order until satisfied() holds.
-
-        A held key is never evicted: a queued borrower will read it. Nor
-        is a key the chunk being planned reads.
-        """
         keys = []
         keep = set(self._holds) | set(self._reading)
         while not satisfied():
@@ -474,20 +336,12 @@ class KVArena:
         return tuple(keys)
 
     def _evict_for_pages(self, need, need_sliding):
-        """Evict retained prefixes until both pools have the pages."""
         self._evict_until(lambda: (
             self.accounting.free_pages >= need
             and (self.sliding is None
                  or self.sliding.free_pages >= need_sliding)))
 
     def evict_key(self, key):
-        """Free one retained prefix, record the lost KV, and report it.
-
-        When an answer sink is listening, it is called with kind
-        ``evict``, the alias, the document index, and the prefix
-        length in tokens. Keys that are not an alias and a document
-        index are not reported.
-        """
         prefix_tokens = self.accounting.tokens[key]
         pages = self.free_key(key)
         self.log_event("evict", pages=pages, tokens=prefix_tokens)
@@ -503,12 +357,6 @@ class KVArena:
 
     def activate(self, key, tokens: int, capacity_tokens: int | None = None,
                  base_tokens: int | None = None, borrow=None):
-        """Make a prefix active, evicting retained KV when required.
-
-        base_tokens anchors a fresh key's sliding window; a resident
-        key keeps the base it was given. borrow is (parent key, shared
-        tokens) for a fresh key, as alloc takes it.
-        """
         capacity = tokens if capacity_tokens is None else capacity_tokens
         if key in self.accounting.owned:
             self.accounting.pin(key)
@@ -543,12 +391,6 @@ class KVArena:
         return pages
 
     def grow_pages(self, keys):
-        """Give each key one more page; None, changing nothing, when short.
-
-        The keys are answers about to write past their last page, all of
-        a pass's in one call; a key's row index is rebuilt only when
-        something reads it.
-        """
         need_sliding = len(keys) if self.sliding is not None else 0
         self._evict_for_pages(len(keys), need_sliding)
         if (len(keys) > self.accounting.free_pages
@@ -563,20 +405,6 @@ class KVArena:
 
     def reserve(self, key, tokens, *, capacity_tokens, borrow=None,
                 extension=False, share_points=()):
-        """Reserve KV pages and checkpoint slots for one admitted document.
-
-        Args:
-            key: Document key.
-            tokens: Document prefix length.
-            capacity_tokens: Prefix and the largest retained suffix.
-            borrow: Optional parent key and shared prefix length.
-            extension: Whether stages save state after the document.
-            share_points: Prefix lengths whose states children reuse.
-
-        Returns:
-            True once both resources are allocated. False leaves the document
-            unchanged, though unused retained documents may have been evicted.
-        """
         accounting = self.accounting
         borrowed, borrowed_s, start_s = self._borrow_plan(borrow)
         if key in accounting.owned:
@@ -627,16 +455,10 @@ class KVArena:
 
 
     def hold(self, key, borrowers: int) -> None:
-        """Keep a key for `borrowers` keys that will borrow its pages.
-
-        A held key is never evicted, and free_key on it waits until the
-        last borrower has released it.
-        """
         if borrowers:
             self._holds[key] = self._holds.get(key, 0) + borrowers
 
     def release(self, key) -> None:
-        """One borrower of the key was admitted, or will not come."""
         if key not in self._holds:
             return
         self._holds[key] -= 1
@@ -652,12 +474,10 @@ class KVArena:
             self._lift_floor(key)
 
     def read_state(self, keys) -> None:
-        """Keep each key's pages and slots until its admitted readers run."""
         for key in keys:
             self._reading[key] = self._reading.get(key, 0) + 1
 
     def done_reading(self, keys) -> None:
-        """Undo read_state for the same keys."""
         for key in keys:
             self._reading[key] -= 1
             if not self._reading[key]:
@@ -667,12 +487,6 @@ class KVArena:
                     self.free_key(key)
 
     def drop_holds(self, keys=None) -> bool:
-        """Release every hold on the keys (all keys by default).
-
-        Held keys already freed go free now, and retained ones become
-        evictable; their queued borrowers compute their whole prefix
-        instead. Returns whether any hold was released.
-        """
         keys = list(self._holds) if keys is None else [
             key for key in keys if key in self._holds]
         for key in keys:
@@ -680,7 +494,6 @@ class KVArena:
         return bool(keys)
 
     def free_all(self) -> None:
-        """Free every resident key, with every hold and reader dropped first."""
         self._holds.clear()
         self._reading.clear()
         self._deferred.clear()
@@ -688,10 +501,6 @@ class KVArena:
             self.free_key(key)
 
     def free_key(self, key):
-        """Free a key's pages, or once its holds are released.
-
-        Returns the pages that went free now.
-        """
         if key in self._holds or key in self._reading:
             self._deferred.add(key)
             return 0
@@ -722,7 +531,6 @@ class KVArena:
 
     @property
     def free_pages(self) -> int:
-        """Free pages in every-token pages: the tighter pool decides."""
         free = self.accounting.free_pages
         if self.sliding is None:
             return free
@@ -730,12 +538,6 @@ class KVArena:
                    // self.sliding.num_pages)
 
     def page_cost(self, tokens: int, base_tokens: int | None = None) -> int:
-        """Pages a key of `tokens` rows takes, in every-token pages.
-
-        base_tokens prices the trimmed key: only the rows from its
-        window origin on sit on the sliding pool. Without it the key is
-        priced untrimmed, as a fresh key is admitted.
-        """
         pages = self.accounting.pages_needed(tokens)
         if self.sliding is None:
             return pages
@@ -744,12 +546,6 @@ class KVArena:
         return max(pages, self._as_every_token_pages(pages_s))
 
     def growth_cost(self, key, capacity_tokens: int) -> int:
-        """Pages a resident key needs to grow to capacity, in every-token pages.
-
-        The same counts activate takes for a resident key: each pool's
-        pages beyond the ones the key's table already has, the sliding
-        pool's from the key's window start.
-        """
         need = max(0, self.accounting.pages_needed(capacity_tokens)
                    - len(self.accounting.table_pages(key)))
         if self.sliding is None:
@@ -760,7 +556,6 @@ class KVArena:
         return max(need, self._as_every_token_pages(need_s))
 
     def _as_every_token_pages(self, sliding_pages: int) -> int:
-        """Sliding pages converted at the pools' size ratio, rounded up."""
         return -(-sliding_pages * self.accounting.num_pages
                  // self.sliding.num_pages)
 
@@ -784,68 +579,47 @@ class KVArena:
         return self.accounting.pages_needed(tokens)
 
     def configure_retention(self, policy, cap_pages: int) -> None:
-        """Set the eviction priority rule and the retained-page cap."""
         self.accounting.configure_retention(policy, cap_pages)
 
     def is_resident(self, key) -> bool:
         return key in self.accounting.owned
 
     def prefix_tokens(self, key) -> int:
-        """The tokens a resident key's KV holds before any suffix."""
         return self.accounting.tokens[key]
 
     def resident_keys(self) -> list:
-        """Every key holding pages, in allocation order."""
         return list(self.accounting.owned)
 
     def retained_keys(self) -> list:
-        """Every key whose KV is kept for a later operator."""
         return list(self.accounting.retained)
 
     def page_holds(self):
-        """Return the number of live references to each full-pool page."""
         return self.accounting.holds
 
     def owned_pages(self, key) -> list:
-        """The page ids a resident key's block table reads, in logical order.
-
-        Borrowed pages come first, then the key's own.
-        """
         return self.accounting.table_pages(key)
 
     def owned_sliding_pages(self, key) -> list:
-        """The sliding-pool page ids a key's block table reads, in logical order.
-
-        Borrowed pages come first, then the key's own.
-        """
         return self.sliding.table_pages(key)
 
     def capacity_rows(self, key):
-        """Row index tensor (CPU) over every row in the key's pages."""
         if key in self._stale_rows:
             self._refresh_rows(key)
         return self._capacity_rows[key]
 
     def capacity_rows_sliding(self, key):
-        """Row index tensor (CPU) over every row in the key's sliding pages."""
         return self._sliding_rows[key]
 
 
     def layer_kv(self, layer: int):
-        """Flat K and V pools of one layer, shape (rows, num_kv_heads, d_head)."""
         return self.k[layer], self.v[layer]
 
     def paged_kv(self, layer: int):
-        """Pools as (num_pages, page_tokens, num_kv_heads, d_head), for attention."""
         num_kv_heads, d = self.k[layer].shape[-2], self.k[layer].shape[-1]
         shape = (-1, self.page_tokens, num_kv_heads, d)
         return self.k[layer].view(shape), self.v[layer].view(shape)
 
     def block_table(self, keys, pad_to=None):
-        """Block table and seqused_k for groups reading these documents' KV.
-
-        Built flat on the host and staged through pinned memory.
-        """
         pages = [self.accounting.table_pages(k) for k in keys]
         table = self.block_table_rows(pages, pad_to=pad_to)
         torch = self.torch
@@ -855,7 +629,6 @@ class KVArena:
         return table, used
 
     def block_table_rows(self, pages, pad_to=None):
-        """A block table from explicit physical page rows."""
         torch = self.torch
         width = max(len(p) for p in pages)
         if pad_to:

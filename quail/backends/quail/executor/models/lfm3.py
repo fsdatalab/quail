@@ -1,19 +1,3 @@
-"""LFM3 forward pass over the text weights of an LFM3 checkpoint.
-
-Each layer is an operator RMSNorm, a token mixer, a post-operator
-RMSNorm, the residual add, then an FFN RMSNorm, a gated MLP, and a
-post-FFN RMSNorm before the second residual add. The mixer is a short
-convolution of seven taps, or grouped query attention with per-head q
-and k norms and a sigmoid gate per head on its output. Attention
-layers alternate sliding (a window of `sliding_window` tokens, rotary
-over the whole head) and full (rotary over the first half of the
-head's frequency pairs, the rest left unrotated).
-
-vLLM has no LFM3 model, so load_lfm3 reads the checkpoint's
-language-model tensors into plain objects that hold a weight, which is
-all the engine's bf16 GEMM reads.
-"""
-
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,19 +19,12 @@ LAYER_TENSORS = {
 
 
 def is_lfm3(path) -> bool:
-    """Whether a checkpoint directory holds an LFM3 or LFM3-VL model."""
     config = Path(path) / "config.json"
     return (config.is_file() and json.loads(config.read_text()).get(
         "model_type") in LANGUAGE_MODEL)
 
 
 def text_tensors(layer_types, language_model) -> list[str]:
-    """Every tensor the text pass reads, by its name in the checkpoint.
-
-    Args:
-        layer_types: The text config's layer_types.
-        language_model: The language model's module path, LANGUAGE_MODEL's.
-    """
     names = ["embed_tokens", "embedding_norm"]
     for index, kind in enumerate(layer_types):
         mixer = LAYER_TENSORS["conv" if kind == "conv" else "attention"]
@@ -57,12 +34,6 @@ def text_tensors(layer_types, language_model) -> list[str]:
 
 
 def check_tensors(found, expected) -> None:
-    """Check that a checkpoint holds the text tensors and nothing unknown.
-
-    Raises:
-        ValueError: A text tensor is missing, or a tensor is neither a
-            text tensor nor in SKIPPED_PARTS.
-    """
     found, expected = set(found), set(expected)
     if missing := expected - found:
         raise ValueError(f"the checkpoint is missing {sorted(missing)[:5]}")
@@ -73,22 +44,11 @@ def check_tensors(found, expected) -> None:
 
 
 def text_config(path) -> dict:
-    """The language model's config, from an LFM3 or LFM3-VL config.json."""
     config = json.loads((Path(path) / "config.json").read_text())
     return config.get("text_config", config)
 
 
 def rotary_tables(torch, config, layer_type, max_positions, device):
-    """Cosine and sine of each position's angles for one attention layer type.
-
-    LFM3 keeps the full head's frequency progression and zeroes the
-    frequencies past partial_rotary_factor, so those pairs stay
-    unrotated. The tables are rounded to bf16, as the checkpoint's own
-    code rounds them before the fp32 rotation.
-
-    Returns:
-        (cos, sin), each (max_positions, head_dim // 2) float32.
-    """
     params = config["rope_parameters"][layer_type]
     if params.get("rope_type", "default") != "default":
         raise ValueError(f"LFM3 rotary type {params['rope_type']!r} is not "
@@ -107,18 +67,6 @@ FP8_BLOCK = 128
 
 
 class Lfm3Model:
-    """The loaded text model: embedding, layers, final norm, and tied head.
-
-    Attributes:
-        model: Namespace with embed_tokens (the embedding weight),
-            layers, and embedding_norm.
-        lm_head: Namespace holding the output head's weight, the
-            embedding's. retain_answer_head keeps the rows it needs and
-            clears this attribute.
-        config: The language model's config.
-        rotary: Per attention layer type, its (cos, sin) tables.
-    """
-
     def __init__(self, embed, layers, final_norm, config, rotary):
         self.model = SimpleNamespace(embed_tokens=embed, layers=layers,
                                      embedding_norm=final_norm)
@@ -127,30 +75,10 @@ class Lfm3Model:
         self.rotary = rotary
 
     def register_buffer(self, name, tensor, **_):
-        """Keep a tensor as an attribute, as torch.nn.Module does."""
         setattr(self, name, tensor)
 
 
 def load_lfm3(path, device="cuda", max_positions=None, *, quantize_fp8=False):
-    """Load an LFM3 checkpoint's language model onto the GPU in bf16.
-
-    The vision tower and projector of an LFM3-VL checkpoint are not
-    read. q, k, v, and the output gate share one weight, and so do the
-    MLP's w1 and w3, so each runs as one GEMM.
-
-    Args:
-        path: The local checkpoint directory.
-        device: Where the weights go.
-        max_positions: Rotary table length; the config's
-            max_position_embeddings when None.
-        quantize_fp8: Quantize the linear weights to fp8 in 128 x 128 blocks with
-            float32 scales; the embedding, norms, and convolution taps
-            stay bf16.
-
-    Raises:
-        ValueError: The checkpoint has a tensor the model does not use,
-            lacks one it needs, or uses a feature this pass lacks.
-    """
     import torch
     from safetensors import safe_open
 
@@ -237,15 +165,6 @@ def load_lfm3(path, device="cuda", max_positions=None, *, quantize_fp8=False):
 
 
 class Lfm3Pipeline(ModelPipeline):
-    """Forward passes for LFM3 checkpoints loaded by load_lfm3, under set attention.
-
-    Every sequence in a chunk is one pass: a document and its questions,
-    packed whole, with no KV kept. The convolution and sliding-window
-    layers run causally through each sequence from zero state. On the
-    full-attention layers a sequence with one question reads itself in
-    both directions, as d1's set attention reads a lone question.
-    """
-
     needs_pages = False
     tree_attention = False
     warm_row_classes = False
@@ -344,11 +263,6 @@ class Lfm3Pipeline(ModelPipeline):
         return self._linear(out, layer.o_proj)
 
     def _set_attention(self, q, k, v, meta):
-        """Full attention under set attention, for passes of several questions.
-
-        The state reads its whole sequence. Each question reads its
-        state and itself; the two reads merge by log-sum-exp.
-        """
         torch, fa, plan = self.engine.torch, self.engine._fa, meta["set_rows"]
         out = torch.empty_like(q)
         state, asked = plan["state"], plan["asked"]
@@ -371,11 +285,6 @@ class Lfm3Pipeline(ModelPipeline):
             lse_own.contiguous())
 
     def _plan_set_rows(self, chunk, meta):
-        """Row indices and bounds of the set attention calls, or None.
-
-        A chunk whose every sequence is one question reads each sequence
-        in both directions with one call; it needs no plan.
-        """
         import numpy as np
 
         passes = meta.get("passes", ())

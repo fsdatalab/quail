@@ -1,5 +1,3 @@
-"""The per-operator request runs of the request backends and their answers."""
-
 from __future__ import annotations
 
 import time
@@ -148,7 +146,6 @@ def filter_answers(alias, written_positions, answers) -> pa.Table:
 
 
 def _generation_counts(outputs) -> dict:
-    """Count prompt reuse and generated tokens fed into later decode steps."""
     prompt_tokens = cached_tokens = generated_tokens = fed_back = 0
     for output in outputs:
         prompt_tokens += len(output.prompt_token_ids)
@@ -164,21 +161,6 @@ def _generation_counts(outputs) -> dict:
 
 
 def classify_documents(client, spec, bodies) -> dict:
-    """Decode one label per prompt body with greedy generation.
-
-    Generation stops after one more token than the longest label has.
-
-    Args:
-        client: The engine client.
-        spec: The RequestClassifySpec with the labels and the prompt tail.
-        bodies: Token ids for each prompt before the tail, preamble included.
-
-    Returns:
-        A dict with one label per body (None when the answer names no label),
-        the unmatched count, the request and token counts, and the generation
-        seconds. Fresh tokens count the uncached prompt tokens and each
-        generated token fed back to decode the next one.
-    """
     tail = token_list(spec.tail_token_ids)
     longest = max(len(ids) for ids in spec.label_token_ids)
     params = client.decode_params(longest + 1)
@@ -203,18 +185,6 @@ def classify_documents(client, spec, bodies) -> dict:
 
 
 def choose_documents(client, spec, bodies) -> dict:
-    """Score one option block per label per prompt body; take the best label.
-
-    Args:
-        client: The decision engine client.
-        spec: The RequestClassifySpec with the labels, the prompt tail,
-            and the option offsets.
-        bodies: Token ids for each prompt before the tail, preamble included.
-
-    Returns:
-        The same fields as classify_documents; no answer is unmatched
-        and none generates tokens.
-    """
     from quail.baselines.vllm_decision import choice_index, pooling_params
 
     tail = token_list(spec.tail_token_ids)
@@ -238,30 +208,11 @@ def choose_documents(client, spec, bodies) -> dict:
 
 
 def classification_rows(spec, columns, labels) -> Rows:
-    """Build classified rows and remove rows without a matching label."""
     rows = Rows(columns, pa.table({spec.output: pa.array(labels, pa.string())}))
     return rows.filter(rows.column(spec.output).is_valid())
 
 
 def extract_fields(client, specs, bodies, texts, body_texts=None) -> list[dict]:
-    """Decode the answers of several fields over the same prompt bodies.
-
-    A client with run_extract_fields decodes every field of a document
-    while the document's KV is live, so each body is computed about
-    once. Otherwise every field's prompts go in one generate call.
-
-    Args:
-        client: The engine client.
-        specs: The RequestExtractSpecs, which share their preamble.
-        bodies: Token ids for each prompt before the tail, preamble included.
-        texts: The document text of each body.
-        body_texts: The text of each prompt before the tail, for an
-            engine that tokenizes the prompt itself; None sends token ids.
-
-    Returns:
-        One read_extractions result per spec. The fields run together,
-        so each result reports the wall seconds of the whole run.
-    """
     if (len(specs) < 2 or not bodies
             or not hasattr(client, "run_extract_fields")):
         extracted, _ = answer_documents(client, specs, (), bodies, texts, body_texts)
@@ -277,23 +228,6 @@ def extract_fields(client, specs, bodies, texts, body_texts=None) -> list[dict]:
 
 
 def generate_answers(client, specs, bodies, body_texts=None, *, shuffled=False):
-    """Send every spec's prompt over every body in one generate call.
-
-    The prompts go in body order with each body's specs together, so the
-    engine's prefix caching computes a body's KV once for all of them,
-    or, shuffled, in a seeded random order.
-
-    Args:
-        client: The engine client.
-        specs: Answer specs over the bodies, each with its tail and limit.
-        bodies: Token ids for each prompt before the tail, preamble included.
-        body_texts: The text of each prompt before the tail, for an
-            engine that tokenizes the prompt itself; None sends token ids.
-        shuffled: Whether to send the prompts in a random order.
-
-    Returns:
-        Per spec, its outputs in body order.
-    """
     prompts = [
         body_texts[index] + spec.tail_text if body_texts is not None
         else {"prompt_token_ids": body + token_list(spec.tail_token_ids)}
@@ -312,22 +246,6 @@ def generate_answers(client, specs, bodies, body_texts=None, *, shuffled=False):
 
 def answer_documents(client, extracts, maps, bodies, texts, body_texts=None, *,
                      shuffled=False) -> tuple[list[dict], list[dict]]:
-    """Decode extraction fields and maps over the same bodies in one generate call.
-
-    Args:
-        client: The engine client.
-        extracts: The RequestExtractSpecs over the bodies.
-        maps: The RequestMapSpecs over the bodies.
-        bodies: Token ids for each prompt before the tail, preamble included.
-        texts: The document text of each body, where extractions are located.
-        body_texts: The text of each prompt before the tail, for an
-            engine that tokenizes the prompt itself; None sends token ids.
-        shuffled: Whether to send the prompts in a random order.
-
-    Returns:
-        One read_extractions result per extraction field and one map
-        result per map, each reporting the call's wall seconds.
-    """
     started = time.perf_counter()
     per_spec = generate_answers(client, [*extracts, *maps], bodies, body_texts,
                                 shuffled=shuffled)
@@ -343,36 +261,6 @@ def answer_documents(client, extracts, maps, bodies, texts, body_texts=None, *,
 
 def map_documents(client, specs, bodies, body_texts=None, *,
                   submission="operator-at-a-time") -> list[dict]:
-    """Write every map's answer over the same prompt bodies.
-
-    Operator-at-a-time submission sends every prompt in one engine
-    call, in document order with each document's maps together, so the
-    engine's prefix caching computes a document's KV once for all of
-    them. Shuffled submission sends the same call with the prompts in a
-    random order, seeded. Pipelined submission runs the maps of each document through
-    the client's step loop, as extraction fields do: the first map
-    computes the body's KV before the others enter, and the document
-    cap counts each prompt and one answer token, as a filter's does.
-    Each answer is greedy, up to the model's turn end or its map's
-    answer limit.
-
-    Args:
-        client: The engine client.
-        specs: The RequestMapSpecs over the bodies.
-        bodies: Token ids for each prompt before the tail, preamble included.
-        body_texts: The text of each prompt before the tail, for an
-            engine that tokenizes the prompt itself; None sends token ids.
-        submission: "operator-at-a-time", "shuffled", or "pipelined".
-
-    Returns:
-        One dict per spec with its answers, in body order, and the
-        request and token counts; each reports the run's wall seconds
-        and document cap (None for operator-at-a-time).
-
-    Raises:
-        ValueError: The submission is unknown, or pipelined on a client
-            without a step loop.
-    """
     params = [client.decode_params(spec.max_answer_tokens) for spec in specs]
     started = time.perf_counter()
     if submission == "pipelined":
@@ -397,13 +285,6 @@ def map_documents(client, specs, bodies, body_texts=None, *,
 
 
 def read_extractions(outputs, texts, wall_s: float) -> dict:
-    """Read each output's phrase and cut it to what its document holds.
-
-    The answer is the longest prefix of the phrase that the document
-    holds, as the document's own text at its span: copy decoding stops
-    where the next token would leave the document. A phrase the
-    document holds none of gives nulls.
-    """
     answers, spans = [], []
     unanswered = unaligned = cut = 0
     for output, document in zip(outputs, texts):
@@ -431,7 +312,6 @@ def read_extractions(outputs, texts, wall_s: float) -> dict:
 
 
 def allowed_members_by_anchor(anchor, partners, anchor_ids, members, pairs) -> list:
-    """Per anchor, the member indices its equality conditions allow."""
     position = partners.index(pair_partner(anchor, partners))
     by_partner = members_by_partner(members, position)
     rows = partner_map(pairs, anchor, partners[position])
@@ -462,7 +342,6 @@ def join_answers(spec, rows, answers, anchor, partners) -> pa.Table:
 
 
 def request_step(result, **details) -> dict:
-    """Attach common request measurements to an operator's execution details."""
     return {
         **details,
         "wall_s": result.get("wall_s", result.get("wall", 0.0)),

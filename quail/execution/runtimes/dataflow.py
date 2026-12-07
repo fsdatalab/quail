@@ -1,5 +1,3 @@
-"""Runtimes for the dataflow nodes: barrier and join."""
-
 from __future__ import annotations
 
 import pyarrow as pa
@@ -14,8 +12,6 @@ from quail.physical import Barrier, HashJoin, ValueType
 
 
 class BarrierRuntime:
-    """Prune survivor IDs using completed join answers."""
-
     def execute(self, node, inputs, context) -> NodeResult:
         if not isinstance(node, Barrier):
             raise TypeError(type(node).__name__)
@@ -38,7 +34,6 @@ class BarrierRuntime:
 
 
 def relation_values(columns, expression):
-    """Return one key column's values from the alias's value table."""
     for ref in expression.references:
         if columns is None or ref.column not in columns.column_names:
             raise KeyError(f"column {ref.alias}.{ref.column} is not among the "
@@ -47,8 +42,6 @@ def relation_values(columns, expression):
 
 
 class ModelNodeRuntime:
-    """Delegate one model node to the shared model execution object."""
-
     def execute(self, node, inputs, context) -> NodeResult:
         if context.model_execution is None:
             raise RuntimeError("model node has no model execution object")
@@ -61,8 +54,6 @@ class ModelNodeRuntime:
 
 
 class HashJoinRuntime:
-    """Pair the rows of two tables whose keys are equal and pass the filter."""
-
     def execute(self, node, inputs, context) -> NodeResult:
         if not isinstance(node, HashJoin):
             raise TypeError(type(node).__name__)

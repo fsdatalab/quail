@@ -1,10 +1,3 @@
-"""Model and device specs.
-
-Each built-in model and device is one TOML file under
-``quail/specs/data``; adding a model is adding a file. qwen3_spec
-builds the spec of any Qwen3 checkpoint from its config.json.
-"""
-
 from .base import (
     ACT_BYTES_PER_HIDDEN,
     AnswerCanvas,
@@ -51,18 +44,6 @@ H100_PRICE_SOURCE = H100_SXM.price_source
 
 
 def modal_gpu_type(device: str, gpus: int = 1) -> str:
-    """Return the Modal ``gpu=`` string for a registered device.
-
-    One GPU is the spec's ``modal_gpu`` field. More than one appends
-    the count, as in ``H100!:8``.
-
-    Args:
-        device: Registered device name.
-        gpus: GPU count. Defaults to 1.
-
-    Returns:
-        The Modal ``gpu=`` value.
-    """
     spec = DEVICES[device]
     if not spec.modal_gpu:
         raise ValueError(f"device {device!r} has no Modal GPU type")

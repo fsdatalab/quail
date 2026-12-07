@@ -1,22 +1,3 @@
-"""Image documents on the GPU: pixels, the vision encoder, and positions.
-
-A token store holds an image document as the vision start token, one
-token per 32 by 32 pixels, and the vision end token. Each image token's
-id is ``IMAGE_TOKEN_BASE`` or more: the image's first id plus the
-token's index, row by row. ``RegionImages`` reads each image's PNG from
-its scan's value columns, runs the model's vision encoder on the images
-a chunk reads, and gives each image token its embedding.
-
-Qwen's vision models give an image token at row ``i`` and column ``j``
-of an image that starts at position ``s`` the rotary position
-``(s, s + i, s + j)`` (time, height, width), and the token after the
-image the position ``s + max(rows, columns)``: an image of ``N`` tokens
-advances the positions by ``max(rows, columns)``, not ``N``. Quail's
-positions also say where each token's KV goes, so they stay one per
-token; ``RegionImages.rotary_positions`` gives every row after an image
-its position less the image's ``N - max(rows, columns)``.
-"""
-
 from __future__ import annotations
 
 import io
@@ -34,12 +15,6 @@ ENCODER_PATCHES = 32_768
 
 @dataclass(frozen=True)
 class Image:
-    """One image of a region: its first token id, size, and encoded bytes.
-
-    The size is the one the model reads the image at; the bytes are a
-    PNG or a JPEG.
-    """
-
     first: int
     rows: int
     columns: int
@@ -51,16 +26,10 @@ class Image:
 
     @property
     def shift(self) -> int:
-        """How much less the rows after the image advance than its tokens."""
         return self.tokens - max(self.rows, self.columns)
 
 
 def document_key(key):
-    """The (alias, document) an arena key names, or None.
-
-    A document's key is (alias, document); a map's branch and an
-    extraction's own documents nest it in a longer tuple.
-    """
     if not isinstance(key, tuple):
         return None
     if len(key) == 2 and isinstance(key[0], str) and isinstance(
@@ -74,24 +43,10 @@ def document_key(key):
 
 
 def png_size(png: bytes) -> tuple[int, int]:
-    """The (width, height) of a PNG's header."""
     return (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big"))
 
 
 def pixel_patches(torch, rgb, patch_pixels: int, merge: int):
-    """An image's pixels as the vision encoder's patches, in Qwen's order.
-
-    Args:
-        torch: The torch module.
-        rgb: The image, (height, width, 3) uint8 on the GPU.
-        patch_pixels: The side of one patch, in pixels.
-        merge: The patches merged along each side of one image token.
-
-    Returns:
-        (patches, grid): (rows * columns * 4, 1536) float32 patches, and
-        the (1, height, width) patch grid, as Qwen2VLImageProcessor
-        writes them.
-    """
     height, width, _ = rgb.shape
     grid_h, grid_w = height // patch_pixels, width // patch_pixels
     x = rgb.permute(2, 0, 1).float().div(255.0).sub(0.5).div(0.5)
@@ -104,12 +59,6 @@ def pixel_patches(torch, rgb, patch_pixels: int, merge: int):
 
 
 def decode_image(image: Image, token_pixels: int) -> np.ndarray:
-    """An image's pixels at the size the model reads, as (height, width, 3) uint8.
-
-    Args:
-        image: The image.
-        token_pixels: The pixels along each side of one image token.
-    """
     from PIL import Image as PILImage
 
     width, height = image.columns * token_pixels, image.rows * token_pixels
@@ -121,16 +70,6 @@ def decode_image(image: Image, token_pixels: int) -> np.ndarray:
 
 
 class RegionImages:
-    """The images a region's documents hold, and their embeddings.
-
-    Args:
-        documents: The region's token documents by alias.
-        columns: The region's value columns by alias; an alias whose
-            documents are images has a binary column of their PNGs or
-            JPEGs.
-        spec: The model's spec, whose image fields size each image.
-    """
-
     def __init__(self, documents: dict, columns: dict, spec):
         self.patch_pixels = spec.image_patch_pixels
         self.merge = spec.image_merge
@@ -182,12 +121,10 @@ class RegionImages:
         return bool(self.images)
 
     def encoder_s(self) -> float:
-        """The GPU seconds the vision encoder took so far."""
         return sum(start.elapsed_time(end) for start, end in
                    self._encoder_events) / 1000.0
 
     def close(self) -> None:
-        """Stop decoding and drop every image's pixels and embeddings."""
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
             self._pool = None
@@ -195,12 +132,10 @@ class RegionImages:
         self._embeddings.clear()
 
     def image_of(self, token: int) -> Image:
-        """The image a token id belongs to."""
         at = int(np.searchsorted(self._sorted, token, side="right")) - 1
         return self.images[int(self._sorted[at])]
 
     def key_images(self, key) -> list[Image]:
-        """The images an arena key's document holds, in order."""
         found = document_key(key)
         if found is None or found[0] not in self.firsts:
             return []
@@ -208,17 +143,6 @@ class RegionImages:
 
 
     def embed(self, torch, visual, chunk, text_embed):
-        """The input embeddings of a chunk's token ids.
-
-        The rows are found from the host's copy of the ids, so the GPU
-        loop does not wait for the device.
-
-        Args:
-            torch: The torch module.
-            visual: The model's vision encoder.
-            chunk: The packed chunk.
-            text_embed: The model's token embedding module.
-        """
         ids = chunk.input_ids
         host = _host(chunk.host_ids, ids)
         image_rows = np.flatnonzero(host >= IMAGE_TOKEN_BASE)
@@ -245,11 +169,6 @@ class RegionImages:
         return hidden
 
     def _encode(self, torch, visual, firsts, dtype):
-        """Run the vision encoder on images, keeping their embeddings.
-
-        Images go in calls of at most ENCODER_PATCHES patches, and an
-        image larger than that alone.
-        """
         batch, patches = [], 0
         for first in firsts:
             size = self.merge * self.merge * self.images[first].tokens
@@ -262,7 +181,6 @@ class RegionImages:
             self._encode_batch(torch, visual, batch, dtype)
 
     def _encode_batch(self, torch, visual, firsts, dtype):
-        """Run the vision encoder on one call's images."""
         if not firsts:
             return
         import time
@@ -298,17 +216,6 @@ class RegionImages:
 
 
     def rotary_positions(self, chunk, answer_keys):
-        """Each row's rotary position, or None for a chunk of no image.
-
-        Returns (3, rows) positions for a chunk with image tokens, the
-        rows' positions less their images' shifts for one without, and
-        None when no row follows an image. A document of several images
-        shifts each row by every image that ends before it.
-
-        Args:
-            chunk: The packed chunk.
-            answer_keys: The arena's answer slot keys, for decode rows.
-        """
         ids = _host(chunk.host_ids, chunk.input_ids)
         positions = _host(chunk.host_positions, chunk.positions)
         rotary = np.broadcast_to(positions, (3, len(positions))).copy()
@@ -373,7 +280,6 @@ class RegionImages:
 
 
 def _upload(torch, values: np.ndarray, device):
-    """A host array on the device, copied from pinned memory without waiting."""
     found = torch.from_numpy(np.ascontiguousarray(values, dtype=np.int64))
     if device.type != "cuda":
         return found
@@ -381,14 +287,12 @@ def _upload(torch, values: np.ndarray, device):
 
 
 def _host(values, device_values) -> np.ndarray:
-    """A chunk's host copy of a tensor, or the tensor copied to the host."""
     if values is not None:
         return np.asarray(values, dtype=np.int64)
     return device_values.cpu().numpy().astype(np.int64)
 
 
 def _tokens_of(document) -> np.ndarray:
-    """A document's token ids as one array."""
     parts = getattr(document, "token_parts", (document,))
     arrays = [part.numpy() if hasattr(part, "numpy") else np.asarray(part)
               for part in parts]
@@ -396,14 +300,12 @@ def _tokens_of(document) -> np.ndarray:
 
 
 def _image_firsts(tokens: np.ndarray) -> list[int]:
-    """The first token id of each image in a document's tokens, in order."""
     marked = tokens >= IMAGE_TOKEN_BASE
     begins = marked & ~np.concatenate([[False], marked[:-1]])
     return tokens[begins].astype(np.int64).tolist()
 
 
 def _binary_column(table: pa.Table):
-    """A scan's document column: binary PNGs, or a list of binary parts."""
     def binary(kind):
         return pa.types.is_binary(kind) or pa.types.is_large_binary(kind)
 

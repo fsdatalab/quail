@@ -1,11 +1,3 @@
-"""Request scheduling for the vLLM backends.
-
-Filter sequences advance on individual request completions under a shared
-KV admission calculation. The fields of an extraction, and the maps of a
-pipelined backend, share each document's KV the same way. Joins submit
-one request per document pair.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -20,7 +12,6 @@ _ANSWER_WORD = re.compile(r"\b(TRUE|FALSE)\b", re.IGNORECASE)
 
 
 def true_bit(output, true_ids) -> int:
-    """Read one token from a request restricted to TRUE/FALSE tokens."""
     tokens = output.outputs[0].token_ids
     if not tokens:
         raise ValueError("request returned no answer token")
@@ -28,7 +19,6 @@ def true_bit(output, true_ids) -> int:
 
 
 def text_answer(output) -> int:
-    """Read the first TRUE or FALSE word from generated text."""
     match = _ANSWER_WORD.search(output.outputs[0].text or "")
     if match is None:
         raise ValueError("request returned no TRUE/FALSE answer")
@@ -36,13 +26,6 @@ def text_answer(output) -> int:
 
 
 def canvas_answer(output, *, true_ids, false_ids) -> int:
-    """Compare TRUE/FALSE token scores at the first canvas position.
-
-    Equal scores return FALSE.
-
-    Raises:
-        ValueError: A TRUE/FALSE token score is missing.
-    """
     logprobs = output.outputs[0].logprobs
     entries = logprobs[0] if logprobs else {}
     if any(t not in entries for t in true_ids | false_ids):
@@ -60,11 +43,6 @@ def filter_document_cap(
     block_size: int = 1,
     max_num_seqs: int | None = None,
 ) -> int:
-    """Return how many documents the KV budget keeps live at once.
-
-    Each live document holds one request of its body, its longest
-    question, and the one answer token, rounded up to whole KV blocks.
-    """
     if not body_ids:
         return 0
     longest_tail = max(len(question) for question in question_ids)
@@ -82,8 +60,6 @@ def filter_document_cap(
 
 
 class _FilterSequence:
-    """Answers, survivors, and counters for one filter sequence."""
-
     def __init__(self, body_ids, question_ids, read_answer):
         self.body_ids = body_ids
         self.question_ids = question_ids
@@ -95,7 +71,6 @@ class _FilterSequence:
         self.cached_tokens = 0
 
     def record(self, document: int, stage: int, output) -> bool:
-        """Record one answer; return True when the document advances."""
         self.requests += 1
         self.prompt_tokens += len(output.prompt_token_ids)
         self.cached_tokens += int(getattr(output, "num_cached_tokens", 0) or 0)
@@ -143,12 +118,6 @@ def run_filter_sequence(
     question_texts=None,
     render_prompt=None,
 ):
-    """Submit the next filter after each document passes.
-
-    The engine exposes add_request and step, as vLLM's LLMEngine does,
-    so a passing document's next stage enters the queue while other
-    documents are still on earlier stages.
-    """
     document_cap = filter_document_cap(
         body_ids, question_ids, budget_tokens,
         block_size=block_size, max_num_seqs=max_num_seqs,
@@ -205,12 +174,6 @@ def extract_document_cap(
     block_size: int = 1,
     max_num_seqs: int | None = None,
 ) -> int:
-    """Return how many documents the KV budget keeps live at once.
-
-    Each live document holds its body once and, for every field, the
-    field's tail and its longest answer, each rounded up to whole KV
-    blocks. Each field is one sequence.
-    """
     if not body_ids:
         return 0
 
@@ -241,20 +204,6 @@ def run_extract_fields(
     tail_texts=None,
     render_prompt=None,
 ):
-    """Decode every field of each document, the first field before the rest.
-
-    A document's first field computes the body's KV. The other fields
-    enter the queue once that request has written a token, so they read
-    the body from the prefix cache instead of computing it again. The
-    engine exposes add_request and step, as vLLM's LLMEngine does.
-    sampling_params is one setting for every field or a list with one
-    per field; answer_tokens is what each field counts toward the
-    document cap.
-
-    Returns:
-        A dict with the outputs of each field in document order, the
-        wall seconds, and the admission settings.
-    """
     fields = len(tail_ids)
     field_params = (list(sampling_params)
                     if isinstance(sampling_params, (list, tuple))
@@ -325,7 +274,6 @@ async def run_filter_sequence_async(
     block_size=1,
     max_num_seqs=None,
 ):
-    """Advance filters and refill admission on individual completions."""
     document_cap = filter_document_cap(
         body_ids, question_ids, budget_tokens,
         block_size=block_size, max_num_seqs=max_num_seqs,
@@ -362,21 +310,6 @@ def run_join_grouped(
     prefix_texts=None,
     suffix_texts=None,
 ):
-    """Submit the join's requests; answers come back in anchor-major order.
-
-    Args:
-        client: The engine client with generate().
-        sampling_params: Sampling settings for every request.
-        prefixes: Per-anchor prefix token lists.
-        suffixes: Per-partner suffix token lists.
-        read_answer: Function that reads a Boolean answer from a response.
-        submission: "anchor-major" or "suffix-major" request order.
-        pairs: (anchor index, suffix index) list to evaluate, in
-            anchor-major order; every anchor against every suffix when
-            omitted.
-        prefix_texts: Text form of each prefix when the engine tokenizes.
-        suffix_texts: Text form of each suffix when the engine tokenizes.
-    """
     if pairs is None:
         pairs = [(anchor, suffix) for anchor in range(len(prefixes))
                  for suffix in range(len(suffixes))]

@@ -1,12 +1,3 @@
-"""Run a chain's steps under set attention, as passes.
-
-Under set attention every forward-pass sequence is one pass: a state,
-then the questions asked of it. A chain's GPU steps are pass groups
-(PackSetPasses), joins, and classifications of a join's pairs; each
-asks its passes in a GPU loop of its own once the step before it has
-answered, since a step asks only the rows the steps before it kept.
-"""
-
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -48,7 +39,6 @@ from quail.physical import (
 
 
 def _kind(node) -> str:
-    """The kind of step a node is in a set-attention pipeline."""
     if isinstance(node, AiFilter):
         return "filter"
     if isinstance(node, AiClassify):
@@ -65,7 +55,6 @@ def _kind(node) -> str:
 
 
 def _node_inputs(node, results, inputs) -> dict:
-    """A node's input values: from the pipeline's results, else from outside it."""
     return {port.name: (results[port.source.node_id].outputs[port.source.port]
                         if port.source.node_id in results
                         else inputs[node.node_id][port.name])
@@ -76,13 +65,11 @@ PACKED = ("filter", "score", "label", "extract")
 
 
 def _positions(ids, chosen) -> np.ndarray:
-    """The positions in ids of the chosen document ids."""
     order = np.argsort(ids, kind="stable")
     return np.sort(order[np.searchsorted(ids[order], chosen)])
 
 
 def _join_run(nodes, index) -> list:
-    """The consecutive joins starting at nodes[index]."""
     run = []
     for node in nodes[index:]:
         if _kind(node) != "join":
@@ -93,42 +80,6 @@ def _join_run(nodes, index) -> list:
 
 def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
               context=None):
-    """Run a pipeline's steps under set attention, in order.
-
-    The operators of one pass group (PackSetPasses) are asked in one
-    pass per document when the pipeline reaches the group's first
-    operator. Each step then reads its answers for the rows still kept:
-    a filter keeps the rows it passes, a condition the rows it accepts,
-    and a score, a classification, or an extraction answers every kept
-    row. Each node's rows are reported as soon as its result is built.
-    A question asked of a row that a filter of the same group removes is
-    answered and then dropped, so packing decides which rows each step
-    reads the same way as running the steps apart. The answers can
-    differ: d1 lets the state read a lone question but not the questions
-    of a packed pass. A join's anchors are the rows kept so far, and the
-    classifications of its pairs follow it.
-
-    In a pipeline of several nodes, a group asks only the rows some
-    member's precondition may accept, and each member reads its answers
-    only for the rows its precondition accepts, once the steps before it
-    have answered. Its result holds every other row it keeps, with a
-    NULL answer.
-
-    Args:
-        state: The query's execution state.
-        nodes: The pipeline's nodes, in order.
-        ids: The document ids the pipeline reads.
-        prefixes: Per position in ids, the prompt head and document tokens.
-        ask: What asks the model: group(pass group, kept positions),
-            joins(nodes, anchor ids), and joined(node, join), returning
-            GroupAnswers, the JoinOperator, or the NodeResult.
-        texts: The table's texts by document id, for extractions.
-        inputs: Per node id, its input values from outside the pipeline.
-        context: The execution context, for conditions and joins.
-
-    Returns:
-        Node id -> NodeResult.
-    """
     ids = np.asarray(ids, dtype=np.int64)
     alias = nodes[0].document_aliases[0]
     kept = np.arange(len(ids))
@@ -219,7 +170,6 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
 
 
 def _may_ask(members, alias: str, documents, context) -> np.ndarray:
-    """Whether some member of a pass group may ask about each document."""
     rows = Rows({alias: pa.array(documents, pa.int32())})
     may = np.zeros(len(documents), bool)
     for member in members:
@@ -228,16 +178,6 @@ def _may_ask(members, alias: str, documents, context) -> np.ndarray:
 
 
 def _settled(node, found, results, ids, kept, context) -> np.ndarray:
-    """Finish a packed node's result; return the positions the node keeps.
-
-    Args:
-        node: The node.
-        found: Its Preconditioned, or None for a node that asks every row.
-        results: Node id -> NodeResult; the node's is over the rows asked.
-        ids: The document ids the pipeline reads.
-        kept: The positions the node keeps of the rows it asked.
-        context: The execution context, or None.
-    """
     if found is not None:
         results[node.node_id] = found.expanded(results[node.node_id])
         alias = node.document_aliases[0]
@@ -250,17 +190,6 @@ def _settled(node, found, results, ids, kept, context) -> np.ndarray:
 
 
 class SetChain:
-    """A chain under set attention: each step's passes in a GPU loop of its own.
-
-    Each step reports its nodes' rows as it finishes.
-
-    Args:
-        state: The query's execution state.
-        nodes: The chain's nodes, in order.
-        inputs: Per node id, its input values from outside the chain.
-        context: The execution context.
-    """
-
     def __init__(self, state, nodes, inputs, context):
         self.state = state
         self.nodes = tuple(nodes)
@@ -301,7 +230,6 @@ class SetChain:
                                   else first_filter.num_key_survivors)
 
     def group(self, pass_group, kept):
-        """Ask a pass group of the kept documents; return its GroupAnswers."""
         group = self.groups[pass_group]
         prefixes = [self.prefixes[int(p)] for p in kept]
         if group is not self.ending:
@@ -312,18 +240,15 @@ class SetChain:
                          num_key_survivors=self.num_key_survivors)
 
     def joins(self, nodes, anchor_ids):
-        """Ask a group of joins of the anchors; return their JoinOperator."""
         join = upstream_join(self.state, nodes, anchor_ids, (), self.inputs,
                              self.context)
         set_joins(self.state, join)
         return join
 
     def joined(self, node, join):
-        """Classify a join's kept pairs; return the NodeResult."""
         return joined_labels(self.state, node, join)
 
     def execute(self) -> dict:
-        """Run the chain's steps; return node id -> NodeResult."""
         return set_steps(self.state, self.nodes, self.ids, self.prefixes, self,
                          texts=self.texts, inputs=self.inputs,
                          context=self.context)

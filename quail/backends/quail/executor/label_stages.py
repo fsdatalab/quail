@@ -1,12 +1,3 @@
-"""Prepare label scoring and decoding stages.
-
-Letter scoring reads label letters in one pass. Tree scoring reads the
-packed trie's rows where the labels split. Greedy decoding chooses one
-allowed token per round at those rows, keeping the chosen path in the
-document's KV after the frame.
-A decision model's head scores every label's option block in one pass.
-"""
-
 import logging
 from dataclasses import dataclass
 from typing import Callable
@@ -37,27 +28,6 @@ logger = logging.getLogger("quail")
 
 @dataclass(frozen=True)
 class LabelRequests:
-    """Token requests and scoring callbacks for one classification method.
-
-    Attributes:
-        frame: Prompt tail tokens before the final answer cue token, written
-            once after each document.
-        suffixes: Request token sequences. Scoring rules begin each with the
-            answer cue; greedy decoding has the cue and the forced tokens
-            to the first choice, then one run per choice node child.
-        targets: Sorted token IDs returned by the readout.
-        read_all_rows: Whether every suffix row is read, rather than its last.
-        score: Callback converting one document's readout values to label
-            scores. Values have shape (suffixes, rows, targets) when all rows
-            are read, otherwise (suffixes, targets). None uses greedy decoding.
-        paths: Optional trie paths packed into the sole suffix for tree scoring.
-        read_mask: Which rows of the sole paths suffix are read, in path
-            order; None reads every row.
-        rounds: Maximum decoder rounds. Each round feeds one run, kept in
-            the document's KV after the frame. Zero scores all labels in one
-            stage.
-    """
-
     frame: list
     suffixes: list
     targets: list
@@ -69,19 +39,6 @@ class LabelRequests:
 
 
 def label_requests(spec, targets=None) -> LabelRequests:
-    """Build token requests and a score function for a classification.
-
-    Args:
-        spec: ClassifySpec containing the prompt and label token sequences.
-        targets: Sorted token IDs returned by the readout. None uses all token
-            IDs present in the label sequences.
-
-    Returns:
-        LabelRequests describing the frame, suffixes, and scoring procedure.
-
-    Raises:
-        ValueError: The prompt has no tail tokens or scoring is unknown.
-    """
     head, tail = spec.prompt_token_parts
     if len(tail) < 1:
         raise ValueError("AI.CLASSIFY needs a question after the document")
@@ -112,23 +69,12 @@ def label_requests(spec, targets=None) -> LabelRequests:
 
 @dataclass
 class JoinPartners:
-    """Partner documents and the pairs retained by a join.
-
-    Attributes:
-        ids: The partner documents' ids, in the order the suffixes take.
-        documents: Each partner document's token ids, in that order.
-        kept: Callable(anchor index) -> the indices into ``ids`` of the
-            partners the anchor is classified with; asked when the
-            anchor reaches the stage, after the join that pairs them.
-    """
-
     ids: list
     documents: list
     kept: Callable[[int], list]
 
 
 def _label_readout(state: QueryExecutionState, targets, rows: int, normalize: bool):
-    """Return the model's label readout, matching targets and shape."""
     readout = state.loaded_model.label_readout
     if (readout is None or list(readout.targets.tolist()) != targets
             or readout.rows != rows
@@ -147,30 +93,12 @@ def _label_readout(state: QueryExecutionState, targets, rows: int, normalize: bo
 
 
 def _softmax(scores) -> np.ndarray:
-    """Normalize label scores into probabilities along the last axis."""
     scores = np.asarray(scores, dtype=np.float64)
     scores = np.exp(scores - scores.max(axis=-1, keepdims=True))
     return scores / scores.sum(axis=-1, keepdims=True)
 
 
 class ClassifyStages:
-    """Classification stages and the labels they produce.
-
-    Tree and letter scoring use one stage. Greedy decoding uses one stage
-    per choice and skips remaining stages after selecting a label.
-    Diffusion models can add a stage for repeated draws. Pair classification
-    uses one stage over the partner documents retained by the join.
-
-    Args:
-        state: Current query settings and loaded model resources.
-        spec: Classification specification.
-        count: Number of anchor documents.
-        index_of: Callable mapping an admission key to a document index.
-        on_label: Optional callback receiving a document index and its label.
-        partners: JoinPartners for pair classification, or None for individual
-            documents.
-    """
-
     canvas_rows = 0
     draws = 1
     probabilities = None
@@ -251,7 +179,6 @@ class ClassifyStages:
                 label=f"{spec.name} round {round}"))
 
     def _joined_stages(self, state: QueryExecutionState, spec, count, partners):
-        """Initialize one classification stage over the pairs retained by a join."""
         if spec.scoring != "letters":
             raise ValueError("a classification of joined rows reads letters, "
                              f"not {spec.scoring!r}")
@@ -295,15 +222,6 @@ class ClassifyStages:
 
     def _choice_stages(self, state: QueryExecutionState, spec, count, on_label,
                        partners):
-        """Initialize one stage whose decision head scores every option block.
-
-        For individual documents the question is the frame and the one
-        request is every option block and the closing line. For joined
-        rows the anchor's note and the partner's label are the frame and
-        each partner's request is its document and the whole tail. A
-        model with coded options has no frame and no option blocks: its
-        request is the whole tail, and every label is read at its last row.
-        """
         head = state.loaded_model.decision_head
         if head is None:
             raise ValueError("the decision_choice rule needs a decision model")
@@ -353,15 +271,6 @@ class ClassifyStages:
 
     def _letter_canvas(
             self, state: QueryExecutionState) -> Callable[[int, int], np.ndarray]:
-        """Build a callable that creates reproducible answer canvas tokens.
-
-        Args:
-            state: Query state containing the model's answer canvas settings.
-
-        Returns:
-            A callable taking a document index and draw number and returning
-            canvas token IDs. Its seed is independent of batch membership.
-        """
         model_spec = state.loaded_model.model_spec
         settings = model_spec.answer_canvas
         template = np.full(settings.rows, settings.pad_id, dtype=np.int64)
@@ -376,19 +285,6 @@ class ClassifyStages:
         return canvas
 
     def _more_draws(self, canvas, on_label) -> Stage:
-        """Build a stage that repeats uncertain diffusion classifications.
-
-        Documents labeled by the first draw skip this stage. Other documents
-        run the remaining draws and use the mean label probabilities.
-
-        Args:
-            canvas: Callable taking a document index and draw number and returning
-                canvas tokens.
-            on_label: Optional callback receiving the document index and label.
-
-        Returns:
-            A Stage that submits the remaining draws and records the final label.
-        """
         more = self.draws - 1
         self.draw_probs = {}
         self.extended = 0
@@ -413,16 +309,6 @@ class ClassifyStages:
             canvas_rows=self.canvas_rows)
 
     def _probs(self, logits, draws) -> tuple[np.ndarray, np.ndarray]:
-        """Compute label probabilities and entropy for each draw.
-
-        Args:
-            logits: Readout values for all draws, rows, and target tokens.
-            draws: Number of draws represented in logits.
-
-        Returns:
-            A tuple of probabilities with shape (draws, labels) and entropy
-            values with shape (draws,). Entropy is measured in nats.
-        """
         logits = np.asarray(logits).reshape(draws, self.readout_rows, -1)
         probs = _softmax(np.stack([self.request.score(logits[draw:draw + 1])
                                    for draw in range(draws)]))
@@ -430,20 +316,12 @@ class ClassifyStages:
         return probs, entropy
 
     def _first_draw(self, anchor, row, on_label) -> None:
-        """Record the first draw and label the document if entropy is low.
-
-        Args:
-            anchor: Document index.
-            row: Readout values for the first draw.
-            on_label: Optional callback receiving the document index and label.
-        """
         probs, entropy = self._probs(row, 1)
         self.draw_probs[anchor] = probs[0]
         if entropy[0] <= CANVAS_ENTROPY_NATS:
             self._choose(anchor, probs[0], on_label)
 
     def seed(self, anchor) -> int:
-        """Return the configured document seed, or its index if none is set."""
         return int(anchor if self.seeds is None else self.seeds[anchor])
 
     def _set(self, anchor, label, on_label):
@@ -452,31 +330,17 @@ class ClassifyStages:
             on_label(anchor, label)
 
     def _choose(self, anchor, probs, on_label):
-        """Record the most probable label and optionally its probabilities."""
         if self.probabilities is not None:
             self.probabilities[anchor] = probs
         self._set(anchor, self.spec.labels[best_label(probs)], on_label)
 
     def _scores(self, logprobs):
-        """Compute one score per label from the readout values."""
         if self.read_all:
             logprobs = logprobs.reshape(
                 len(self.request.suffixes), self.readout_rows, -1)
         return self.request.score(logprobs)
 
     def finish(self, answers, *, frame_tokens=None) -> tuple[int, int]:
-        """Finalize labels and count tokens processed after the documents.
-
-        Args:
-            answers: Per-stage mappings from document index to readout values.
-            frame_tokens: The frame tokens each document's request wrote,
-                or None when the classification wrote its whole frame.
-
-        Returns:
-            A tuple of suffix tokens and total streamed tokens, including frames.
-            For pair classification, the first value counts classified pairs
-            instead of suffix tokens.
-        """
         if frame_tokens is None:
             frame_tokens = len(self.stages[0].frame)
         if self.partners is not None:

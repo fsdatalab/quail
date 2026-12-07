@@ -1,5 +1,3 @@
-"""Quail runtimes for the typed model graph."""
-
 from __future__ import annotations
 
 import json
@@ -37,15 +35,12 @@ from quail.progress import say
 
 
 class RegionRuntime:
-    """Run one model node as a chain of its own in the model execution."""
-
     def execute(self, node, inputs, context) -> NodeResult:
         return context.model_execution.execute_pipeline(
             (node,), {node.node_id: inputs}, context)[node.node_id]
 
 
 def quail_runtimes() -> dict:
-    """Return runtimes for the Quail backend's physical nodes."""
     model_runtime = RegionRuntime()
     return {
         AiFilter.runtime_key: model_runtime,
@@ -60,18 +55,12 @@ def quail_runtimes() -> dict:
 
 def record_model_result(node, result: NodeResult,
                         context: ExecutionContext) -> None:
-    """Record reuse of anchor KV supplied by preceding operators."""
     state = context.state
     if isinstance(node, AiJoin) and state["join_streamed"]:
         state["kv_stats"]["join_anchor_hits"] += result.metrics.kv_hits
 
 
 def execution_context(state, payload, graph: PhysicalGraph) -> ExecutionContext:
-    """Bind a query's inputs, retention, and runtimes to one GPU executor.
-
-    The arena is emptied first: nothing survives from the last query, and
-    trace files it left are written.
-    """
     arena = state["gpu"].arena
     arena.write_trace_files()
     arena.free_all()
@@ -113,7 +102,6 @@ def execution_context(state, payload, graph: PhysicalGraph) -> ExecutionContext:
 
 
 def execution_measurements(context: ExecutionContext) -> dict:
-    """Return one GPU's KV counters and memory report for the query so far."""
     gpu = context.state["gpu"]
     arena = gpu.arena
     return {
@@ -131,7 +119,6 @@ _PAYLOAD_TABLES = ("documents", "texts", "columns", "source_rows")
 
 
 def payload_tables(tables: dict) -> dict:
-    """Return the documents, texts, and columns of ``region_tables``' tables."""
     payload = {name: {} for name in _PAYLOAD_TABLES}
     for name, table in tables.items():
         kind, alias = name.split(":", 1)
@@ -144,17 +131,6 @@ def payload_tables(tables: dict) -> dict:
 
 def serve_region(state, payload, graph: PhysicalGraph, end, wanted,
                  hinted: dict | None = None) -> None:
-    """Serve a begun region's stages on one GPU, then say what the GPU ran.
-
-    Args:
-        state: The GPU executor's state for the query.
-        payload: The query's runtime payload.
-        graph: The region's graph.
-        end: The worker's ``WorkerEnd``, which has read the region.
-        wanted: The (node, port) pairs the region's FinishedRows reads.
-        hinted: Each scan alias's table name, for the tables the
-            region's hint holds rows of.
-    """
     context = execution_context(state, payload, graph)
     torch, arena = state["gpu"].torch, state["gpu"].arena
     pipeline = state["gpu"].pipeline
@@ -182,16 +158,6 @@ def serve_region(state, payload, graph: PhysicalGraph, end, wanted,
 
 
 def answer_region(hint, sinks, question: str):
-    """Answer a worker's question from the region's hint and listeners.
-
-    Args:
-        hint: The region's ``InputHint``, or None.
-        sinks: The progress sink and the answer sink, each or None.
-        question: The question, as JSON.
-
-    Returns:
-        The answer as JSON text, or a table for a table's kept rows.
-    """
     found = json.loads(question)
     if "hint" in found:
         return answer_hint(hint, found)
@@ -203,22 +169,6 @@ def answer_region(hint, sinks, question: str):
 
 def region_report(graph: PhysicalGraph, ran: list, wall: float, device, *,
                   gpus: int, gpu_timing: bool = False) -> dict:
-    """Report a region's run from what each worker ran.
-
-    Rust merges the workers' outputs and metrics
-    (``quail::report::region_report``).
-
-    Args:
-        graph: The region's graph.
-        ran: Per worker, what it ran as ``ran_message`` wrote it.
-        wall: Seconds the region took.
-        device: The GPUs' device spec.
-        gpus: How many GPUs.
-        gpu_timing: Whether to report GPU seconds and chunks.
-
-    Returns:
-        The report, with the run's output tables under "_outputs".
-    """
     text, tables = _quail_native.region_report(
         graph.to_json(), ran, wall, device.usd_per_hour, gpus, gpu_timing)
     report = json.loads(text)

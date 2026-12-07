@@ -1,5 +1,3 @@
-"""Register tables and run queries, here or on Quail Server."""
-
 from __future__ import annotations
 
 import os
@@ -20,15 +18,6 @@ from quail.specs.files import resolve_model_path
 
 
 class Session:
-    """Register tables and run queries, here or on Quail Server.
-
-    Without ``endpoint`` every query runs in this process. With one,
-    such as ``grpc://127.0.0.1:8642``, ``register`` uploads each table
-    to the server over Arrow Flight, ``sql`` returns a query that
-    ``submit()`` sends there, and ``get_run`` reattaches to a submitted
-    query by id. The query API is the same either way.
-    """
-
     def __init__(self, config: EngineConfig, *,
                  tokenizer: str | os.PathLike | None = None,
                  registry: ExtensionRegistry | None = None,
@@ -75,15 +64,9 @@ class Session:
 
     @property
     def endpoint(self) -> str | None:
-        """The Quail Server this session submits to, or None."""
         return None if self._remote is None else self._remote.client.endpoint
 
     def close(self):
-        """Wait for background tokenization and remove temporary token files.
-
-        Closing a remote session closes its connection only; the
-        server keeps its tables and every submitted query.
-        """
         if self._remote is not None:
             self._remote.close()
 
@@ -94,21 +77,6 @@ class Session:
         self.close()
 
     def register(self, name: str, table, id_col: str = "") -> None:
-        """Register a table under ``name``.
-
-        Args:
-            name: The table's name in SQL.
-            table: A ``TableProvider``, such as ``DocumentProvider``
-                returns; a pyarrow Table, Dataset, or RecordBatchReader;
-                any object with ``__arrow_c_stream__``; or a
-                datafusion-python table, any object with
-                ``__datafusion_table_provider__``.
-            id_col: The column that identifies each row of a table that
-                is not a ``TableProvider``; Quail numbers the rows
-                without one.
-
-        A remote session uploads the table's rows to the server.
-        """
         if hasattr(table, "__datafusion_table_provider__"):
             if self._remote is None:
                 self.datafusion.register_foreign(name, table)
@@ -128,26 +96,12 @@ class Session:
             raise
 
     def register_parquet(self, name: str, path: str, id_col: str = "") -> None:
-        """Register the Parquet file or folder at ``path``.
-
-        ``id_col`` is as ``register`` has it. DataFusion reads local
-        files itself; a remote session uploads the rows.
-        """
         self._register_files(name, path, "parquet", id_col)
 
     def register_json(self, name: str, path: str, id_col: str = "") -> None:
-        """Register the newline-delimited JSON file or folder at ``path``.
-
-        ``id_col`` is as ``register`` has it.
-        """
         self._register_files(name, path, "json", id_col)
 
     def register_csv(self, name: str, path: str, id_col: str = "") -> None:
-        """Register the CSV file or folder at ``path``.
-
-        The first line of each file names its columns. ``id_col`` is as
-        ``register`` has it.
-        """
         self._register_files(name, path, "csv", id_col)
 
     def _register_files(self, name: str, path: str, file_format: str,
@@ -163,17 +117,6 @@ class Session:
 
     def sql(self, text: str, order: str | None = None,
             dialect: SQLDialect | str = SQLDialect.SNOWFLAKE) -> QueryLike:
-        """Compile SQL locally or prepare it for remote submission.
-
-        Returns:
-            A ``Query`` that this process plans and runs, or a
-            ``RemoteQuery`` the server compiles when the session has an
-            endpoint.
-
-        Raises:
-            ValueError: ``order`` is given on a remote session; the
-                server chooses each query's order.
-        """
         if self._remote is not None:
             from quail.remote.client import RemoteQuery
 
@@ -187,7 +130,6 @@ class Session:
         return query
 
     def get_run(self, query_id: str):
-        """Return the run of a query the server already has, by its id."""
         if self._remote is None:
             raise RuntimeError(
                 "get_run() needs a Session with an endpoint; a local "
@@ -196,7 +138,6 @@ class Session:
 
     @property
     def tokenizer_file(self) -> str:
-        """Return the path of the model's ``tokenizer.json``."""
         from quail.specs.files import tokenizer_file_in
 
         directory = self._tokenizer_directory or resolve_model_path(
@@ -205,24 +146,12 @@ class Session:
 
     @property
     def planner(self):
-        """Return the Rust planner of this session's regions, made when first used.
-
-        It tokenizes with the session's ``tokenizer.json`` and keeps the
-        token stores of the tables its queries read whole.
-        """
         if getattr(self, "_planner", None) is None:
             self._planner = _quail_native.NativePlanner(self.tokenizer_file)
         return self._planner
 
     @property
     def tokenizer(self):
-        """Return the model's tokenizer, loading it when first used.
-
-        It reads the ``tokenizer.json`` in the directory the session was
-        given, or else the model's. The encoder's ``decode`` attribute
-        returns a token id list's text as bytes; the planner uses it to
-        find the word each label token starts.
-        """
         if self._tokenizer is None:
             from quail.specs.files import tokenizer_file_in
 

@@ -1,5 +1,3 @@
-"""Classify documents, or the pairs a join kept, and build their label rows."""
-
 import numpy as np
 import pyarrow as pa
 
@@ -26,18 +24,8 @@ from quail.progress import answer_sink
 
 
 class ClassifyOperator(ColumnOperator, SingleNodeOperator):
-    """A classification's stages, its streamed labels, and its result table.
-
-    Args:
-        node: The AiClassify.
-        ids: The document ids it reads.
-        plan: Its ClassifyStages.
-        kept: KeptPairs, for the pairs a join kept.
-    """
-
     @classmethod
     def build(cls, region, nodes, chain):
-        """Build labels for documents or for the pairs retained by a join."""
         from quail.backends.quail.executor.operators.join import JoinOperator
 
         node, spec, ids = nodes[0], nodes[0].spec, region.document_ids()
@@ -87,12 +75,6 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
         self.finished.append(document)
 
     def take_finished(self):
-        """Send the settled documents' labels to the answer sink; return their rows.
-
-        A settled document's label is final once it has one; a document
-        whose answer names no label has no row. A settled anchor's pairs
-        are labeled once it settles.
-        """
         finished, self.finished = self.finished, []
         documents = sorted(set(finished))
         self._send(documents)
@@ -115,19 +97,16 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
         return [finished_table(self.node.node_id, self.node.rows_port, rows.table())]
 
     def _pair_ids(self, pairs) -> np.ndarray:
-        """The (anchor, partner) document ids of pairs given by position."""
         return np.asarray([[self.ids[anchor], self.plan.partners.ids[partner]]
                            for anchor, partner in pairs],
                           dtype=np.int32).reshape(-1, 2)
 
     def _pair_rows(self, pairs):
-        """The label rows of (anchor, partner) pairs given by position."""
         spec, plan = self.node.spec, self.plan
         return score_rows(self._pair_ids(pairs), spec.aliases, spec.name,
                           [plan.pair_labels[pair] for pair in pairs], pa.string())
 
     def _label_rows(self, documents):
-        """The label rows of documents that have a label, with probabilities."""
         spec, plan = self.node.spec, self.plan
         rows = np.asarray([[self.ids[index]] for index in documents],
                           dtype=np.int32).reshape(-1, 1)
@@ -141,7 +120,6 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
         return scored
 
     def _send(self, documents) -> None:
-        """Send the labels of documents that have one and were not sent."""
         sink = answer_sink()
         if sink is None or self.plan.partners is not None:
             return
@@ -155,7 +133,6 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
                               [self.plan.labels[document] for document in ready]))
 
     def read_answers(self, every) -> int:
-        """Finalize labels and count tokens processed after the documents."""
         self.reached = len(every[0]) if every else 0
         self.suffix_tokens, self.streamed_tokens = self.plan.finish(
             every, frame_tokens=self.frame_tokens)
@@ -200,11 +177,6 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
 
 
 def _input_partners(region, node, ids) -> JoinPartners:
-    """The partners a classification of pairs reads without an AI join.
-
-    Each anchor is classified with every partner document, or with the
-    partners a hash join chose.
-    """
     spec = node.spec
     inputs = region.node_inputs(node)
     pairs, partner_ids = None, None
@@ -234,14 +206,11 @@ def _input_partners(region, node, ids) -> JoinPartners:
 
 
 class KeptPairs:
-    """Partner indices retained by the join for each anchor document."""
-
     def __init__(self, stage: int):
         self.stage = stage
         self.partners = {}
 
     def record(self, anchor, row, indices) -> None:
-        """Record the anchor's kept partners from its row of answers."""
         self.partners[anchor] = [
             position if indices is None else indices[position]
             for position, bit in enumerate(row) if bit]

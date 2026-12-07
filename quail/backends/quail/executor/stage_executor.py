@@ -1,5 +1,3 @@
-"""Run one stage list: admission, packed forward chunks, and answer readout."""
-
 import os
 import time
 from functools import partial
@@ -30,17 +28,6 @@ HEADROOM_TRACE_ENV = "QUAIL_HEADROOM_TRACE"
 
 
 def answer_admission_mode() -> str:
-    """Return the answer admission QUAIL_ANSWER_ADMISSION names, headroom by default.
-
-    Either mode admits a document's answers together when they fit and
-    one at a time when they do not.
-
-    - headroom=0: admit when the prompt fits; every answer's headroom is 0.
-    - headroom: admit when the prompt and each answer's chosen headroom fit.
-
-    Raises:
-        ValueError: The variable names no mode.
-    """
     mode = os.environ.get(ANSWER_ADMISSION_ENV, "headroom")
     if mode not in ANSWER_ADMISSION_MODES:
         raise ValueError(f"{ANSWER_ADMISSION_ENV}={mode!r}; expected one of "
@@ -49,11 +36,6 @@ def answer_admission_mode() -> str:
 
 
 def attention_path(pipeline, requested, default_attention="unified") -> str:
-    """The path a filter stream or join runs: the plan's request where the model has it.
-
-    None asks for the default_attention. A model without tree attention, and a
-    canvas model (whose rows the tree path does not pack), run unified.
-    """
     if requested is None:
         requested = default_attention
     if requested == "tree" and pipeline.tree_attention and not pipeline.canvas_ids:
@@ -62,11 +44,6 @@ def attention_path(pipeline, requested, default_attention="unified") -> str:
 
 
 def forward_chunk(pipeline, arena, chunk):
-    """Run the forward pass, then release the chunk's temporary pages.
-
-    The loop owns every page it hands the forward pass, so it frees the
-    temporaries whether the pass returns or raises.
-    """
     try:
         images = getattr(pipeline, "images", None)
         if images:
@@ -87,14 +64,6 @@ def forward_chunk(pipeline, arena, chunk):
 
 
 def borrow_check(arena, keys, borrowing):
-    """can_borrow for Borrowing: whether the arena can serve a borrow.
-
-    A fresh parent admitted in the same chunk is not allocated yet;
-    its sliding pages will start at the window origin below the tokens
-    it borrows itself. A parent already resident, admitted in this
-    chunk or earlier, has the pages it has: it may have trimmed its
-    window in an earlier query.
-    """
     def can_borrow(document, parent, same_chunk):
         shared = borrowing.tree_shared[document]
         if not same_chunk or arena.is_resident(keys[parent]):
@@ -104,7 +73,6 @@ def borrow_check(arena, keys, borrowing):
 
 
 def lowest_borrows(borrowing):
-    """Per document, the fewest tokens any of its borrowers shares."""
     lowest = {}
     for document, parent in enumerate(borrowing.tree_parent):
         if parent is not None:
@@ -114,88 +82,6 @@ def lowest_borrows(borrowing):
 
 
 class StageExecutor:
-    """Run every stage over the documents with one admission: one GPU loop.
-
-    run() drives admission and drains the launched answer handles in order.
-
-    Args:
-        torch: The torch module, imported by the caller.
-        arena: KVArena holding the documents' KV pages.
-        pipeline: ModelPipeline that runs each packed forward chunk.
-        stages: The Stage list, in order.
-        anchor_prefixes: Document index -> its prefix token list (head
-            and document).
-        budget: Chunk token budget.
-        anchor_keys: Stable arena key per document; list positions
-            when omitted.
-        on_settled: Optional callable(document index, survived, last
-            row) run when a document finishes; it owns the document's
-            retain or free decision. Without it a finished document's
-            pages are freed.
-        staging: Optional reusable input transfer buffers.
-        attention_mode: "tree" or "unified" as the plan chose; None
-            and a model without tree attention run unified.
-        prefix_tree: A PrefixTree over anchor_prefixes, or None.
-        gpu_timing: Record forward-pass CUDA events and synchronize them once
-            at the end of the run. False returns no timing spans.
-        stats: When given, receives borrowed_tokens and pack_s, the
-            host seconds spent building chunks.
-        limit: Stop admitting documents once this many survived the
-            last stage; the rest never run.
-        survival: The fraction of documents expected to survive every
-            stage, or None. Under a limit, documents are admitted only
-            while the ones in flight are expected to fall short of it.
-        stop_groups: Per document, its stop key group, or None. One
-            document of a group runs at a time, and once
-            num_key_survivors survive the last stage the group's queued
-            documents never run.
-        num_key_survivors: How many documents of a stop key group must
-            survive before the rest of the group is skipped.
-        skip: Optional callable(document index) -> bool asked before a
-            document is admitted; True skips it, so it never runs.
-        paged: Whether documents' KV is written to arena pages. False
-            runs one stage of one suffix per document as a single
-            causal segment without pages: the filter fast path. A
-            document too long for one pass makes the run paged, so its
-            prefix is written over several passes (chunked prefill).
-        unit: The progress unit.
-        count_answers: Whether progress counts answers, one per partner
-            of each document at each stage, instead of finished documents.
-        label: The progress label; None names the stages.
-        default_attention: The attention path when the plan chose none
-            and the model has tree attention.
-        on_chunk: Optional callable run after each chunk's answers are
-            read with the documents that completed a stage in it, as
-            (document index, stage, passed) tuples: passed says the
-            document went on to the next stage, or survived the last.
-        on_answers: Optional callable(document index, stage, start, end,
-            rows) run as each chunk's answers are read, with the
-            document's answer rows for its requests start to end at
-            the stage.
-        appended_tokens: The most tokens the append stages leave after
-            a document's frame, when stages discard tokens earlier ones
-            added; None sums every append stage's longest suffix.
-        knee_rows: Rows below which the pass is logged as thin.
-        summary: Whether to log the run's pass counts when it ends.
-        decode_cost: Spec-only decode and recomputation times, or None
-            to require full answer capacity before admitting a document.
-        dependencies: Dependent anchor -> (document anchor, start stage).
-            A dependent starts only after that document launches the stage,
-            finishes there, and never counts toward a limit.
-        decoder: A MapDecoder writing the answers of the stages with
-            answer_tokens, or None. A document's row at such a stage is
-            reported once its answer ends; until then the decoder packs
-            one row for it per pass.
-
-        start_stages: Per document, the stage it starts at, or None for
-            the first stage.
-
-    run() returns a tuple of answers, timing spans, and fresh token count.
-    Answers is one document-indexed mapping per stage. Each span contains
-    a mapping of stage indices to packed row counts, the chunk token
-    count, and start and end CUDA events.
-    """
-
     def __init__(self, torch, arena, pipeline, stages, anchor_prefixes, budget, *,
                  anchor_keys=None, on_settled=None, staging=None,
                  attention_mode=None, prefix_tree=None, stats=None, limit=None,
@@ -444,12 +330,6 @@ class StageExecutor:
         self.readouts = ReadoutGroups(self.torch, self.stages)
 
     def _stop_width(self, stop_groups, budget) -> int:
-        """Anchors of one stop key group in flight at once.
-
-        One per group is the most a group can save, but with fewer
-        groups than a chunk holds it would leave the chunk mostly
-        empty, so the width grows to keep about one chunk in flight.
-        """
         if stop_groups is None or not self.prefixes:
             return 1
         groups = len({group for groups in stop_groups if groups is not None
@@ -461,7 +341,6 @@ class StageExecutor:
         return max(1, -(-per_chunk // groups))
 
     def _suffixes_of(self, j, a):
-        """Return the suffixes document a requests at stage j."""
         return (self.own[(j, a)].suffixes if self.stages[j].own_suffixes
                 else self.suffixes[j])
 
@@ -484,12 +363,6 @@ class StageExecutor:
         self.stages[j].prepare([self.keys[a] for a in anchors])
 
     def _requests_of(self, a, key):
-        """Return a stage request selector, or None if every request is selected.
-
-        At a stage whose suffixes are each document's own, the selector
-        asks the stage for the document's sequences, keeps them for the
-        chunk builder, and hands the admission their token counts.
-        """
         if not self.asking:
             return None
         stages = self.stages
@@ -514,12 +387,6 @@ class StageExecutor:
         return ask
 
     def _state_borrow_check(self, can_borrow):
-        """Narrow can_borrow to borrows a parent's saved state can serve.
-
-        The borrower must start after the parent's own start and before
-        its own end, at a point the parent saves a state for or has
-        saved already.
-        """
         def check(document, parent, same_chunk):
             shared = self.borrowing.tree_shared[document]
             if not shared < self.prefix_lengths[document]:
@@ -537,7 +404,6 @@ class StageExecutor:
         return check
 
     def _reserve(self, anchor, borrow, rows):
-        """Reserve a document's KV and checkpoints before admitting its work."""
         key = self.keys[anchor]
         prefix = self.prefix_lengths[anchor]
         parent, shared = (None, 0) if borrow is None else borrow
@@ -561,7 +427,6 @@ class StageExecutor:
         return self._reserved(anchor, key, parent)
 
     def _reserved(self, anchor, key, parent):
-        """Commit answer demand and hold the KV an admitted document reads and lends."""
         if self.answer_admission is not None:
             self.answer_admission.admit(anchor)
         if parent is not None:
@@ -575,17 +440,9 @@ class StageExecutor:
         return True
 
     def _merged(self, j, start, end):
-        """Return whether the group packs its frame and suffix as one entry."""
         return self.stages[j].single and end - start == 1
 
     def _grow_answers(self):
-        """Grow next decode rows, evicting answers when pages run out.
-
-        An evicted answer frees its pages at once, with no wait on the
-        GPU: passes run in order, so no later pass writes a freed page
-        before the passes that read it end. Its tokens still on their way
-        land as usual, and it recomputes once they have (_replays).
-        """
         decoder = self.decoder
         while True:
             running = decoder.running()
@@ -611,7 +468,6 @@ class StageExecutor:
             self.num_evictions += 1
 
     def _replays(self, room):
-        """Pack queued recomputations into the room left beside decode rows."""
         replays = []
         decoder = self.decoder
         full = False
@@ -646,7 +502,6 @@ class StageExecutor:
         return replays, room
 
     def _replay_pages(self, replays):
-        """Pages evicted answers not yet reserved need to come back."""
         reserved = {a for a, _, _ in replays}
         pages = 0
         for a in self.recomputing:
@@ -660,17 +515,6 @@ class StageExecutor:
         return pages
 
     def _build(self, chunk_groups, decode=None, replays=(), prefills=()):
-        """Pack a chunk and identify each entry's stage and answer row count.
-
-        A chunked prefill piece writes prefix tokens start to end after
-        the KV of the tokens before start, read from the document's own
-        pages, or its parent's for a first piece that borrows, and from
-        the matching recurrent state. It reads no answer.
-
-        Returns:
-            The chunk, its entries as (stage, answer rows), and the rows
-            that choose an answer's first token, as (row, document).
-        """
         from quail.backends.quail.executor.chunk import Suffixes, pack_chunk
 
         specs = []
@@ -896,7 +740,6 @@ class StageExecutor:
         self._release_skipped()
 
     def _record(self, a, j, start, end, rows) -> list:
-        """Report a group's answers once the next stage's inputs are ready."""
         if a not in self.sched.dependencies and j + 1 < len(self.stages):
             waiting = self.stages[j + 1].answer_dependencies
             if any(self.decoder.lengths[q][self.decoder.answer_slots[q][a]] < 0
@@ -914,7 +757,6 @@ class StageExecutor:
         return result.transitions
 
     def _record_answers(self) -> list:
-        """Report the answer stage of each document whose answer ended."""
         if self.decoder is None:
             return []
         self.decoder.harvest(prepare=False)
@@ -926,7 +768,6 @@ class StageExecutor:
         return transitions
 
     def _answers_landed(self):
-        """Report finished answers outside a chunk's own report."""
         transitions = self._record_answers()
         waiting, self.waiting_reports = self.waiting_reports, []
         for entry in waiting:
@@ -936,12 +777,10 @@ class StageExecutor:
             self.on_chunk(transitions)
 
     def _decide_waiting(self):
-        """Run each gated stage's conditions over the documents waiting at it."""
         for settlement in self.sched.decide_waiting(self._prepare):
             self._event(settlement)
 
     def _report_next(self, partial=False):
-        """Decide the oldest results, splitting append stages when no work is ready."""
         entry = self.outstanding[0]
         if not entry.step:
             entry.step = len(entry.groups)
@@ -953,15 +792,6 @@ class StageExecutor:
             self.outstanding.pop(0)
 
     def _release_skipped(self) -> bool:
-        """Let go of what the documents a stop key skipped would have used.
-
-        A skipped document never packs, so its parent's hold for it is
-        released, or not counted when the parent is still queued, and
-        its own borrowers pack their whole prefix.
-
-        Returns:
-            Whether any document was skipped since the last call.
-        """
         skipped = self.sched.take_skipped()
         for a in skipped:
             self.borrowing.skip(a)
@@ -987,10 +817,6 @@ class StageExecutor:
             log(kind, **detail)
 
     def _run_part(self, part, decode=None, replays=(), prefills=()):
-        """Run one chunk of groups, halving it when its pages do not fit.
-
-        Chunked prefill pieces hold reserved pages and go in the first half.
-        """
         from quail.backends.quail.executor.chunk import ArenaFullError
 
         try:
@@ -1015,19 +841,10 @@ class StageExecutor:
 
     @staticmethod
     def _decode_reads(read_tokens):
-        """KV tokens decode rows read: alone, beside a shared read, and shared."""
         return read_tokens["alone"], read_tokens["own"], read_tokens["shared"]
 
     def _count_pass(self, part, tokens, decode, replays, decode_reads=None,
                     prefills=()):
-        """Add one pass's tokens, attention pairs, KV reads, and SoL seconds.
-
-        A decode row attends to its whole context. Its KV reads are the
-        decoder's: branches of one document read their shared pages once.
-        A replay or prefill span of tokens start..end attends to every
-        earlier token and reads the KV before start. Prefill spans start
-        after a borrowed prefix or a document already resident.
-        """
         from quail.common.work import Work, triangle
 
         decode_rows = replay_tokens = pairs = kv_read = 0.0
@@ -1118,11 +935,6 @@ class StageExecutor:
         self.outstanding.append(PendingAnswers(part, handles))
 
     def _prefilled(self, prefills):
-        """Let go of the parents first prefill pieces read.
-
-        Once its first piece has run, a document reads its own pages
-        and state; its parent's hold for it and its read are released.
-        """
         for a, start, _ in prefills:
             if start != self.borrowing.shared(a):
                 continue
@@ -1133,7 +945,6 @@ class StageExecutor:
                 self.arena.done_reading((self._reserved_parents.pop(a),))
 
     def run(self):
-        """Drive admission and drain the launched answer handles in order."""
         while True:
             for settlement in self.sched.take_settled():
                 self._event(settlement)

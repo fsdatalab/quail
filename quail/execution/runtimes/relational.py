@@ -1,5 +1,3 @@
-"""Runtimes for the relational nodes: scan and limit."""
-
 from __future__ import annotations
 
 import pyarrow as pa
@@ -12,8 +10,6 @@ from quail.physical import Limit, Scan
 
 
 class ScanRuntime:
-    """Read a prepared source registered by document alias."""
-
     def execute(self, node, inputs, context) -> NodeResult:
         if not isinstance(node, Scan):
             raise TypeError(type(node).__name__)
@@ -29,7 +25,6 @@ class ScanRuntime:
 
 
 def _tested_documents(node, context) -> pa.Array:
-    """Return the positions of the documents that pass a scan's regular predicates."""
     from quail.common.selection import selected_rows
 
     columns = context.sources.get(columns_key(node.alias))
@@ -40,8 +35,6 @@ def _tested_documents(node, context) -> pa.Array:
 
 
 class LimitRuntime:
-    """Keep the first rows of a relation."""
-
     def execute(self, node, inputs, context) -> NodeResult:
         if not isinstance(node, Limit):
             raise TypeError(type(node).__name__)

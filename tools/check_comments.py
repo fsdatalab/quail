@@ -4,7 +4,7 @@ Quail's source trees (`quail/` and `crates/`) keep no inline or block
 comments. Linter pragmas (`# noqa`, `# type:`, `# pragma:`, `# pyright:`,
 `# pylint:`, `# ruff:`, `# fmt:`, `# isort:`, `# mypy:`), shebangs, and
 license headers (`SPDX-`, `Copyright`) are exempt. Python docstrings are
-exempt.
+flagged too.
 
     uv run --no-sync python tools/check_comments.py [paths...]
 
@@ -14,6 +14,7 @@ Exits 1 when any disallowed comment is found.
 from __future__ import annotations
 
 import argparse
+import ast
 import io
 import re
 import sys
@@ -24,6 +25,7 @@ import tree_sitter_rust
 from tree_sitter import Language, Parser
 
 DEFAULT_PATHS = ("quail", "crates")
+DOCUMENTED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 ALLOWED_PYTHON = re.compile(
     r"^#(\!|\s*(noqa|type:|pragma:|pyright:|pylint:|ruff:|fmt:|isort:|"
     r"mypy:|SPDX-|Copyright))",
@@ -48,7 +50,18 @@ def _python_comments(path: Path) -> list[tuple[int, str]]:
         if ALLOWED_PYTHON.match(token.string):
             continue
         findings.append((token.start[0], token.string.strip()))
-    return findings
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, DOCUMENTED):
+            continue
+        first = node.body[0] if node.body else None
+        if (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)
+        ):
+            summary = first.value.value.strip().splitlines() or [""]
+            findings.append((first.lineno, f"docstring: {summary[0]}"))
+    return sorted(findings)
 
 
 def _rust_comments(path: Path, parser: Parser) -> list[tuple[int, str]]:

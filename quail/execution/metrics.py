@@ -1,5 +1,3 @@
-"""Metrics and results reported by physical nodes and graph runs."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
@@ -9,8 +7,6 @@ from typing import Any, Mapping
 
 @dataclass(frozen=True)
 class NodeMetrics:
-    """Metrics reported by one physical node."""
-
     wall_s: float = 0.0
     input_rows: int = 0
     output_rows: int = 0
@@ -29,11 +25,6 @@ class NodeMetrics:
 
     @classmethod
     def from_scalars(cls, metrics: Mapping[str, Any]) -> "NodeMetrics":
-        """Rebuild metrics saved by scalar_node_metrics.
-
-        A saved number that is not a standard field, such as a filter's
-        borrowed_prefix_tokens, returns to the extension mapping.
-        """
         names = {field.name for field in fields(cls)} - {"extension"}
         return cls(
             **{name: value for name, value in metrics.items() if name in names},
@@ -68,7 +59,6 @@ class NodeMetrics:
 
 
 def merge_metric_extensions(left, right) -> dict:
-    """Sum extension counters and retain the latest descriptive values."""
     merged = dict(left)
     for name, value in right.items():
         if isinstance(value, Real) and not isinstance(value, bool):
@@ -78,11 +68,6 @@ def merge_metric_extensions(left, right) -> dict:
 
 
 def scalar_node_metrics(nodes: Mapping[str, "NodeResult"]) -> dict:
-    """Return the scalar metrics of each node, keyed by node id.
-
-    Extension metrics that are plain numbers, such as a filter's
-    borrowed_prefix_tokens, are included beside the standard fields.
-    """
     scalar_fields = tuple(
         field.name for field in fields(NodeMetrics)
         if field.name != "extension"
@@ -100,16 +85,12 @@ def scalar_node_metrics(nodes: Mapping[str, "NodeResult"]) -> dict:
 
 @dataclass(frozen=True)
 class NodeResult:
-    """Outputs and metrics produced by one physical node."""
-
     outputs: Mapping[str, Any]
     metrics: NodeMetrics = NodeMetrics()
 
 
 @dataclass(frozen=True)
 class RunResult:
-    """Root value and per node results from one graph run."""
-
     value: Any
     nodes: Mapping[str, NodeResult]
     metrics: NodeMetrics

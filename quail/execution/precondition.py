@@ -1,23 +1,3 @@
-"""Ask a preconditioned model node about its precondition's rows alone.
-
-A preconditioned column node answers NULL for every other row. An AI filter in
-an OR passes each row where the OR's plain terms, its alternative, are
-TRUE, whether or not it asked the model about that row. When the OR has
-several AI filters, the rows carry whether a term has passed them in
-the OR's column, in whatever order the filters run, until the OR's last
-filter returns the rows a term passed. A short-circuit filter asks only
-the rows no earlier one passed.
-An AI filter that returns its answer keeps every row it reads and adds
-the answer column: TRUE or FALSE where it asked, NULL elsewhere.
-
-A row whose document is NULL is preconditioned the same way, whatever the
-plan: the model is not asked about it, a column node answers NULL for
-it, and an AI filter does not pass it. An AI join reads no such row:
-a pair with a NULL document does not match. A column node over pairs,
-every pair of two tables or the pairs a join chose, is asked about the
-pairs of two documents and answers NULL for the rest.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -47,19 +27,6 @@ DOCUMENT_NODES = (AiFilter, AiClassify, AiExtract, AiMap, AiSaeFeatures, AiScore
 
 @dataclass
 class Preconditioned:
-    """A preconditioned node's rows, before and after its precondition.
-
-    Attributes:
-        node: The preconditioned column node or AI filter.
-        port: The name of its rows input.
-        rows: The rows it read.
-        asked: Whether the model is asked about each row it read: its
-            precondition is TRUE, and for a short-circuit filter no earlier
-            term of its OR passed the row.
-        passes: For an AI filter, whether a term of its OR has passed
-            each row it read; all false for any other node.
-    """
-
     node: object
     port: str
     rows: Rows
@@ -67,18 +34,12 @@ class Preconditioned:
     passes: pa.Array
 
     def inputs(self, inputs: dict) -> dict:
-        """Return the node's inputs with only the rows its precondition accepts."""
         asked = self.rows.filter(self.asked)
         if not isinstance(inputs[self.port], Rows):
             return {**inputs, self.port: asked.ids[asked.aliases[0]]}
         return {**inputs, self.port: asked}
 
     def kept(self) -> pa.Array:
-        """Return whether the node keeps each row whatever the model answers.
-
-        An AI filter that returns only the rows it passes keeps a row a
-        term of its OR has passed. Any other node keeps every row.
-        """
         node = self.node
         if (isinstance(node, AiFilter) and node.answer is None
                 and (node.disjunction is None or node.closes_disjunction)):
@@ -86,15 +47,6 @@ class Preconditioned:
         return pa.array(np.ones(self.rows.num_rows, bool))
 
     def reports_as_run(self) -> bool:
-        """Whether each row the node reports as it runs is a row of its result.
-
-        True for a column node, an AI filter that closes its OR, and an
-        AI filter outside an OR that returns its answer: each row the
-        node reports stays in the result, which only adds rows, with a
-        NULL answer where the model was not asked. An AI filter that
-        leaves its OR undecided gives every row a column only its whole
-        result has. A join reports pairs, which go with its whole result.
-        """
         if isinstance(self.node, AiJoin):
             return False
         if not isinstance(self.node, AiFilter):
@@ -104,11 +56,6 @@ class Preconditioned:
         return self.node.disjunction is None or self.node.closes_disjunction
 
     def expanded(self, result: NodeResult) -> NodeResult:
-        """Give every row the node read its answer, or NULL where not asked.
-
-        Args:
-            result: The node's result over the rows its precondition accepts.
-        """
         if isinstance(self.node, AiFilter):
             if self.node.answer is not None:
                 return self._answered(result)
@@ -132,7 +79,6 @@ class Preconditioned:
 
 
     def _answered(self, result: NodeResult) -> NodeResult:
-        """Keep every row read, with the answer where asked and NULL elsewhere."""
         alias = self.node.alias
         port = f"rows:{alias}"
         found = result.outputs[port]
@@ -157,7 +103,6 @@ class Preconditioned:
         return NodeResult({**result.outputs, port: rows}, metrics)
 
     def _undecided(self, result: NodeResult) -> NodeResult:
-        """Keep every row read, with whether a term of the OR has passed it."""
         alias = self.node.alias
         port = f"rows:{alias}"
         survivors = result.outputs[port].ids[alias] if isinstance(
@@ -174,7 +119,6 @@ class Preconditioned:
         return NodeResult({**result.outputs, port: rows}, metrics)
 
     def _filtered(self, result: NodeResult) -> NodeResult:
-        """Keep the asked rows that passed and the rows a term of the OR passed."""
         alias = self.node.alias
         port = f"rows:{alias}"
         survivors = result.outputs[port].ids[alias] if isinstance(
@@ -189,32 +133,17 @@ class Preconditioned:
 
 @dataclass
 class NullPairs:
-    """A pair column node's pairs with a NULL document, which it is not asked about.
-
-    Attributes:
-        node: The column node over two tables' rows.
-        present: Each input port's rows that have a document.
-        unasked: The pairs with a NULL document, with the values their
-            rows carry.
-    """
-
     node: object
     present: dict
     unasked: Rows
 
     def inputs(self, inputs: dict) -> dict:
-        """Return the node's inputs with only the rows that have a document."""
         return {**inputs, **self.present}
 
     def reports_as_run(self) -> bool:
-        """Whether each row the node reports as it runs is a row of its result.
-
-        Always: the result adds the unasked pairs to the asked ones.
-        """
         return True
 
     def expanded(self, result: NodeResult) -> NodeResult:
-        """Add the unasked pairs to the node's rows, with NULL answers."""
         port = self.node.rows_port
         answered = result.outputs[port]
         unasked = Rows({alias: self.unasked.ids[alias] for alias in answered.aliases})
@@ -228,7 +157,6 @@ class NullPairs:
 
 
 def _null_pairs(node, inputs: dict, context) -> NullPairs | None:
-    """Return the pairs a two-table column node is not asked about, if it has any."""
     if isinstance(node, (AiFilter, AiJoin)) or not isinstance(node, DOCUMENT_NODES):
         return None
     ports = [port for port in node.inputs if port.value_type is ValueType.ROWS]
@@ -278,13 +206,11 @@ def _null_pairs(node, inputs: dict, context) -> NullPairs | None:
 
 
 def is_preconditioned(node) -> bool:
-    """Return whether a precondition, or an OR the node is a term of, picks its rows."""
     return any(getattr(node, name, None) is not None
                for name in ("precondition", "alternative", "disjunction"))
 
 
 def condition_columns(node) -> tuple:
-    """Return the columns a node's precondition and alternative read, once each."""
     conditions = (getattr(node, "precondition", None),
                   getattr(node, "alternative", None))
     return tuple(dict.fromkeys(
@@ -293,23 +219,6 @@ def condition_columns(node) -> tuple:
 
 
 def verdict_columns(pipeline, rows: Rows, alias: str, context) -> pa.Table | None:
-    """Return what decides the pipeline's preconditions for each row from outside it.
-
-    Two rows that agree on every column get the same verdict from each
-    node of the pipeline once the model gives them the same answers. A
-    node's column is its verdict where only outside columns decide it,
-    and each outside column its conditions read otherwise.
-
-    Args:
-        pipeline: The pipeline's nodes, in order.
-        rows: The rows the pipeline's first node reads.
-        alias: The table the rows are of.
-        context: The execution context.
-
-    Returns:
-        One row per row read, or None when a preconditioned node asks
-        about another table.
-    """
     found = pa.table({"_": pa.nulls(rows.num_rows)})
     for position, node in enumerate(pipeline):
         if not is_preconditioned(node):
@@ -337,18 +246,6 @@ def verdict_columns(pipeline, rows: Rows, alias: str, context) -> pa.Table | Non
 
 
 def may_ask(node, rows: Rows, context) -> pa.Array:
-    """Return whether the model may be asked about each row a pipeline reads.
-
-    The rows the node asks once the pipeline's earlier nodes have
-    answered are among the rows returned: every row with a document
-    where an answer of the pipeline decides the node's precondition,
-    and the rows the precondition accepts otherwise.
-
-    Args:
-        node: A node of the pipeline that asks about one table.
-        rows: The rows the pipeline reads, before any node has answered.
-        context: The execution context.
-    """
     alias = _document_alias(node)
     (port,) = node.inputs
     undecided = node if _reads_outside(node, rows, alias, context) else node.replace(
@@ -361,7 +258,6 @@ def may_ask(node, rows: Rows, context) -> pa.Array:
 
 
 def _reads_outside(node, rows: Rows, alias: str, context) -> bool:
-    """Whether the rows, an earlier answer, or the table holds each condition column."""
     columns = context.sources.get(columns_key(alias))
     held = () if columns is None else columns.column_names
     return all(name in rows.column_names or name in context.answers or name in held
@@ -369,7 +265,6 @@ def _reads_outside(node, rows: Rows, alias: str, context) -> bool:
 
 
 def _document_alias(node) -> str | None:
-    """Return the alias whose one document the node asks about, if it has one."""
     if isinstance(node, AiFilter):
         return node.alias
     if isinstance(node, DOCUMENT_NODES) and len(node.spec.aliases) == 1:
@@ -378,7 +273,6 @@ def _document_alias(node) -> str | None:
 
 
 def reads_null_documents(node, context) -> bool:
-    """Return whether the node asks about a table that has a NULL document."""
     aliases = [_document_alias(node)]
     if aliases == [None] and isinstance(node, DOCUMENT_NODES) and not isinstance(
             node, AiFilter):
@@ -391,10 +285,6 @@ def reads_null_documents(node, context) -> bool:
 
 
 def asks_one_table(pipeline) -> bool:
-    """Return whether every node of a pipeline asks about one table's documents.
-
-    A condition between two of them asks nothing, and reads one table's rows.
-    """
     aliases = {tuple(node.aliases) if isinstance(node, Filter)
                else (_document_alias(node),) for node in pipeline}
     return len(aliases) == 1 and len(next(iter(aliases))) == 1 and None not in next(
@@ -402,16 +292,6 @@ def asks_one_table(pipeline) -> bool:
 
 
 def present_documents(pipeline, inputs: dict, context) -> dict:
-    """Return a pipeline's inputs without the rows whose document is NULL.
-
-    No node of a pipeline over one table asks about a NULL document, so
-    the pipeline reads none; each node's whole result holds the rows.
-
-    Args:
-        pipeline: The pipeline's nodes, which ask about one table.
-        inputs: Per node id, its input values from outside the pipeline.
-        context: The execution context.
-    """
     first = pipeline[0]
     alias = _document_alias(first)
     columns = context.sources.get(columns_key(alias))
@@ -427,16 +307,6 @@ def present_documents(pipeline, inputs: dict, context) -> dict:
 
 
 def present_join_inputs(node, inputs: dict, context) -> dict:
-    """Return an AI join's inputs without the rows whose document is NULL.
-
-    An anti join keeps its anchors: one with a NULL document matches no
-    partner, so the join returns it.
-
-    Args:
-        node: The node to run.
-        inputs: Its input port values.
-        context: The execution context.
-    """
     if not isinstance(node, AiJoin):
         return inputs
     anti = not bool(node.keeps(True))
@@ -466,22 +336,6 @@ def preconditioned(
     *,
     runtime_answers: bool = False,
 ) -> Preconditioned | NullPairs | None:
-    """Evaluate a column node's precondition over the rows it reads.
-
-    Args:
-        node: The node to run.
-        inputs: Its input port values.
-        context: The execution context; its sources hold each table's
-            column values by document id, and its answers hold the rows
-            of each answer column the graph's nodes have returned so far.
-        runtime_answers: Whether the runtime writes an AI filter's answer
-            column itself, keeping every row it reads, as Quail's GPU
-            executor does.
-
-    Returns:
-        The rows and which of them the model is asked about, or None for
-        a node without a precondition.
-    """
     if (pairs := _null_pairs(node, inputs, context)) is not None:
         return pairs
     precondition = getattr(node, "precondition", None)
@@ -520,11 +374,6 @@ def preconditioned(
 
 
 def earlier_terms(node, rows: Rows, alias: str, context) -> pa.Array | None:
-    """Return whether an earlier term of the node's OR has passed each row.
-
-    The rows carry the OR's column, or the rows an earlier term returned
-    hold it for the same documents. None when no earlier term has run.
-    """
     name = getattr(node, "disjunction", None)
     if name is None:
         return None
@@ -539,20 +388,6 @@ def earlier_terms(node, rows: Rows, alias: str, context) -> pa.Array | None:
 
 def _read(node, rows: Rows, alias: str, context, conditions, *,
           missing: bool = False) -> pa.Table:
-    """Return the columns the conditions read, one row per row read.
-
-    A column is a value the rows carry, an answer an earlier node
-    returned for the same documents, or a column of the alias's table.
-
-    Args:
-        node: The node the conditions belong to.
-        rows: The rows it reads.
-        alias: The table the rows are of.
-        context: The execution context.
-        conditions: The conditions.
-        missing: Whether to leave out a column none of the three holds,
-            instead of raising KeyError.
-    """
     names = {ref.column for condition in conditions
              for ref in condition.references}
     read = rows.values.select([name for name in rows.column_names if name in names])

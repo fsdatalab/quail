@@ -1,12 +1,3 @@
-"""One set-attention pass group: questions of any kind asked of each document.
-
-A pass group (PackSetPasses) is the operators whose questions share a
-pass over each document: AI filters (yes/no), scores (yes/no, read as
-a probability), classifications (option codes), and extractions
-(pointer reads). A PassGroup asks them all in one pass per document,
-in one GPU loop, and decodes the answers for every document at once.
-"""
-
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -21,22 +12,6 @@ from quail.physical import AiFilter, ClassifySpec, ExtractSpec, ScoreSpec
 
 @dataclass(frozen=True)
 class SetQuestion:
-    """One operator's question in a pass group.
-
-    Attributes:
-        kind: "yes_no" for an AI filter, "score" for a score, "choice"
-            for a classification, or "read" for an extraction.
-        head: The prompt tokens before each document.
-        state_tail: The tokens a pass reads after the document.
-        tokens: The question's tokens after the state tail.
-        header: The tokens that open the question after another.
-        spellings: For a choice, per option, its token ids.
-        slots: The rows read, counted back from the question's last row.
-        ends: The plan's joins of each document's last token with the
-            state tail, as (last token, tokens) pairs (JoinDocumentEnds);
-            empty joins nothing.
-    """
-
     kind: str
     head: tuple
     state_tail: tuple
@@ -48,7 +23,6 @@ class SetQuestion:
 
 
 def node_question(node) -> SetQuestion:
-    """The question an AiFilter, or a score, classification, or extraction, asks."""
     spec = node.spec if hasattr(node, "spec") else None
     if isinstance(node, AiFilter):
         cut, ids = node.state_tail_tokens, tuple(node.question_token_ids)
@@ -75,24 +49,6 @@ def node_question(node) -> SetQuestion:
 
 @dataclass
 class GroupAnswers:
-    """A pass group's answers, for the documents its passes reached.
-
-    Attributes:
-        positions: The answered documents, as positions in the documents
-            asked, in order.
-        answers: Per question: a yes/no question's yes-minus-no margins
-            (documents,); a score's probabilities (documents,); a
-            choice's option probabilities (documents, options); a read's
-            first row, last row, and raw P(found) (documents, 3), its rows
-            counted from the document's first token plus one, 0 for
-            nothing.
-        suffix_tokens: Per question, its tokens summed over the answered
-            documents.
-        tokens: The fresh tokens of the group's passes.
-        gpu_s: Their forward-pass GPU seconds.
-        chunks: Their forward passes.
-    """
-
     positions: np.ndarray
     answers: list
     suffix_tokens: list = field(default_factory=list)
@@ -102,7 +58,6 @@ class GroupAnswers:
 
 
 def option_columns(spellings, targets) -> np.ndarray:
-    """Per option, the target columns of its spellings, -1 past its last."""
     column = {token: index for index, token in enumerate(targets)}
     matrix = np.full((len(spellings), max(len(ids) for ids in spellings)), -1,
                      dtype=np.int64)
@@ -112,16 +67,6 @@ def option_columns(spellings, targets) -> np.ndarray:
 
 
 def option_probabilities(logits, matrix, temperature) -> np.ndarray:
-    """Each option's probability, from its best spelling, for every row at once.
-
-    Args:
-        logits: (rows, targets) target logits at each question's slot.
-        matrix: option_columns of the options.
-        temperature: The model's calibrated answer temperature.
-
-    Returns:
-        (rows, options) probabilities.
-    """
     scores = np.where(matrix >= 0, logits[:, np.maximum(matrix, 0)],
                       -np.inf).max(-1) / temperature
     scores = np.exp(scores - scores.max(-1, keepdims=True))
@@ -129,7 +74,6 @@ def option_probabilities(logits, matrix, temperature) -> np.ndarray:
 
 
 def _layout(questions, members, yes, no, targets):
-    """A pass's slot kinds and, per member, where its answer sits in a row."""
     column = {token: index for index, token in enumerate(targets)}
     kinds, places, code = [], [], 0
     reads = sum(questions[member].kind == "read" for member in members)
@@ -154,7 +98,6 @@ def _layout(questions, members, yes, no, targets):
 
 
 def _decode(values, places, code_width, width, temperature):
-    """Each member's answers from the (documents, row) values of one pass."""
     documents = values.shape[0]
     code = values[:, :code_width].reshape(documents, -1, width) if code_width else None
     spans = values[:, code_width:].reshape(documents, -1, 3)
@@ -174,24 +117,6 @@ def _decode(values, places, code_width, width, temperature):
 
 
 class PassGroup:
-    """A pass group's stages in a set-attention run, and its answers.
-
-    Each document's pass reads its prompt head and document, the state
-    tail, then the questions, each after the first opened by its header.
-    The planner sized the group to fit one chunk; a document longer than
-    it planned for splits the group into more passes, one stage each.
-
-    Args:
-        state: The query's execution state.
-        questions: The group's SetQuestions, in plan order.
-        prefixes: Per document the run may ask, its prompt head and
-            document tokens; the longest state sizes the passes.
-        label: The progress label.
-
-    Raises:
-        ValueError: The questions differ in prompt head or state tail.
-    """
-
     def __init__(self, state, questions, prefixes, label="pass group"):
         first = questions[0]
         if any(q.head != first.head or q.state_tail != first.state_tail
@@ -243,23 +168,10 @@ class PassGroup:
                 decide=decide, label=label))
 
     def state_of(self, prefix):
-        """A document's state: its prefix, joined with the state tail."""
         return joined_state(prefix, self.questions[0].state_tail, self.ends)
 
     def ask(self, prefixes, stop_groups=None, limit=None,
             num_key_survivors=1) -> GroupAnswers:
-        """Ask every question of the group of each document, in one GPU loop.
-
-        Args:
-            prefixes: Per document, its prompt head and document tokens.
-            stop_groups: Per document, its stop key group, or None. The
-                groups apply to a group of one pass only, so the answers
-                of split passes line up.
-            limit: Stop once this many documents passed every yes/no
-                question, or None.
-            num_key_survivors: How many documents of a stop key group
-                must pass before the rest of the group is skipped.
-        """
         states = [self.state_of(prefix) for prefix in prefixes]
         head = len(self.questions[0].head)
         reads = ([np.r_[0, np.arange(head, min(len(prefix), len(kept)))]
@@ -280,13 +192,6 @@ class PassGroup:
                             len(states))
 
     def answers(self, passes, count) -> GroupAnswers:
-        """Decode the group's answers from its answered passes.
-
-        Args:
-            passes: The group's answered Passes, pass by pass, each over
-                every document in order.
-            count: The documents asked.
-        """
         questions = self.questions
         answers = [None] * len(questions)
         suffix_tokens = [0] * len(questions)

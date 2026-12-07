@@ -1,11 +1,3 @@
-"""Capture the work between token mixers, leaving the mixers and their metadata eager.
-
-A token mixer (attention, or a Gated DeltaNet layer's convolution and
-recurrence) reads per-chunk metadata of variable size, so it runs
-eagerly between captured pieces, as vLLM's piecewise graphs split at
-the same ops.
-"""
-
 import time
 from dataclasses import dataclass
 
@@ -14,7 +6,6 @@ from quail.progress import logger
 
 
 def chunk_writes(chunk):
-    """Return the chunk's fresh and partial-page write mappings."""
     if chunk.attention_mode == "tree":
         return dict(src=chunk.meta["kv_src"], dst=chunk.meta["kv_dst"],
                     tail_src=None, tail_dst=None)
@@ -22,12 +13,6 @@ def chunk_writes(chunk):
 
 
 class KVWriteBuffers:
-    """Fixed scatter mappings with masked destinations for unused entries.
-
-    Given storage, a larger bucket's buffers, the mappings are prefixes
-    of that bucket's tensors.
-    """
-
     def __init__(self, torch, num_tokens, page_tokens, *, device, storage=None):
         self.meta = {}
         self.has_tails = False
@@ -43,13 +28,11 @@ class KVWriteBuffers:
                 dtype=torch.int64, device=device)
 
     def supports(self, writes):
-        """Whether all mappings fit without dropping any KV writes."""
         return writes is None or all(
             writes[name] is None or writes[name].numel() <= target.numel()
             for name, target in self.meta.items())
 
     def copy(self, writes):
-        """Stage mappings and mask only previously written unused entries."""
         self.has_tails = (writes is not None and writes["tail_src"] is not None
                           and writes["tail_src"].numel() > 0)
         for name, target in self.meta.items():
@@ -67,25 +50,6 @@ class KVWriteBuffers:
 
 
 class PiecewiseBuffers:
-    """Persistent boundary tensors for one padded token count.
-
-    The model pipeline names the tensors its pieces and token mixers
-    pass between them (ModelPipeline.boundary); these are shared by
-    every model: input ids and positions, the running residual, the
-    final rows, and the fixed KV write mappings a piece writes through.
-
-    Only real rows reach a token mixer. Padding therefore has no KV
-    writes, sequence boundaries, state, or reads. GEMM tiling can change
-    rounding with the padded row count; replay parity is checked
-    against eager pieces with the same bucket shape.
-
-    Given storage, a larger bucket's buffers, every row-major tensor is
-    a prefix of that bucket's, so all buckets share one allocation; one
-    stream replays one bucket at a time. Tensors that cannot be sliced
-    by row, such as column-major activation scales, are the pipeline's
-    bucket_boundary, which each bucket allocates for itself.
-    """
-
     def __init__(self, pipeline, num_tokens, *, device="cuda", storage=None):
         engine = pipeline.engine
         torch = engine.torch
@@ -124,19 +88,16 @@ class PiecewiseBuffers:
 
     @property
     def has_tails(self):
-        """Whether either KV pool has retained partial pages to copy."""
         return (self.writes.has_tails
                 or (self.sliding_writes is not None and self.sliding_writes.has_tails))
 
     def supports(self, chunk):
-        """Whether the full and sliding KV mappings fit this token bucket."""
         writes = chunk_writes(chunk)
         return (self.writes.supports(writes)
                 and (self.sliding_writes is None or self.sliding_writes.supports(
                     writes.get("sliding") or writes if writes is not None else None)))
 
     def copy(self, chunk):
-        """Stage real input rows and clear padding from the previous pass."""
         self.ids.zero_()
         self.positions.zero_()
         self.ids[:chunk.tokens].copy_(chunk.input_ids)
@@ -150,7 +111,6 @@ class PiecewiseBuffers:
                 writes.get("sliding") or writes if writes is not None else None)
 
     def write_kv(self, engine, k, v, layer):
-        """Write a layer's fresh KV rows through the staged mappings."""
         self.kv_meta["layer"] = layer
         engine.write_kv(
             k.view(self.num_tokens, engine.num_kv_heads, engine.head_dim),
@@ -158,26 +118,21 @@ class PiecewiseBuffers:
             self.kv_meta, copy_tail=self.copy_tail)
 
     def piece(self, pipeline, index, *, copy_tail=None):
-        """Run the pipeline's work from token mixer index - 1 up to mixer index."""
         self.copy_tail = self.has_tails if copy_tail is None else copy_tail
         pipeline.piece(index, self)
 
     def mixer(self, pipeline, index, chunk):
-        """Run layer index's token mixer eagerly over the chunk's real rows."""
         chunk.meta["layer"] = index
         pipeline.mixer(index, self, chunk)
 
 
 @dataclass
 class CapturedPieces:
-    """A bucket's boundary buffers and ordered graphs between token mixers."""
-
     buffers: PiecewiseBuffers
     graphs: list | None
     tail_graphs: list | None = None
 
     def forward(self, pipeline, chunk):
-        """Replay pieces separated by eager token mixers; copy selected outputs."""
         self.buffers.copy(chunk)
         graphs = (self.tail_graphs if self.buffers.has_tails
                   and self.tail_graphs is not None else self.graphs)
@@ -207,14 +162,6 @@ _TILE_ROUND_STEP = 64
 
 
 class PiecewiseGraphs:
-    """Capture and replay the pieces of a model pipeline on the current stream.
-
-    Captured writes reference the arena, so resizing it invalidates the
-    graphs. The two tail-copy variants share each bucket's boundary
-    buffers. All temporary tensors die inside their piece, allowing the
-    shared pool to reuse their storage across layers and token buckets.
-    """
-
     def __init__(self, pipeline, *, token_buckets, memory_bytes):
         if (not isinstance(token_buckets, tuple) or not token_buckets
                 or any(type(n) is not int or n < 1 for n in token_buckets)
@@ -238,7 +185,6 @@ class PiecewiseGraphs:
 
     @classmethod
     def for_specs(cls, pipeline, model, device):
-        """Build graphs only for the model families budgeted for capture."""
         buckets = graph_token_buckets(model, device)
         if not buckets:
             return None
@@ -246,26 +192,12 @@ class PiecewiseGraphs:
                    memory_bytes=graph_memory_bytes(model, device))
 
     def invalidate(self):
-        """Release captures before replacing the KV allocation they write."""
         self.graphs.clear()
         self.storage = None
         self.pool = None
         self.stream = None
 
     def prepare(self):
-        """Build bucket buffers and capture the largest plus decode buckets.
-
-        Pre-captures the largest bucket and every bucket in _PRECAPTURE_BUCKETS
-        that fits inside the memory reserve, skipping buckets that exceed room
-        so smaller decode buckets still get captured. Uncaptured buckets are
-        captured lazily on first use while reserve room remains.
-
-        Returns:
-            Whether new graphs were built for the current KV allocation.
-
-        Raises:
-            RuntimeError: The largest bucket alone exceeds the reserve.
-        """
         engine = self.pipeline.engine
         if not self.enabled or (self.graphs and self.storage is engine.arena.k):
             return False
@@ -301,15 +233,6 @@ class PiecewiseGraphs:
         return True
 
     def capture_within_reserve(self, captured, *, copy_tail=False):
-        """Capture a smaller bucket or tail variant if the pool has room.
-
-        A bucket grows the pool by its tokens' share of the largest
-        bucket's blocks, plus a fixed part: the largest such part seen,
-        and at first an eighth of the room the largest bucket left.
-
-        Returns:
-            Whether the requested graphs are now captured.
-        """
         scaled = captured.buffers.num_tokens * self.token_bytes
         if self.captured_bytes + scaled + self.growth_bytes > self.memory_bytes:
             return False
@@ -327,13 +250,6 @@ class PiecewiseGraphs:
         return True
 
     def capture(self, captured, *, copy_tail=False):
-        """Capture one bucket's pieces into the shared pool.
-
-        Each piece runs once eagerly before its capture, so the KV write
-        mappings are masked first; they may still hold a real pass's
-        pages. The partial-page tail variant is captured only when a
-        pass needs it.
-        """
         engine = self.pipeline.engine
         torch = engine.torch
         buffers = captured.buffers
@@ -377,7 +293,6 @@ class PiecewiseGraphs:
                     self.captured_bytes / 2**20, self.memory_bytes / 2**20)
 
     def supports(self, chunk):
-        """Whether a chunk fits capture without a model-specific forward hook."""
         if (not self.enabled or not self.graphs
                 or self.storage is not self.pipeline.engine.arena.k
                 or not 0 < chunk.tokens <= self.token_buckets[-1]
@@ -388,7 +303,6 @@ class PiecewiseGraphs:
                     if c.buffers.num_tokens >= chunk.tokens).supports(chunk)
 
     def _select_bucket(self, chunk):
-        """Return the bucket to replay for chunk, reusing a tile-aligned capture."""
         first = next(c for c in self.graphs
                      if c.buffers.num_tokens >= chunk.tokens)
         if first.graphs is not None:
@@ -405,7 +319,6 @@ class PiecewiseGraphs:
         return first
 
     def forward(self, chunk):
-        """Replay dense pieces or run a larger chunk eagerly."""
         self.passes += 1
         if self.supports(chunk):
             captured = self._select_bucket(chunk)

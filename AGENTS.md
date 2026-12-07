@@ -1,7 +1,6 @@
 # Writing
 
-The rules cover replies, docs, docstrings, commit messages, and pull
-requests.
+The rules cover replies, docs, commit messages, and pull requests.
 
 - Have a model of the reader. Start with what the reader wants to know
   or do, and build on what the reader already knows.
@@ -20,12 +19,9 @@ Quail is an agent-maintained codebase. Keep the code short, flat, and
 self-explanatory so agents read and edit it without wading through
 boilerplate or commentary.
 
-- Write no inline or block comments in `quail/` or `crates/`. Keep only
+- Write no comments or docstrings in `quail/` or `crates/`. Keep only
   linter pragmas (`# noqa`, `#[allow(...)]`) and license headers.
   `tools/check_comments.py` enforces zero disallowed comments.
-- Keep Python docstrings brief in Google style: a one-line summary,
-  then optional Args, Returns, and Raises. State what the code does,
-  never its history.
 - Use one name for each concept; see Names.
 - Release what you open. Enter a file, process, or engine on an
   `ExitStack` or in `closing()`, on the failure path too.
@@ -70,9 +66,8 @@ Run every check before you push:
 - CI runs the checks on every push to `main`. On a pull request, CI
   runs when you add the label `run-ci`; remove and add the label after
   each push.
-- `check_comments.py` flags inline and block comments in `quail/` and
-  `crates/`, allowing only linter pragmas, license headers, and Python
-  docstrings.
+- `check_comments.py` flags comments and Python docstrings in `quail/`
+  and `crates/`, allowing only linter pragmas and license headers.
 - `check_clippy_allows.py` flags an `allow` or `expect` of a clippy lint
   in `crates/`, apart from the PyO3 bindings its `ALLOWED` list names.
   Group the parameters into a struct or name the type instead.

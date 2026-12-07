@@ -1,12 +1,3 @@
-"""Map and extraction answers through the same decode-row scheduler.
-
-A prompt's final row chooses its first answer token. Map answers then feed
-one row per pass; extraction answers feed that token and document-copy drafts.
-Token choice and draft verification run on the GPU. One nonblocking copy per
-pass returns tokens and surviving document positions. Copy answers wait for
-their previous result before laying out rows at the accepted prefix's end.
-"""
-
 from __future__ import annotations
 
 from collections import deque
@@ -27,8 +18,6 @@ DRAFT_COUNTS = ("draft_rounds", "draft_rounds_many_positions", "draft_rows",
 
 @dataclass
 class _Copy:
-    """One pass's chosen tokens on their way to the host."""
-
     event: object
     host: object
     buffer: object
@@ -39,19 +28,6 @@ class _Copy:
 
 
 class MapDecoder:
-    """Every map answer of one pipeline run, in arrays by document.
-
-    Args:
-        torch: The torch module.
-        head: The model's whole output head, (vocabulary, hidden), on the GPU.
-        num_documents: Documents in the run.
-        limits: Per map, the most tokens its answer may have.
-        stop_ids: Token ids that end an answer.
-        page_tokens: Tokens per arena page.
-        expected_tokens: Prior mean answer lengths, or min(64, limit) per map.
-        workspace_bytes: Shared activation workspace available for copy verification.
-    """
-
     def __init__(self, torch, head, num_documents: int, limits, stop_ids,
                  page_tokens: int, expected_tokens=None, *, workspace_bytes=0,
                  row_budget=None, in_flight: int = IN_FLIGHT):
@@ -114,7 +90,6 @@ class MapDecoder:
         self.stopped_early = np.zeros(len(self.limits), dtype=np.int64)
 
     def configure_copy(self, first, slots, documents, specs):
-        """Register extraction fields for setup after the first forward launch."""
         self.constrained[first:first + len(specs)] = True
         for q, spec in enumerate(specs, first):
             self.draft_counts[q] = dict.fromkeys(DRAFT_COUNTS, 0)
@@ -172,14 +147,12 @@ class MapDecoder:
                 rho=np.array([document.rho for document in documents.documents]))
 
     def survival_curves(self):
-        """Return each map's survival curve over its answers so far."""
         if self.answer_curves is None:
             self.answer_curves = AnswerCurves(self)
         self.answer_curves.update()
         return self.answer_curves.whole
 
     def row_counts(self, running):
-        """Return one chosen-token row and each answer's copy draft rows."""
         from quail.backends.quail.executor.extract.copy import STREAM_STRIDE
         from quail.common.draft_policy import draft_lengths
 
@@ -227,12 +200,6 @@ class MapDecoder:
         return counts
 
     def _fit_drafts(self, running, written, drafts, curves):
-        """Keep the draft rows with the most expected writes in the row budget.
-
-        Each answer keeps its chosen-token row. A fixed-length field has
-        no odds, so its j-th draft token ranks as 1 / j and fixed drafts
-        shrink evenly.
-        """
         from quail.common.draft_policy import draft_gains, fit_drafts
 
         width = int(drafts.max())
@@ -264,7 +231,6 @@ class MapDecoder:
         group.prepared_drafts[local] = drafts[prepare]
 
     def output_answers(self, map_index, slots):
-        """Return extraction text and original character spans for a field."""
         if map_index not in self.copy_constraints:
             return [None] * len(slots), [None] * len(slots)
         state = self.copy_constraints[map_index]
@@ -275,17 +241,6 @@ class MapDecoder:
 
     def start(self, document: int, map_index: int, position: int, pages,
               parent: int | None = None, shared_tokens: int = 0) -> None:
-        """Begin an answer whose first token the current pass chooses.
-
-        Args:
-            document: The document's index in the run.
-            map_index: The map the answer is for.
-            position: The position of the answer's first decode row,
-                right after its prompt.
-            pages: The document's page ids in logical order.
-            parent: The slot whose whole pages this one borrows, or None.
-            shared_tokens: The tokens it borrows from the parent.
-        """
         if self.map[document] >= 0:
             raise ValueError(f"document {document} is already writing an answer")
         if map_index in self.slot_maps:
@@ -301,28 +256,16 @@ class MapDecoder:
         self.kv.start(document, pages, parent, shared_tokens)
 
     def pause(self, document):
-        """Pause an answer and return slots whose shared-page identity changed."""
         self.paused[document] = True
         return self.kv.detach(document)
 
     def resume(self, document, pages):
-        """Continue after prefilling the prompt and every saved answer token."""
         self.kv.set_pages(document, pages)
         self.fed[document] = self.written[self.map[document]][document]
         self.paused[document] = False
         self.drafts[document] = 0
 
     def eviction_order(self, recompute_cost=None, page_holds=None, remaining=None):
-        """Order running slots by page-hold time saved per recomputation second.
-
-        Args:
-            recompute_cost: Prices rebuilding a slot's KV; without it,
-                slots are ordered by remaining tokens alone.
-            page_holds: How many slots hold each page; a page another
-                slot also holds is not freed.
-            remaining: Per slot, its expected remaining tokens; replaces
-                the estimate from each map's survival curve.
-        """
         from quail.common.answers import remaining_tokens
 
         running = np.flatnonzero((self.map >= 0) & ~self.paused)
@@ -353,11 +296,6 @@ class MapDecoder:
         return running[np.lexsort((running, written[running], -scores[running]))]
 
     def running(self, writing=None):
-        """Slots whose next decode row can choose another token.
-
-        Args:
-            writing: Slots holding an answer (map >= 0), or None to find them.
-        """
         if writing is None:
             writing = np.flatnonzero(self.map >= 0)
         running = writing[~self.paused[writing]]
@@ -368,21 +306,14 @@ class MapDecoder:
 
     @property
     def active(self) -> bool:
-        """Whether any answer is still being written."""
         return bool((self.map >= 0).any())
 
     def take_finished(self) -> list:
-        """Return the (document, map) pairs whose answers ended since last asked."""
         finished, self.finished = self.finished, []
         return finished
 
 
     def rows(self) -> DecodeRows | None:
-        """Lay out each continuing answer's chosen token and optional copy drafts.
-
-        An answer continues while no stop token has been read and its
-        tokens, counting the one this row writes, stay within its limit.
-        """
         running = self.running()
         if not len(running):
             return None
@@ -396,14 +327,12 @@ class MapDecoder:
         return rows
 
     def _stage_i64(self, name: str, values):
-        """Copy an int64 index array to the device through pinned staging."""
         if self._staging is not None:
             return self._staging.copy(name, values, self.torch.int64)
         return self.torch.as_tensor(values, dtype=self.torch.int64,
                                     device=self.device)
 
     def feed(self, chunk) -> None:
-        """Copy each decode row's input token from the token buffer."""
         rows = chunk.decode_rows
         if rows is None:
             return
@@ -441,15 +370,6 @@ class MapDecoder:
         reads["shared"] += int(rows.shared_used.sum())
 
     def submit(self, normed, first_rows, first_documents, rows) -> None:
-        """Choose the next token of each answer row and send it to the host.
-
-        Args:
-            normed: The pass's final-normed hidden states, decode rows last.
-            first_rows: Rows of normed that end a map prompt and choose
-                an answer's first token.
-            first_documents: The documents of those rows.
-            rows: The pass's DecodeRows, or None.
-        """
         torch = self.torch
         count = 0 if rows is None else len(rows)
         if not len(first_rows) and not count:
@@ -613,14 +533,12 @@ class MapDecoder:
         return out
 
     def harvest(self, wait: bool = False, prepare: bool = True) -> None:
-        """Read landed copies, optionally preparing their next decode rows."""
         while self.copies and (wait or self.copies[0].event.query()):
             self._read(self.copies.popleft())
         if prepare:
             self.prepare()
 
     def prepare(self):
-        """Prepare pending copy rows while a forward pass runs, or when none fits."""
         self._initialize()
         for copy in self.copies:
             self._look_ahead(copy)
@@ -638,7 +556,6 @@ class MapDecoder:
             self.copy_pending[slots] = False
 
     def _look_ahead(self, copy: _Copy) -> None:
-        """Prepare the copy continuations a copy's answers read next."""
         work, copy.lookahead = copy.lookahead, []
         for group, ahead in work:
             if ahead is None:
@@ -705,7 +622,6 @@ class MapDecoder:
                 key=lambda index: self._host_pool[index].numel()))
 
     def _stop_decided(self, slots) -> None:
-        """End each answer whose tests are decided on its tokens so far."""
         from quail.execution.answer_stops import Stop
 
         for q, stop in self.answer_stops.items():
@@ -737,19 +653,6 @@ class MapDecoder:
                 self.stopped_early[q] += 1
 
     def _partial_texts(self, q, slots) -> list:
-        """Return each map answer's text so far and its length in tokens.
-
-        The text is the answer's decoded tokens up to the last whole
-        character. Each call decodes only the tokens written since the
-        last one, with the piece before them for context, as vLLM's
-        incremental detokenizer does: a token may hold part of a
-        character the next token completes, and a tokenizer may join a
-        token to the one before it.
-
-        Args:
-            q: The map's index.
-            slots: The answers' slots.
-        """
         pieces = []
         for slot in slots:
             _, start, held = self.partial_texts.get((q, slot), ("", 0, 0))
@@ -770,13 +673,6 @@ class MapDecoder:
         return found
 
     def _partial_answer(self, q, slot):
-        """Return an extraction's completions still possible and its length.
-
-        For each document position still in play, the completion is the
-        stripped span its tokens copy, which goes on only with the
-        document's text and is NULL no more; an extraction whose
-        positions are not known gives no completions.
-        """
         from quail.execution.answer_stops import copied_completions
 
         written = int(self.written[q][slot])
@@ -828,14 +724,12 @@ class MapDecoder:
         self.steps[q][slots] += 1
 
     def answers(self, map_index: int, documents) -> list[np.ndarray]:
-        """Return each document's answer tokens for one map."""
         lengths = self.lengths[map_index]
         return [self.tokens[map_index][document, :max(0, lengths[document])]
                 for document in documents]
 
 
 def map_decoder(state, limits, num_documents: int, expected_tokens=None) -> MapDecoder:
-    """Return a decoder for a pipeline's maps on the loaded model."""
     from quail.backends.quail.executor.model_loading import full_output_head
     from quail.common.budgets import copy_verification_workspace_bytes
 

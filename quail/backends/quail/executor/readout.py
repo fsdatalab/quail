@@ -1,15 +1,3 @@
-"""Readouts: what an operator takes from the final hidden states.
-
-The forward pass returns the final-normed hidden state of each answer
-row. A readout scores it against the retained answer rows of the
-output head and turns the scores into what the operator needs: a
-TRUE/FALSE bit for AI_FILTER and AI_JOIN, a yes-against-no sigmoid
-for AI.SCORE. A decision model has no answer rows; its own head
-scores the rows that end its no and yes options against the prompt's
-last row. Each readout copies its result off the GPU without
-stalling the stream; result() waits on that copy.
-"""
-
 import math
 from pathlib import Path
 
@@ -20,16 +8,6 @@ from quail.common.budgets import READOUT_BLOCK_ROWS
 
 
 class AnswerRows:
-    """The retained output rows for one query's two answer classes.
-
-    Args:
-        torch: The torch module.
-        F: torch.nn.functional.
-        model: The loaded model holding the retained answer rows.
-        true_ids: Token ids of the first class (TRUE, or yes).
-        false_ids: Token ids of the second class (FALSE, or no).
-    """
-
     def __init__(self, torch, F, model, true_ids, false_ids):
         self.F = F
         self.allowed = sorted(set(true_ids) | set(false_ids))
@@ -42,24 +20,16 @@ class AnswerRows:
             device="cuda")
 
     def logits(self, normed):
-        """Per row, the best logit of each class over its spellings."""
         scores = self.F.linear(normed, self.weights)
         return (scores.index_select(1, self.true_cols).amax(dim=1),
                 scores.index_select(1, self.false_cols).amax(dim=1))
 
     def __call__(self, normed):
-        """TRUE/FALSE bits read synchronously, for tests and probes."""
         t, f = self.logits(normed)
         return (t > f).int().cpu().tolist()
 
 
 class AsyncAnswers:
-    """Non-blocking TRUE/FALSE readout for AI_FILTER and AI_JOIN.
-
-    submit() returns an event and pinned host buffer; result() waits on
-    the event and reads the answers without stalling the GPU stream.
-    """
-
     dtype = None
     trailing_rows = 1
     normalize = False
@@ -92,14 +62,6 @@ class AsyncAnswers:
 
 
 def answer_rows(rows_per_answer) -> tuple[np.ndarray, np.ndarray]:
-    """Return each read row's answer and its row within that answer.
-
-    Args:
-        rows_per_answer: The rows each answer reads, in order.
-
-    Returns:
-        (answer index, row index), one entry per read row.
-    """
     counts = np.asarray(rows_per_answer, dtype=np.int64)
     starts = np.repeat(np.cumsum(counts) - counts, counts)
     return (np.repeat(np.arange(len(counts)), counts),
@@ -107,8 +69,6 @@ def answer_rows(rows_per_answer) -> tuple[np.ndarray, np.ndarray]:
 
 
 class _HostReadout:
-    """Copy readout tensors asynchronously using reusable pinned buffers."""
-
     trailing_rows = 1
     normalize = False
 
@@ -126,7 +86,6 @@ class _HostReadout:
         return event, host, values.shape[0]
 
     def result(self, handle, *, copy=True):
-        """Read completed values; an uncopied view expires when its buffer is reused."""
         event, host, count = handle
         event.synchronize()
         values = host[:count].numpy()
@@ -137,22 +96,6 @@ class _HostReadout:
 
 
 class AsyncLabelLogprobs(_HostReadout):
-    """Asynchronous readout of selected tokens' log probabilities or logits.
-
-    With normalize=True, each token's log probability is normalized over
-    the full vocabulary at temperature 1. Computation uses blocks of rows
-    to bound memory usage. With normalize=False, only the selected output
-    head rows are evaluated and the results are unnormalized logits.
-
-    Args:
-        torch: Torch module.
-        F: Torch functional module.
-        head: Full output head with shape (vocabulary, hidden size).
-        targets: Token IDs to return, in column order.
-        rows: Maximum rows per answer. Unused rows are filled with NaN.
-        normalize: Whether to normalize against the full vocabulary.
-    """
-
     BLOCK_ROWS = READOUT_BLOCK_ROWS
 
     def __init__(self, torch, F, head, targets, rows=1, normalize=True):
@@ -169,16 +112,6 @@ class AsyncLabelLogprobs(_HostReadout):
                                else (len(targets),)))
 
     def logprobs(self, normed):
-        """Compute selected token values from normalized hidden states.
-
-        Args:
-            normed: Hidden states with shape (rows, hidden size).
-
-        Returns:
-            A float32 device tensor with shape (rows, targets). Values are
-            full-vocabulary log probabilities when normalize is enabled and
-            unnormalized logits otherwise.
-        """
         torch = self.torch
         if not self.normalize:
             return self.F.linear(normed.to(self.head.dtype),
@@ -219,27 +152,6 @@ class AsyncLabelLogprobs(_HostReadout):
 
 
 class AsyncTopLogprobs(_HostReadout):
-    """Asynchronous readout of each row's likeliest tokens' log probabilities.
-
-    A row's values are the log probabilities of the extra tokens, then
-    the ids of its k likeliest tokens, then their log probabilities,
-    all normalized over the full vocabulary at temperature 1. A token
-    outside the k likeliest has no value: the reader treats it as
-    impossible.
-
-    Args:
-        torch: Torch module.
-        F: Torch functional module.
-        head: Full output head with shape (vocabulary, hidden size).
-        gpus: How many likeliest tokens each row returns.
-        extras: Token ids whose log probability every row returns. An
-            entry that is a tuple of ids returns one value, the log
-            probability of any of them.
-        ragged: Whether answers have several rows each: submit then
-            takes rows_per_answer and result returns one (rows, width)
-            array per answer, in an object array.
-    """
-
     BLOCK_ROWS = AsyncLabelLogprobs.BLOCK_ROWS
 
     def __init__(self, torch, F, head, k, extras, ragged=False):
@@ -261,7 +173,6 @@ class AsyncTopLogprobs(_HostReadout):
                       else np.dtype((np.float32, (self.width,))))
 
     def values(self, normed):
-        """Compute each row's values from normalized hidden states."""
         torch = self.torch
         out = torch.empty((normed.shape[0], self.width), dtype=torch.float32,
                           device=normed.device)
@@ -272,7 +183,6 @@ class AsyncTopLogprobs(_HostReadout):
         return out
 
     def from_logits(self, logits):
-        """Return compact top-token values from a full-vocabulary projection."""
         torch = self.torch
         logits = logits.float()
         logits = logits - torch.logsumexp(logits, dim=1, keepdim=True)
@@ -292,7 +202,6 @@ class AsyncTopLogprobs(_HostReadout):
 
 
 def split_rows(values, rows_per_answer):
-    """Split stacked answer rows into one array per answer, in an object array."""
     if rows_per_answer is None:
         rows_per_answer = [1] * len(values)
     out = np.empty(len(rows_per_answer), dtype=object)
@@ -304,14 +213,6 @@ def split_rows(values, rows_per_answer):
 
 
 class AsyncScores(_HostReadout):
-    """Non-blocking yes-against-no sigmoid readout for AI.SCORE.
-
-    Args:
-        torch: The torch module.
-        rows: The AnswerRows of the query's yes and no tokens.
-        temperature: Divides the yes-against-no margin before the sigmoid.
-    """
-
     dtype = np.float32
 
     def __init__(self, torch, rows, temperature=1.0):
@@ -332,11 +233,6 @@ class AsyncScores(_HostReadout):
 
 
 class _SlotReadout(_HostReadout):
-    """A set-attention pass's readout, whose answer is one row per question.
-
-    The result is an object array holding each answer's rows in order.
-    """
-
     dtype = np.dtype(object)
 
     def result(self, handle):
@@ -345,13 +241,6 @@ class _SlotReadout(_HostReadout):
 
 
 class AsyncSlotMargins(_SlotReadout):
-    """Each read row's best true logit minus its best false logit, per answer.
-
-    Args:
-        torch: The torch module.
-        rows: The AnswerRows of the query's true and false tokens.
-    """
-
     def __init__(self, torch, rows):
         super().__init__(torch)
         self.rows = rows
@@ -366,27 +255,6 @@ class AsyncSlotMargins(_SlotReadout):
 
 
 def pointer_spans(torch, F, rows, queries, firsts, states, span_tokens):
-    """Every read's span in a chunk, computed together.
-
-    A read has a start and an end slot. Each slot scores its answer's
-    document rows by dot product over the square root of the width; the
-    first document row stands for nothing. A read is found when its
-    start's probability off the first row is at least one half; its span
-    is then the likeliest start and end at most span_tokens rows apart.
-
-    Args:
-        torch: The torch module.
-        F: torch.nn.functional.
-        rows: (read rows, width) float32 rows of the chunk's answers.
-        queries: (reads * 2, width) the slot rows, start then end, read by read.
-        firsts: Per read, its answer's first row in rows.
-        states: Per read, its answer's document rows.
-        span_tokens: The longest span, in rows.
-
-    Returns:
-        (reads, 3): each read's first and last document row, (0, 0) for
-        nothing, and its raw P(found).
-    """
     widest = int(states.max())
     device = rows.device
 
@@ -415,27 +283,6 @@ def pointer_spans(torch, F, rows, queries, firsts, states, span_tokens):
 
 
 class AsyncPassReadout(_SlotReadout):
-    """A set-attention pass's answers to questions of any kind, per document.
-
-    An answer's rows are, when the pass holds a read, its document rows,
-    then its slot rows in question order. A code slot (a yes/no or an
-    option-code question's last row) is projected through the output
-    head's rows for the targets. A read's start and end slots point at
-    the document rows (pointer_spans). Each answer's result is one row:
-    the code slots' target logits, then each read's first row, last row,
-    and raw P(found).
-
-    Args:
-        torch: The torch module.
-        F: torch.nn.functional.
-        head: The model's full output head.
-        targets: The token ids the code slots are read for, in column order.
-        slot_kinds: Per slot row of an answer, "code", "start", or "end";
-            None reads every row as a code slot, answers of any number
-            of rows, each answer's result its rows' target logits.
-        span_tokens: The longest span a read returns, in rows.
-    """
-
     def __init__(self, torch, F, head, targets, slot_kinds, span_tokens=0):
         super().__init__(torch)
         self.F = F
@@ -476,21 +323,6 @@ class AsyncPassReadout(_SlotReadout):
 
 
 class DecisionHead:
-    """The option-scoring head of a Decision 2.0 checkpoint, in fp32.
-
-    Each option's row and the prompt's last row pass through their own
-    LayerNorm; an option's score is a bilinear term plus a GELU MLP
-    term over the two.
-
-    Args:
-        torch: The torch module.
-        F: torch.nn.functional.
-        weights: The tensors of decision_head.safetensors by name.
-
-    Raises:
-        ValueError: The weights are not exactly TENSORS.
-    """
-
     TENSORS = frozenset((
         "candidate_norm.weight", "candidate_norm.bias", "query_norm.weight",
         "query_norm.bias", "key.weight", "query.weight", "candidate_mlp.weight",
@@ -508,7 +340,6 @@ class DecisionHead:
 
     @classmethod
     def load(cls, torch, F, path, device="cuda"):
-        """Load decision_head.safetensors from a Decision 2.0 package."""
         from safetensors.torch import load_file
 
         return cls(torch, F, load_file(
@@ -516,15 +347,6 @@ class DecisionHead:
             device=device))
 
     def scores(self, options, last):
-        """Per prompt, one score per option.
-
-        Args:
-            options: (prompts, options, hidden) rows that end each option.
-            last: (prompts, hidden) last rows of the prompts.
-
-        Returns:
-            (prompts, options) float32 scores.
-        """
         F, w = self.F, self.w
         hidden = options.shape[-1]
         option = F.layer_norm(options.float(), (hidden,),
@@ -542,18 +364,6 @@ class DecisionHead:
 
 
 class LetterReadout:
-    """The slot_lm readout of mammoth-1 and elephant-1, in fp32.
-
-    Every option is scored at the prompt's last row: option i's score is
-    the last row times the output head's row of option i's letter. The
-    readout implements the DecisionHead interface, so decision readouts
-    read every option at offset 0.
-
-    Args:
-        F: torch.nn.functional.
-        weight: The (letters, hidden) rows of the output head.
-    """
-
     def __init__(self, F, weight):
         self.F = F
         self.weight = weight.float()
@@ -561,19 +371,6 @@ class LetterReadout:
     @classmethod
     def load(cls, torch, F, path, letters=None, *, turn_suffix="",
              device="cuda"):
-        """Read the output head's rows of the option letters.
-
-        Args:
-            torch: The torch module.
-            F: torch.nn.functional.
-            path: The checkpoint directory, with tokenizer.json and
-                either a safetensors index naming lm_head.weight's shard
-                or one model.safetensors holding it.
-            letters: The option letters in option order, or None to
-                select MAX_LETTERS codes with code_letters.
-            turn_suffix: The assistant turn opener code_letters checks.
-            device: Where the readout lives.
-        """
         import json
 
         from safetensors import safe_open
@@ -600,37 +397,13 @@ class LetterReadout:
         return cls(F, rows.to(device))
 
     def reordered(self, order):
-        """Return a LetterReadout with rows taken in the given order."""
         return type(self)(self.F, self.weight[list(order)])
 
     def scores(self, options, last):
-        """Per prompt, one score per option.
-
-        Args:
-            options: (prompts, options, hidden) rows; only their count is read.
-            last: (prompts, hidden) last rows of the prompts.
-
-        Returns:
-            (prompts, options) float32 scores.
-        """
         return self.F.linear(last.float(), self.weight[:options.shape[1]])
 
 
 class DecisionRows:
-    """The rows a decision head reads from each answer's trailing rows.
-
-    A stage reads the last ``trailing_rows`` rows of each suffix (its
-    ``read_rows``); the head reads, from each answer's rows, the rows at
-    ``offsets`` before its last row: one per option, then the last row.
-    An answer with another row count, such as a frame entry's single
-    row, reads its last row for every position; the stage discards it.
-
-    Args:
-        torch: The torch module.
-        head: The model's DecisionHead.
-        offsets: Distances before the last row, options first, ending in 0.
-    """
-
     normalize = False
 
     def __init__(self, torch, head, offsets):
@@ -640,7 +413,6 @@ class DecisionRows:
         self.trailing_rows = int(self.offsets.max()) + 1
 
     def scores(self, normed, rows_per_answer=None):
-        """Per answer, one float32 score per option."""
         if rows_per_answer is None:
             rows_per_answer = [self.trailing_rows] * (
                 normed.shape[0] // self.trailing_rows)
@@ -664,11 +436,6 @@ class DecisionRows:
 
 
 class AsyncDecisions(DecisionRows):
-    """Non-blocking yes/no readout of a decision head, for AI_FILTER and AI_JOIN.
-
-    The options are No then Yes; the bit is 1 when Yes scores above No.
-    """
-
     dtype = None
 
     def submit(self, normed, rows_per_answer=None):
@@ -684,8 +451,6 @@ class AsyncDecisions(DecisionRows):
 
 
 class AsyncDecisionScores(DecisionRows):
-    """Non-blocking AI.SCORE readout of a decision head: P(Yes) over No and Yes."""
-
     dtype = np.float32
     rows = None
 
@@ -702,8 +467,6 @@ class AsyncDecisionScores(DecisionRows):
 
 
 class AsyncDecisionChoices(DecisionRows):
-    """Non-blocking AI.CLASSIFY readout of a decision head: one score per label."""
-
     def __init__(self, torch, head, offsets):
         super().__init__(torch, head, offsets)
         self.dtype = np.dtype((np.float32, (len(self.offsets) - 1,)))

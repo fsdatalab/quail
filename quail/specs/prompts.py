@@ -1,5 +1,3 @@
-"""Shared instructions and model chat turns."""
-
 TEXT_ANALYSIS_SYSTEM_PROMPT = "You are an expert at text analysis"
 
 QWEN3_TURN_PREFIX = (

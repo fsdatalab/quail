@@ -1,5 +1,3 @@
-"""Token, attention, and KV work at the model's attention window."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -9,14 +7,6 @@ import numpy as np
 
 @dataclass(frozen=True)
 class Work:
-    """Tokens, full and sliding attention pairs, and KV and state movement.
-
-    state_written and state_read count checkpoints: one write when a
-    sequence's state is saved for later reuse, and one read when a
-    sequence starts from a saved state. The bytes of one checkpoint
-    come from the model, and are zero for a model without state layers.
-    """
-
     tokens: float = 0.0
     pairs: float = 0.0
     kv_written: float = 0.0
@@ -54,14 +44,12 @@ class Work:
         )
 
     def total(self) -> "Work":
-        """Sum work over document arrays, leaving scalar counts unchanged."""
         return Work(*(float(np.sum(value)) for value in (
             self.tokens, self.pairs, self.kv_written, self.kv_read,
             self.sliding_pairs, self.sliding_kv_read, self.state_written,
             self.state_read, self.sae_encoded)))
 
 def triangle(n: float, window: int = 0) -> float:
-    """Count causal attention pairs, including each token's own key."""
     if window:
         visible = np.minimum(n, window)
         return visible * n - visible * (visible - 1) / 2

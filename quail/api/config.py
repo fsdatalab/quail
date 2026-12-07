@@ -1,5 +1,3 @@
-"""The engine configuration a session runs on."""
-
 from dataclasses import dataclass
 
 from quail.physical.plan import Refusal
@@ -7,7 +5,6 @@ from quail.specs import MODELS
 
 
 def resolve_model(name: str, models=None):
-    """Return a ModelSpec by name, or a Refusal if unknown."""
     if models is None:
         models = MODELS
     if name in models:
@@ -20,11 +17,6 @@ def resolve_model(name: str, models=None):
 
 @dataclass(frozen=True, kw_only=True)
 class EngineConfig:
-    """Top-level engine configuration.
-
-    `model` and `device` have no defaults: they name the hardware and
-    weights the query runs on. `gpus` counts model copies on one host.
-    """
     model: str
     device: str
     gpus: int = 1

@@ -1,20 +1,9 @@
-"""Qwen3 forward pass over vLLM's loaded Qwen3 module.
-
-Layer order: input RMSNorm, fused QKV projection, per-head Q and K
-RMSNorm with rotary, attention, output projection, post-attention
-RMSNorm, gate_up projection, SiLU-gated product, down projection.
-The Qwen3 rerankers and the Decision 2.0 backbone are this
-architecture with bf16 weights and run through this file too.
-"""
-
 from quail.backends.quail.executor.attention import Engine
 from quail.backends.quail.executor.models.base import ModelPipeline
 from quail.common.budgets import tree_attention_allowed
 
 
 class Qwen3Pipeline(ModelPipeline):
-    """Forward passes for Qwen3 checkpoints loaded by vLLM."""
-
     def __init__(self, model, arena, *, spec, kernels="quail",
                  engine_class=Engine):
         import torch
@@ -40,7 +29,6 @@ class Qwen3Pipeline(ModelPipeline):
                 layer.mlp.gate_up_proj, layer.mlp.down_proj)
 
     def before_attention(self, hidden, residual, positions, layer):
-        """Normalize and project rows into rotary Q, K, V and the residual."""
         engine = self.engine
         attn = layer.self_attn
         if residual is None:
@@ -55,7 +43,6 @@ class Qwen3Pipeline(ModelPipeline):
         return q, k, v, residual
 
     def after_attention(self, o_in, o_scale, residual, layer):
-        """Project attention rows and apply the residual MLP."""
         engine = self.engine
         hidden = engine.gemm(o_in, o_scale, layer.self_attn.o_proj)
         g_in, g_scale = engine.norm_quant(
@@ -65,7 +52,6 @@ class Qwen3Pipeline(ModelPipeline):
         return engine.gemm(d_in, d_scale, layer.mlp.down_proj)
 
     def boundary(self, num_tokens, device):
-        """Q, K, and V into attention, and its quantized o_proj input out."""
         torch = self.engine.torch
         q_width = self.engine.num_q_heads * self.engine.head_dim
         kv_width = self.engine.num_kv_heads * self.engine.head_dim
@@ -76,7 +62,6 @@ class Qwen3Pipeline(ModelPipeline):
         return dict(q=q, k=k, v=torch.zeros_like(k), o_in=o_in)
 
     def bucket_boundary(self, num_tokens, device):
-        """The o_proj input's column-major FP8 scales, or None for bf16."""
         torch = self.engine.torch
         q_width = self.engine.num_q_heads * self.engine.head_dim
         _, o_scale = self.engine.quant(torch.zeros(
@@ -84,7 +69,6 @@ class Qwen3Pipeline(ModelPipeline):
         return dict(o_scale=o_scale)
 
     def piece(self, index, buffers):
-        """Embedding or the previous MLP, then the next QKV and KV write."""
         if index == 0:
             hidden = self.embed(buffers.ids)
             residual = None
@@ -107,7 +91,6 @@ class Qwen3Pipeline(ModelPipeline):
         buffers.write_kv(self.engine, buffers.k, buffers.v, index)
 
     def mixer(self, index, buffers, chunk):
-        """Attention over real rows, written into the next piece's input."""
         n = chunk.tokens
         self.engine.attention(
             buffers.q[:n], buffers.k[:n], buffers.v[:n], chunk,

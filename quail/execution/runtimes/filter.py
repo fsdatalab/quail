@@ -1,5 +1,3 @@
-"""The Filter runtime: a condition on documents, on the GPU executor."""
-
 from __future__ import annotations
 
 import numpy as np
@@ -15,11 +13,6 @@ from quail.physical import Filter
 
 
 class FilterRuntime:
-    """Keep the rows that pass the predicate.
-
-    It reads a score, label, or answer table and also returns its answers.
-    """
-
     def execute(self, node, inputs, context) -> NodeResult:
         if not isinstance(node, Filter):
             raise TypeError(type(node).__name__)
@@ -33,7 +26,6 @@ class FilterRuntime:
 
 
 def _filter_answer_table(node: Filter, rows: Rows, answers) -> pa.Table:
-    """Build one answer row per document using the filter answer schema."""
     alias = node.aliases[0]
     return filter_answer_table(
         alias, rows.ids[alias],
@@ -41,15 +33,6 @@ def _filter_answer_table(node: Filter, rows: Rows, answers) -> pa.Table:
 
 
 def tested_table(node, rows: Rows, read) -> pa.Table:
-    """Return every column a document Filter tests, one row per row of rows.
-
-    Args:
-        node: The Filter.
-        rows: The rows it filters; their columns are read as they are.
-        read: (column, document ids) -> the column's values for those
-            documents, for a column the rows lack: another operator's
-            label or answer, or a source column.
-    """
     ids = rows.ids[node.aliases[0]]
     return pa.table({
         name: (rows.column(name) if name in rows.column_names
@@ -58,7 +41,6 @@ def tested_table(node, rows: Rows, read) -> pa.Table:
 
 
 def _read(name: str, ids, node, others, sources):
-    """Read a column for documents from other operators' rows or the source table."""
     alias = node.aliases[0]
     for other in others:
         if name in other.column_names:
@@ -70,14 +52,6 @@ def _read(name: str, ids, node, others, sources):
 
 
 def filter_scores(node, rows: Rows, tested: pa.Table | None = None) -> NodeResult:
-    """Apply a filter to rows of scores, labels, or answers.
-
-    Args:
-        node: The Filter.
-        rows: The rows it filters.
-        tested: The columns the predicate reads, one row per row of
-            rows, when the rows lack some of them.
-    """
     answers = accepts(node.predicate, rows if tested is None else tested)
     filtered = rows.filter(answers)
     if len(node.aliases) == 1:

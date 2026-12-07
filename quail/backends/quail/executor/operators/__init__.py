@@ -1,8 +1,4 @@
-"""Model operators, one class per physical node type."""
-
-
 def operator_types() -> dict:
-    """Return the ModelOperator class of each node type the GPU runs."""
     from quail.backends.quail.executor.operators.classify import ClassifyOperator
     from quail.backends.quail.executor.operators.extract import ExtractOperator
     from quail.backends.quail.executor.operators.filter import (

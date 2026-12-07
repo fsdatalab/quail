@@ -1,14 +1,3 @@
-"""Run a region's stages on several GPUs, one partition per GPU.
-
-Rust's ``quail_python::stages`` runs partition p of each stage on the server of
-GPU p: a process, or a test's thread, holding every document and one
-execution context for the region. Rust sends a stage's input rows; the
-worker runs the stage's nodes with the single-GPU runner, sends each
-table it finishes for the region's FinishedRows as soon as it has it,
-and sends back the rows later stages read. The region's hint stays in
-the region's process: the worker asks it over the same connection.
-"""
-
 from __future__ import annotations
 
 import json
@@ -31,13 +20,6 @@ _HINT_SECONDS = 0.005
 
 
 class ServedHint:
-    """The region's ``InputHint``, asked over a worker's connection.
-
-    Args:
-        server: The ``WorkerEnd`` of the running region.
-        tables: The names of the tables the hint holds rows of.
-    """
-
     def __init__(self, server, tables):
         self._server = server
         self._tables = list(tables)
@@ -70,11 +52,6 @@ class ServedHint:
 
 
 def answer_hint(hint, question: dict):
-    """Answer one question a ``ServedHint`` asked, from the region's hint.
-
-    Returns:
-        The answer as JSON text, or a table for a table's kept rows.
-    """
     asked = question["hint"]
     if asked == "keep":
         return pa.table({"keep": pa.array(hint.keep(question["table"]), pa.bool_())})
@@ -89,23 +66,6 @@ def answer_hint(hint, question: dict):
 def serve_stages(server, context: ExecutionContext, graph: PhysicalGraph,
                  stages: list, wanted, hinted: dict | None = None,
                  first: dict | None = None) -> dict:
-    """Run each stage Rust sends until the region ends.
-
-    Args:
-        server: The ``WorkerEnd`` that has read the region.
-        context: The region's execution context on this GPU.
-        graph: The region's compute graph.
-        stages: The plan's stages, as its "stages" setting holds them.
-        wanted: The (node, port) pairs the region's FinishedRows reads;
-            None when no one takes the region's rows as they finish.
-        hinted: Each scan alias's table name, for the tables the
-            region's hint holds rows of; None when it has no hint.
-        first: For each alias the plan deduplicates, each row's first
-            row with the same document.
-
-    Returns:
-        Node id -> NodeResult, of Arrow tables, of each node this server ran.
-    """
     reports = wanted is not None
     wanted = {tuple(pair) for pair in wanted or ()}
     hint = None if hinted is None else ServedHint(server, set(hinted.values()))
@@ -126,7 +86,6 @@ def serve_stages(server, context: ExecutionContext, graph: PhysicalGraph,
 
 
 def plain(value):
-    """Return a numpy value as the Python value JSON writes."""
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, np.ndarray):
@@ -135,16 +94,6 @@ def plain(value):
 
 
 def ran_message(results: dict, measurements: dict) -> tuple[str, list]:
-    """Return what a worker ran as the JSON and tables it sends.
-
-    Args:
-        results: Node id -> NodeResult, of Arrow tables.
-        measurements: The worker's KV counters and memory report.
-
-    Returns:
-        The measurements and each node's metrics as JSON, and each
-        node's output tables, tagged with node and port.
-    """
     tables = [finished_table(node_id, port, table)
               for node_id, result in results.items()
               for port, table in result.outputs.items()]
@@ -154,13 +103,10 @@ def ran_message(results: dict, measurements: dict) -> tuple[str, list]:
 
 
 def payload_first_rows(payload: dict) -> dict:
-    """Each deduplicated alias's first rows, from a runtime payload."""
     return first_rows(payload.get("columns", {}), payload.get("deduplicate", {}))
 
 
 class _StageRows:
-    """Sends the rows a stage's nodes finish to the region's FinishedRows."""
-
     def __init__(self, server, wanted):
         self.server, self.wanted, self.nodes = server, wanted, set()
 
@@ -173,19 +119,6 @@ class _StageRows:
 
 def run_stage(context: ExecutionContext, graph: PhysicalGraph, stage: dict,
               tables: list, rows: _StageRows) -> tuple[list, dict]:
-    """Run one stage's nodes over its input rows.
-
-    Args:
-        context: The region's execution context on this GPU.
-        graph: The region's compute graph.
-        stage: The stage, as the plan's "stages" setting holds it.
-        tables: Each stage input's rows, in the stage's input order.
-        rows: Where the stage's nodes report the rows they finish.
-
-    Returns:
-        The tables of the stage's outputs, in its output order, and
-        node id -> NodeResult of the scans it read and the nodes it ran.
-    """
     by_id = {node.node_id: node for node in graph.nodes}
     inside, outside = set(stage["nodes"]), set()
     pending = list(inside)
@@ -228,7 +161,6 @@ def run_stage(context: ExecutionContext, graph: PhysicalGraph, stage: dict,
 
 
 def _port_value(node, port, table: pa.Table, context: ExecutionContext):
-    """Return an input table as the value the reading node takes."""
     if isinstance(node, Scan):
         scanned = context.runtimes[node.runtime_key].execute(node, {}, context)
         ids = scanned.outputs[port.name].ids[node.alias]
@@ -243,17 +175,11 @@ def _port_value(node, port, table: pa.Table, context: ExecutionContext):
 
 
 def _id_columns(table: pa.Table) -> list[str]:
-    """Return the names of a table's document id columns."""
     return [field.name for field in table.schema
             if field.metadata and b"quail.alias" in field.metadata]
 
 
 def distinct_rows(table: pa.Table, names: list[str]) -> pa.Table:
-    """Keep the first row of each combination of the named id columns.
-
-    A partner's survivors reach a later stage from every GPU that pruned
-    them, so the same ids can arrive more than once.
-    """
     if table.num_rows == 0 or not names:
         return table
     positions = table.select(names).append_column(

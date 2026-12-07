@@ -1,5 +1,3 @@
-"""Model state and operator dispatch for the Quail executor."""
-
 from __future__ import annotations
 
 from quail.backends.base import GpuContext
@@ -11,8 +9,6 @@ from quail.common.decode import DecodeCost
 
 
 class QuailModelExecution:
-    """Quail model state shared by model nodes on one GPU executor."""
-
     groups_operators = True
 
     def __init__(self, context: GpuContext):
@@ -23,27 +19,12 @@ class QuailModelExecution:
 
     @property
     def query(self) -> QueryExecutionState:
-        """Return the current query state.
-
-        Raises:
-            RuntimeError: No query has been bound to this executor.
-        """
         if self._query is None:
             raise RuntimeError("Quail model execution has no bound query")
         return self._query
 
     def bind_loaded_model(self, *, model, arena, pipeline,
                           decision_head=None, tokenizer=None) -> None:
-        """Attach the loaded model and discard the previous model's caches.
-
-        Args:
-            model: The loaded model.
-            arena: Its KV arena.
-            pipeline: Its forward pass pipeline.
-            decision_head: A decision model's option-scoring head.
-            tokenizer: The model's Tokenizer, for a model that runs
-                AI.MAP and AI.EXTRACT; the word index is built from it here.
-        """
         from quail.backends.quail.executor.extract import Vocabulary
 
         self.close()
@@ -54,20 +35,11 @@ class QuailModelExecution:
             vocabulary=None if tokenizer is None else Vocabulary(tokenizer))
 
     def close(self) -> None:
-        """Drop every reference to the loaded model so its memory can go."""
         self._query = None
         self.loaded_model = None
 
     def bind_query(self, *, torch, async_answers, answer_rows,
                    chunk_tokens: int, async_scores=None) -> None:
-        """Attach state that is valid for the current query.
-
-        answer_rows are the retained output rows every readout scores
-        against; async_answers is the TRUE/FALSE readout over them.
-        async_scores is the AI.SCORE readout of a model that does not
-        score with answer rows, or None to score yes against no over
-        answer_rows.
-        """
         loaded = self.loaded_model
         if loaded is None:
             raise RuntimeError("Quail model execution has no loaded model")
@@ -85,11 +57,9 @@ class QuailModelExecution:
         )
 
     def _knee_rows(self) -> int:
-        """Rows at which a pass becomes compute-bound, 0 without a device."""
         device = getattr(self.context, "device", None)
         return 0 if device is None else int(compute_knee(self.context.model, device))
 
     def execute_pipeline(self, nodes, inputs, context) -> dict:
-        """Run a chain of model nodes in the context's region on this GPU."""
         return region_of(self, context).run(nodes, inputs)
 

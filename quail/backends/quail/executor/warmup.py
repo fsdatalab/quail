@@ -1,5 +1,3 @@
-"""Compile kernel shapes once and load cached kernels in each GPU process."""
-
 import time
 
 from quail.backends.quail.executor.model_loading import full_output_head
@@ -16,11 +14,6 @@ ROW_CLASS_CACHED = 64
 
 
 def _warm_inputs(budget, question_tokens=16):
-    """Generate synthetic document and question tokens for kernel warmup.
-
-    Cycled to any length the passes need. Fixed small ids; only the
-    counts matter to the kernels.
-    """
     document = [10 + (i % 500) for i in range(512)]
     question = [10 + (i % 500) for i in range(question_tokens)]
     q_max = len(question)
@@ -32,7 +25,6 @@ def _warm_inputs(budget, question_tokens=16):
 
 
 def _warm_convolutions(torch, pipeline, budget):
-    """Compile and load convolution kernels for every private state capacity."""
     from quail.backends.quail.executor.gdn import GdnPhase, causal_conv_kernel
 
     largest = 1 << (budget - 1).bit_length()
@@ -50,11 +42,6 @@ def _warm_convolutions(torch, pipeline, budget):
 
 
 def _warm_recurrent(torch, arena, pipeline):
-    """Compile the recurrent decode kernels on the arena's state rows.
-
-    The one sequence names state row 0, which holds no checkpoint, so the
-    launch leaves every checkpoint as it was.
-    """
     from types import SimpleNamespace
 
     from quail.backends.quail.executor.gdn import (
@@ -97,11 +84,6 @@ def _warm_recurrent(torch, arena, pipeline):
 
 
 def _warm_short_attention(torch, arena, pipeline):
-    """Compile both split regimes of the Triton short-query attention kernel.
-
-    Single-split (one page) and multi-split (two pages) cover every batch
-    size, query length, and alignment.
-    """
     from quail.backends.quail.executor.attention import supports_splitkv_decode
 
     engine = getattr(pipeline, "engine", None)
@@ -128,18 +110,11 @@ def _warm_short_attention(torch, arena, pipeline):
 
 
 def _warm_run(*args, **kwargs):
-    """Run warm-up stages; their log lines say warm-up, not a query stage."""
     return StageExecutor(*args, label="kernel warmup", summary=False, **kwargs).run()
 
 
 def _forward_warm(torch, arena, pipeline, async_ans, budget, *,
                   join_chunk):
-    """Run real forward passes over every attention path.
-
-    Runs each attention path the model has with arena writes, then the
-    unpaged causal fast path. join_chunk adds a join chunk and a
-    classification chunk.
-    """
     _warm_convolutions(torch, pipeline, budget)
     _warm_recurrent(torch, arena, pipeline)
     _warm_short_attention(torch, arena, pipeline)
@@ -204,20 +179,6 @@ def _forward_warm(torch, arena, pipeline, async_ans, budget, *,
 
 
 def _warm_row_classes(torch, arena, pipeline, attention_mode):
-    """Run one chunk for each row-count class pair in ROW_CLASSES.
-
-    Each chunk holds m one-token rows that read a cached document and
-    keep their token's KV, as greedy decode rounds do, and one fresh
-    filler document that brings the chunk to n rows. A hybrid model
-    whose arena has too few checkpoint slots for the warm documents skips
-    the passes, and a query compiles the kernels when it first runs them.
-
-    Args:
-        torch: The torch module.
-        arena: The KV arena the passes write.
-        pipeline: The model pipeline.
-        attention_mode: The attention path, "tree" or "unified".
-    """
     from quail.backends.quail.executor.chunk import pack_chunk
     from quail.backends.quail.executor.stage_executor import forward_chunk
 
@@ -260,16 +221,6 @@ def _warm_row_classes(torch, arena, pipeline, attention_mode):
 
 
 def warm_label_readout(torch, head):
-    """Run the label readout in each form, at several row and target counts.
-
-    Loads the readout's kernels into the process: the head projection,
-    log-sum-exp, the target selection, and the row scatter of a
-    many-row answer.
-
-    Args:
-        torch: The torch module.
-        head: The model's whole output head.
-    """
     from quail.backends.quail.executor.readout import AsyncLabelLogprobs
 
     block = AsyncLabelLogprobs.BLOCK_ROWS
@@ -287,20 +238,10 @@ def warm_label_readout(torch, head):
 
 
 def _triton_warmup_m_values(budget: int) -> list[int]:
-    """Token counts that compile the Ada block-FP8 GEMM tiles."""
     return sorted({min(n, budget) for n in (1, 16, 64, 256, 1024, budget)})
 
 
 def compile_kernels(torch, arena, pipeline, async_ans, budget):
-    """Build every GEMM kernel configuration, then warm every path.
-
-    On DeepGEMM devices, uses vLLM's warmup heuristic to list every
-    token count up to the budget at which the chosen GEMM
-    configuration changes. On L40S, walks a few token counts through
-    the same Triton block-FP8 kernel Engine.gemm uses. A pipeline
-    without gemm_warmup skips the GEMM sweep. Runs once per (software
-    stack, GPU, model, budget).
-    """
     if not pipeline.gemm_warmup:
         _forward_warm(torch, arena, pipeline, async_ans, budget,
                       join_chunk=True)
@@ -339,10 +280,6 @@ def compile_kernels(torch, arena, pipeline, async_ans, budget):
 
 
 def touch_kernels(torch, arena, pipeline, async_ans, budget):
-    """Run each hot kernel once per GPU process.
-
-    Cached binaries then load at boot instead of mid-run.
-    """
     _forward_warm(torch, arena, pipeline, async_ans, budget,
                   join_chunk=True)
 
@@ -369,23 +306,6 @@ def _marker_identity(torch, model_name, budget):
 
 def warm_kernels(torch, arena, pipeline, async_ans, budget, *,
                  model_name, force_compile=False, model=None):
-    """Compile once under a file lock, then warm each GPU process.
-
-    Args:
-        torch: The torch module.
-        arena: The KV arena the warm passes write.
-        pipeline: The model pipeline.
-        async_ans: The TRUE/FALSE readout of the warm passes.
-        budget: Chunk token budget.
-        model_name: The model's name, for the compile marker.
-        force_compile: Run the compile pass even when the marker matches.
-        model: The loaded model; when given, its label readout is
-            warmed too.
-
-    Returns:
-        A dict with tier ("compile" or "touch"), warm_s (warmup
-        seconds), and wait_s (seconds spent waiting for the lock).
-    """
     import fcntl
     import json
     import os

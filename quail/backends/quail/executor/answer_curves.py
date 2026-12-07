@@ -1,39 +1,14 @@
-"""Each map's answer survival curves, counted as its answers are written."""
-
 import numpy as np
 
 from quail.common.answers import prior_survival, survival_rows
 
 
 def input_bucket(tokens):
-    """Return the input-length bucket: one per doubling of the prefix length."""
     return np.floor(np.log2(np.maximum(np.asarray(tokens, dtype=float), 1.0))
                     ).astype(np.int64)
 
 
 class AnswerCurves:
-    """Kaplan-Meier curves of a decoder's answers, per map and per bucket.
-
-    Maps and extraction fields share the curves: headroom admission reads
-    a map's bucket curves, and the draft policy and the eviction order
-    read its whole curve. An update recounts only the answers that moved.
-
-    Args:
-        decoder: The MapDecoder whose answers the curves count.
-        prefix_lengths: Each slot's prompt length, which sets its
-            input-length bucket; None puts every slot in one bucket.
-        bucket_answers: The ended answers a bucket needs before its
-            curve replaces its map's.
-
-    Attributes:
-        whole: Per map, S(t) over all its answers, 0 from its limit on.
-        buckets: Per map and bucket, S(t); row map * num_buckets + bucket.
-        slot_map: Per slot, its map, or -1 for a slot with no answer.
-        slot_row: Per slot, its row of buckets, or -1.
-        slot_bucket: Per slot, its input-length bucket.
-        rows: The rows of buckets that have answers.
-    """
-
     def __init__(self, decoder, prefix_lengths=None, bucket_answers=30):
         self.decoder = decoder
         num_slots = len(decoder.map)
@@ -83,14 +58,12 @@ class AnswerCurves:
 
     @property
     def bucket_curves(self):
-        """The curve of each (map, bucket) with answers, cut at its map's limit."""
         if self.buckets is None:
             return {}
         return {(int(row // self.num_buckets), int(row % self.num_buckets)):
                 self.buckets[row, :self.row_limit[row] + 1] for row in self.rows}
 
     def _observation(self, slots):
-        """Each slot's last token count and whether its answer ended."""
         decoder = self.decoder
         maps = self.slot_map[slots]
         lengths = decoder.lengths[maps, slots]
@@ -98,7 +71,6 @@ class AnswerCurves:
         return np.where(ended, lengths, decoder.written[maps, slots]), ended
 
     def _count(self, slots, observed, ended, sign):
-        """Add (sign 1) or remove (sign -1) slots' observations from the counts."""
         maps, rows = self.slot_map[slots], self.slot_row[slots]
         np.add.at(self.map_counts, (maps, observed), sign)
         np.add.at(self.map_events, (maps[ended], observed[ended]), sign)
@@ -110,14 +82,6 @@ class AnswerCurves:
             self._ended[slots] = ended
 
     def update(self, writing=None):
-        """Rebuild the curves of maps whose answers moved since the last update.
-
-        Only answers written now, at the last update, or ended since
-        can have moved.
-
-        Args:
-            writing: Slots whose answers are being written, or None to find them.
-        """
         decoder = self.decoder
         first = self.slots is None
         if first:
@@ -142,7 +106,6 @@ class AnswerCurves:
             self._rebuild(changed)
 
     def _rebuild(self, changed):
-        """Rebuild the whole-map and bucket curves of the changed maps."""
         mine = np.flatnonzero(changed)
         self.whole[mine] = survival_rows(self.map_counts[mine], self.map_events[mine],
                                          self.prior[mine],

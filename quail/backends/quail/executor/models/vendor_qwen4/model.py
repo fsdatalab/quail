@@ -1,23 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright contributors to the vLLM project.
-"""Vendored Qwen4 MoE model and host-offloaded weight loader for vLLM 0.29.
-
-Adapted from vllm-project/vllm@937ab3837e (PR #71659):
-- vllm/models/qwen4_exp/nvidia/model.py
-- vllm/models/qwen4_exp/nvidia/ple_layer.py
-- vllm/models/qwen4_exp/nvidia/ngram_embedding.py
-- vllm/models/qwen4_exp/common/ngram_embedding.py
-- vllm/models/qwen4_exp/nvidia/qsa.py
-- vllm/models/qwen4_exp/nvidia/hyperconnection.py
-
-Loads Qwen/Qwen4-35B-A3B and Qwen/Qwen4-35B-A3B-FP8 through vLLM 0.29's
-weight loader, keeping the 20B PLE N-gram embedding table in pinned CPU
-memory (mapped for CUDA UVA reads) so GPU-resident weights stay ~39.7 GB
-in FP8 and fit comfortably on a single 80 GB H100.
-
-Delete this package once Quail bumps vLLM to a release containing PR #71659.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -108,8 +90,6 @@ def _is_ple_fp8(quant_config, prefix: str) -> bool:
 
 
 class Qwen4MoePinnedHostEmbedding(nn.Module):
-    """Host-offloaded PLE N-gram table stored in pinned CPU RAM with UVA view."""
-
     def __init__(
         self,
         num_embeddings: int,
@@ -160,8 +140,6 @@ class Qwen4MoePinnedHostEmbedding(nn.Module):
 
 
 class Qwen4MoeNGramEmbedding(nn.Module):
-    """Hash buffers and host-offloaded sharded N-gram table for one PLE layer."""
-
     def __init__(
         self,
         config: Qwen4MoeTextConfig,
@@ -257,8 +235,6 @@ class Qwen4MoeNGramEmbedding(nn.Module):
 
 
 class Qwen4MoePLELayer(nn.Module):
-    """Per-layer N-gram embedding, gating norms, and dilated short convolution."""
-
     def __init__(
         self,
         config: Qwen4MoeTextConfig,
@@ -315,8 +291,6 @@ class Qwen4MoePLELayer(nn.Module):
 
 
 class Qwen4MoeGatedResidual(nn.Module):
-    """Learnable low-rank 4-stream gated residual weights."""
-
     def __init__(
         self,
         config: HyperConnectionConfig,
@@ -374,8 +348,6 @@ class Qwen4MoeGatedResidual(nn.Module):
 
 
 class Qwen4MoeQSAIndexer(nn.Module):
-    """QSA token-block indexer projection and Gemma layer norms."""
-
     def __init__(
         self,
         config: Qwen4MoeTextConfig,
@@ -402,8 +374,6 @@ class Qwen4MoeQSAIndexer(nn.Module):
 
 
 class Qwen4MoeQSAAttention(nn.Module):
-    """Qwen Sparse Attention weights: Q/gate, K, V, O, norms, RoPE, and indexer."""
-
     def __init__(
         self,
         config: Qwen4MoeTextConfig,
@@ -459,8 +429,6 @@ class Qwen4MoeQSAAttention(nn.Module):
 
 
 class Qwen4MoeSparseMoeBlock(nn.Module):
-    """Routed FP8 MoE experts plus a BF16 gated shared expert."""
-
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: Qwen4MoeTextConfig = vllm_config.model_config.hf_text_config
@@ -502,8 +470,6 @@ class Qwen4MoeSparseMoeBlock(nn.Module):
 
 
 class Qwen4MoeDecoderLayer(nn.Module):
-    """One Qwen4 decoder layer: optional PLE, GDN or QSA mixer, MoE, and HCs."""
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -564,8 +530,6 @@ class Qwen4MoeDecoderLayer(nn.Module):
 
 
 class Qwen4MoeModel(nn.Module):
-    """Qwen4 MoE text backbone with 4-stream hyper-connection mixer."""
-
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -618,8 +582,6 @@ class Qwen4MoeModel(nn.Module):
 
 
 class Qwen4MoeForCausalLM(nn.Module):
-    """Language-model wrapper with LM head for Qwen4 MoE checkpoints."""
-
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -656,8 +618,6 @@ class Qwen4MoeForCausalLM(nn.Module):
 
 
 class Qwen4MoeForConditionalGeneration(nn.Module):
-    """Multimodal Qwen4 MoE model loaded via vLLM's weight loader."""
-
     is_text_generation_model = True
     packed_modules_mapping = Qwen4MoeForCausalLM.packed_modules_mapping
     hf_to_vllm_mapper = WeightsMapper(

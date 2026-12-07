@@ -1,11 +1,3 @@
-"""Load and run Quail models on the machine's GPUs.
-
-Each GPU has one worker process, with its own CUDA context and arena,
-which keeps its model loaded between queries. Rust starts the workers
-and sends each its partition of a region's stages
-(``quail_python::workers``); this module is the process that runs.
-"""
-
 import atexit
 import json
 import sys
@@ -48,8 +40,6 @@ _WORKERS = None
 
 
 class LoadedGpu:
-    """One model loaded on one GPU, reusable across queries."""
-
     def __init__(self, backend, context, answer_token_ids, *,
                  model_path=None):
         import torch
@@ -140,23 +130,6 @@ class LoadedGpu:
 
     def bind_query(self, true_ids, false_ids, chunk_tokens, arena_pages=None,
                    *, writes_answers):
-        """Attach the answer rows, readout, and chunk budget for one query.
-
-        arena_pages resizes the KV pools to the plan's split; nothing
-        survives in the arena between queries.
-
-        Args:
-            true_ids: The token ids of a true answer.
-            false_ids: The token ids of a false answer.
-            chunk_tokens: The tokens per forward pass.
-            arena_pages: The plan's (every-token, sliding-layer) pages,
-                or None to keep the pools.
-            writes_answers: Whether the plan holds AI.MAP or AI.EXTRACT.
-                The planner leaves the CUDA graph memory out of
-                arena_pages only for such a plan, so any other plan
-                releases the captured graphs before its arena takes
-                their memory.
-        """
         use_graphs = writes_answers or self.spec.arch == "qwen4"
         if arena_pages is not None:
             slots = checkpoint_arena_args(
@@ -193,17 +166,6 @@ class LoadedGpu:
         )
 
     def warm(self, writes_answers):
-        """Compile and warm kernels once, and capture the CUDA graphs.
-
-        Args:
-            writes_answers: Whether the plan holds AI.MAP or AI.EXTRACT,
-                which write answers token by token. Only their small
-                passes replay the CUDA graphs, so only their plan
-                captures the graphs.
-
-        Returns:
-            Tuple of (seconds spent warming, compilation tier).
-        """
         t0 = time.perf_counter()
         tier = None
         with self.torch.inference_mode():
@@ -225,17 +187,11 @@ class LoadedGpu:
         return warm_s, tier
 
     def close(self):
-        """Release GPU resources held by the execution context."""
         self.execution.close()
 
 
 def checkpoint_arena_args(spec, device, chunk_tokens, kv_pages,
                           writes_answers=True) -> dict:
-    """KVArena arguments for the checkpoint slots; empty without state layers.
-
-    writes_answers is whether the plan holds AI.MAP or AI.EXTRACT, and so
-    leaves the CUDA graph memory out of the pool.
-    """
     if not spec.state_layers:
         return {}
     layers = len(spec.state_layers)
@@ -250,13 +206,6 @@ def checkpoint_arena_args(spec, device, chunk_tokens, kv_pages,
 
 
 def model_tokenizer(spec, model_path: str = ""):
-    """Load a model's tokenizer, with the ids that end its answers.
-
-    Args:
-        spec: The model spec.
-        model_path: A local checkpoint that replaces the spec's Hugging
-            Face repository at its pinned revision.
-    """
     from quail.common.tokens import Tokenizer
     from quail.specs.files import resolve_model_path, tokenizer_file_in
 
@@ -267,7 +216,6 @@ def model_tokenizer(spec, model_path: str = ""):
 
 
 def decision_offsets(spec, path) -> tuple[int, ...]:
-    """The rows a decision readout reads, as distances before the last row."""
     from quail.common.tokens import Tokenizer, model_answers
     from quail.specs.files import tokenizer_file_in
 
@@ -281,16 +229,6 @@ def decision_offsets(spec, path) -> tuple[int, ...]:
 
 
 def pool_bytes(arena) -> dict:
-    """Return the bytes of an arena's KV pages and checkpoint state.
-
-    Args:
-        arena: A KVArena, or any object with the k, v, gdn_state and
-            conv_state tensors.
-
-    Returns:
-        {"kv": ..., "state": ...} in bytes. State is the Gated DeltaNet
-        recurrent state plus the convolution columns, or 0.
-    """
     def size(tensor):
         return 0 if tensor is None else int(
             tensor.numel() * tensor.element_size())
@@ -304,7 +242,6 @@ def pool_bytes(arena) -> dict:
 
 
 def _boot_record(gpu, cold, warm_s, warm_tier, t_boot):
-    """Assemble a boot timing dict from a loaded GPU and warm results."""
     kind = "cold" if cold or warm_tier else "warm"
     boot = {
         "kind": kind,
@@ -321,11 +258,6 @@ def _boot_record(gpu, cold, warm_s, warm_tier, t_boot):
 
 def _boot_gpu(gpu, backend, gpu_context, chunk_tokens, true_ids, false_ids,
               arena_pages=None, *, writes_answers, model_path=None):
-    """Prepare a GPU for a query, releasing it when preparation fails.
-
-    A gpu of None loads the model; otherwise the loaded GPU is reused.
-    writes_answers is whether the plan holds AI.MAP or AI.EXTRACT.
-    """
     t_boot = time.perf_counter()
     cold = gpu is None
     state = {}
@@ -347,13 +279,11 @@ def _boot_gpu(gpu, backend, gpu_context, chunk_tokens, true_ids, false_ids,
 
 
 def release_quail_request(state: dict) -> None:
-    """Release the GPU worker processes and the models they loaded."""
     _close_workers()
     state.clear()
 
 
 def _execution_state(gpu, payload, registry) -> dict:
-    """Return the executor's state for one GPU and query."""
     return {
         "gpu": gpu,
         "documents": close_documents(payload["documents"],
@@ -369,8 +299,6 @@ def _execution_state(gpu, payload, registry) -> dict:
 
 @dataclass
 class WorkerState:
-    """The GPU resources of one worker process."""
-
     gpu_index: int
     registry_of: Any = None
     gpu: LoadedGpu | None = None
@@ -378,16 +306,6 @@ class WorkerState:
 
 
 def main(path: str, gpu_index: int, registry_of, describe) -> None:
-    """Run a GPU worker: answer Quail's messages until it is done with us.
-
-    Args:
-        path: The socket Quail listens at for this worker.
-        gpu_index: Which of the session's GPUs this worker runs.
-        registry_of: Callable(extension module names) that returns the
-            registry of the session's models, devices, and backends.
-        describe: Callable(configuration) that returns what Quail plans
-            the configuration's regions with.
-    """
     set_gpu_index(gpu_index)
     state = WorkerState(gpu_index, registry_of=registry_of)
     end = _quail_native.WorkerEnd(path)
@@ -404,7 +322,6 @@ def main(path: str, gpu_index: int, registry_of, describe) -> None:
 
 
 def _boot_worker(state, setup) -> dict:
-    """Prepare this worker's GPU for a plan; returns the boot record."""
     if state.registry is None:
         state.registry = state.registry_of(setup["extensions"])
     registry = state.registry
@@ -422,7 +339,6 @@ def _boot_worker(state, setup) -> dict:
 
 
 def _serve_region(state, region, tables, end) -> None:
-    """Serve one region's stages on this worker's GPU until the region ends."""
     payload = {**region["query"], **payload_tables(tables)}
     graph = graph_from_envelope(payload["physical_plan"])
     progress, answers = region["listening"]
@@ -449,13 +365,6 @@ atexit.register(_close_workers)
 
 
 def _ensure_workers(gpus, engine_key):
-    """Return live workers for the configuration, replacing any others.
-
-    Args:
-        gpus: How many GPUs, one worker process each.
-        engine_key: The model, device, backend, and GPU count the
-            workers load.
-    """
     global _WORKERS
     if (_WORKERS is None or _WORKERS[0] != engine_key
             or not _WORKERS[1].alive()):
@@ -472,16 +381,10 @@ def _ensure_workers(gpus, engine_key):
 
 
 def quail_workers(model: str, device: str, backend: str, gpus: int):
-    """Return the GPUs' workers for a configuration, starting them if needed."""
     return _ensure_workers(gpus, (model, device, backend, gpus))
 
 
 def boot_record(boots: list) -> dict:
-    """Return a run's boot record from each worker's.
-
-    The slowest worker's record; the run is a cold start when any
-    worker's was.
-    """
     slowest = max(boots, key=lambda boot: boot["boot_s"])
     return {**slowest, "kind": ("cold" if any(boot["kind"] == "cold" for boot in boots)
                                 else "warm")}

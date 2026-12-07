@@ -1,5 +1,3 @@
-"""Admit map documents by the headroom their answers' survival curves call for."""
-
 import numpy as np
 
 from quail.backends.quail.executor.answer_curves import AnswerCurves
@@ -10,27 +8,10 @@ PRICE_STEPS = 24
 
 
 def allocate_headroom(risk, budget):
-    """Choose each row's headroom pages to keep the summed risk low within a budget.
-
-    Rows take the choices that minimize risk[r, j] + price * j at the
-    lowest page price whose pages fit the budget, so a row whose risk
-    falls only after several pages takes them all or none. Pages left
-    under the budget then go, a whole step at a time, to the row whose
-    step saves the most.
-
-    Args:
-        risk: Expected rebuild seconds per row and headroom page count,
-            inf past a row's limit; column 0 is finite.
-        budget: Pages all rows may reserve together.
-
-    Returns:
-        Headroom pages per row.
-    """
     return _allocate(risk, budget)[0]
 
 
 def _hull_pages(values, first):
-    """Page counts on the lower convex hull of the points (first + i, values[i])."""
     hull = []
     for i, value in enumerate(values.tolist()):
         while len(hull) >= 2:
@@ -43,22 +24,6 @@ def _hull_pages(values, first):
 
 
 def _allocate(risk, budget, price=None):
-    """allocate_headroom, searching for the page price from a nearby one.
-
-    The search brackets the price by doubling or halving from price,
-    then halves the bracket. A row's choice only falls as the price
-    rises, so a row whose choices at both ends agree is settled, and
-    once one row is left its choice is read off its lower convex hull.
-
-    Args:
-        risk: As allocate_headroom.
-        budget: As allocate_headroom.
-        price: A page price near the one sought, or None.
-
-    Returns:
-        Headroom pages per row, and a page price at which they fit: the
-        given price when every row's least risk fits.
-    """
     risk = np.asarray(risk, dtype=float)
     budget = max(0, int(budget))
     chosen = np.argmin(risk, axis=1)
@@ -141,24 +106,6 @@ def _allocate(risk, budget, price=None):
 
 
 def admission_cost(held_risk, held_pages, candidate_risk, budget, price=None):
-    """Expected rebuild seconds that admitting a document adds to the held answers.
-
-    The candidate's own least risk is left out: its answers carry it
-    whenever they start.
-
-    Args:
-        held_risk: Risk grid of the answers already holding pages.
-        held_pages: Their headroom without the candidate, within the
-            whole budget.
-        candidate_risk: Risk grid of the candidate's answers.
-        budget: Pages left for headroom once the candidate's prompts
-            are placed.
-        price: A page price near the one the budget sets, or None.
-
-    Returns:
-        The added seconds and the headroom of the held answers followed
-        by the candidate's.
-    """
     risk = np.concatenate((held_risk, candidate_risk))
     chosen, _ = _allocate(risk, budget, price)
     before = held_risk[np.arange(len(held_risk)), held_pages].sum()
@@ -168,46 +115,6 @@ def admission_cost(held_risk, held_pages, candidate_risk, budget, price=None):
 
 
 class HeadroomAdmission:
-    """Admit a document when the time it saves covers the rebuilds it risks.
-
-    A document's answers are admitted together when they fit, and one at
-    a time when they do not. allows() first prices every answer of the
-    anchor's document not yet admitted; if that is refused, it prices
-    the anchor's answer alone. Each branch, an answer that borrows the
-    document's KV, then waits in the queue with its prompt unplaced
-    while the document's KV stays held for it.
-
-    Each answer has its own headroom: pages its answer may grow into
-    beyond the pages it holds. The headroom of all answers holding
-    pages, the prompts of admitted branches, and the pages evicted
-    answers need to come back must fit in the free pages. The pages
-    are counted, not allocated: answers still grow one page at a time.
-
-    With choose_headroom False every headroom is zero, so answers are
-    admitted when their prompts fit. Otherwise headroom keeps the summed
-    P(Y > j) * R(j) of the answers holding pages low within the free
-    pages (allocate_headroom):
-
-    - P(Y > j): the chance the answer needs more than j more pages,
-      from the Kaplan-Meier curve of its map and input-length bucket,
-      conditional on the tokens it has written. A bucket uses the curve
-      of all its map's answers until bucket_answers of its own ended.
-    - R(j): the SoL seconds rebuilding the answer's whole prefix adds
-      when it outgrows j pages and is evicted.
-
-    Waiting answers are admitted when their prompts fit and the SoL
-    seconds they save by joining passes that run anyway are at least the
-    rebuild seconds that fitting them adds (admission_cost). Their decode
-    work counts the document's shared KV once, and not at all when its
-    running answers already read it. Their headroom is then re-chosen
-    with everyone else's at the next admission. Every refresh rebuilds
-    the curves of maps whose answers moved and the headroom of running
-    answers.
-
-    With trace, each refresh also records the running answers' headroom
-    by map and bucket.
-    """
-
     def __init__(self, decoder, prefix_lengths, capacity_extra, dependencies,
                  shared, page_cost, decode_cost=None, page_holds=None, *,
                  choose_headroom=True, chunk_tokens=0, bucket_answers=30,
@@ -266,19 +173,6 @@ class HeadroomAdmission:
         self.partial_admissions = 0
 
     def refresh(self, stages, replays=(), replay_pages=0, free_pages=None):
-        """Count held pages; with headroom, rebuild the curves and choose it.
-
-        Reads the answers being written, found in one pass over the
-        decoder's slots, and the stages of branches waiting to place
-        their prompts.
-
-        Args:
-            stages: Each anchor's stage, indexable by anchor: -1 waiting,
-                -2 done. Kept until the next refresh.
-            replays: (slot, start, end) of evicted answers rebuilt this round.
-            replay_pages: Pages evicted answers not yet rebuilding need.
-            free_pages: Free KV pages, or None for no limit.
-        """
         self.stages = stages
         self.replay_pages = int(replay_pages)
         self._refreshes += 1
@@ -299,11 +193,6 @@ class HeadroomAdmission:
         self.headroom_pages = self.fixed_pages + int(self._remaining(running).sum())
 
     def eviction_order(self):
-        """Rank running answers for eviction, the first evicted first.
-
-        Each answer's remaining tokens come from the curve of its map and
-        input-length bucket, the curve its headroom is chosen from.
-        """
         policy = None if self.decode_cost is None else self.decode_cost.recompute_cost
         holds = None if self.page_holds is None else self.page_holds()
         self.curves.update()
@@ -311,7 +200,6 @@ class HeadroomAdmission:
                                            remaining=self._remaining_tokens())
 
     def _remaining_tokens(self):
-        """Per slot, E[L - t | L > t] from its bucket curve, t its written tokens."""
         decoder = self.decoder
         remaining = np.zeros(len(self.prefix))
         running = self._running()
@@ -328,7 +216,6 @@ class HeadroomAdmission:
         return remaining
 
     def _refresh_work(self, writing, replays):
-        """Count the decode work of the answers running this round."""
         cost = self.decode_cost
         self.work = Work()
         if cost is None:
@@ -350,14 +237,6 @@ class HeadroomAdmission:
         self.work = cost.row_work(contexts, groups, shared).total()
 
     def _added_work(self, members):
-        """The answers' expected tokens and the decode work they add.
-
-        The answers of one document read its shared KV once, and not at
-        all when its running answers already read it.
-
-        Args:
-            members: Waiting anchors of one document.
-        """
         if members not in self._added:
             decoder = self.decoder
             slots = self._answer_slots(members)
@@ -378,7 +257,6 @@ class HeadroomAdmission:
         return self._added[members]
 
     def _remaining(self, slots):
-        """Headroom pages the slots' answers have not grown into yet."""
         page_tokens = self.decoder.page_tokens
         held = self.decoder.kv.num_pages[slots] * page_tokens
         return np.maximum(0, -(-(self.reach[slots] - held) // page_tokens))
@@ -388,35 +266,23 @@ class HeadroomAdmission:
         return np.flatnonzero((decoder.map >= 0) & ~decoder.paused)
 
     def _available(self, slots):
-        """Answer tokens the slots' allocated pages cover."""
         decoder = self.decoder
         return (decoder.kv.num_pages[slots] * decoder.page_tokens
                 - decoder.origin[slots])
 
     def _children(self, anchor):
-        """The anchor, if a root, and its branches."""
         return self.child_order[self.child_start[anchor]:self.child_start[anchor + 1]]
 
     def _answer_slots(self, members):
-        """The answer slots among the anchors."""
         slots = np.asarray(members, dtype=np.int64)
         return slots[self.curves.slot_map[slots] >= 0]
 
     def _waiting_members(self, anchor):
-        """The anchor, then its document's other anchors not committed or placed."""
         return (anchor, *(b for b in self._children(self.parent[anchor]).tolist()
                           if b != anchor and not self.committed[b]
                           and self.stages[b] == -1))
 
     def order_waiting(self, waiting):
-        """Put each document's waiting branches expected-longest first, in place.
-
-        Documents keep the order of their first waiting branch. A
-        branch's expected tokens come from its map and bucket curve.
-
-        Args:
-            waiting: The scheduler's deque of released branches.
-        """
         if len(waiting) < 2 or self.curves.buckets is None:
             return
         anchors = np.fromiter(waiting, dtype=np.int64, count=len(waiting))
@@ -430,7 +296,6 @@ class HeadroomAdmission:
         waiting.extend(anchors[order].tolist())
 
     def _hold_running(self, running, free_pages):
-        """Price running answers' risk; choose their headroom within the free pages."""
         decoder = self.decoder
         maps = decoder.map[running]
         self.held_slots = running
@@ -444,27 +309,16 @@ class HeadroomAdmission:
             self._hold(self._allocate_held(budget), budget)
 
     def _allocate_held(self, budget):
-        """Headroom of the held answers within the budget, from the last price."""
         chosen, self.price = _allocate(self.held_risk, budget, self.price)
         return chosen
 
     def _hold(self, chosen, budget):
-        """Reserve the chosen headroom pages for the held answers."""
         self.held_pages = np.asarray(chosen, dtype=np.int64)
         self.held_budget = budget
         self.reach[self.held_slots] = ((self.held_base + self.held_pages)
                                        * self.decoder.page_tokens)
 
     def _risk(self, slots, maps, written, available, origin):
-        """Return P(Y > j) * R(j) per slot and headroom j, inf past its limit.
-
-        Args:
-            slots: Answer slots.
-            maps: Each slot's map.
-            written: Tokens each answer has written.
-            available: Answer tokens each slot's pages cover.
-            origin: Each answer's first decode position.
-        """
         page_tokens = self.decoder.page_tokens
         limits = self.decoder.limits[maps][:, None]
         pages = np.arange(-(-(self.width - 1) // page_tokens) + 1)
@@ -493,7 +347,6 @@ class HeadroomAdmission:
                                float(pages[row] / num_answers[row])))
 
     def _admission_risk(self, members):
-        """The answer slots of waiting anchors and their R(j) grid."""
         if self._candidate is not None and self._candidate[0] == members:
             _, slots, risk = self._candidate
         else:
@@ -506,16 +359,6 @@ class HeadroomAdmission:
         return slots, risk
 
     def allows(self, anchor, free_pages, prompt_pages):
-        """Admit when the prompts fit and the time saved covers the rebuilds added.
-
-        Prices the anchor with its document's other waiting anchors
-        first, then the anchor alone.
-
-        Args:
-            anchor: A waiting document, or a waiting branch of one.
-            free_pages: Free KV pages.
-            prompt_pages: Pages the anchor's prompt takes now.
-        """
         if self.committed[anchor]:
             return True
         self._decision = None
@@ -553,11 +396,6 @@ class HeadroomAdmission:
         return False
 
     def _held_bound(self):
-        """The held answers' summed least risk plus page cost at the last price.
-
-        Returns:
-            That sum, and the held answers' risk at their chosen headroom.
-        """
         rows = np.arange(len(self.held_risk))
         before = float(self.held_risk[rows, self.held_pages].sum())
         if not self.price:
@@ -566,16 +404,6 @@ class HeadroomAdmission:
         return float(np.min(self.held_risk + self.price * pages, axis=1).sum()), before
 
     def _least_extra(self, held, risk, budget):
-        """A lower bound on the seconds admission_cost would add.
-
-        At any page price p, headroom within a budget risks at least the
-        sum over rows of min_j (risk[r, j] + p * j), less p * budget.
-
-        Args:
-            held: _held_bound() for the held answers.
-            risk: Risk grid of the candidate answers.
-            budget: As admission_cost.
-        """
         if not self.price:
             return 0.0
         bound, before = held
@@ -585,11 +413,9 @@ class HeadroomAdmission:
         return bound + candidate - self.price * budget - before - least
 
     def _branch_pages(self, members):
-        """Prompt pages the anchors after the first will place later."""
         return int(sum(int(self.prompt_pages[b]) for b in members[1:]))
 
     def admit(self, anchor):
-        """Count an admitted anchor's answers and headroom, or a placed prompt."""
         if anchor in self.unplaced:
             self.unplaced.discard(anchor)
             pages = int(self.prompt_pages[anchor])
@@ -622,11 +448,6 @@ class HeadroomAdmission:
             self.headroom_pages += int(granted.sum()) + branch_pages
 
     def _hold_admitted(self, members, slots):
-        """Add admitted answers to the held ones with allows()'s headroom.
-
-        Answers admitted without allows() accepting them, because no
-        answer could free pages, start with no headroom.
-        """
         _, risk = self._admission_risk(members)
         decision = self._decision
         self.held_slots = np.r_[self.held_slots, slots]
@@ -639,7 +460,6 @@ class HeadroomAdmission:
             self._hold(np.r_[self.held_pages, np.zeros(len(slots), np.int64)], None)
 
     def waits(self):
-        """Return whether a refused document can wait for pages to free."""
         decoder = self.decoder
         evicted = decoder.paused & (decoder.map >= 0)
         return bool(len(decoder.running()) or evicted.any())

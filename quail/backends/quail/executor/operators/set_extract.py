@@ -1,5 +1,3 @@
-"""AI.EXTRACT under set attention: pointer reads packed in passes."""
-
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -10,19 +8,6 @@ from quail.execution.rows import extraction_rows
 
 @dataclass
 class SetReads:
-    """One extraction's answers from set-attention passes.
-
-    Attributes:
-        answers: Per row, the text read, or None for nothing.
-        spans: Per row, the text's character span in the document, or None.
-        tokens: The fresh tokens of the passes this extraction led.
-        gpu_s: Their forward-pass GPU seconds.
-        chunks: Their forward passes.
-        suffix_tokens: The tokens of this extraction's question, summed
-            over the rows it read.
-        found: Per row, the calibrated probability that the text is there.
-    """
-
     answers: list = field(default_factory=list)
     spans: list = field(default_factory=list)
     found: list = field(default_factory=list)
@@ -33,10 +18,6 @@ class SetReads:
 
 
 def calibrated(knots, value):
-    """A value, or an array of them, through increasing (raw, calibrated) knots.
-
-    Linear between knots and flat past the ends; no knots keep the value.
-    """
     if not knots:
         return value
     raw, out = zip(*knots)
@@ -45,18 +26,6 @@ def calibrated(knots, value):
 
 
 def token_span(text: str, tokens, vocabulary, first: int, last: int):
-    """The characters of document tokens first to last, spaces trimmed.
-
-    Args:
-        text: The document text the tokens encode.
-        tokens: The document's token ids.
-        vocabulary: Token id -> its bytes.
-        first: The span's first token.
-        last: Its last token.
-
-    Returns:
-        (text, (start, end)), or (None, None) when only spaces are left.
-    """
     sizes = [len(vocabulary[int(token)] or b"") for token in tokens[:last + 1]]
     data = text.encode("utf-8")
     begin, end = sum(sizes[:first]), sum(sizes)
@@ -72,28 +41,11 @@ def token_span(text: str, tokens, vocabulary, first: int, last: int):
 
 
 def found_reads(spans, knots):
-    """Each read's calibrated P(found), and whether its span is returned.
-
-    Args:
-        spans: (reads, 3) first row, last row, and raw P(found).
-        knots: The model's (raw, calibrated) P(found) knots.
-    """
     found = calibrated(knots, spans[:, 2])
     return found, (spans[:, 0] > 0) & (found >= 0.5)
 
 
 def read_texts(spans, keep, documents, texts, head, vocabulary):
-    """The text and character span of each kept read, None elsewhere.
-
-    Args:
-        spans: (reads, 3) first row, last row, and raw P(found), a row
-            counted as the document's token plus one.
-        keep: (reads,) whether each read returns its span.
-        documents: Per read, its prompt head and document tokens.
-        texts: Per read, its document text.
-        head: The prompt head's tokens.
-        vocabulary: Each token id's bytes.
-    """
     answers, characters = [None] * len(spans), [None] * len(spans)
     for index in np.flatnonzero(keep):
         text = texts[index]
@@ -106,7 +58,6 @@ def read_texts(spans, keep, documents, texts, head, vocabulary):
 
 
 def read_result(node, ids, reads: SetReads) -> NodeResult:
-    """An extraction's NodeResult: one answer and span per row."""
     spec = node.spec
     answers = extraction_rows(spec.alias, spec.name, spec.span_name,
                               np.asarray(ids), reads.answers, reads.spans)

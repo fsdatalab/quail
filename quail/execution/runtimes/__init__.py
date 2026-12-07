@@ -1,5 +1,3 @@
-"""Built-in node runtimes, keyed by the physical node they execute."""
-
 from quail.execution.runner import NodeRuntime
 from quail.execution.runtimes.dataflow import (
     BarrierRuntime,
@@ -31,7 +29,6 @@ __all__ = [
 
 
 def built_in_runtimes() -> dict[str, NodeRuntime]:
-    """Return runtimes for the backend independent physical nodes."""
     return {
         Scan.runtime_key: ScanRuntime(),
         Barrier.runtime_key: BarrierRuntime(),

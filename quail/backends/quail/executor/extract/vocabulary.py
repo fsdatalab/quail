@@ -1,11 +1,3 @@
-"""The vocabulary index an extraction reads: each token's word and its spellings.
-
-A document token may be written without its leading space, in another
-case, or as a prefix token followed by the rest of the word. The index
-groups the vocabulary by word so a document's positions can be
-matched against a row's likeliest tokens by word.
-"""
-
 import numpy as np
 import pyarrow as pa
 
@@ -13,7 +5,6 @@ from quail.common.tokens import Tokenizer, TokenView
 
 
 def same_word(token) -> str:
-    """The key under which tokens differing only in a leading space or case meet."""
     if not isinstance(token, str):
         return ""
     text = token[1:] if token.startswith("Ġ") else token
@@ -21,16 +12,6 @@ def same_word(token) -> str:
 
 
 def word_index(vocab: list) -> tuple[dict, list, np.ndarray]:
-    """Group a vocabulary's tokens by word, as same_word keys them.
-
-    Args:
-        vocab: Each token id's token text.
-
-    Returns:
-        The tokens of each word, keyed by the word; every key in order of
-        its first token, a word or, for a token without one, its token
-        id; and each token id's key index.
-    """
     variants = {}
     key_ids = {}
     key_of = []
@@ -45,12 +26,6 @@ def word_index(vocab: list) -> tuple[dict, list, np.ndarray]:
 
 
 class Vocabulary:
-    """The word index of one model's vocabulary, which its extractions read.
-
-    Args:
-        tokenizer: The model's tokenizer.
-    """
-
     def __init__(self, tokenizer: Tokenizer):
         self.tokenizer = tokenizer
         self.vocab = tokenizer.token_texts()
@@ -61,12 +36,6 @@ class Vocabulary:
         self._fillers = [None] * len(self.vocab)
 
     def options(self, kid: int) -> tuple:
-        """Return the tokens that can begin a key's word, and their lengths.
-
-        A word's token, in any spelling, begins it whole; so does any
-        token spelling a prefix of an ASCII word, followed by the rest
-        of the word. A token without a word begins itself alone.
-        """
         found = self._options[kid]
         if found is None:
             key = self.keys[kid]
@@ -83,7 +52,6 @@ class Vocabulary:
         return found
 
     def option_table(self, kids):
-        """Pack the requested word spellings into one vocabulary-indexed table."""
         kids = np.unique(np.asarray(kids, dtype=np.int64))
         options = [self.options(int(kid)) for kid in kids]
         counts = np.zeros(len(self.keys), dtype=np.int64)
@@ -94,7 +62,6 @@ class Vocabulary:
                 np.asarray(lengths, dtype=np.int64))
 
     def filler(self, token: int, length: int) -> list:
-        """Return the rest of a token's word after its first length characters."""
         text = self.vocab[token]
         text = text[1:] if text.startswith("Ġ") else text
         if length >= len(text):
@@ -108,11 +75,6 @@ class Vocabulary:
         return found
 
     def encode_packed(self, texts):
-        """Return flat token ids, character ranges, and text boundaries.
-
-        The ranges are (tokens, 2); text i's tokens are boundaries[i] up
-        to boundaries[i + 1].
-        """
         texts = pa.array(texts, type=pa.large_string()).to_pylist()
         ids, ranges, boundaries = self.tokenizer.encode_packed(texts)
         return (np.frombuffer(ids, dtype="<i8"),
@@ -120,7 +82,6 @@ class Vocabulary:
                 np.frombuffer(boundaries, dtype="<i8"))
 
     def encode_batch(self, texts) -> list:
-        """Return (token ids, character ranges) of each text, encoded together."""
         if not len(texts):
             return []
         ids, ranges, boundaries = self.encode_packed(texts)
@@ -128,11 +89,6 @@ class Vocabulary:
                 for start, end in zip(boundaries[:-1], boundaries[1:])]
 
     def document_batch(self, texts, stored) -> list[TokenView]:
-        """Return document token views with source character ranges.
-
-        Stored views with ranges are reused; the rest are encoded together
-        with the tokenizer continuations use.
-        """
         missing = [index for index, tokens in enumerate(stored)
                    if not isinstance(tokens, TokenView)
                    or tokens.character_offsets is None]
