@@ -29,7 +29,8 @@ class FilterRuntime:
             return filter_scores(node, rows)
         sources = context.sources.get(columns_key(node.aliases[0]))
         return filter_scores(node, rows, tested_table(
-            node, rows, lambda name, ids: read_column(name, ids, node, others, sources)))
+            node, rows,
+            lambda name, ids: read_column(name, ids, node, others, sources)))
 
 
 def _filter_answer_table(node: Filter, rows: Rows, answers) -> pa.Table:
