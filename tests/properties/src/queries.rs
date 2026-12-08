@@ -355,6 +355,25 @@ impl RowLimit {
     }
 }
 
+/// An AI call that returns open-ended text: `AI.MAP` or `AI.EXTRACT`.
+///
+/// Quail rejects a comparison of an `AI.CLASSIFY` answer with a value
+/// outside its labels, so a comparison with a name reads one of these.
+#[derive(Clone, Copy, Debug, PartialEq, Arbitrary)]
+pub enum OpenText {
+    Map(Key),
+    Extract(Key),
+}
+
+impl OpenText {
+    fn text(self) -> Text {
+        match self {
+            OpenText::Map(key) => Text::Map(key),
+            OpenText::Extract(key) => Text::Extract(key),
+        }
+    }
+}
+
 /// A predicate over the answer a derived table computed.
 #[derive(Clone, Copy, Debug, PartialEq, Arbitrary)]
 pub enum Outer {
@@ -439,7 +458,7 @@ pub enum Query {
     },
     Derived {
         table: Table,
-        answer: Text,
+        answer: OpenText,
         filter: Option<Test>,
         outer: Outer,
     },
@@ -682,7 +701,7 @@ impl Query {
                 format!(
                     "SELECT s.id, s.c0 FROM (SELECT {name}.id, {} AS c0 FROM {name}{}) s \
                      WHERE {outer}",
-                    answer.sql(&scope(table).text()),
+                    answer.text().sql(&scope(table).text()),
                     filtered(filter, scope(table))
                 )
             }
