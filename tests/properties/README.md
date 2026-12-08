@@ -36,10 +36,14 @@ search. A run takes about 0.2 seconds per case.
 
 ## Found
 
-- A join on an AI answer, filtered by an `OR` of two `AI.MAP` answers,
-  raises `KeyError: 'filter:t:0' reads '__quail_column_2', which no
-  operator computes and the scan does not hold`. Quail returns the right
-  rows with the rule `place_ai_nodes` off. Seeds 11 and 22 found the
-  failure after 1,480 and 1,313 cases;
-  `a_join_on_an_answer_filters_on_either_of_two_mapped_answers`
-  reproduces the failure.
+Each query returns the right rows with Quail's rewrites off and raises
+with them on. `tests/found.rs` reproduces each one.
+
+| Test in `tests/found.rs` | Error | Passes with the rule off |
+|---|---|---|
+| `a_filter_ands_a_test_with_either_of_two_mapped_answers` | `KeyError: 'filter:r:1' reads '__quail_column_2', which no operator computes and the scan does not hold` | `derive` |
+| `a_join_term_negates_the_test_the_filter_asks` | `ValueError: stage 0 question has no tokens beyond the shared preamble (96 tokens)` | `derive` or `place_ai_nodes` |
+| `a_left_pair_join_filters_on_an_absent_extract_or_a_column` | `AttributeError: "AiExtract" object has no attribute "disjunction"` | `derive` or `should_deduplicate` |
+
+Seeds 11, 22, 33, and 44 found the failures, each in a search of 12 to
+15 minutes and 1,800 to 2,700 cases.
