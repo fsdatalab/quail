@@ -128,7 +128,7 @@ impl Binder {
             }
         }
         let join = join.unwrap_or(aliases.len() > 1);
-        if function == "ai_score" && join && template.matches("{0}").count() != 1 {
+        if function == "ai_score" && join && template.matches("{0}").count() > 1 {
             return super::unsupported(
                 "This pair score must run over a materialized input relation.",
             );

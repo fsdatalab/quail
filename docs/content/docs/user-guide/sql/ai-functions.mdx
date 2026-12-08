@@ -84,9 +84,13 @@ builds the text the model reads: the document, then the instruction.
   `AI.IF(r.title, r.body, 'Does the title fit the review?')`.
 - Columns of one table form one document. Columns of two tables form a
   pair; see [Joining](#joining).
-- An instruction over several inputs can name an input by its position:
-  `{0}` is the first input and `{1}` is the second. An instruction over
-  one input takes no placeholder.
+- Write the instruction as a plain question. Quail shows the model each
+  input, then the instruction; the instruction needs no placeholder.
+- An instruction over several inputs may name an input by its position
+  when the question needs to tell the inputs apart: `{0}` is the first
+  input and `{1}` is the second, as in
+  `'Does DOCUMENT {0} answer DOCUMENT {1}?'`. An instruction over one
+  input takes no placeholder.
 
 ### `AI.IF(input, instruction[, options])`
 
@@ -306,9 +310,13 @@ Result: `(1, 'ending')`, `(2, 'ending')`, `(3, 'music')`.
 
 - Add an equality, such as `ON r.id = a.id AND AI.IF(...)`, and the
   model reads only the pairs with equal values.
-- `AI.SCORE(...) >= 0.8` in `ON` keeps the pairs with a score of at
-  least 0.8.
-- `AI.CLASSIFY` over one column from each table labels each pair.
+- `AI.SCORE(r.body, a.aspect, 'Does the review discuss the aspect?') >= 0.8`
+  in `ON` keeps the pairs with a score of at least 0.8.
+- `AI.CLASSIFY(r.body, a.aspect, ['praise', 'complaint'],
+  {'task_description': 'How does the review judge the aspect?'})` labels
+  each pair.
+- The model reads each row of the first table once and reuses its KV
+  for every pair of the row.
 - `LEFT`, `RIGHT`, and `FULL` joins keep their unmatched rows as usual.
 
 ## EXISTS and NOT EXISTS

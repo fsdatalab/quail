@@ -80,6 +80,13 @@ def test_score_plan_shape_query_text_and_round_trip(catalog):
         "SELECT d.id, AI.SCORE(d.body, 'Refund request?') AS s FROM documents d")
     score = next(node for node in query.plan().nodes if isinstance(node, AiScore))
     assert score.spec.query_template == "Refund request?"
+    # a pair's plain instruction follows the first document in the query
+    query = session.sql(
+        "SELECT q.id, d.id, AI.SCORE(q.text, d.body, 'Is it relevant?') AS s "
+        "FROM queries q CROSS JOIN documents d")
+    score = next(node for node in query.plan().nodes if isinstance(node, AiScore))
+    assert score.spec.query_template == "{0}\n\nIs it relevant?"
+    assert len(score.spec.prompt_token_parts) == 3
     session.close()
 
     found = read_operators(compile_sql(
@@ -328,6 +335,35 @@ plan
 asked 7 of 10
   'Furry?': l0 TRUE, l1 FALSE, l2 TRUE
   'Same animal? {0} {1}': l0+r0 0.125, l0+r1 0.375, l2+r0 0.375, l2+r1 0.625
+rows 4
+  l0, r0, 0.125
+  l0, r1, 0.375
+  l2, r0, 0.375
+  l2, r1, 0.625
+""")
+        assert "ai_filter:l -> ai-score:0" in runs.session.sql(
+            sql, dialect="bq").explain()
+
+
+def test_a_pair_score_with_a_plain_instruction_runs_as_a_pair():
+    tables = {alias: pa.table({
+        "id": [f"{alias}{index}" for index in range(count)],
+        "body": [f"{alias} animal {index}" for index in range(count)]})
+        for alias, count in (("l", 3), ("r", 2))}
+    sql = ("SELECT l.id AS left_id, r.id AS right_id, "
+           "AI.SCORE(l.body, r.body, 'Same animal?') AS score FROM l CROSS JOIN r "
+           "WHERE AI.IF(l.body, 'Furry?')")
+    with Transcripts(tables, _same_animal) as runs:
+        assert_transcript(runs.query(sql, dialect="bq"), """\
+--- SELECT l.id AS left_id, r.id AS right_id, AI.SCORE(l.body, r.body, 'Same animal?')
+    AS score FROM l CROSS JOIN r WHERE AI.IF(l.body, 'Furry?') ---
+plan
+  score = ai_score(l.body, r.body, 'Same animal?')
+  __quail_answer_1 = ai_filter(l.body, 'Furry?'), inline_predicate: __quail_answer_1,
+      returns: []
+asked 7 of 10
+  'Furry?': l0 TRUE, l1 FALSE, l2 TRUE
+  'Same animal?': l0+r0 0.125, l0+r1 0.375, l2+r0 0.375, l2+r1 0.625
 rows 4
   l0, r0, 0.125
   l0, r1, 0.375
