@@ -13,6 +13,17 @@ import re
 
 import pyarrow as pa
 
+import quail
+from helpers.oracle import Oracle, oracle_executor
+from helpers.sessions import CONFIG, TOKENIZER
+from quail.api.context import SessionContext
+from quail.builtins import LOGICAL_RULES, PHYSICAL_RULES, built_in_registry
+
+# Quail's logical rewrites, and the executor's ways to ask fewer rows
+QUAIL_RULES = ("merge_repeated_ai_calls", "derive",
+               "place_ai_nodes")
+EARLY_STOPS = ("should_stop_answers_early", "should_deduplicate",
+               "should_push_down_limit")
 NAMES = ["Acme", "acme", "Globex", "Hooli", "ACME corp", "Initech"]
 MACRO = re.compile(r"\b(IF|CL|SC|MP|EX|JN)(\d)\(")
 PAIR_TEXT = re.compile(r"\s*DOCUMENT 0:\n(.*)\n\nDOCUMENT 1:\n(.*)", re.S)
@@ -165,6 +176,34 @@ def tables(seed: int) -> dict[str, pa.Table]:
     return {"r": documents("r", 9), "t": documents("t", 7), "v": pa.table({
         "id": [f"v{index}" for index in range(len(names))], "name": names,
         "rid": [f"r{rng.randrange(11)}" for _ in names]})}
+
+
+def context(seed: int, optimized: bool):
+    """Return a session and its context over ``tables(seed)``, answered by ``truth``.
+
+    Args:
+        seed: The seed of the tables.
+        optimized: Whether Quail's rewrites and early stops are on.
+    """
+    registry = built_in_registry() if optimized else built_in_registry(
+        logical_rules=tuple(rule for rule in LOGICAL_RULES
+                            if rule not in QUAIL_RULES),
+        physical_rules=tuple(rule for rule in PHYSICAL_RULES
+                             if rule not in EARLY_STOPS))
+    session = quail.Session(CONFIG, tokenizer=TOKENIZER, registry=registry)
+    oracle = Oracle(truth=truth)
+    oracle.catalog = session.catalog
+    queried = SessionContext(
+        session, physical_executor=oracle_executor(oracle))
+    for name, table in tables(seed).items():
+        queried.register(name, quail.DocumentProvider.from_table(table, id_col="id"))
+    return session, queried
+
+
+def sorted_rows(table: pa.Table) -> list[tuple]:
+    """Return the table's rows in an order that ignores the query's."""
+    rows = zip(*(column.to_pylist() for column in table.columns))
+    return sorted(rows, key=repr)
 
 
 class Queries:

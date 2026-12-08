@@ -1,0 +1,14 @@
+[package]
+name = "quail-properties"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Ephyra property tests of Quail's generated AI queries"
+
+[workspace]
+
+[dependencies]
+ephyra = { git = "https://github.com/datadog-labs/ephyra", rev = "d39a4cfd46596fa921cd5526084b44ca78187368" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
