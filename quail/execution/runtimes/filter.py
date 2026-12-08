@@ -29,7 +29,7 @@ class FilterRuntime:
             return filter_scores(node, rows)
         sources = context.sources.get(columns_key(node.aliases[0]))
         return filter_scores(node, rows, tested_table(
-            node, rows, lambda name, ids: _read(name, ids, node, others, sources)))
+            node, rows, lambda name, ids: read_column(name, ids, node, others, sources)))
 
 
 def _filter_answer_table(node: Filter, rows: Rows, answers) -> pa.Table:
@@ -57,8 +57,19 @@ def tested_table(node, rows: Rows, read) -> pa.Table:
         for name in node.tested_columns})
 
 
-def _read(name: str, ids, node, others, sources):
-    """Read a column for documents from other operators' rows or the source table."""
+def read_column(name: str, ids, node, others, sources):
+    """Read a column for documents from other operators' rows or the source table.
+
+    Args:
+        name: The column.
+        ids: The documents' ids.
+        node: The Filter that tests the column.
+        others: The rows of the operators the Filter reads besides its own.
+        sources: The source table's columns, or None.
+
+    Raises:
+        KeyError: When no input holds the column.
+    """
     alias = node.aliases[0]
     for other in others:
         if name in other.column_names:

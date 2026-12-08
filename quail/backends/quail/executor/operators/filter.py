@@ -22,7 +22,11 @@ from quail.execution.metrics import NodeMetrics, NodeResult
 from quail.execution.precondition import condition_columns, earlier_terms
 from quail.execution.result import filter_answer_table
 from quail.execution.rows import Rows
-from quail.execution.runtimes.filter import filter_scores, tested_table
+from quail.execution.runtimes.filter import (
+    filter_scores,
+    read_column,
+    tested_table,
+)
 from quail.physical import AiFilter
 from quail.progress import answer_sink
 
@@ -226,13 +230,17 @@ class ConditionGate(SingleNodeOperator):
         source = next(operator for operator in reversed(chain)
                       if any(member.node_id == source_id
                              for member in operator.nodes))
+        others = tuple(found for found in region.node_inputs(node).values()
+                       if isinstance(found, Rows))
         return cls(node, _producers(node.tested_columns, chain), source,
                    region.context.sources.get(columns_key(node.aliases[0])),
-                   region.document_ids)
+                   region.document_ids, others)
 
-    def __init__(self, node, producers, source, columns, document_ids=None):
+    def __init__(self, node, producers, source, columns, document_ids=None,
+                 others=()):
         self.node = node
         self.document_ids = document_ids
+        self.others = others
         self.finished = []
         self.producers = producers
         self.source = source
@@ -259,12 +267,11 @@ class ConditionGate(SingleNodeOperator):
             positions = self.positions[id(operator)]
             return operator.tested_values(name, [positions[document]
                                                  for document in documents])
-        if self.columns is None or name not in self.columns.column_names:
-            raise KeyError(f"{self.node.node_id!r} reads {name!r}, which no "
-                           f"operator computes and the scan does not hold")
-        if len(documents) == 1:
-            return self.columns.column(name).slice(documents[0], 1)
-        return pc.take(self.columns.column(name), pa.array(documents, pa.int64()))
+        if self.columns is not None and name in self.columns.column_names:
+            if len(documents) == 1:
+                return self.columns.column(name).slice(documents[0], 1)
+            return pc.take(self.columns.column(name), pa.array(documents, pa.int64()))
+        return read_column(name, arrow_ids(documents), self.node, self.others, None)
 
     def decide(self, keys):
         """Test the documents of keys together; return the keys kept.

@@ -717,3 +717,98 @@ rows 6
   r5, FALSE, NULL
 """)
     assert set(_chains(caplog)) == {"pass group (2 questions)"}
+
+
+def test_a_condition_reads_an_answer_an_earlier_pipeline_wrote():
+    assert_transcript(_transcript(
+        f"SELECT r.id FROM reviews r WHERE {KIND} AND "
+        "(AI_MAP(r.body, 'Summarize.', 16) = 'summary r0' "
+        "OR length(AI_MAP(r.body, 'Other.', 16)) > 10)"), """\
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('kind: {0}', r.body)) AND
+    (AI_MAP(r.body, 'Summarize.', 16) = 'summary r0' OR length(AI_MAP(r.body, 'Other.',
+    16)) > 10) ---
+plan
+  __quail_column_2 = ai_map(r.body, 'Other.', Int64(16))
+  __quail_column_1 = ai_map(r.body, 'Summarize.', Int64(16))
+  __quail_answer_1 = ai_filter('kind: {0}', r.body), inline_predicate: __quail_answer_1,
+      returns: []
+asked 15 of 12
+  'Other.': r0 'summary r0', r1 'summary r1', r2 'summary r2', r3 'summary r3', r4
+      'summary r4', r5 'summary r5'
+  'kind: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
+  'Summarize.': r0 'summary r0', r2 'summary r2', r4 'summary r4'
+rows 1
+  r0
+""")
+
+
+def test_an_ai_filter_and_its_negation_in_a_join_return_no_rows():
+    assert_transcript(_transcript(
+        f"SELECT r.id FROM reviews r JOIN reviews s ON s.id = {TONE} "
+        f"AND NOT (AI_MAP(r.body, 'Summarize.', 16) = 'x' OR {KIND}) "
+        f"WHERE {KIND}"), """\
+--- SELECT r.id FROM reviews r JOIN reviews s ON s.id = AI_CLASSIFY(PROMPT('tone: {0}',
+    r.body), ['a', 'b']) AND NOT (AI_MAP(r.body, 'Summarize.', 16) = 'x' OR
+    AI_FILTER(PROMPT('kind: {0}', r.body))) WHERE AI_FILTER(PROMPT('kind: {0}', r.body))
+    ---
+plan
+  __quail_answer_1 = ai_filter('kind: {0}', r.body), inline_predicate: __quail_answer_1,
+      returns: []
+  __quail_call_3 = ai_filter('kind: {0}', r.body), inline_predicate: NOT __quail_call_3,
+      returns: []
+  __quail_call_2 = ai_map(r.body, 'Summarize.', Int64(16)), inline_predicate:
+      __quail_call_2 != 'x'
+  __quail_call_1 = ai_classify('tone: {0}', r.body, make_array('a', 'b'))
+asked 6 of 12
+  'kind: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
+rows 0
+""")
+
+
+def test_a_guarded_extraction_reads_the_rows_an_ai_join_repeats():
+    one_row = _answers()
+
+    def answer(asked, prompt, rows):
+        if len(rows) == 2:
+            return rows[0] <= rows[1]
+        return one_row(asked, prompt, rows)
+
+    with Transcripts({"reviews": REVIEWS}, answer) as runs:
+        assert_transcript(runs.query(
+            "SELECT r.id, s.id FROM reviews r LEFT JOIN reviews s "
+            "ON AI_FILTER(PROMPT('pair: {0} {1}', r.body, s.body)) "
+            f"WHERE (({EXTRACT}['w'] IS NULL AND {KIND}) OR r.long) "
+            f"AND NOT {LONG}"), """\
+--- SELECT r.id, s.id FROM reviews r LEFT JOIN reviews s ON AI_FILTER(PROMPT('pair: {0}
+    {1}', r.body, s.body)) WHERE ((AI.EXTRACT(r.body, {'w': 'Which word?'})['w'] IS NULL
+    AND AI_FILTER(PROMPT('kind: {0}', r.body))) OR r.long) AND NOT
+    AI_FILTER(PROMPT('long: {0}', r.body)) ---
+plan
+  __quail_call_1 = ai_filter('kind: {0}', __quail_rows_0.column_1)
+  __quail_column_1 = ai_extract(__quail_rows_0.column_1, named_struct('w', 'Which
+      word?')), precondition: NOT __quail_rows_0.column_2 IS TRUE, returns:
+      [__quail_column_1]
+  __quail_answer_2 = ai_filter('long: {0}', __quail_rows_0.column_1), inline_predicate:
+      NOT __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter('pair: {0} {1}', __quail_outer_l3.__quail_outer_column_1,
+      __quail_outer_r3.__quail_outer_column_4), inline_predicate: __quail_answer_1,
+      returns: []
+asked 46 of 81
+  'pair: {0} {1}': r0+r0 TRUE, r0+r1 TRUE, r0+r2 TRUE, r0+r3 TRUE, r0+r4 TRUE, r0+r5
+      TRUE, r1+r0 FALSE, r1+r1 TRUE, r1+r2 TRUE, r1+r3 TRUE, r1+r4 TRUE, r1+r5 TRUE,
+      r2+r0 FALSE, r2+r1 FALSE, r2+r2 TRUE, r2+r3 TRUE, r2+r4 TRUE, r2+r5 TRUE, r3+r0
+      FALSE, r3+r1 FALSE, r3+r2 FALSE, r3+r3 TRUE, r3+r4 TRUE, r3+r5 TRUE, r4+r0 FALSE,
+      r4+r1 FALSE, r4+r2 FALSE, r4+r3 FALSE, r4+r4 TRUE, r4+r5 TRUE, r5+r0 FALSE, r5+r1
+      FALSE, r5+r2 FALSE, r5+r3 FALSE, r5+r4 FALSE, r5+r5 TRUE
+  'long: {0}': r0 FALSE, r1 FALSE, r2 TRUE, r3 TRUE, r4 TRUE, r5 FALSE
+  'Which word?': r1 'b1'
+  'kind: {0}': r0 TRUE, r1 FALSE, r5 FALSE
+rows 7
+  r0, r0
+  r0, r1
+  r0, r2
+  r0, r3
+  r0, r4
+  r0, r5
+  r5, r5
+""")

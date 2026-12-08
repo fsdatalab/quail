@@ -183,14 +183,16 @@ def filter_stages(question_ids, readout, frames=True) -> list:
 
     The preamble common to every question is written into the
     document's KV once, at the first stage; each stage's suffix is its
-    question past the preamble. With frames=False, for a mask that
-    keeps no question KV, nothing is written and each suffix is its
-    whole question.
+    question past the preamble. The preamble leaves every question a
+    token to write, so two stages may ask one question. With
+    frames=False, for a mask that keeps no question KV, nothing is
+    written and each suffix is its whole question.
 
     Raises:
-        ValueError: A question has no tokens past the shared preamble.
+        ValueError: A question has no tokens.
     """
     p = shared_preamble_tokens(question_ids) if frames else 0
+    p = max(0, min(p, min(len(question) for question in question_ids) - 1))
     frame = list(question_ids[0][:p])
     stages = []
     for index, question in enumerate(question_ids):
