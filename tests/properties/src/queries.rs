@@ -20,7 +20,6 @@ impl Table {
             Table::T => "t",
         }
     }
-
 }
 
 /// The expression an AI call reads from a table.

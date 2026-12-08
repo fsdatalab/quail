@@ -37,7 +37,12 @@ impl Server {
     fn start() -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut child = Command::new("uv")
-            .args(["run", "--no-sync", "python", "tests/helpers/query_server.py"])
+            .args([
+                "run",
+                "--no-sync",
+                "python",
+                "tests/helpers/query_server.py",
+            ])
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
