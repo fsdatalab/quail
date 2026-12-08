@@ -12,7 +12,7 @@ from helpers.sessions import CONFIG, TOKENIZER
 
 import quail
 
-AI_IF = "AI_FILTER(PROMPT('q: {0}', r.body))"
+AI_IF = "AI_FILTER(r.body, 'q:')"
 # the model keeps every review but r1
 ORACLE = Oracle(filters=lambda alias, document, position: document != 1,
                 labels=lambda spec, ids: "a")
@@ -47,7 +47,8 @@ SQL_AROUND_AI_FUNCTIONS = [
     (f"SELECT r.id FROM reviews r WHERE {AI_IF} INTERSECT "
      "SELECT r.id FROM reviews r WHERE r.stars > 3 ORDER BY 1",
      [("r0",), ("r2",)]),
-    ("SELECT r.id, CASE WHEN AI.CLASSIFY(PROMPT('t: {0}', r.body), ['a', 'b']) "
+    ("SELECT r.id, CASE WHEN AI.CLASSIFY(r.body, ['a', 'b'], {'task_description': "
+     "'t:'}) "
      "= 'a' THEN 1 ELSE 0 END AS f FROM reviews r ORDER BY r.id",
      [("r0", 1), ("r1", 1), ("r2", 1)]),
     # DataFusion's optimizer replaces LIMIT 0 with no rows; no model runs
@@ -74,7 +75,7 @@ def test_an_or_of_two_model_calls_and_a_column_test_returns_the_rows_any_accepts
 
 
 def test_an_or_of_a_score_comparison_runs_in_datafusion(session):
-    score = "AI.SCORE(PROMPT('s: {0}', r.body)) > 0.5"
+    score = "AI.SCORE(r.body, 's:') > 0.5"
     query = session.sql(
         f"SELECT r.id FROM reviews r WHERE {score} OR r.stars > 3 ORDER BY r.id")
     rows = finish(query, ORACLE).collect().to_pylist()
@@ -84,14 +85,16 @@ def test_an_or_of_a_score_comparison_runs_in_datafusion(session):
 def test_a_limit_above_a_datafusion_projection_stops_at_its_rows(session):
     # DataFusion runs the CASE, and pushes the LIMIT into the region below
     query = session.sql(
-        "SELECT r.id, CASE WHEN AI.CLASSIFY(PROMPT('t: {0}', r.body), ['a', 'b']) "
+        "SELECT r.id, CASE WHEN AI.CLASSIFY(r.body, ['a', 'b'], {'task_description': "
+        "'t:'}) "
         "= 'a' THEN 1 ELSE 0 END AS f FROM reviews r LIMIT 2")
     assert finish(query, ORACLE).collect().num_rows == 2
 
 
 def test_a_region_returns_a_document_column_beside_an_ai_answer(session):
     query = session.sql(
-        "SELECT r.id, r.stars, AI.CLASSIFY(PROMPT('t: {0}', r.body), ['a', 'b']) "
+        "SELECT r.id, r.stars, AI.CLASSIFY(r.body, ['a', 'b'], {'task_description': "
+        "'t:'}) "
         "AS kind FROM reviews r")
     assert "Projection: r.id, r.stars, kind" in query.logical
     assert "HashJoinExec" not in query.explain()
@@ -109,7 +112,7 @@ def test_an_ai_join_returns_each_matching_pair_once_with_both_tables_columns(
     monkeypatch.setenv("DATAFUSION_OPTIMIZER_ENABLE_DYNAMIC_FILTER_PUSHDOWN", "true")
     query = session.sql(
         "SELECT r.id, r.stars, p.id, p.text FROM reviews r JOIN products p "
-        "ON AI_FILTER(PROMPT('m {0} {1}', r.body, p.text)) ORDER BY r.id, p.id")
+        "ON AI_FILTER(r.body, p.text, 'm {0} {1}') ORDER BY r.id, p.id")
     oracle = Oracle(joins=lambda node, assignment: assignment["r"] != 1)
     rows = finish(query, oracle).to_rows()
     assert rows == [("r0", 5, "p0", "x"), ("r0", 5, "p1", "y"),
@@ -136,7 +139,7 @@ def test_outer_ai_joins_preserve_unmatched_rows_after_the_complete_on_predicate(
     for join_type, accepted in OUTER_JOINS:
         query = session.sql(
             f"SELECT r.id, p.id FROM reviews r {join_type} JOIN products p "
-            "ON r.pid = p.id AND AI.IF(PROMPT('m {0} {1}', r.body, p.text))")
+            "ON r.pid = p.id AND AI.IF(r.body, p.text, 'm {0} {1}')")
         oracle = Oracle(joins=lambda *_, accepted=accepted: accepted,
                         filters=lambda *_, accepted=accepted: accepted)
         rows = finish(query, oracle).to_rows()
@@ -169,8 +172,8 @@ def test_a_join_requires_every_conjunctive_ai_on_predicate(session):
         query = session.sql(
             f"SELECT r.id, p.id FROM reviews r {join_type} JOIN products p "
             "ON r.pid = p.id "
-            "AND AI.IF(PROMPT('first {0} {1}', r.body, p.text)) "
-            "AND AI.IF(PROMPT('second {0} {1}', r.body, p.text))")
+            "AND AI.IF(r.body, p.text, 'first {0} {1}') "
+            "AND AI.IF(r.body, p.text, 'second {0} {1}')")
         for first in (True, False):
             for second in (True, False):
                 rows = finish(query, ConjunctiveOracle(first, second)).to_rows()
@@ -183,7 +186,7 @@ def test_a_full_ai_join_does_not_match_null_on_keys(session):
     query = session.sql(
         "SELECT r.id, p.id FROM reviews r FULL JOIN products p "
         "ON NULLIF(r.pid, 'p0') = p.id "
-        "AND AI.IF(PROMPT('m {0} {1}', r.body, p.text))")
+        "AND AI.IF(r.body, p.text, 'm {0} {1}')")
     oracle = Oracle(joins=lambda node, assignment: True,
                     filters=lambda alias, document, position: True)
     rows = finish(query, oracle).to_rows()
@@ -199,7 +202,7 @@ def test_outer_ai_joins_preserve_duplicate_input_rows_and_null_columns(session):
             f"{join_type} JOIN "
             "(SELECT 'partner' AS body, CAST(NULL AS VARCHAR) AS tag "
             "FROM products) r "
-            "ON AI.IF(PROMPT('m {0} {1}', l.body, r.body))")
+            "ON AI.IF(l.body, r.body, 'm {0} {1}')")
         oracle = Oracle(joins=lambda *_, accepted=accepted: accepted,
                         filters=lambda *_, accepted=accepted: accepted)
         rows = finish(query, oracle).to_rows()
@@ -223,7 +226,7 @@ def test_outer_ai_on_keeps_duplicate_keys_but_does_not_match_null_keys(session):
             f"{join_type} JOIN "
             "(SELECT 'partner' AS body, CASE WHEN id = 'p1' THEN NULL ELSE 'key' "
             "END AS key FROM products) r "
-            "ON l.key = r.key AND AI.IF(PROMPT('m {0} {1}', l.body, r.body))")
+            "ON l.key = r.key AND AI.IF(l.body, r.body, 'm {0} {1}')")
         oracle = Oracle(joins=lambda *_, accepted=accepted: accepted,
                         filters=lambda *_, accepted=accepted: accepted)
         rows = finish(query, oracle).to_rows()

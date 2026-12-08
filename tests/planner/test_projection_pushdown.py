@@ -39,7 +39,7 @@ def test_projected_results_token_reuse_and_join_projection(tmp_path):
     truth = {"r": {"q:": [1, 0, 1]}}
     query = session.sql(
         "SELECT r.stars, r.id FROM reviews r WHERE "
-        "AI_FILTER(PROMPT('q: {0}', r.review))")
+        "AI_FILTER(r.review, 'q:')")
 
     result = _run(query, make_executor(truth))
 
@@ -54,7 +54,7 @@ def test_projected_results_token_reuse_and_join_projection(tmp_path):
 
     later = session.sql(
         "SELECT r.stars, r.review FROM reviews r WHERE "
-        "AI_FILTER(PROMPT('q: {0}', r.review))")
+        "AI_FILTER(r.review, 'q:')")
     second = _run(later, make_executor(truth))
     assert sorted(second.to_rows()) == [(3, "fine one"), (5, "good one")]
     assert _token_buffer(later.token_inputs()["r"]) == tokenized
@@ -63,12 +63,12 @@ def test_projected_results_token_reuse_and_join_projection(tmp_path):
 
     text = _run(session.sql(
         "SELECT r.review FROM reviews r WHERE "
-        "AI_FILTER(PROMPT('q: {0}', r.review))"), make_executor(truth))
+        "AI_FILTER(r.review, 'q:')"), make_executor(truth))
     assert text.to_rows() == [("bad one",)]
 
     everything = session.sql(
         "SELECT * FROM reviews r WHERE "
-        "AI_FILTER(PROMPT('q: {0}', r.review))")
+        "AI_FILTER(r.review, 'q:')")
     star = _run(everything, make_executor(truth))
     assert star.columns == ["r.id", "r.review", "r.stars", "r.wide"]
     assert star.to_rows() == [("r1", "bad one", 1, "y" * 50)]
@@ -85,8 +85,8 @@ def test_projected_results_token_reuse_and_join_projection(tmp_path):
     join_truth = {("r", "p"): even_sum, ("p", "r"): even_sum}
     query = session.sql(
         "SELECT r.id, p.asin FROM reviews r JOIN products p ON "
-        "AI_FILTER(PROMPT('m {0} {1}', r.review, p.description)) "
-        "WHERE AI_FILTER(PROMPT('q: {0}', r.review))")
+        "AI_FILTER(r.review, p.description, 'm {0} {1}') "
+        "WHERE AI_FILTER(r.review, 'q:')")
     result = _run(query, make_executor(truth, join_truth))
     assert sorted(result.to_rows()) == [("r0", "p0"), ("r2", "p0")]
     assert result.count() == 2
@@ -108,15 +108,15 @@ def _pair_session():
 
 JOIN_SQL = """
     SELECT r.id, p.asin FROM reviews r
-    JOIN products p ON AI_FILTER(PROMPT('same {0} {1}', r.review, p.description))
+    JOIN products p ON AI_FILTER(r.review, p.description, 'same {0} {1}')
 """
 
 LABELLED_JOIN_SQL = """
     SELECT r.id, p.asin,
-           AI.CLASSIFY(PROMPT('topic of {0}', r.review), ['a', 'b']) AS topic
+           AI.CLASSIFY(r.review, ['a', 'b'], {'task_description': 'topic of'}) AS topic
     FROM reviews r
-    JOIN products p ON AI_FILTER(PROMPT('same {0} {1}', r.review, p.description))
-    WHERE AI.CLASSIFY(PROMPT('topic of {0}', r.review), ['a', 'b']) IN ('a')
+    JOIN products p ON AI_FILTER(r.review, p.description, 'same {0} {1}')
+    WHERE AI.CLASSIFY(r.review, ['a', 'b'], {'task_description': 'topic of'}) IN ('a')
 """
 
 

@@ -185,8 +185,8 @@ computes both answers before `GROUP BY` averages the yes answers per year:
 QUERY = """
 WITH answers AS (
   SELECT p.menu_id,
-         AI.IF(PROMPT('Does this menu sell beer, wine, or liquor to drink? Dishes cooked with wine or liqueur do not count. {0}', p.image)) AS sells_drinks,
-         AI.IF(PROMPT('Does this menu mention a war, rationing, or a meatless or wheatless day? {0}', p.image)) AS mentions_war
+         AI.IF(p.image, 'Does this menu sell beer, wine, or liquor to drink? Dishes cooked with wine or liqueur do not count.') AS sells_drinks,
+         AI.IF(p.image, 'Does this menu mention a war, rationing, or a meatless or wheatless day?') AS mentions_war
   FROM pages p)
 SELECT m.year, COUNT(*) AS menus,
        ROUND(AVG(CASE WHEN a.sells_drinks THEN 1.0 ELSE 0.0 END), 3) AS drinks,

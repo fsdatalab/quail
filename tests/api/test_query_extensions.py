@@ -60,7 +60,7 @@ def test_query_scans_provider_and_preserves_extension_objects(
         "documents", quail.DocumentProvider.from_parquet(path, id_col="id")
     )
     response = session.sql(
-        "SELECT d.id FROM documents d WHERE AI_FILTER(PROMPT('keep {0}', d.body))"
+        "SELECT d.id FROM documents d WHERE AI_FILTER(d.body, 'keep')"
     ).run()
     materialized = quail.QueryResult.from_table(response.collect(), response.report)
     materialized.plan = response.plan

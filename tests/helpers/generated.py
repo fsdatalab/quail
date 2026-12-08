@@ -67,15 +67,15 @@ PLAIN = {
         f"(({_weight_sql(left)} + {_weight_sql(right)} + {key}) % 3 = 0)",
 }
 AI = {
-    "IF": lambda key, expr: f"AI.IF(PROMPT('q{key}: {{0}}', {expr}))",
+    "IF": lambda key, expr: f"AI.IF({expr}, 'q{key}:')",
     "CL": lambda key, expr:
-        f"AI.CLASSIFY(PROMPT('q{key}: {{0}}', {expr}), ['a', 'b', 'c'])",
-    "SC": lambda key, expr: f"AI.SCORE(PROMPT('q{key}: {{0}}', {expr}))",
+        f"AI.CLASSIFY({expr}, ['a', 'b', 'c'], {{'task_description': 'q{key}:'}})",
+    "SC": lambda key, expr: f"AI.SCORE({expr}, 'q{key}:')",
     "MP": lambda key, expr: f"AI.MAP({expr}, 'q{key}: name it', 16)",
     "EX": lambda key, expr:
         f"AI.EXTRACT({expr}, {{'f{key}': 'q{key}: which'}})['f{key}']",
     "JN": lambda key, left, right:
-        f"AI.IF(PROMPT('q{key}: {{0}} {{1}}', {left}, {right}))",
+        f"AI.IF({left}, {right}, 'q{key}: {{0}} {{1}}')",
 }
 
 

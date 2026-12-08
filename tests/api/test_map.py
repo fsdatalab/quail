@@ -133,16 +133,15 @@ def test_a_map_instruction_keeps_the_braces_of_a_json_example(session):
 def test_a_map_writes_only_the_documents_the_filter_before_it_keeps():
     assert_transcript(_transcript(
         f"SELECT r.id, AI.MAP(r.body, '{SUMMARY}', 64) AS summary FROM reviews r "
-        "WHERE AI_FILTER(PROMPT('Negative? {0}', r.body)) ORDER BY r.id LIMIT 1"), """\
+        "WHERE AI_FILTER(r.body, 'Negative?') ORDER BY r.id LIMIT 1"), """\
 --- SELECT r.id, AI.MAP(r.body, 'Summarize the review in one sentence.', 64) AS summary
-    FROM reviews r WHERE AI_FILTER(PROMPT('Negative? {0}', r.body)) ORDER BY r.id LIMIT
-    1 ---
+    FROM reviews r WHERE AI_FILTER(r.body, 'Negative?') ORDER BY r.id LIMIT 1 ---
 plan
   summary = ai_map(r.body, 'Summarize the review in one sentence.', Int64(64))
-  __quail_answer_1 = ai_filter('Negative? {0}', r.body), inline_predicate:
-      __quail_answer_1, returns: []
+  __quail_answer_1 = ai_filter(r.body, 'Negative?'), inline_predicate: __quail_answer_1,
+      returns: []
 asked 5 of 5
-  'Negative? {0}': r1 FALSE, r2 TRUE, r3 TRUE
+  'Negative?': r1 FALSE, r2 TRUE, r3 TRUE
   'Summarize the review in one sentence.': r2 'summarize r2', r3 'summarize r3'
 rows 1, in order
   r2, 'summarize r2'
@@ -153,7 +152,7 @@ def test_a_map_shares_the_pipeline_of_the_filter_or_classification_before_it(
         session):
     query = session.sql(
         f"SELECT r.id, AI.MAP(r.body, '{SUMMARY}', 64) AS summary FROM reviews r "
-        f"WHERE AI_FILTER(PROMPT('Is this review negative?\\n\\n{{0}}', r.body)) "
+        f"WHERE AI_FILTER(r.body, 'Is this review negative?') "
         f"ORDER BY r.id LIMIT 1")
     plan = query.plan()
     (node,) = _maps(plan)
@@ -162,8 +161,8 @@ def test_a_map_shares_the_pipeline_of_the_filter_or_classification_before_it(
     assert [member.node_id for member in plan.graph.pipelines()[
         filter_id]] == [filter_id, node.node_id]
     query = session.sql(
-        "SELECT r.id, AI.CLASSIFY(PROMPT('What is the tone?\\n\\n{0}', r.body), "
-        f"ARRAY['positive', 'negative']) AS tone, "
+        "SELECT r.id, AI.CLASSIFY(r.body, ARRAY['positive', 'negative'], "
+        "{'task_description': 'What is the tone?'}) AS tone, "
         f"AI.MAP(r.body, '{SUMMARY}', 64) AS summary FROM reviews r")
     plan = query.plan()
     (node,) = _maps(plan)
@@ -194,7 +193,7 @@ def test_the_planner_may_map_only_the_documents_a_join_keeps(session):
     query = session.sql(
         f"SELECT r.id, f.id, AI.MAP(r.body, '{SUMMARY}', 32) AS summary "
         "FROM reviews r JOIN films f ON "
-        "AI_FILTER(PROMPT('Is review {0} about film {1}?', r.body, f.plot))")
+        "AI_FILTER(r.body, f.plot, 'Is review {0} about film {1}?')")
     # as written the map runs below the join, on every review; the
     # placement rule also offers it above the join, like a classification
     written, lifted = placements(query.operators)
@@ -263,10 +262,11 @@ def test_a_plain_test_of_a_map_follows_it_in_its_pipeline(session):
 
 
 COLUMN_OPERATORS = [
-    ("label", "AI.CLASSIFY(PROMPT('Topic? {0}', r.body), ARRAY['a', 'b'])", ""),
+    ("label",
+     "AI.CLASSIFY(r.body, ARRAY['a', 'b'], {'task_description': 'Topic?'})", ""),
     ("extract", "AI.EXTRACT(r.body, {'topic': 'Topic?'})", "['topic']"),
     ("map", "AI.MAP(r.body, 'Topic?', 16)", ""),
-    ("features", "AI.SAE_FEATURES(PROMPT('Topic? {0}', r.body), {'pooling': 'last'})",
+    ("features", "AI.SAE_FEATURES(r.body, 'Topic?', {'pooling': 'last'})",
      ""),
 ]
 

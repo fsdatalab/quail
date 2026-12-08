@@ -29,10 +29,10 @@ REVIEWS = pa.table({"id": [f"r{index}" for index in range(2 * len(BODIES))],
                     "body": BODIES * 2})
 PAIRS_SQL = (
     "SELECT a.id, b.id FROM reviews a JOIN reviews b "
-    "ON AI_FILTER(PROMPT('Do both reviews praise the movie?\n{0}\n{1}', "
-    "a.body, b.body)) WHERE a.id <> b.id")
+    "ON AI_FILTER(a.body, b.body, 'Do both reviews praise the movie?\n{0}\n{1}') "
+    "WHERE a.id <> b.id")
 NEXT_SQL = ("SELECT r.id FROM reviews r WHERE "
-            "AI_FILTER(PROMPT('Does the review praise the movie?\n{0}', r.body)) "
+            "AI_FILTER(r.body, 'Does the review praise the movie?') "
             "LIMIT 5")
 
 

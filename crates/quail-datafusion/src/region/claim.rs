@@ -150,7 +150,9 @@ fn without_probabilities(call: &Expr) -> Option<(Expr, Expr)> {
     let Expr::ScalarFunction(unfolded) = crate::functions::options::unfolded(call.clone()) else {
         return None;
     };
-    let Some(Expr::ScalarFunction(config)) = unfolded.args.get(2) else {
+    let Some(Expr::ScalarFunction(config)) =
+        unfolded.args.last().filter(|_| unfolded.args.len() > 2)
+    else {
         return None;
     };
     if config.name() != "named_struct" {
@@ -173,7 +175,8 @@ fn without_probabilities(call: &Expr) -> Option<(Expr, Expr)> {
         return None;
     }
     let mut args = unfolded.args.clone();
-    args[2] = Expr::ScalarFunction(ScalarFunction::new_udf(Arc::clone(&config.func), options));
+    *args.last_mut()? =
+        Expr::ScalarFunction(ScalarFunction::new_udf(Arc::clone(&config.func), options));
     let pruned = Expr::ScalarFunction(ScalarFunction::new_udf(Arc::clone(&unfolded.func), args));
     Some((Expr::ScalarFunction(unfolded), pruned))
 }
@@ -542,7 +545,7 @@ fn computed_arguments(node: &AiNode) -> Result<Option<LogicalPlan>> {
         )));
     }
     let written = Projection::try_new(exprs, Arc::new(node.inputs()[0].clone()))?;
-    let computed = crate::rules::lower::precompute_prompt_arguments(written.clone())?;
+    let computed = crate::rules::lower::precompute_documents(written.clone())?;
     if computed == written {
         return Ok(None);
     }

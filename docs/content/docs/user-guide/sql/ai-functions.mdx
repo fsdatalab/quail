@@ -7,9 +7,8 @@ a row and returns the model's answer as a SQL value.
 
 | Function | Description |
 | --- | --- |
-| [`PROMPT(template, value, ...)`](#prompttemplate-value-) | `PROMPT` builds the text the model reads. |
-| [`AI.IF(prompt[, options])`](#aiifprompt-options) | `AI.IF` returns `TRUE` when the model answers yes to the prompt. |
-| [`AI.SCORE(prompt[, options])`](#aiscoreprompt-options) | `AI.SCORE` returns a number from 0 to 1; a higher number is a stronger yes. |
+| [`AI.IF(input, instruction[, options])`](#aiifinput-instruction-options) | `AI.IF` returns `TRUE` when the model answers yes to the instruction. |
+| [`AI.SCORE(input, instruction[, options])`](#aiscoreinput-instruction-options) | `AI.SCORE` returns a number from 0 to 1; a higher number is a stronger yes. |
 | [`AI.CLASSIFY(input, categories[, options])`](#aiclassifyinput-categories-options) | `AI.CLASSIFY` returns the one label from `categories` the model chooses. |
 | [`AI.EXTRACT(input, questions)`](#aiextractinput-questions) | `AI.EXTRACT` returns each question's answer as text copied from the document. |
 | [`AI.EXTRACT_SPAN(input, questions)`](#aiextract_spaninput-questions) | `AI.EXTRACT_SPAN` returns the position of each `AI.EXTRACT` answer in the document. |
@@ -17,7 +16,7 @@ a row and returns the model's answer as a SQL value.
 | [`AI.PARSE_DOCUMENT(document)`](#aiparse_documentdocument) | `AI.PARSE_DOCUMENT` returns the text a PDF stores, for other AI functions to read. |
 | [`AI.PDF_PAGES(pdf[, longest_edge[, first[, last]]])`](#aipdf_pagespdf-longest_edge-first-last) | `AI.PDF_PAGES` returns each page of a PDF in a range as a PNG image. |
 | [`AI.IMAGE(image, longest_edge)`](#aiimageimage-longest_edge) | `AI.IMAGE` returns an image shrunk so its longer side is at most `longest_edge` pixels. |
-| [`AI.SAE_FEATURES(prompt, options)`](#aisae_featuresprompt-options) | `AI.SAE_FEATURES` returns the model's strongest internal features for the prompt. |
+| [`AI.SAE_FEATURES(input, instruction, options)`](#aisae_featuresinput-instruction-options) | `AI.SAE_FEATURES` returns the model's strongest internal features for the document and instruction. |
 | [`HINT(condition, options)`](#hintcondition-options) | `HINT` returns `condition` and tells Quail what fraction of rows pass. |
 
 ## Example tables
@@ -65,42 +64,51 @@ shows how DataFusion operators affect AI calls and model work.
 
 ## Functions
 
-### `PROMPT(template, value, ...)`
+### Inputs and instructions
 
 ```sql
 SELECT r.id
 FROM reviews r
-WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body));
+WHERE AI.IF(r.body, 'Does the review discuss the ending?');
 ```
 
-| | |
-| --- | --- |
-| **Description** | `PROMPT` builds the text the model reads: the template with each placeholder replaced by a value. `{0}` is the first value after the template, and `{1}` is the second. Every value needs a placeholder. |
-| **Use in SQL** | Use `PROMPT` as the input to `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, or `AI.SAE_FEATURES`. `PROMPT` does not return a result column by itself. |
-| **Result** | `(1)`, `(2)` |
-| **Values** | Columns of one table form one document, and one column may appear twice. Columns of two tables form a pair; see [Joining](#joining). |
+Result: `(1)`, `(2)`.
 
-### `AI.IF(prompt[, options])`
+Every AI function takes its input first: the document column the model
+reads. `AI.IF`, `AI.SCORE`, `AI.MAP`, and `AI.SAE_FEATURES` take an
+instruction next, a string literal with the question or task. Quail
+builds the text the model reads: the document, then the instruction.
+
+- `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, and `AI.SAE_FEATURES` accept
+  several input columns before the instruction, such as
+  `AI.IF(r.title, r.body, 'Does the title fit the review?')`.
+- Columns of one table form one document. Columns of two tables form a
+  pair; see [Joining](#joining).
+- An instruction over several inputs can name an input by its position:
+  `{0}` is the first input and `{1}` is the second. An instruction over
+  one input takes no placeholder.
+
+### `AI.IF(input, instruction[, options])`
 
 ```sql
 SELECT r.id
 FROM reviews r
-WHERE AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body));
+WHERE AI.IF(r.body, 'Does the reviewer ask for a refund?');
 ```
 
 | | |
 | --- | --- |
-| **Description** | `AI.IF` returns `TRUE` when the model answers yes to the prompt, and `FALSE` when the model answers no. `WHERE AI.IF(...)` keeps the rows with a yes; `WHERE NOT AI.IF(...)` keeps the rows with a no. |
+| **Description** | `AI.IF` returns `TRUE` when the model answers yes to the instruction, and `FALSE` when the model answers no. `WHERE AI.IF(...)` keeps the rows with a yes; `WHERE NOT AI.IF(...)` keeps the rows with a no. |
 | **Use in SQL** | Use `AI.IF` in `SELECT`, `WHERE`, `JOIN ... ON`, `HAVING`, `CASE`, or any other Boolean expression. |
 | **Result** | `(3)` |
 | **Alias** | `AI_FILTER` |
 | **Options** | `selectivity`, `anchor`; see [Options](#options). |
 
-### `AI.SCORE(prompt[, options])`
+### `AI.SCORE(input, instruction[, options])`
 
 ```sql
 SELECT r.id,
-       AI.SCORE(PROMPT('Does the reviewer ask for a refund? {0}', r.body)) AS refund
+       AI.SCORE(r.body, 'Does the reviewer ask for a refund?') AS refund
 FROM reviews r;
 ```
 
@@ -126,7 +134,7 @@ FROM reviews r;
 | **Use in SQL** | Use `AI.CLASSIFY` in `SELECT`. Compare the label in `WHERE`, `JOIN ... ON`, or `HAVING`. Use the label in `GROUP BY`, `ORDER BY`, or an aggregate function. |
 | **Result** | `(1, 'positive')`, `(2, 'negative')`, `(3, 'mixed')` |
 | **Alias** | `AI_CLASSIFY` |
-| **input** | A text column, or a `PROMPT` over one document or a pair. |
+| **input** | A text column, or one column from each table of a pair. |
 | **categories** | A list of at least two labels. Two labels must differ by more than letter case. A label can carry a description of at most 25 words; give every label a description or none: `[{'label': 'refund', 'description': 'asks for money back'}, ...]`. |
 | **Options** | `selectivity`, `task_description`, `probabilities`; see [Options](#options). |
 
@@ -224,8 +232,8 @@ FROM (SELECT f.path, UNNEST(AI.PDF_PAGES(f.pdf)) AS u
 ```sql
 SELECT r.id
 FROM receipts r
-WHERE AI.IF(PROMPT('Is this receipt''s total over 100,000 rupiah? {0}',
-                   AI.IMAGE(r.image, 1024)));
+WHERE AI.IF(AI.IMAGE(r.image, 1024),
+            'Is this receipt''s total over 100,000 rupiah?');
 ```
 
 | | |
@@ -236,11 +244,11 @@ WHERE AI.IF(PROMPT('Is this receipt''s total over 100,000 rupiah? {0}',
 | **image** | A `BINARY` column of PNG or JPEG images. |
 | **longest_edge** | An integer literal, in pixels, from 1 to 8192. |
 
-### `AI.SAE_FEATURES(prompt, options)`
+### `AI.SAE_FEATURES(input, instruction, options)`
 
 ```sql
 SELECT r.id,
-       AI.SAE_FEATURES(PROMPT('{0} What does the reviewer want?', r.body),
+       AI.SAE_FEATURES(r.body, 'What does the reviewer want?',
                        {'pooling': 'last'}) AS features
 FROM reviews r;
 ```
@@ -251,8 +259,8 @@ FROM reviews r;
 | **Use in SQL** | Use `AI.SAE_FEATURES` in `SELECT`. Use `UNNEST` to return one row per feature. Use list functions to measure or filter the returned list. |
 | **Result** | `(1, [{feature: 18113, strength: 6.2}, {feature: 902, strength: 2.4}, ...])`, and so on for each row. |
 | **Alias** | `AI_SAE_FEATURES` |
-| **prompt** | A `PROMPT` over one document column. |
-| **pooling** | `'last'` returns the features of the prompt's last token, at most 100. `'max'` returns each feature's largest strength over all tokens, often thousands of features. |
+| **input** | One document column. |
+| **pooling** | `'last'` returns the features of the last token the model reads, at most 100. `'max'` returns each feature's largest strength over all tokens, often thousands of features. |
 | **Model** | `AI.SAE_FEATURES` runs on `qwen3.5-2b-sae-bf16` only, and `qwen3.5-2b-sae-bf16` runs no other AI function. |
 
 ### `HINT(condition, options)`
@@ -279,19 +287,19 @@ Pass options as an object, such as `{'selectivity': 0.3}`.
 | --- | --- | --- |
 | `selectivity` | `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, `HINT` | `selectivity` is the fraction of rows or pairs you expect to pass the test. Its default is 0.2. It changes speed, not answers. |
 | `anchor` | `AI.IF` in a join | `anchor` is the alias of the table whose rows the model reads first. Quail chooses a table when you omit `anchor`. |
-| `task_description` | `AI.CLASSIFY` | `task_description` gives the model extra instructions. |
+| `task_description` | `AI.CLASSIFY` | `task_description` is the instruction of `AI.CLASSIFY`: the question the labels answer. |
 | `probabilities` | `AI.CLASSIFY` | `true` adds a column `<alias>_probabilities`, a map from each label to its probability. Quail adds the column only when the query returns the label directly. A query whose `WHERE` alone reads the label, or whose SQL groups the label, gets no such column. |
 
 ## Joining
 
-`AI.IF` in `ON` asks the model about each pair of rows. The `PROMPT`
+`AI.IF` in `ON` asks the model about each pair of rows. The call
 reads one column from each table.
 
 ```sql
 SELECT r.id, a.aspect
 FROM reviews r
 JOIN aspects a
-  ON AI.IF(PROMPT('Does the review discuss the aspect? {0} {1}', r.body, a.aspect));
+  ON AI.IF(r.body, a.aspect, 'Does the review discuss the aspect?');
 ```
 
 Result: `(1, 'ending')`, `(2, 'ending')`, `(3, 'music')`.
@@ -300,7 +308,7 @@ Result: `(1, 'ending')`, `(2, 'ending')`, `(3, 'music')`.
   model reads only the pairs with equal values.
 - `AI.SCORE(...) >= 0.8` in `ON` keeps the pairs with a score of at
   least 0.8.
-- `AI.CLASSIFY` over a `PROMPT` of two tables labels each pair.
+- `AI.CLASSIFY` over one column from each table labels each pair.
 - `LEFT`, `RIGHT`, and `FULL` joins keep their unmatched rows as usual.
 
 ## EXISTS and NOT EXISTS
@@ -313,8 +321,7 @@ SELECT r.id
 FROM reviews r
 WHERE NOT EXISTS (
     SELECT 1 FROM aspects a
-    WHERE AI.IF(PROMPT('Does the review praise the aspect? {0} {1}',
-                       r.body, a.aspect)));
+    WHERE AI.IF(r.body, a.aspect, 'Does the review praise the aspect?'));
 ```
 
 Result: `(2)`. `EXISTS` returns `(1)`, `(3)`.
@@ -381,7 +388,7 @@ FROM files f;
 ```sql
 SELECT p.contract_id, p.page
 FROM pages p
-WHERE AI.IF(PROMPT('Does this page cap either party''s liability? {0}', p.image));
+WHERE AI.IF(p.image, 'Does this page cap either party''s liability?');
 ```
 
 - `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, and `AI.MAP` read images.
@@ -404,7 +411,7 @@ FROM reviews r;
 Result: `(1, 'positive')`, `(2, 'negative')`, `(3, 'mixed')`, `(4, NULL)`.
 
 - `WHERE AI.IF(...)` and `WHERE NOT AI.IF(...)` both drop row 4.
-- `PROMPT` over several columns is `NULL` when one column is `NULL`.
+- A document of several columns is `NULL` when one column is `NULL`.
 - A pair with a `NULL` document matches nothing in a join, and its
   `AI.SCORE` is `NULL`.
 - `NOT EXISTS` still asks the model about a row with a `NULL` document,

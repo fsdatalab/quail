@@ -61,7 +61,7 @@ with quail.Session(
     query = session.sql("""
         SELECT r.id
         FROM reviews r
-        WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
+        WHERE AI.IF(r.body, 'Does the review discuss the ending?')
     """, dialect="bq")
     rows = query.collect()
 ```

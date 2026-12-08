@@ -46,7 +46,6 @@ enum FunctionKind {
     ExtractSpan,
     Map,
     SaeFeatures,
-    Prompt,
     Hint,
 }
 
@@ -93,7 +92,7 @@ impl ScalarUDFImpl for QuailFunction {
         match self.kind {
             FunctionKind::If | FunctionKind::Hint => Ok(DataType::Boolean),
             FunctionKind::Score => Ok(DataType::Float64),
-            FunctionKind::Classify | FunctionKind::Map | FunctionKind::Prompt => Ok(DataType::Utf8),
+            FunctionKind::Classify | FunctionKind::Map => Ok(DataType::Utf8),
             FunctionKind::SaeFeatures => Ok(sae_features_type()),
             FunctionKind::Extract | FunctionKind::ExtractSpan => {
                 plan_err!("{}'s type depends on its questions argument", self.name)
@@ -162,7 +161,6 @@ pub fn quail_functions() -> Vec<Arc<ScalarUDF>> {
         ("ai_extract_span", FunctionKind::ExtractSpan),
         ("ai_map", FunctionKind::Map),
         ("ai_sae_features", FunctionKind::SaeFeatures),
-        ("prompt", FunctionKind::Prompt),
         ("hint", FunctionKind::Hint),
     ]
     .into_iter()
@@ -203,5 +201,30 @@ pub(crate) fn column_call_kind(expr: &Expr) -> Option<&'static str> {
         "ai_map" => Some("map"),
         "ai_sae_features" => Some("features"),
         _ => None,
+    }
+}
+
+fn is_categories(expr: &Expr) -> bool {
+    function_name(expr) == Some("make_array")
+        || options::object_fields(expr)
+            .is_some_and(|fields| fields.len() == 1 && fields[0].0 == "categories")
+}
+
+pub(crate) fn num_documents(name: &str, args: &[Expr]) -> usize {
+    match name {
+        "ai_filter" | "ai_score" | "ai_sae_features" => {
+            let instructed = |count: usize| args.get(count).and_then(options::string_literal);
+            let count = args.len().saturating_sub(1);
+            if instructed(count).is_some() || count == 0 {
+                return count;
+            }
+            instructed(count - 1).map_or(0, |_| count - 1)
+        }
+        "ai_classify" => {
+            let last = args.last().cloned().map(options::unfolded);
+            let has_options = args.len() > 2 && !last.is_some_and(|last| is_categories(&last));
+            args.len().saturating_sub(1 + usize::from(has_options))
+        }
+        _ => args.len().min(1),
     }
 }

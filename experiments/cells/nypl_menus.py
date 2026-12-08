@@ -104,8 +104,9 @@ DISH_QUESTIONS = {
     "vodka": ("%vodka%", "Is this drink vodka, or a drink made with vodka?"),
     "caviar": ("%caviar%", "Is this dish caviar, or served with caviar?"),
 }
-DISH_SQL = ("SELECT d.id FROM dishes d WHERE {condition}AI.IF(PROMPT('{question} "
-            "Answer yes or no.\n\nDish: {{0}}', d.name))")
+DISH_INSTRUCTION = "{question} Answer yes or no.\n\nDish:"
+DISH_SQL = ("SELECT d.id FROM dishes d WHERE {condition}"
+            "AI.IF(d.name, '{instruction}')")
 
 CURRENCIES = ["dollars", "francs", "marks", "pounds", "other currency", "no prices"]
 # the volunteers' currency names, by the label that names the same money
@@ -132,18 +133,24 @@ PAGE_QUESTIONS = {
 # the prompts each page's image answers, all in one query so the model
 # reads each image once: its key, the AI call, and the prompt text
 def _ask(question: str) -> str:
-    return question.replace("'", "''") + " {0}"
+    return question.replace("'", "''")
 
 
 PAGE_CALLS = {
-    **{key: f"AI.IF(PROMPT('{_ask(question)}', s.image))"
+    **{key: f"AI.IF(s.image, '{_ask(question)}')"
        for key, question in PAGE_QUESTIONS.items()},
-    "currency": (f"AI.CLASSIFY(PROMPT('{_ask(CURRENCY_QUESTION)}', s.image), "
-                 f"{CURRENCIES!r})"),
-    "language": (f"AI.CLASSIFY(PROMPT('{_ask(LANGUAGE_QUESTION)}', s.image), "
-                 f"{LANGUAGES!r})"),
+    "currency": (f"AI.CLASSIFY(s.image, {CURRENCIES!r}, "
+                 f"{{'task_description': '{_ask(CURRENCY_QUESTION)}'}})"),
+    "language": (f"AI.CLASSIFY(s.image, {LANGUAGES!r}, "
+                 f"{{'task_description': '{_ask(LANGUAGE_QUESTION)}'}})"),
     "most expensive dish": (f"AI.MAP(s.image, '{EXPENSIVE_INSTRUCTION}', 32)"),
 }
+
+
+# the text each page call adds to its image
+PAGE_TEXTS = {**PAGE_QUESTIONS, "currency": CURRENCY_QUESTION,
+              "language": LANGUAGE_QUESTION,
+              "most expensive dish": EXPENSIVE_INSTRUCTION}
 
 
 def _pages_sql(keys: list[str], table: str) -> str:
@@ -163,8 +170,8 @@ SHRINK_SQL = "SELECT s.page_id, AI.IMAGE(s.image, {edge}) AS image FROM pages s"
 MENU_HISTORY_SQL = f"""
 WITH answers AS (
   SELECT p.menu_id,
-         AI.IF(PROMPT('{_ask(PAGE_QUESTIONS["alcohol"])}', p.image)) AS sells_drinks,
-         AI.IF(PROMPT('{_ask(PAGE_QUESTIONS["war"])}', p.image)) AS mentions_war
+         AI.IF(p.image, '{_ask(PAGE_QUESTIONS["alcohol"])}') AS sells_drinks,
+         AI.IF(p.image, '{_ask(PAGE_QUESTIONS["war"])}') AS mentions_war
   FROM pages p)
 SELECT m.year, COUNT(*) AS menus,
        ROUND(AVG(CASE WHEN a.sells_drinks THEN 1.0 ELSE 0.0 END), 3) AS drinks,
@@ -387,9 +394,9 @@ def dish_queries(session, dishes) -> dict:
 
     found = {}
     for key, (pattern, question) in DISH_QUESTIONS.items():
+        prompt = DISH_INSTRUCTION.format(question=question.replace("'", "''"))
         sql = DISH_SQL.format(condition=f"d.name ILIKE '{pattern}' AND ",
-                              question=question.replace("'", "''"))
-        prompt = re.search(r"PROMPT\('((?:[^']|'')*)'", sql).group(1)
+                              instruction=prompt)
         table, query_s = _timed(session, sql)
         hits = {row["id"] for row in _rows(table)}
         needle = pattern.strip("%").lower()
@@ -464,10 +471,7 @@ def page_queries(session, sample, edge: int | None = None,
 
     by_page = {row["page_id"]: row for row in rows}
     asked = keys or list(PAGE_CALLS)
-    prompts = [_prompt_tokens(session, re.search(
-        r"PROMPT\('((?:[^']|'')*)'", PAGE_CALLS[key]).group(1))
-        if "PROMPT(" in PAGE_CALLS[key] else
-        _prompt_tokens(session, EXPENSIVE_INSTRUCTION) for key in asked]
+    prompts = [_prompt_tokens(session, PAGE_TEXTS[key]) for key in asked]
     table, query_s = _timed(session, _pages_sql(asked, alias))
     input_tokens = sum(len(asked) * tokens(page) + sum(prompts) for page in shrunk)
     answers = {key: {} for key in asked}
@@ -654,8 +658,8 @@ def history_query(sample_path: str, run_id: str) -> dict:
             pa.table(menus), id_col="id"))
         session.register("pages", quail.DocumentProvider.from_table(
             pages, id_col="id"))
-        prompts = sum(_prompt_tokens(session, prompt) for prompt in re.findall(
-            r"PROMPT\('((?:[^']|'')*)'", MENU_HISTORY_SQL))
+        prompts = sum(_prompt_tokens(session, PAGE_QUESTIONS[key])
+                      for key in ("alcohol", "war"))
         input_tokens = 0
         for image in pages.column("image").to_pylist():
             width, height = Image.open(io.BytesIO(image)).size

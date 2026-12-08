@@ -57,8 +57,8 @@ def test_a_join_a_map_and_an_extraction_fit_a_small_arena_and_report_gpu_time(
             FROM contracts c
             JOIN clauses k
               ON c.region = k.region
-             AND AI_FILTER(PROMPT('Does {0} cover {1}?', c.body, k.clause))
-            WHERE AI_FILTER(PROMPT('Is {0} active?', c.body))
+             AND AI_FILTER(c.body, k.clause, 'Does {0} cover {1}?')
+            WHERE AI_FILTER(c.body, 'Is it active?')
             ORDER BY c.id, k.id
         """)
         oracle = Oracle(
@@ -103,14 +103,14 @@ def test_hybrid_gdn_shared_prefix_and_state_slot_pressure():
     with _session("qwen3.5-4b-bf16", tables) as session:
         query = session.sql("""
             SELECT c.id, k.id AS clause_id,
-                   AI.CLASSIFY(PROMPT('Risk of {0}?', c.body),
-                               ARRAY['low', 'high']) AS risk,
+                   AI.CLASSIFY(c.body, ARRAY['low', 'high'],
+                               {'task_description': 'Risk?'}) AS risk,
                    AI.MAP(c.body, 'Name the month.', 8) AS month,
                    AI.EXTRACT(c.body, {'end_date': 'End date?'}) AS info
             FROM contracts c
             JOIN clauses k
-              ON AI_FILTER(PROMPT('Does {0} mention {1}?', c.body, k.clause))
-            WHERE AI_FILTER(PROMPT('Is {0} valid?', c.body))
+              ON AI_FILTER(c.body, k.clause, 'Does {0} mention {1}?')
+            WHERE AI_FILTER(c.body, 'Is it valid?')
             ORDER BY c.id, k.id
         """)
         oracle = Oracle(
@@ -144,12 +144,12 @@ def test_a_sliding_window_model_reads_documents_longer_than_its_window():
     with _session("diffusion-gemma-26b-a4b-fp8", tables) as session:
         query = session.sql("""
             SELECT c.id, k.id AS clause_id,
-                   AI.CLASSIFY(PROMPT('Tone of {0}?', c.body),
-                               ARRAY['formal', 'casual']) AS tone
+                   AI.CLASSIFY(c.body, ARRAY['formal', 'casual'],
+                               {'task_description': 'Tone?'}) AS tone
             FROM contracts c
             JOIN clauses k
-              ON AI_FILTER(PROMPT('Does {0} discuss {1}?', c.body, k.clause))
-            WHERE AI_FILTER(PROMPT('Is {0} signed?', c.body))
+              ON AI_FILTER(c.body, k.clause, 'Does {0} discuss {1}?')
+            WHERE AI_FILTER(c.body, 'Is it signed?')
             ORDER BY c.id, k.id
         """)
         oracle = Oracle(
@@ -184,12 +184,12 @@ def test_set_attention_model_pass_groups_end_to_end():
     with _session("d1-2b-bf16", tables) as session:
         query = session.sql("""
             SELECT r.id,
-                   AI.CLASSIFY(PROMPT('Mood of {0}?', r.body),
-                               ARRAY['happy', 'sad']) AS mood,
-                   AI.SCORE(PROMPT('Quality of {0}?', r.body)) AS score
+                   AI.CLASSIFY(r.body, ARRAY['happy', 'sad'],
+                               {'task_description': 'Mood?'}) AS mood,
+                   AI.SCORE(r.body, 'Quality of it?') AS score
             FROM reviews r
-            WHERE AI_FILTER(PROMPT('Is {0} positive?', r.body))
-              AND AI_FILTER(PROMPT('Is {0} detailed?', r.body))
+            WHERE AI_FILTER(r.body, 'Is it positive?')
+              AND AI_FILTER(r.body, 'Is it detailed?')
             ORDER BY r.id
         """)
         oracle = Oracle(
@@ -222,7 +222,7 @@ def test_a_vision_model_filters_and_maps_images():
         query = session.sql("""
             SELECT p.id, AI.MAP(p.image, 'Describe page.', 8) AS caption
             FROM pages p
-            WHERE AI.IF(PROMPT('Has chart: {0}', p.image))
+            WHERE AI.IF(p.image, 'Has chart:')
             ORDER BY p.id
         """)
         oracle = Oracle(
@@ -247,7 +247,7 @@ def test_long_document_exceeding_chunk_budget_prefills_over_passes():
     with _session("qwen3-4b-fp8", tables) as session:
         query = session.sql(
             "SELECT r.id FROM reviews r "
-            "WHERE AI_FILTER(PROMPT('Is {0} long?', r.body)) ORDER BY r.id"
+            "WHERE AI_FILTER(r.body, 'Is it long?') ORDER BY r.id"
         )
         oracle = Oracle(
             filters={"r": {"long": [True, False]}},
@@ -268,12 +268,12 @@ def test_sae_features_condition_gate_end_to_end():
     with _session("qwen3.5-2b-sae-bf16", tables) as session:
         query = session.sql("""
             SELECT r.id,
-                   AI.SAE_FEATURES(PROMPT('About? {0}', r.body),
+                   AI.SAE_FEATURES(r.body, 'About?',
                                    {'pooling': 'last'}) AS feats,
-                   AI.SAE_FEATURES(PROMPT('Tone? {0}', r.body),
+                   AI.SAE_FEATURES(r.body, 'Tone?',
                                    {'pooling': 'last'}) AS tone_feats
             FROM reviews r
-            WHERE AI.SAE_FEATURES(PROMPT('About? {0}', r.body),
+            WHERE AI.SAE_FEATURES(r.body, 'About?',
                                   {'pooling': 'last'}) IS NOT NULL
             ORDER BY r.id
         """)
@@ -300,12 +300,12 @@ def test_a_join_and_a_classification_fit_a_small_arena():
     with _session("qwen3-4b-fp8", tables) as session:
         query = session.sql("""
             SELECT c.id, d.id AS doc_id,
-                   AI.CLASSIFY(PROMPT('Stance of {0}?', c.claim),
-                               ARRAY['pro', 'con']) AS stance
+                   AI.CLASSIFY(c.claim, ARRAY['pro', 'con'],
+                               {'task_description': 'Stance?'}) AS stance
             FROM claims c
             JOIN docs d
-              ON AI_FILTER(PROMPT('Does {0} match {1}?', c.claim, d.body))
-            WHERE AI_FILTER(PROMPT('Is {0} clear?', c.claim))
+              ON AI_FILTER(c.claim, d.body, 'Does {0} match {1}?')
+            WHERE AI_FILTER(c.claim, 'Is it clear?')
             ORDER BY c.id, d.id
         """)
         oracle = Oracle(

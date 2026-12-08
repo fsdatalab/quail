@@ -82,17 +82,6 @@ def _unheld(text) -> str:
 
 def _plan_line(line: str) -> str:
     line = line.strip().removeprefix("AiNode: ")
-    while (start := line.find('prompt(Utf8("')) >= 0:
-        # drop prompt( and its closing parenthesis, outside quoted text
-        depth, quoted = 0, False
-        for end in range(start + len("prompt"), len(line)):
-            if line[end] == '"':
-                quoted = not quoted
-            elif not quoted and line[end] in "()":
-                depth += 1 if line[end] == "(" else -1
-                if depth == 0:
-                    break
-        line = line[:start] + line[start + len("prompt("):end] + line[end + 1:]
     return re.sub(r'Utf8\("(.*?)"\)', r"'\1'", line)
 
 

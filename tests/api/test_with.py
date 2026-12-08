@@ -30,7 +30,7 @@ WITH clauses AS (
     FROM contracts c
 )
 SELECT x.id, x.clause,
-       AI.SCORE(PROMPT('Can the tenant terminate early? {0}', x.clause.terms))
+       AI.SCORE(x.clause.terms, 'Can the tenant terminate early?')
            AS score
 FROM clauses x
 """
@@ -42,23 +42,23 @@ WITH clauses AS (
     FROM contracts c
 ),
 unused AS (
-    SELECT c.id FROM contracts c WHERE AI.IF(PROMPT('never asked: {0}', c.text))
+    SELECT c.id FROM contracts c WHERE AI.IF(c.text, 'never asked:')
 )
 SELECT a.id, b.id AS other
 FROM clauses a JOIN clauses b
-  ON AI.IF(PROMPT('same clause? {0} {1}', a.clause.terms, b.clause.terms))
+  ON AI.IF(a.clause.terms, b.clause.terms, 'same clause? {0} {1}')
 """
 LIMITED = """
 WITH first AS (
-    SELECT c.id FROM contracts c WHERE AI.IF(PROMPT('keep {0}', c.text))
+    SELECT c.id FROM contracts c WHERE AI.IF(c.text, 'keep')
     ORDER BY c.id LIMIT 2)
 SELECT f.id AS result_id FROM first f WHERE f.id > 0
 """
 KEPT_ON_THE_RIGHT = """
 WITH kept AS (
-    SELECT c.id, c.text FROM contracts c WHERE AI.IF(PROMPT('keep {0}', c.text)))
+    SELECT c.id, c.text FROM contracts c WHERE AI.IF(c.text, 'keep'))
 SELECT a.id, b.id AS other FROM contracts a JOIN kept b
-ON AI.IF(PROMPT('same? {0} {1}', a.text, b.text))
+ON AI.IF(a.text, b.text, 'same? {0} {1}')
 """
 
 
@@ -90,18 +90,17 @@ def test_an_extraction_in_a_cte_is_scored_by_its_extracted_text():
     assert_transcript(_transcript(EXTRACT_THEN_SCORE), """\
 ---  WITH clauses AS (     SELECT c.id,            AI.EXTRACT(c.text, {'terms': 'What is
     the termination clause?'}) AS clause     FROM contracts c ) SELECT x.id, x.clause,
-    AI.SCORE(PROMPT('Can the tenant terminate early? {0}', x.clause.terms))
-    AS score FROM clauses x  ---
+    AI.SCORE(x.clause.terms, 'Can the tenant terminate early?')            AS score FROM
+    clauses x  ---
 plan
-  score = ai_score('Can the tenant terminate early? {0}', get_field(x.column_1,
-      'terms'))
+  score = ai_score(get_field(x.column_1, 'terms'), 'Can the tenant terminate early?')
   clause = ai_extract(c.text, named_struct('terms', 'What is the termination clause?')),
       returns: [clause]
 asked 5 of 5
   'What is the termination clause?': 1 'Tenant may terminate early with notice', 2 NULL,
       3 'Early termination is forbidden'
-  'Can the tenant terminate early? {0}': 'Early termination is forbidden' 0.125, 'Tenant
-      may terminate early with notice' 0.875
+  'Can the tenant terminate early?': 'Early termination is forbidden' 0.125, 'Tenant may
+      terminate early with notice' 0.875
 rows 3
   1, {'terms': 'Tenant may terminate early with notice'}, 0.875
   2, {'terms': None}, NULL
@@ -115,12 +114,12 @@ def test_a_cte_runs_once_however_many_times_it_is_read():
     assert_transcript(_transcript((READ_TWICE, {"dialect": "bq"})), """\
 ---  WITH clauses AS (     SELECT c.id,            AI.EXTRACT(c.text, STRUCT('What is
     the termination clause?' AS terms))                AS clause     FROM contracts c ),
-    unused AS (     SELECT c.id FROM contracts c WHERE AI.IF(PROMPT('never asked: {0}',
-    c.text)) ) SELECT a.id, b.id AS other FROM clauses a JOIN clauses b   ON
-    AI.IF(PROMPT('same clause? {0} {1}', a.clause.terms, b.clause.terms))  ---
+    unused AS (     SELECT c.id FROM contracts c WHERE AI.IF(c.text, 'never asked:') )
+    SELECT a.id, b.id AS other FROM clauses a JOIN clauses b   ON AI.IF(a.clause.terms,
+    b.clause.terms, 'same clause? {0} {1}')  ---
 plan
-  __quail_answer_1 = ai_filter('same clause? {0} {1}', get_field(a.clause, 'terms'),
-      get_field(b.clause, 'terms')), inline_predicate: __quail_answer_1, returns: []
+  __quail_answer_1 = ai_filter(get_field(a.clause, 'terms'), get_field(b.clause,
+      'terms'), 'same clause? {0} {1}'), inline_predicate: __quail_answer_1, returns: []
   clause = ai_extract(c.text, named_struct('terms', 'What is the termination clause?')),
       returns: [clause]
 asked 7 of 10
@@ -146,28 +145,27 @@ def test_a_cte_that_filters_or_classifies_returns_the_rows_its_reader_selects():
         ("WITH k AS (SELECT c.id, AI.CLASSIFY(c.text, ['lease', 'note']) AS kind "
          "FROM contracts c) SELECT k.id, k.kind FROM k WHERE k.kind = 'lease'",
          {"columns": True})), """\
----  WITH first AS (     SELECT c.id FROM contracts c WHERE AI.IF(PROMPT('keep {0}',
-    c.text))     ORDER BY c.id LIMIT 2) SELECT f.id AS result_id FROM first f WHERE f.id
-    > 0  ---
+---  WITH first AS (     SELECT c.id FROM contracts c WHERE AI.IF(c.text, 'keep')
+    ORDER BY c.id LIMIT 2) SELECT f.id AS result_id FROM first f WHERE f.id > 0  ---
 plan
-  __quail_answer_1 = ai_filter('keep {0}', c.text), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(c.text, 'keep'), inline_predicate: __quail_answer_1,
       returns: []
 asked 3 of 3
-  'keep {0}': 1 TRUE, 2 FALSE, 3 TRUE
+  'keep': 1 TRUE, 2 FALSE, 3 TRUE
 rows 2
   1
   3
 
----  WITH kept AS (     SELECT c.id, c.text FROM contracts c WHERE AI.IF(PROMPT('keep
-    {0}', c.text))) SELECT a.id, b.id AS other FROM contracts a JOIN kept b ON
-    AI.IF(PROMPT('same? {0} {1}', a.text, b.text))  ---
+---  WITH kept AS (     SELECT c.id, c.text FROM contracts c WHERE AI.IF(c.text,
+    'keep')) SELECT a.id, b.id AS other FROM contracts a JOIN kept b ON AI.IF(a.text,
+    b.text, 'same? {0} {1}')  ---
 plan
-  __quail_answer_2 = ai_filter('same? {0} {1}', a.text, b.text), inline_predicate:
+  __quail_answer_2 = ai_filter(a.text, b.text, 'same? {0} {1}'), inline_predicate:
       __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('keep {0}', c.text), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(c.text, 'keep'), inline_predicate: __quail_answer_1,
       returns: []
 asked 9 of 9
-  'keep {0}': 1 TRUE, 2 FALSE, 3 TRUE
+  'keep': 1 TRUE, 2 FALSE, 3 TRUE
   'same? {0} {1}': 1+1 TRUE, 1+2 FALSE, 1+3 FALSE, 3+1 FALSE, 3+2 FALSE, 3+3 TRUE
 rows 2
   1, 1
@@ -189,34 +187,34 @@ rows 2
 
 def test_a_cte_join_can_reuse_an_alias_from_the_ctes_scope():
     sql = ("WITH kept AS (SELECT c.id, c.text FROM contracts c "
-           "WHERE AI.IF(PROMPT('keep {0}', c.text))) "
+           "WHERE AI.IF(c.text, 'keep')) "
            "SELECT k.id AS contract_id, c.text AS contract_text "
            "FROM kept k JOIN contracts c ON k.id = c.id")
     query = (sql, {"columns": True})
     assert_transcript(_transcript(query, answer=lambda *_: True)
                       + "\n" + _transcript(query, answer=lambda *_: False), """\
---- WITH kept AS (SELECT c.id, c.text FROM contracts c WHERE AI.IF(PROMPT('keep {0}',
-    c.text))) SELECT k.id AS contract_id, c.text AS contract_text FROM kept k JOIN
-    contracts c ON k.id = c.id ---
+--- WITH kept AS (SELECT c.id, c.text FROM contracts c WHERE AI.IF(c.text, 'keep'))
+    SELECT k.id AS contract_id, c.text AS contract_text FROM kept k JOIN contracts c ON
+    k.id = c.id ---
 plan
-  __quail_answer_1 = ai_filter('keep {0}', c.text), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(c.text, 'keep'), inline_predicate: __quail_answer_1,
       returns: []
 asked 3 of 3
-  'keep {0}': 1 TRUE, 2 TRUE, 3 TRUE
+  'keep': 1 TRUE, 2 TRUE, 3 TRUE
 columns contract_id int64, contract_text string
 rows 3
   1, 'Lease ends on March 3. Tenant may terminate early with notice.'
   2, 'No dates here. Nothing about ending.'
   3, 'Lease ends in 2030. Early termination is forbidden.'
 
---- WITH kept AS (SELECT c.id, c.text FROM contracts c WHERE AI.IF(PROMPT('keep {0}',
-    c.text))) SELECT k.id AS contract_id, c.text AS contract_text FROM kept k JOIN
-    contracts c ON k.id = c.id ---
+--- WITH kept AS (SELECT c.id, c.text FROM contracts c WHERE AI.IF(c.text, 'keep'))
+    SELECT k.id AS contract_id, c.text AS contract_text FROM kept k JOIN contracts c ON
+    k.id = c.id ---
 plan
-  __quail_answer_1 = ai_filter('keep {0}', c.text), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(c.text, 'keep'), inline_predicate: __quail_answer_1,
       returns: []
 asked 3 of 3
-  'keep {0}': 1 FALSE, 2 FALSE, 3 FALSE
+  'keep': 1 FALSE, 2 FALSE, 3 FALSE
 columns contract_id int64, contract_text string
 rows 0
 """)

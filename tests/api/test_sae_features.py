@@ -18,8 +18,8 @@ from quail.common.expressions import CompileError
 CONFIG = EngineConfig(model="qwen3.5-2b-sae-bf16", device="h100-sxm")
 REVIEWS = pa.table({"id": ["r0", "r1", "r2"],
                     "body": ["great sound", "meh", "broken zipper"]})
-FEATURES = "AI.SAE_FEATURES(PROMPT('About? {0}', r.body), {'pooling': 'last'})"
-TOPIC = "AI.SAE_FEATURES(PROMPT('Topic? {0}', r.body), {'pooling': 'last'})"
+FEATURES = "AI.SAE_FEATURES(r.body, 'About?', {'pooling': 'last'})"
+TOPIC = "AI.SAE_FEATURES(r.body, 'Topic?', {'pooling': 'last'})"
 # one row per feature, as DataFusion's UNNEST in SELECT writes it
 ROWS = f"(SELECT r.id, UNNEST({FEATURES}) AS f FROM reviews r) x"
 
@@ -64,13 +64,13 @@ def test_features_return_a_list_per_document_that_datafusion_unnests_and_filters
         f"SELECT x.f['feature'] AS feature FROM {ROWS} "
         "WHERE x.f['strength'] > 2 OR x.id = 'r0'",
         columns=(listed,)), """\
---- SELECT r.id, AI.SAE_FEATURES(PROMPT('About? {0}', r.body), {'pooling': 'last'}) AS
-    features FROM reviews r ---
+--- SELECT r.id, AI.SAE_FEATURES(r.body, 'About?', {'pooling': 'last'}) AS features FROM
+    reviews r ---
 plan
-  features = ai_sae_features('About? {0}', r.body, named_struct('pooling', 'last'))
+  features = ai_sae_features(r.body, 'About?', named_struct('pooling', 'last'))
 asked 3 of 3
-  'About? {0}': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}],
-      r1 [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
+  'About?': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}], r1
+      [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
       [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
 columns r.id string, features list<item: struct<feature: int32, strength: float>>
 rows 3
@@ -78,14 +78,14 @@ rows 3
   r1, [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}]
   r2, [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
 
---- SELECT r.id, UNNEST(AI.SAE_FEATURES(PROMPT('About? {0}', r.body), {'pooling':
-    'last'})) AS f FROM reviews r ---
+--- SELECT r.id, UNNEST(AI.SAE_FEATURES(r.body, 'About?', {'pooling': 'last'})) AS f
+    FROM reviews r ---
 plan
-  __unnest_placeholder(AI.SAE_FEATURES('About? {0}', r.body,named_struct('pooling',
-      'last'))) = ai_sae_features('About? {0}', r.body, named_struct('pooling', 'last'))
+  __unnest_placeholder(AI.SAE_FEATURES(r.body,'About?',named_struct('pooling', 'last')))
+      = ai_sae_features(r.body, 'About?', named_struct('pooling', 'last'))
 asked 3 of 3
-  'About? {0}': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}],
-      r1 [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
+  'About?': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}], r1
+      [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
       [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
 rows 6
   r0, {'feature': 0, 'strength': 1.0}
@@ -96,14 +96,14 @@ rows 6
   r2, {'feature': 2, 'strength': 3.0}
 
 --- SELECT x.f['feature'] AS feature, COUNT(*) AS n, MAX(x.f['strength']) AS top FROM
-    (SELECT r.id, UNNEST(AI.SAE_FEATURES(PROMPT('About? {0}', r.body), {'pooling':
-    'last'})) AS f FROM reviews r) x GROUP BY x.f['feature'] ---
+    (SELECT r.id, UNNEST(AI.SAE_FEATURES(r.body, 'About?', {'pooling': 'last'})) AS f
+    FROM reviews r) x GROUP BY x.f['feature'] ---
 plan
-  __unnest_placeholder(AI.SAE_FEATURES('About? {0}', r.body,named_struct('pooling',
-      'last'))) = ai_sae_features('About? {0}', r.body, named_struct('pooling', 'last'))
+  __unnest_placeholder(AI.SAE_FEATURES(r.body,'About?',named_struct('pooling', 'last')))
+      = ai_sae_features(r.body, 'About?', named_struct('pooling', 'last'))
 asked 3 of 3
-  'About? {0}': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}],
-      r1 [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
+  'About?': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}], r1
+      [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
       [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
 rows 4
   0, 1, 1.0
@@ -112,29 +112,29 @@ rows 4
   2, 1, 3.0
 
 --- SELECT x.id, x.f['feature'] AS feature FROM (SELECT r.id,
-    UNNEST(AI.SAE_FEATURES(PROMPT('About? {0}', r.body), {'pooling': 'last'})) AS f FROM
-    reviews r) x WHERE NOT (x.f['strength'] < 1 OR x.f['feature'] = 100) ---
+    UNNEST(AI.SAE_FEATURES(r.body, 'About?', {'pooling': 'last'})) AS f FROM reviews r)
+    x WHERE NOT (x.f['strength'] < 1 OR x.f['feature'] = 100) ---
 plan
-  __unnest_placeholder(AI.SAE_FEATURES('About? {0}', r.body,named_struct('pooling',
-      'last'))) = ai_sae_features('About? {0}', r.body, named_struct('pooling', 'last'))
+  __unnest_placeholder(AI.SAE_FEATURES(r.body,'About?',named_struct('pooling', 'last')))
+      = ai_sae_features(r.body, 'About?', named_struct('pooling', 'last'))
 asked 3 of 3
-  'About? {0}': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}],
-      r1 [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
+  'About?': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}], r1
+      [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
       [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
 rows 3
   r0, 0
   r1, 1
   r2, 2
 
---- SELECT x.f['feature'] AS feature FROM (SELECT r.id,
-    UNNEST(AI.SAE_FEATURES(PROMPT('About? {0}', r.body), {'pooling': 'last'})) AS f FROM
-    reviews r) x WHERE x.f['strength'] > 2 OR x.id = 'r0' ---
+--- SELECT x.f['feature'] AS feature FROM (SELECT r.id, UNNEST(AI.SAE_FEATURES(r.body,
+    'About?', {'pooling': 'last'})) AS f FROM reviews r) x WHERE x.f['strength'] > 2 OR
+    x.id = 'r0' ---
 plan
-  __unnest_placeholder(AI.SAE_FEATURES('About? {0}', r.body,named_struct('pooling',
-      'last'))) = ai_sae_features('About? {0}', r.body, named_struct('pooling', 'last'))
+  __unnest_placeholder(AI.SAE_FEATURES(r.body,'About?',named_struct('pooling', 'last')))
+      = ai_sae_features(r.body, 'About?', named_struct('pooling', 'last'))
 asked 3 of 3
-  'About? {0}': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}],
-      r1 [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
+  'About?': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}], r1
+      [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
       [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
 rows 3
   0
@@ -147,28 +147,31 @@ def test_an_empty_feature_list_is_not_null():
     head = f"SELECT r.id, {TOPIC} AS features FROM reviews r WHERE "
     assert_transcript(_transcript(
         f"{head}{TOPIC} IS NULL", f"{head}{TOPIC} IS NOT NULL"), """\
---- SELECT r.id, AI.SAE_FEATURES(PROMPT('Topic? {0}', r.body), {'pooling': 'last'}) AS
-    features FROM reviews r WHERE AI.SAE_FEATURES(PROMPT('Topic? {0}', r.body),
-    {'pooling': 'last'}) IS NULL ---
+--- SELECT r.id, AI.SAE_FEATURES(r.body, 'Topic?', {'pooling': 'last'}) AS features FROM
+    reviews r WHERE AI.SAE_FEATURES(r.body, 'Topic?', {'pooling': 'last'}) IS NULL ---
 plan
-  features = ai_sae_features('Topic? {0}', r.body, named_struct('pooling', 'last')),
+  features = ai_sae_features(r.body, 'Topic?', named_struct('pooling', 'last')),
       inline_predicate: features IS NULL
 asked 3 of 3
-  'Topic? {0}': r0 [], r1 [], r2 []
+  'Topic?': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}], r1
+      [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
+      [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
 rows 0
 
---- SELECT r.id, AI.SAE_FEATURES(PROMPT('Topic? {0}', r.body), {'pooling': 'last'}) AS
-    features FROM reviews r WHERE AI.SAE_FEATURES(PROMPT('Topic? {0}', r.body),
-    {'pooling': 'last'}) IS NOT NULL ---
+--- SELECT r.id, AI.SAE_FEATURES(r.body, 'Topic?', {'pooling': 'last'}) AS features FROM
+    reviews r WHERE AI.SAE_FEATURES(r.body, 'Topic?', {'pooling': 'last'}) IS NOT NULL
+    ---
 plan
-  features = ai_sae_features('Topic? {0}', r.body, named_struct('pooling', 'last')),
+  features = ai_sae_features(r.body, 'Topic?', named_struct('pooling', 'last')),
       inline_predicate: features IS NOT NULL
 asked 3 of 3
-  'Topic? {0}': r0 [], r1 [], r2 []
+  'Topic?': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}], r1
+      [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
+      [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
 rows 3
-  r0, []
-  r1, []
-  r2, []
+  r0, [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}]
+  r1, [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}]
+  r2, [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
 """)
 
 

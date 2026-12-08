@@ -35,7 +35,7 @@ REPLIES = pa.table({
                          for index in (0, 1, None, None, 0, 5)],
     "content": [f"user reply {index} " * 2 for index in (0, 1, 2, 3, 0, 1)],
 })
-KIND = "AI_FILTER(PROMPT('kind: {0}', r.body))"
+KIND = "AI_FILTER(r.body, 'kind:')"
 # a forward pass that holds one review: the model answers one at a time
 SMALL_PASS = 128
 
@@ -55,15 +55,14 @@ def _transcript(*queries, reviews=REVIEWS) -> str:
 def test_an_ai_filter_streams_each_kept_row_before_the_model_asks_the_next():
     assert_transcript(_transcript(
         f"SELECT r.id FROM reviews r WHERE r.long AND {KIND}"), """\
---- SELECT r.id FROM reviews r WHERE r.long AND AI_FILTER(PROMPT('kind: {0}', r.body))
-    ---
+--- SELECT r.id FROM reviews r WHERE r.long AND AI_FILTER(r.body, 'kind:') ---
 streamed
-  asked 'kind: {0}': r0 TRUE
-  asked 'kind: {0}': r2 TRUE
+  asked 'kind:': r0 TRUE
+  asked 'kind:': r2 TRUE
   received r0
   received r2
-  asked 'kind: {0}': r3 FALSE
-  asked 'kind: {0}': r5 TRUE
+  asked 'kind:': r3 FALSE
+  asked 'kind:': r5 TRUE
   received r5
 rows 3
 """)
@@ -72,12 +71,11 @@ rows 3
 def test_an_ai_filter_over_repeated_reviews_streams_every_copy_it_keeps():
     assert_transcript(_transcript(
         f"SELECT r.id FROM reviews r WHERE r.long AND {KIND}", reviews=REPEATS), """\
---- SELECT r.id FROM reviews r WHERE r.long AND AI_FILTER(PROMPT('kind: {0}', r.body))
-    ---
+--- SELECT r.id FROM reviews r WHERE r.long AND AI_FILTER(r.body, 'kind:') ---
 streamed
-  asked 'kind: {0}': r0/r3 TRUE
+  asked 'kind:': r0/r3 TRUE
   received r0, r3
-  asked 'kind: {0}': r2/r5 TRUE
+  asked 'kind:': r2/r5 TRUE
   received r2, r5
 rows 4
 """)
@@ -86,15 +84,15 @@ rows 4
 def test_an_ai_filter_over_a_missing_review_streams_each_kept_row():
     assert_transcript(_transcript(
         f"SELECT r.id FROM reviews r WHERE {KIND}", reviews=MISSING), """\
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('kind: {0}', r.body)) ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'kind:') ---
 streamed
-  asked 'kind: {0}': r0 TRUE
-  asked 'kind: {0}': r2 TRUE
+  asked 'kind:': r0 TRUE
+  asked 'kind:': r2 TRUE
   received r0
   received r2
-  asked 'kind: {0}': r3 FALSE
-  asked 'kind: {0}': r4 FALSE
-  asked 'kind: {0}': r5 TRUE
+  asked 'kind:': r3 FALSE
+  asked 'kind:': r4 FALSE
+  asked 'kind:': r5 TRUE
   received r5
 rows 3
 """)
@@ -111,12 +109,11 @@ def test_an_ai_filter_over_a_pair_of_columns_streams_each_kept_row():
                      chunk_tokens=2 * SMALL_PASS) as runs:
         assert_transcript(runs.stream(
             "SELECT r.turn_id, r.session_id, r.content FROM replies r "
-            "WHERE right(r.session_id, 1) IN ('0', '8') AND AI.IF(PROMPT("
-            "'Agent: {0} User: {1} Is the user angry?', r.previous_message, "
-            "r.content))", dialect="bq"), """\
+            "WHERE right(r.session_id, 1) IN ('0', '8') AND AI.IF(r.previous_message, "
+            "r.content, 'Agent: {0} User: {1} Is the user angry?')", dialect="bq"), """\
 --- SELECT r.turn_id, r.session_id, r.content FROM replies r WHERE right(r.session_id,
-    1) IN ('0', '8') AND AI.IF(PROMPT('Agent: {0} User: {1} Is the user angry?',
-    r.previous_message, r.content)) ---
+    1) IN ('0', '8') AND AI.IF(r.previous_message, r.content, 'Agent: {0} User: {1} Is
+    the user angry?') ---
 streamed
   asked 'Agent: {0} User: {1} Is the user angry?': t0/t4+t0/t4 TRUE
   asked 'Agent: {0} User: {1} Is the user angry?': t1+t1/t5 FALSE

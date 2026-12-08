@@ -58,6 +58,20 @@ def sql_string(text: str) -> str:
     return f"'{text}'"
 
 
+def instruction(template: str, num_documents: int = 1) -> str:
+    """Return the instruction an AI function takes for a quail-b template.
+
+    A template over one document names the document as `{0}`; the
+    instruction is the template's text without the document. A template
+    over several documents stays whole, naming each as `{0}`, `{1}`.
+    """
+    if num_documents > 1:
+        return template
+    before, _, after = template.partition("{0}")
+    frame = before.strip()
+    return frame + after if frame else after.lstrip("\n")
+
+
 def _literal(value) -> str:
     return sql_string(value) if isinstance(value, str) else repr(value)
 
@@ -78,9 +92,9 @@ def query_sql(info: PlanInfo, selectivity=None) -> str:
     def document(alias: str) -> str:
         return f"{alias}.{info.relation(alias).text_column}"
 
-    def prompt(template: str, *aliases: str) -> str:
-        return (f"PROMPT({sql_string(template)}, "
-                f"{', '.join(document(alias) for alias in aliases)})")
+    def instructed(template: str, *aliases: str) -> str:
+        return (f"{', '.join(document(alias) for alias in aliases)}, "
+                f"{sql_string(instruction(template, len(aliases)))}")
 
     def classify(item: Classify) -> str:
         aliases = (item.relation, *(() if item.partner is None else (item.partner,)))
@@ -90,17 +104,20 @@ def query_sql(info: PlanInfo, selectivity=None) -> str:
                                in zip(item.labels, item.descriptions))
         else:
             labels = ", ".join(sql_string(label) for label in item.labels)
-        return f"AI.CLASSIFY({prompt(item.prompt, *aliases)}, [{labels}])"
+        task = instruction(item.prompt, len(aliases))
+        options = f", {{'task_description': {sql_string(task)}}}" if task else ""
+        return (f"AI.CLASSIFY({', '.join(document(alias) for alias in aliases)}, "
+                f"[{labels}]{options})")
 
     # the AI functions that compute a named output, by that name
     outputs = {}
     for item in info.classifies:
         outputs[item.output] = classify(item)
     for item in info.scores:
-        outputs[item.output] = f"AI.SCORE({prompt(item.prompt, item.relation)})"
+        outputs[item.output] = f"AI.SCORE({instructed(item.prompt, item.relation)})"
     for item in info.sae_features:
         outputs[item.output] = (
-            f"AI.SAE_FEATURES({prompt(item.prompt, item.relation)}, "
+            f"AI.SAE_FEATURES({instructed(item.prompt, item.relation)}, "
             f"{{'pooling': {sql_string(item.pooling)}}})")
     for item in info.maps:
         outputs[item.output] = (
@@ -160,7 +177,7 @@ def query_sql(info: PlanInfo, selectivity=None) -> str:
             where.append(f"{item.relation}.{item.column} {item.comparison} "
                          f"{_literal(item.value)}")
         elif isinstance(item, Filter):
-            where.append(f"AI_FILTER({prompt(item.prompt, item.relation)}"
+            where.append(f"AI_FILTER({instructed(item.prompt, item.relation)}"
                          f"{_options(selectivity.get(item.prompt))})")
         elif isinstance(item, InList):
             labels = ", ".join(sql_string(label) for label in item.accepted)
@@ -182,7 +199,7 @@ def query_sql(info: PlanInfo, selectivity=None) -> str:
         joined.add(new)
         conditions = [f"{left}.{left_column} = {right}.{right_column}"
                       for left_column, right_column in join.on]
-        conditions.append(f"AI_FILTER({prompt(join.prompt, left, right)}"
+        conditions.append(f"AI_FILTER({instructed(join.prompt, left, right)}"
                           f"{_options(selectivity.get(join.prompt))})")
         joins.append(f"JOIN {info.relation(new).table} {new} ON "
                      + " AND ".join(conditions))

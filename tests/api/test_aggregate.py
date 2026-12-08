@@ -29,7 +29,7 @@ def test_group_by_runs_on_the_result(session):
     result = _run(session.sql("""
         SELECT r.lang, COUNT(*) AS n, AVG(r.stars) AS mean, SUM(r.stars) AS total
         FROM reviews r
-        WHERE AI_FILTER(PROMPT('q: {0}', r.review))
+        WHERE AI_FILTER(r.review, 'q:')
         GROUP BY r.lang
         HAVING COUNT(*) >= 1 AND mean > 2.5
         ORDER BY n DESC, r.lang
@@ -44,24 +44,24 @@ def test_group_by_runs_on_the_result(session):
 
     whole = _run(session.sql("""
         SELECT COUNT(*) AS n, MAX(r.stars) AS top FROM reviews r
-        WHERE AI_FILTER(PROMPT('q: {0}', r.review))
+        WHERE AI_FILTER(r.review, 'q:')
     """), make_executor(TRUTH))
     assert whole.to_rows() == [(5, 5)]
 
     # HAVING may test an aggregate the query does not return
     having = session.sql("""
         SELECT r.lang, SUM(r.stars) AS total FROM reviews r
-        WHERE AI_FILTER(PROMPT('q: {0}', r.review))
+        WHERE AI_FILTER(r.review, 'q:')
         GROUP BY r.lang HAVING COUNT(*) > 1
     """)
     assert _run(having, make_executor(TRUTH)).to_rows() == [("en", 10)]
 
     # DataFusion names an aggregate the query leaves unnamed
     unnamed = _run(session.sql(
-        "SELECT r.lang, COUNT(*) FROM reviews r WHERE AI_FILTER("
-        "PROMPT('q: {0}', r.review)) GROUP BY r.lang ORDER BY r.lang"),
+        "SELECT r.lang, COUNT(*) FROM reviews r WHERE AI_FILTER(r.review, 'q:') GROUP "
+        "BY r.lang ORDER BY r.lang"),
         make_executor(TRUTH))
     assert unnamed.columns == ["r.lang", "count(*)"]
     with pytest.raises(CompileError, match="not in GROUP BY"):
-        session.sql("SELECT r.lang, COUNT(*) AS n FROM reviews r WHERE AI_FILTER("
-                    "PROMPT('q: {0}', r.review))")
+        session.sql("SELECT r.lang, COUNT(*) AS n FROM reviews r WHERE "
+                    "AI_FILTER(r.review, 'q:')")

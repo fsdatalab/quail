@@ -20,7 +20,7 @@ use datafusion::optimizer::{AnalyzerRule, OptimizerConfig, OptimizerRule};
 
 use crate::ai::{AiNode, Semantics, Written, WrittenPredicate};
 use crate::functions::column_call_kind;
-use crate::functions::{function_name, is_ai_call, quail_function};
+use crate::functions::{function_name, is_ai_call, num_documents, quail_function};
 use crate::plan::{as_node, extension_node};
 
 #[derive(Debug, Default)]
@@ -339,15 +339,31 @@ fn selected_calls(plan: &LogicalPlan) -> Vec<(Expr, String)> {
     found
 }
 
-fn is_selectivity_hint(arg: &Expr) -> bool {
-    match arg {
-        Expr::ScalarFunction(call) if call.name() == "named_struct" => {
-            call.args.len() == 2
-                && matches!(&call.args[0], Expr::Literal(value, _)
-                    if value.try_as_str().flatten() == Some("selectivity"))
-        }
-        _ => false,
+fn without_selectivity(options: &Expr) -> Option<Option<Expr>> {
+    let Expr::ScalarFunction(call) = options else {
+        return None;
+    };
+    if call.name() != "named_struct" {
+        return None;
     }
+    let is_hint = |pair: &&[Expr]| {
+        matches!(&pair[0], Expr::Literal(value, _)
+            if value.try_as_str().flatten() == Some("selectivity"))
+    };
+    if !call.args.chunks(2).any(|pair| is_hint(&pair)) {
+        return None;
+    }
+    let kept: Vec<Expr> = (call.args.chunks(2))
+        .filter(|pair| !is_hint(pair))
+        .flatten()
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return Some(None);
+    }
+    Some(Some(Expr::ScalarFunction(
+        datafusion::logical_expr::expr::ScalarFunction::new_udf(Arc::clone(&call.func), kept),
+    )))
 }
 
 fn base_call(call: &Expr) -> Expr {
@@ -355,8 +371,9 @@ fn base_call(call: &Expr) -> Expr {
         return call.clone();
     };
     let mut args = found.args.clone();
-    if args.last().is_some_and(is_selectivity_hint) {
+    if let Some(kept) = args.last().and_then(without_selectivity) {
         args.pop();
+        args.extend(kept);
     }
     let function = if found.name() == "ai_extract_span" {
         quail_function("ai_extract")
@@ -652,45 +669,70 @@ fn lower_join(join: &Join, columns: &mut Columns) -> Result<Transformed<LogicalP
     )?))
 }
 
-fn combine_prompt_documents(
-    prompt: &mut datafusion::logical_expr::expr::ScalarFunction,
-) -> Result<()> {
+fn named_documents(text: &Expr, count: usize) -> Result<Option<Expr>> {
+    let Expr::Literal(value, metadata) = text else {
+        return Ok(None);
+    };
+    let Some(instruction) = value.try_as_str().flatten() else {
+        return Ok(None);
+    };
+    quail_planner::prompts::check_placeholders(instruction, count)
+        .map_err(|error| datafusion::common::DataFusionError::Plan(error.to_string()))?;
+    let mut question = instruction.to_string();
+    for index in 0..count {
+        question = question.replace(&format!("{{{index}}}"), &format!("DOCUMENT {index}"));
+    }
+    Ok(Some(Expr::Literal(
+        datafusion::common::ScalarValue::Utf8(Some(question)),
+        metadata.clone(),
+    )))
+}
+
+fn combine_documents(call: &mut datafusion::logical_expr::expr::ScalarFunction) -> Result<()> {
     use datafusion::logical_expr::lit;
-    if prompt.args.len() <= 2 {
+    let count = num_documents(call.name(), &call.args);
+    if count < 2 {
         return Ok(());
     }
-    let Some(Expr::Literal(value, _)) = prompt.args.first() else {
-        return Ok(());
-    };
-    let Some(template) = value.try_as_str().flatten() else {
-        return Ok(());
-    };
-    quail_planner::prompts::check_placeholders(template, prompt.args.len() - 1)
-        .map_err(|error| datafusion::common::DataFusionError::Plan(error.to_string()))?;
-    let mut question = template.to_string();
+    let mut rest = call.args.split_off(count);
+    if call.name() != "ai_classify" {
+        if let Some(named) = rest.first().map(|found| named_documents(found, count)) {
+            rest[0] = named?.unwrap_or_else(|| rest[0].clone());
+        }
+    } else if let Some(options) = rest.get_mut(1) {
+        let unfolded = crate::functions::options::unfolded(options.clone());
+        if let Expr::ScalarFunction(mut fields) = unfolded
+            && fields.name() == "named_struct"
+        {
+            for pair in fields.args.chunks_mut(2) {
+                let is_task = matches!(&pair[0], Expr::Literal(key, _)
+                    if key.try_as_str().flatten() == Some("task_description"));
+                if is_task && let Some(named) = named_documents(&pair[1], count)? {
+                    pair[1] = named;
+                }
+            }
+            *options = Expr::ScalarFunction(fields);
+        }
+    }
     let mut documents = Vec::new();
-    for (index, document) in prompt.args.iter().skip(1).enumerate() {
-        question = question.replace(&format!("{{{index}}}"), &format!("DOCUMENT {index}"));
+    for (index, document) in call.args.iter().enumerate() {
         documents.push(lit(format!("\n\nDOCUMENT {index}:\n")));
         documents.push(document.clone());
     }
-    let absent = prompt
-        .args
-        .iter()
-        .skip(1)
-        .cloned()
+    let absent = (call.args.iter().cloned())
         .map(Expr::is_null)
         .reduce(Expr::or)
-        .unwrap_or(datafusion::logical_expr::lit(false));
+        .unwrap_or(lit(false));
     let combined = datafusion::functions::string::expr_fn::concat(documents);
     let document =
         datafusion::logical_expr::when(absent, lit(datafusion::common::ScalarValue::Utf8(None)))
             .otherwise(combined)?;
-    prompt.args = vec![lit(format!("{{0}}\n\n{question}")), document];
+    call.args = vec![document];
+    call.args.append(&mut rest);
     Ok(())
 }
 
-pub(crate) fn precompute_prompt_arguments(projection: Projection) -> Result<Projection> {
+pub(crate) fn precompute_documents(projection: Projection) -> Result<Projection> {
     let mut computed: Vec<(Expr, String)> = Vec::new();
     let mut compute = |argument: &mut Expr| {
         if matches!(argument, Expr::Column(_) | Expr::OuterReferenceColumn(..)) {
@@ -731,25 +773,10 @@ pub(crate) fn precompute_prompt_arguments(projection: Projection) -> Result<Proj
                     let Expr::ScalarFunction(mut call) = expr else {
                         return internal_err!("an AI call is a function call");
                     };
-                    let document_call = matches!(
-                        call.name(),
-                        "ai_classify"
-                            | "ai_extract"
-                            | "ai_extract_span"
-                            | "ai_map"
-                            | "ai_sae_features"
-                    );
-                    if let Some(argument) = call.args.first_mut() {
-                        if let Expr::ScalarFunction(prompt) = argument
-                            && prompt.name() == "prompt"
-                        {
-                            combine_prompt_documents(prompt)?;
-                            for document in prompt.args.iter_mut().skip(1) {
-                                compute(document);
-                            }
-                        } else if document_call {
-                            compute(argument);
-                        }
+                    combine_documents(&mut call)?;
+                    let count = num_documents(call.name(), &call.args);
+                    for document in call.args.iter_mut().take(count) {
+                        compute(document);
                     }
                     Ok(Transformed::new(
                         Expr::ScalarFunction(call),

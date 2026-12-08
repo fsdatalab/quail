@@ -58,7 +58,7 @@ fn a_rust_program_creates_a_table_from_model_results() -> Result<()> {
     session.register_table("reviews", Arc::new(reviews()?))?;
     session.sql(
         "CREATE TABLE kept AS SELECT r.id FROM reviews r \
-         WHERE AI.IF(PROMPT('q1: {0}', r.body))",
+         WHERE AI.IF(r.body, 'q1:')",
     )?;
     let batches = session.sql("SELECT id FROM kept ORDER BY id")?;
     let ids: Vec<&str> = batches
@@ -156,14 +156,14 @@ fn a_rust_program_runs_multi_gpu_joins_and_ai_columns_end_to_end() -> Result<()>
     session.register_table("aspects", Arc::new(aspects()?))?;
     let batches = session.sql(
         "SELECT r.id, a.id AS aspect_id, \
-         AI.CLASSIFY(PROMPT('tone: {0}', r.body), ARRAY['positive', 'negative']) AS tone, \
-         AI.SCORE(PROMPT('rank: {0}', r.body)) AS score, \
+         AI.CLASSIFY(r.body, ARRAY['positive', 'negative'], {'task_description': 'tone:'}) AS tone, \
+         AI.SCORE(r.body, 'rank:') AS score, \
          AI.MAP(r.body, 'Label.', 8) AS tag, \
          AI.EXTRACT(r.body, {'topic': 'Topic?'}) AS ext \
          FROM reviews r \
-         JOIN aspects a ON AI.IF(PROMPT('match {0} {1}', r.body, a.aspect)) \
-         WHERE AI.IF(PROMPT('q1: {0}', r.body)) \
-           AND AI.IF(PROMPT('qa: {0}', a.aspect)) \
+         JOIN aspects a ON AI.IF(r.body, a.aspect, 'match {0} {1}') \
+         WHERE AI.IF(r.body, 'q1:') \
+           AND AI.IF(a.aspect, 'qa:') \
          ORDER BY r.id, a.id",
     )?;
     assert_eq!(strings(&batches, 0), ["r0", "r2", "r3"]);
@@ -187,17 +187,16 @@ fn a_rust_program_runs_multi_gpu_joins_and_ai_columns_end_to_end() -> Result<()>
     let joined_rows: usize = joined_extract.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(joined_rows, 3);
 
-    let none =
-        session.sql("SELECT r.id FROM reviews r WHERE AI.SCORE(PROMPT('s {0}', r.body)) > 1.5")?;
+    let none = session.sql("SELECT r.id FROM reviews r WHERE AI.SCORE(r.body, 's') > 1.5")?;
     assert_eq!(none.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
     assert!(
         session
-            .sql("SELECT r.id, AI.SCORE(PROMPT('s {0}', r.body), 0.5) FROM reviews r")
+            .sql("SELECT r.id, AI.SCORE(r.body, 's', 0.5) FROM reviews r")
             .is_err()
     );
     assert!(
         session
-            .sql("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('bad {2}', r.body))")
+            .sql("SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'bad {2}')")
             .is_err()
     );
     Ok(())
@@ -207,8 +206,7 @@ fn a_rust_program_runs_multi_gpu_joins_and_ai_columns_end_to_end() -> Result<()>
 fn a_rust_program_runs_an_ai_filter_over_its_own_table() -> Result<()> {
     let session = quail_python::session_with_engine(engine())?;
     session.register_table("reviews", Arc::new(reviews()?))?;
-    let batches =
-        session.sql("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q1: {0}', r.body))")?;
+    let batches = session.sql("SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'q1:')")?;
     let mut ids: Vec<String> = Vec::new();
     for batch in &batches {
         let column = batch

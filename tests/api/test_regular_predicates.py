@@ -44,10 +44,10 @@ TABLES = {"reviews": REVIEWS, "products": (PRODUCTS, "asin"),
 
 FILTER_SQL = (
     "SELECT r.id FROM reviews r "
-    "WHERE AI_FILTER(PROMPT('q1: {0}', r.review), {'selectivity': 0.5}) "
-    "AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity': 0.5})")
-FIRST = "FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review))"
-PAIRS_FIRST = "FROM pairs r WHERE AI_FILTER(PROMPT('q1: {0}', r.review))"
+    "WHERE AI_FILTER(r.review, 'q1:', {'selectivity': 0.5}) "
+    "AND AI_FILTER(r.review, 'q2:', {'selectivity': 0.5})")
+FIRST = "FROM reviews r WHERE AI_FILTER(r.review, 'q1:')"
+PAIRS_FIRST = "FROM pairs r WHERE AI_FILTER(r.review, 'q1:')"
 
 
 def _answer(kind, prompt, rows):
@@ -89,74 +89,74 @@ def test_column_tests_in_where_reject_rows_before_the_model_is_asked():
         f"{FILTER_SQL} AND NOT (LOWER(r.lang) LIKE '%e%' AND r.stars < 3)",
         f"{FILTER_SQL} AND (r.stars IS NULL OR r.lang = 'de')",
         f"SELECT r.id {FIRST} AND NOT (r.lang = 'fr' OR r.stars IS NULL)"), """\
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND r.stars >= 3 AND r.lang IN ('en', 'fr') AND r.stars IS NOT NULL ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:', {'selectivity': 0.5})
+    AND AI_FILTER(r.review, 'q2:', {'selectivity': 0.5}) AND r.stars >= 3 AND r.lang IN
+    ('en', 'fr') AND r.stars IS NOT NULL ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
+  __quail_answer_2 = ai_filter(r.review, 'q2:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
+  __quail_answer_1 = ai_filter(r.review, 'q1:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
 asked 5 of 5
-  'q1: {0}': r0 TRUE, r2 FALSE, r4 TRUE
-  'q2: {0}': r0 TRUE, r4 FALSE
+  'q1:': r0 TRUE, r2 FALSE, r4 TRUE
+  'q2:': r0 TRUE, r4 FALSE
 rows 1
   r0
 
---- SELECT r.id, r.stars FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review)) AND
-    r.stars < 4 AND r.lang = 'en' ---
+--- SELECT r.id, r.stars FROM reviews r WHERE AI_FILTER(r.review, 'q1:') AND r.stars < 4
+    AND r.lang = 'en' ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 2 of 2
-  'q1: {0}': r1 TRUE, r4 TRUE
+  'q1:': r1 TRUE, r4 TRUE
 rows 2
   r1, 2
   r4, 3
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review)) AND
-    LENGTH(r.lang) > 2 ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:') AND LENGTH(r.lang) > 2
+    ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 0 of 0
 rows 0
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND NOT (LOWER(r.lang) LIKE '%e%' AND r.stars < 3) ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:', {'selectivity': 0.5})
+    AND AI_FILTER(r.review, 'q2:', {'selectivity': 0.5}) AND NOT (LOWER(r.lang) LIKE
+    '%e%' AND r.stars < 3) ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
+  __quail_answer_2 = ai_filter(r.review, 'q2:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
+  __quail_answer_1 = ai_filter(r.review, 'q1:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
 asked 6 of 6
-  'q1: {0}': r0 TRUE, r2 FALSE, r4 TRUE, r5 FALSE
-  'q2: {0}': r0 TRUE, r4 FALSE
+  'q1:': r0 TRUE, r2 FALSE, r4 TRUE, r5 FALSE
+  'q2:': r0 TRUE, r4 FALSE
 rows 1
   r0
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND (r.stars IS NULL OR r.lang = 'de') ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:', {'selectivity': 0.5})
+    AND AI_FILTER(r.review, 'q2:', {'selectivity': 0.5}) AND (r.stars IS NULL OR r.lang
+    = 'de') ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
+  __quail_answer_2 = ai_filter(r.review, 'q2:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
+  __quail_answer_1 = ai_filter(r.review, 'q1:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
 asked 3 of 3
-  'q1: {0}': r3 TRUE, r5 FALSE
-  'q2: {0}': r3 TRUE
+  'q1:': r3 TRUE, r5 FALSE
+  'q2:': r3 TRUE
 rows 1
   r3
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review)) AND NOT
-    (r.lang = 'fr' OR r.stars IS NULL) ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:') AND NOT (r.lang = 'fr'
+    OR r.stars IS NULL) ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 4 of 4
-  'q1: {0}': r0 TRUE, r1 TRUE, r4 TRUE, r5 FALSE
+  'q1:': r0 TRUE, r1 TRUE, r4 TRUE, r5 FALSE
 rows 3
   r0
   r1
@@ -179,79 +179,78 @@ def test_where_and_select_take_the_same_datafusion_expressions():
         # SELECT returns the same comparison
         f"SELECT r.id, r.stars > r.floor AS above {PAIRS_FIRST}"), """\
 --- SELECT r.id, REVERSE(UPPER(r.lang)) AS backwards, ABS(r.stars - 4) AS gap FROM
-    reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review)) AND ABS(r.stars - 4) <= 1
-    ORDER BY r.id ---
+    reviews r WHERE AI_FILTER(r.review, 'q1:') AND ABS(r.stars - 4) <= 1 ORDER BY r.id
+    ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 4 of 4
-  'q1: {0}': r0 TRUE, r2 FALSE, r4 TRUE, r5 FALSE
+  'q1:': r0 TRUE, r2 FALSE, r4 TRUE, r5 FALSE
 rows 2, in order
   r0, 'NE', 1
   r4, 'NE', 1
 
---- SELECT r.id FROM pairs r WHERE AI_FILTER(PROMPT('q1: {0}', r.review)) AND
-    UPPER(r.lang) = r.lang ---
+--- SELECT r.id FROM pairs r WHERE AI_FILTER(r.review, 'q1:') AND UPPER(r.lang) = r.lang
+    ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 3 of 3
-  'q1: {0}': r0 TRUE, r3 TRUE, r5 FALSE
+  'q1:': r0 TRUE, r3 TRUE, r5 FALSE
 rows 2
   r0
   r3
 
---- SELECT r.id FROM pairs r WHERE AI_FILTER(PROMPT('q1: {0}', r.review)) AND NOT
-    (UPPER(r.lang) = r.lang) ---
+--- SELECT r.id FROM pairs r WHERE AI_FILTER(r.review, 'q1:') AND NOT (UPPER(r.lang) =
+    r.lang) ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 3 of 3
-  'q1: {0}': r1 TRUE, r2 FALSE, r4 TRUE
+  'q1:': r1 TRUE, r2 FALSE, r4 TRUE
 rows 2
   r1
   r4
 
---- SELECT r.id FROM pairs r WHERE AI_FILTER(PROMPT('q1: {0}', r.review)) AND r.stars >
-    r.floor ---
+--- SELECT r.id FROM pairs r WHERE AI_FILTER(r.review, 'q1:') AND r.stars > r.floor ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 2 of 2
-  'q1: {0}': r0 TRUE, r4 TRUE
+  'q1:': r0 TRUE, r4 TRUE
 rows 2
   r0
   r4
 
---- SELECT r.id FROM pairs r WHERE AI_FILTER(PROMPT('q1: {0}', r.review)) AND (r.stars -
-    r.floor >= 1 OR r.lang = 'en') ---
+--- SELECT r.id FROM pairs r WHERE AI_FILTER(r.review, 'q1:') AND (r.stars - r.floor >=
+    1 OR r.lang = 'en') ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 3 of 3
-  'q1: {0}': r0 TRUE, r1 TRUE, r4 TRUE
+  'q1:': r0 TRUE, r1 TRUE, r4 TRUE
 rows 3
   r0
   r1
   r4
 
---- SELECT r.id FROM pairs r WHERE AI_FILTER(PROMPT('q1: {0}', r.review)) AND
-    ABS(-r.stars) <= r.floor ---
+--- SELECT r.id FROM pairs r WHERE AI_FILTER(r.review, 'q1:') AND ABS(-r.stars) <=
+    r.floor ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 3 of 3
-  'q1: {0}': r1 TRUE, r2 FALSE, r5 FALSE
+  'q1:': r1 TRUE, r2 FALSE, r5 FALSE
 rows 1
   r1
 
---- SELECT r.id, r.stars > r.floor AS above FROM pairs r WHERE AI_FILTER(PROMPT('q1:
-    {0}', r.review)) ---
+--- SELECT r.id, r.stars > r.floor AS above FROM pairs r WHERE AI_FILTER(r.review,
+    'q1:') ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 6 of 6
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
+  'q1:': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
 rows 4
   r0, TRUE
   r1, FALSE
@@ -262,8 +261,8 @@ rows 4
 
 def test_a_regexp_matches_the_whole_value_in_snowflake_and_any_part_in_bigquery():
     bigquery = ("SELECT r.id FROM reviews r "
-                "WHERE AI.IF(PROMPT('q1: {{0}}', r.review)) "
-                "AND AI.IF(PROMPT('q2: {{0}}', r.review)) AND {}")
+                "WHERE AI.IF(r.review, 'q1:') "
+                "AND AI.IF(r.review, 'q2:') AND {}")
     assert_transcript(_transcript(
         # Snowflake matches the whole value: 'e' is not 'en'
         f"{FILTER_SQL} AND REGEXP_LIKE(r.lang, 'e')",
@@ -273,97 +272,95 @@ def test_a_regexp_matches_the_whole_value_in_snowflake_and_any_part_in_bigquery(
         f"{FILTER_SQL} AND REGEXP_LIKE(r.lang, r.lang || '?')",
         (bigquery.format("REGEXP_CONTAINS(r.lang, 'e')"), {"dialect": "bq"}),
         (bigquery.format("REGEXP_LIKE(r.lang, 'e')"), {"dialect": "bq"})), """\
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND REGEXP_LIKE(r.lang, 'e') ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:', {'selectivity': 0.5})
+    AND AI_FILTER(r.review, 'q2:', {'selectivity': 0.5}) AND REGEXP_LIKE(r.lang, 'e')
+    ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
+  __quail_answer_2 = ai_filter(r.review, 'q2:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
+  __quail_answer_1 = ai_filter(r.review, 'q1:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
 asked 0 of 0
 rows 0
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND REGEXP_LIKE(r.lang, 'e.') ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:', {'selectivity': 0.5})
+    AND AI_FILTER(r.review, 'q2:', {'selectivity': 0.5}) AND REGEXP_LIKE(r.lang, 'e.')
+    ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
+  __quail_answer_2 = ai_filter(r.review, 'q2:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
+  __quail_answer_1 = ai_filter(r.review, 'q1:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
 asked 8 of 8
-  'q1: {0}': r0 TRUE, r1 TRUE, r3 TRUE, r4 TRUE
-  'q2: {0}': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
+  'q1:': r0 TRUE, r1 TRUE, r3 TRUE, r4 TRUE
+  'q2:': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
 rows 2
   r0
   r3
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND RLIKE(r.lang, 'e') ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:', {'selectivity': 0.5})
+    AND AI_FILTER(r.review, 'q2:', {'selectivity': 0.5}) AND RLIKE(r.lang, 'e') ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
+  __quail_answer_2 = ai_filter(r.review, 'q2:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
+  __quail_answer_1 = ai_filter(r.review, 'q1:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
 asked 0 of 0
 rows 0
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND NOT RLIKE(r.lang, 'e') ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:', {'selectivity': 0.5})
+    AND AI_FILTER(r.review, 'q2:', {'selectivity': 0.5}) AND NOT RLIKE(r.lang, 'e') ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
+  __quail_answer_2 = ai_filter(r.review, 'q2:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
+  __quail_answer_1 = ai_filter(r.review, 'q1:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
 asked 10 of 10
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
-  'q2: {0}': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
+  'q1:': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
+  'q2:': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
 rows 2
   r0
   r3
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND REGEXP_LIKE(r.lang, r.lang || '?') ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:', {'selectivity': 0.5})
+    AND AI_FILTER(r.review, 'q2:', {'selectivity': 0.5}) AND REGEXP_LIKE(r.lang, r.lang
+    || '?') ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
+  __quail_answer_2 = ai_filter(r.review, 'q2:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
+  __quail_answer_1 = ai_filter(r.review, 'q1:', named_struct('selectivity',
       Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
 asked 10 of 10
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
-  'q2: {0}': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
+  'q1:': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
+  'q2:': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
 rows 2
   r0
   r3
 
---- SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q1: {0}', r.review)) AND
-    AI.IF(PROMPT('q2: {0}', r.review)) AND REGEXP_CONTAINS(r.lang, 'e') ---
+--- SELECT r.id FROM reviews r WHERE AI.IF(r.review, 'q1:') AND AI.IF(r.review, 'q2:')
+    AND REGEXP_CONTAINS(r.lang, 'e') ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review), inline_predicate: __quail_answer_2,
+  __quail_answer_2 = ai_filter(r.review, 'q2:'), inline_predicate: __quail_answer_2,
       returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 9 of 9
-  'q1: {0}': r0 TRUE, r1 TRUE, r3 TRUE, r4 TRUE, r5 FALSE
-  'q2: {0}': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
+  'q1:': r0 TRUE, r1 TRUE, r3 TRUE, r4 TRUE, r5 FALSE
+  'q2:': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
 rows 2
   r0
   r3
 
---- SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q1: {0}', r.review)) AND
-    AI.IF(PROMPT('q2: {0}', r.review)) AND REGEXP_LIKE(r.lang, 'e') ---
+--- SELECT r.id FROM reviews r WHERE AI.IF(r.review, 'q1:') AND AI.IF(r.review, 'q2:')
+    AND REGEXP_LIKE(r.lang, 'e') ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review), inline_predicate: __quail_answer_2,
+  __quail_answer_2 = ai_filter(r.review, 'q2:'), inline_predicate: __quail_answer_2,
       returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 9 of 9
-  'q1: {0}': r0 TRUE, r1 TRUE, r3 TRUE, r4 TRUE, r5 FALSE
-  'q2: {0}': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
+  'q1:': r0 TRUE, r1 TRUE, r3 TRUE, r4 TRUE, r5 FALSE
+  'q2:': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
 rows 2
   r0
   r3
@@ -371,17 +368,17 @@ rows 2
 
 
 def test_a_where_test_over_two_tables_keeps_the_pairs_it_passes():
-    join = "AI_FILTER(PROMPT('x {0} {1}', r.review, p.description))"
+    join = "AI_FILTER(r.review, p.description, 'x {0} {1}')"
     assert_transcript(_transcript(
         # r3's null stars with p1 is NULL OR TRUE, which is true
         f"SELECT r.id, p.asin FROM reviews r JOIN products p ON {join} "
         "WHERE r.stars > 4 OR p.price > 15",
         f"SELECT r.id, p.asin FROM reviews r JOIN items p ON {join} "
         "WHERE r.stars > p.price"), """\
---- SELECT r.id, p.asin FROM reviews r JOIN products p ON AI_FILTER(PROMPT('x {0} {1}',
-    r.review, p.description)) WHERE r.stars > 4 OR p.price > 15 ---
+--- SELECT r.id, p.asin FROM reviews r JOIN products p ON AI_FILTER(r.review,
+    p.description, 'x {0} {1}') WHERE r.stars > 4 OR p.price > 15 ---
 plan
-  __quail_answer_1 = ai_filter('x {0} {1}', r.review, p.description), inline_predicate:
+  __quail_answer_1 = ai_filter(r.review, p.description, 'x {0} {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 8 of 8
   'x {0} {1}': p0+r0 TRUE, p0+r5 TRUE, p1+r0 TRUE, p1+r1 TRUE, p1+r2 TRUE, p1+r3 TRUE,
@@ -396,10 +393,10 @@ rows 8
   r5, p0
   r5, p1
 
---- SELECT r.id, p.asin FROM reviews r JOIN items p ON AI_FILTER(PROMPT('x {0} {1}',
-    r.review, p.description)) WHERE r.stars > p.price ---
+--- SELECT r.id, p.asin FROM reviews r JOIN items p ON AI_FILTER(r.review,
+    p.description, 'x {0} {1}') WHERE r.stars > p.price ---
 plan
-  __quail_answer_1 = ai_filter('x {0} {1}', r.review, p.description), inline_predicate:
+  __quail_answer_1 = ai_filter(r.review, p.description, 'x {0} {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 5 of 5
   'x {0} {1}': p0+r0 TRUE, p0+r2 TRUE, p0+r5 TRUE, p1+r0 TRUE, p1+r5 TRUE
@@ -413,16 +410,16 @@ rows 5
 
 
 def test_an_equality_of_two_tables_in_where_pairs_their_rows_before_the_ai_join():
-    join = "AI_FILTER(PROMPT('x {0} {1}', r.review, p.description))"
+    join = "AI_FILTER(r.review, p.description, 'x {0} {1}')"
     assert_transcript(_transcript(
         f"SELECT r.id, p.asin FROM reviews r JOIN products p ON {join} "
         "WHERE r.stars = p.stars",
         f"SELECT r.id, p.asin FROM reviews r, products p "
         f"WHERE r.stars = p.stars AND {join}"), """\
---- SELECT r.id, p.asin FROM reviews r JOIN products p ON AI_FILTER(PROMPT('x {0} {1}',
-    r.review, p.description)) WHERE r.stars = p.stars ---
+--- SELECT r.id, p.asin FROM reviews r JOIN products p ON AI_FILTER(r.review,
+    p.description, 'x {0} {1}') WHERE r.stars = p.stars ---
 plan
-  __quail_answer_1 = ai_filter('x {0} {1}', r.review, p.description), inline_predicate:
+  __quail_answer_1 = ai_filter(r.review, p.description, 'x {0} {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 3 of 3
   'x {0} {1}': p0+r0 TRUE, p0+r5 TRUE, p1+r1 TRUE
@@ -432,9 +429,9 @@ rows 3
   r5, p0
 
 --- SELECT r.id, p.asin FROM reviews r, products p WHERE r.stars = p.stars AND
-    AI_FILTER(PROMPT('x {0} {1}', r.review, p.description)) ---
+    AI_FILTER(r.review, p.description, 'x {0} {1}') ---
 plan
-  __quail_answer_1 = ai_filter('x {0} {1}', r.review, p.description), inline_predicate:
+  __quail_answer_1 = ai_filter(r.review, p.description, 'x {0} {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 3 of 3
   'x {0} {1}': p0+r0 TRUE, p0+r5 TRUE, p1+r1 TRUE
@@ -449,11 +446,11 @@ PAIRED = {"r": pa.table({"id": ["r0", "r1", "r2"], "body": ["b0", "b1", "b2"],
                          "n": [1, 2, 3]}),
           "t": pa.table({"id": ["t0", "t1", "t2"], "topic": ["c0", "c1", "c2"],
                          "n": [1, 2, 3]})}
-PAIRED_JOIN = "AI.IF(PROMPT('{0} vs {1}', r.body, t.topic))"
+PAIRED_JOIN = "AI.IF(r.body, t.topic, '{0} vs {1}')"
 
 
 def test_an_ai_join_asks_only_the_pairs_its_joins_filter_passes():
-    self_join = "AI.IF(PROMPT('{0} vs {1}', a.body, b.body))"
+    self_join = "AI.IF(a.body, b.body, '{0} vs {1}')"
     with Transcripts(PAIRED, lambda *_: True) as runs:
         transcript = "\n".join(runs.query(sql) for sql in (
             f"SELECT r.id, t.id FROM r JOIN t ON {PAIRED_JOIN} AND r.n < t.n",
@@ -465,10 +462,10 @@ def test_an_ai_join_asks_only_the_pairs_its_joins_filter_passes():
     assert ("HashJoin: r x t\n      filter: r.n < t.n\n"
             "      pairs kept: 0.2 of the cross product") in explain
     assert_transcript(transcript, """\
---- SELECT r.id, t.id FROM r JOIN t ON AI.IF(PROMPT('{0} vs {1}', r.body, t.topic)) AND
-    r.n < t.n ---
+--- SELECT r.id, t.id FROM r JOIN t ON AI.IF(r.body, t.topic, '{0} vs {1}') AND r.n <
+    t.n ---
 plan
-  __quail_answer_1 = ai_filter('{0} vs {1}', r.body, t.topic), inline_predicate:
+  __quail_answer_1 = ai_filter(r.body, t.topic, '{0} vs {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 3 of 3
   '{0} vs {1}': r0+t1 TRUE, r0+t2 TRUE, r1+t2 TRUE
@@ -477,10 +474,10 @@ rows 3
   r0, t2
   r1, t2
 
---- SELECT r.id, t.id FROM r JOIN t ON AI.IF(PROMPT('{0} vs {1}', r.body, t.topic)) AND
-    r.n <> t.n ---
+--- SELECT r.id, t.id FROM r JOIN t ON AI.IF(r.body, t.topic, '{0} vs {1}') AND r.n <>
+    t.n ---
 plan
-  __quail_answer_1 = ai_filter('{0} vs {1}', r.body, t.topic), inline_predicate:
+  __quail_answer_1 = ai_filter(r.body, t.topic, '{0} vs {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 6 of 6
   '{0} vs {1}': r0+t1 TRUE, r0+t2 TRUE, r1+t0 TRUE, r1+t2 TRUE, r2+t0 TRUE, r2+t1 TRUE
@@ -492,10 +489,10 @@ rows 6
   r2, t0
   r2, t1
 
---- SELECT r.id, t.id FROM r JOIN t ON AI.IF(PROMPT('{0} vs {1}', r.body, t.topic))
-    WHERE r.n + t.n > 4 ---
+--- SELECT r.id, t.id FROM r JOIN t ON AI.IF(r.body, t.topic, '{0} vs {1}') WHERE r.n +
+    t.n > 4 ---
 plan
-  __quail_answer_1 = ai_filter('{0} vs {1}', r.body, t.topic), inline_predicate:
+  __quail_answer_1 = ai_filter(r.body, t.topic, '{0} vs {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 3 of 3
   '{0} vs {1}': r1+t2 TRUE, r2+t1 TRUE, r2+t2 TRUE
@@ -504,10 +501,10 @@ rows 3
   r2, t1
   r2, t2
 
---- SELECT a.id, b.id FROM r a JOIN r b ON AI.IF(PROMPT('{0} vs {1}', a.body, b.body))
-    WHERE a.id < b.id ---
+--- SELECT a.id, b.id FROM r a JOIN r b ON AI.IF(a.body, b.body, '{0} vs {1}') WHERE
+    a.id < b.id ---
 plan
-  __quail_answer_1 = ai_filter('{0} vs {1}', a.body, b.body), inline_predicate:
+  __quail_answer_1 = ai_filter(a.body, b.body, '{0} vs {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 3 of 3
   '{0} vs {1}': r0+r1 TRUE, r0+r2 TRUE, r1+r2 TRUE
@@ -541,34 +538,38 @@ def test_sql_functions_have_datafusions_meaning_in_every_dialect():
     0 THEN 'low' END AS v3, CAST(r.stars AS DOUBLE) AS v4, r.stars IN (2, 3) AS v5,
     ROUND(r.stars / 2) AS v6, GREATEST(r.stars, 3) AS v7, r.stars % 2 AS v8,
     STRPOS(r.lang, 'n') AS v9, r.stars BETWEEN 2 AND 3 AS v10 FROM reviews r WHERE
-    AI_FILTER(PROMPT('q1: {0}', r.review)) ---
+    AI_FILTER(r.review, 'q1:') ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 6 of 6
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
-rows 4
+  'low': r0 TRUE, r1 TRUE, r2 TRUE, r3 TRUE, r4 TRUE, r5 TRUE
+rows 6
   r0, TRUE, 'n', 'en-en', 'high', 5.0, FALSE, 2, 5, 1, 2, FALSE
   r1, FALSE, 'n', 'en-en', 'low', 2.0, TRUE, 1, 3, 0, 2, TRUE
+  r2, TRUE, 'r', 'fr-fr', 'high', 4.0, FALSE, 2, 4, 0, 0, FALSE
   r3, NULL, 'n', 'en-en', NULL, NULL, NULL, NULL, 3, NULL, 2, NULL
   r4, TRUE, 'n', 'en-en', 'low', 3.0, TRUE, 1, 3, 1, 2, TRUE
+  r5, TRUE, 'e', 'de-de', 'high', 5.0, FALSE, 2, 5, 1, 0, FALSE
 
 --- SELECT r.id, LOG10(r.stars * 20) > 1.7 AS v0, SUBSTRING(r.lang, 2, 1) AS v1,
     CONCAT(r.lang, '-', r.lang) AS v2, CASE WHEN r.stars > 3 THEN 'high' WHEN r.stars >
     0 THEN 'low' END AS v3, CAST(r.stars AS DOUBLE) AS v4, r.stars IN (2, 3) AS v5,
     ROUND(r.stars / 2) AS v6, GREATEST(r.stars, 3) AS v7, r.stars % 2 AS v8,
     STRPOS(r.lang, 'n') AS v9, r.stars BETWEEN 2 AND 3 AS v10 FROM reviews r WHERE
-    AI_FILTER(PROMPT('q1: {0}', r.review)) ---
+    AI_FILTER(r.review, 'q1:') ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 6 of 6
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
-rows 4
+  'low': r0 TRUE, r1 TRUE, r2 TRUE, r3 TRUE, r4 TRUE, r5 TRUE
+rows 6
   r0, TRUE, 'n', 'en-en', 'high', 5.0, FALSE, 2, 5, 1, 2, FALSE
   r1, FALSE, 'n', 'en-en', 'low', 2.0, TRUE, 1, 3, 0, 2, TRUE
+  r2, TRUE, 'r', 'fr-fr', 'high', 4.0, FALSE, 2, 4, 0, 0, FALSE
   r3, NULL, 'n', 'en-en', NULL, NULL, NULL, NULL, 3, NULL, 2, NULL
   r4, TRUE, 'n', 'en-en', 'low', 3.0, TRUE, 1, 3, 1, 2, TRUE
+  r5, TRUE, 'e', 'de-de', 'high', 5.0, FALSE, 2, 5, 1, 0, FALSE
 """)
 
 
@@ -580,17 +581,17 @@ def test_order_by_group_by_on_and_prompt_take_expressions():
          f"GROUP BY {band} ORDER BY band", {"ordered": True}),
         # the model reads the computed text
         "SELECT r.id FROM reviews r "
-        "WHERE AI_FILTER(PROMPT('q1: {0}', UPPER(TRIM(r.review))))",
+        "WHERE AI_FILTER(UPPER(TRIM(r.review)), 'q1:')",
         "SELECT r.id, l.code FROM reviews r "
         "JOIN langs l ON UPPER(TRIM(r.lang)) = l.code "
-        "AND AI_FILTER(PROMPT('x {0} {1}', r.review, l.notes))"), """\
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review)) ORDER BY
-    ABS(r.stars - 3), r.id ---
+        "AND AI_FILTER(r.review, l.notes, 'x {0} {1}')"), """\
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.review, 'q1:') ORDER BY ABS(r.stars -
+    3), r.id ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 6 of 6
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
+  'q1:': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
 rows 4, in order
   r4
   r1
@@ -598,24 +599,23 @@ rows 4, in order
   r3
 
 --- SELECT CASE WHEN r.stars > 2 THEN 'hi' ELSE 'lo' END AS band, COUNT(*) AS n,
-    SUM(r.stars * 2) AS s FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review))
-    GROUP BY CASE WHEN r.stars > 2 THEN 'hi' ELSE 'lo' END ORDER BY band ---
+    SUM(r.stars * 2) AS s FROM reviews r WHERE AI_FILTER(r.review, 'q1:') GROUP BY CASE
+    WHEN r.stars > 2 THEN 'hi' ELSE 'lo' END ORDER BY band ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.review, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 6 of 6
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
+  'q1:': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
 rows 2, in order
   'hi', 2, 16
   'lo', 2, 4
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', UPPER(TRIM(r.review))))
-    ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(UPPER(TRIM(r.review)), 'q1:') ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.__quail_expr_0), inline_predicate:
+  __quail_answer_1 = ai_filter(r.__quail_expr_0, 'q1:'), inline_predicate:
       __quail_answer_1, returns: []
 asked 6 of 6
-  'q1: {0}': 'B0' TRUE, 'B1' TRUE, 'B2' FALSE, 'B3' TRUE, 'B4' TRUE, 'B5' FALSE
+  'q1:': 'B0' TRUE, 'B1' TRUE, 'B2' FALSE, 'B3' TRUE, 'B4' TRUE, 'B5' FALSE
 rows 4
   r0
   r1
@@ -623,9 +623,9 @@ rows 4
   r4
 
 --- SELECT r.id, l.code FROM reviews r JOIN langs l ON UPPER(TRIM(r.lang)) = l.code AND
-    AI_FILTER(PROMPT('x {0} {1}', r.review, l.notes)) ---
+    AI_FILTER(r.review, l.notes, 'x {0} {1}') ---
 plan
-  __quail_answer_1 = ai_filter('x {0} {1}', r.review, l.notes), inline_predicate:
+  __quail_answer_1 = ai_filter(r.review, l.notes, 'x {0} {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 5 of 5
   'x {0} {1}': EN+r0 TRUE, EN+r1 TRUE, EN+r3 TRUE, EN+r4 TRUE, FR+r2 TRUE
@@ -657,7 +657,7 @@ def test_datafusion_runs_plain_tests_and_join_keys_outside_the_region(session):
         assert scan.predicates == (), test
     # a test of two tables is the AI join's filter; the result returns
     # only the selected columns
-    join = "AI_FILTER(PROMPT('x {0} {1}', r.review, p.description))"
+    join = "AI_FILTER(r.review, p.description, 'x {0} {1}')"
     query = session.sql(f"SELECT r.id, p.asin FROM reviews r JOIN products p "
                         f"ON {join} WHERE r.stars > 4 OR p.price > 15")
     assert row_tests(query) == []
@@ -676,7 +676,7 @@ def test_datafusion_runs_plain_tests_and_join_keys_outside_the_region(session):
     # DataFusion computes an ON key before the region
     query = session.sql("SELECT r.id, l.code FROM reviews r "
                         "JOIN langs l ON UPPER(TRIM(r.lang)) = l.code "
-                        "AND AI_FILTER(PROMPT('x {0} {1}', r.review, l.notes))")
+                        "AND AI_FILTER(r.review, l.notes, 'x {0} {1}')")
     assert "upper(btrim(lang@2)) as __quail_expr_0" in query.explain()
 
 
@@ -730,11 +730,11 @@ def test_an_ai_join_pairs_nan_keys_as_datafusion_does():
     with Transcripts({"r": left, "l": right}, lambda kind, prompt, rows: True) as runs:
         assert_transcript(runs.query(
             "SELECT r.id, l.id FROM r JOIN l ON r.x = l.x "
-            "AND AI.IF(PROMPT('{0} vs {1}', r.body, l.topic))"), """\
---- SELECT r.id, l.id FROM r JOIN l ON r.x = l.x AND AI.IF(PROMPT('{0} vs {1}', r.body,
-    l.topic)) ---
+            "AND AI.IF(r.body, l.topic, '{0} vs {1}')"), """\
+--- SELECT r.id, l.id FROM r JOIN l ON r.x = l.x AND AI.IF(r.body, l.topic, '{0} vs
+    {1}') ---
 plan
-  __quail_answer_1 = ai_filter('{0} vs {1}', r.body, l.topic), inline_predicate:
+  __quail_answer_1 = ai_filter(r.body, l.topic, '{0} vs {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 3 of 3
   '{0} vs {1}': l0+r0 TRUE, l0+r1 TRUE, l1+r2 TRUE

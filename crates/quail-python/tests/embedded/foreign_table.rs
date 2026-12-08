@@ -41,7 +41,7 @@ def kept(reviews):
         session.register('reviews', reviews)
         oracle = Oracle(filters={'r': {'q1:': [1, 0, 1, 1]}})
         result = session.sql(
-            \"SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q1: {0}', r.body)) \"
+            \"SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'q1:') \"
             \"ORDER BY r.id\").run(physical_executor=oracle_executor(oracle))
         return result.collect().column(0).to_pylist()
 ";

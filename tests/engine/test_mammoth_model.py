@@ -185,7 +185,7 @@ def session():
 def test_a_mammoth_plan_sends_the_close_and_shares_no_prefix(session):
     plan = session.sql(
         "SELECT d.id FROM documents d "
-        "WHERE AI_FILTER(PROMPT('Asks for a refund? {0}', d.body))").plan()
+        "WHERE AI_FILTER(d.body, 'Asks for a refund?')").plan()
     (node,) = [n for n in plan.nodes if isinstance(n, AiFilter)]
     assert _text(session, plan.settings["document_close"]) == CLOSE
     assert _text(session, node.question_token_ids) == (
@@ -206,8 +206,8 @@ def test_a_mammoth_plan_sends_the_close_and_shares_no_prefix(session):
                            DocumentProvider.from_table(shared, id_col="id"))
             built = other.sql(
                 "SELECT d.id FROM documents d WHERE "
-                "AI_FILTER(PROMPT('Asks for a refund? {0}', d.body)) AND "
-                "AI_FILTER(PROMPT('Mentions shipping? {0}', d.body))").plan()
+                "AI_FILTER(d.body, 'Asks for a refund?') AND "
+                "AI_FILTER(d.body, 'Mentions shipping?')").plan()
         first = next(n for n in built.nodes if isinstance(n, AiFilter))
         assert first.share_prefixes is expected
 
@@ -240,7 +240,7 @@ def test_a_mammoth_score_packs_each_document_before_its_question(
 
     cpu_staging(monkeypatch)
     plan = session.sql(
-        "SELECT d.id, AI.SCORE(PROMPT('Asks for a refund? {0}', d.body)) AS s "
+        "SELECT d.id, AI.SCORE(d.body, 'Asks for a refund?') AS s "
         "FROM documents d").plan()
     (node,) = [n for n in plan.nodes if isinstance(n, AiScore)]
     closed = close_documents(
@@ -284,7 +284,7 @@ def test_a_mammoth_score_packs_each_document_before_its_question(
 def test_a_mammoth_refuses_a_join_and_a_device_it_was_not_checked_on(session):
     joined = session.sql(
         "SELECT d.id, o.id FROM documents d JOIN others o "
-        "ON AI_FILTER(PROMPT('Does {0} mention {1}?', d.body, o.body))").plan()
+        "ON AI_FILTER(d.body, o.body, 'Does {0} mention {1}?')").plan()
     assert isinstance(joined, Refusal)
     assert joined.constraint == "unsupported_bidirectional_query"
     config = EngineConfig(model=MAMMOTH.name,
@@ -294,7 +294,7 @@ def test_a_mammoth_refuses_a_join_and_a_device_it_was_not_checked_on(session):
             pa.table({"id": [1], "body": ["refund"]}), id_col="id"))
         refused = other.sql(
             "SELECT d.id FROM documents d "
-            "WHERE AI_FILTER(PROMPT('Asks for a refund? {0}', d.body))").plan()
+            "WHERE AI_FILTER(d.body, 'Asks for a refund?')").plan()
     assert isinstance(refused, Refusal)
     assert refused.constraint == "bidirectional_device_unchecked"
 
@@ -302,7 +302,7 @@ def test_a_mammoth_refuses_a_join_and_a_device_it_was_not_checked_on(session):
 def test_the_speed_of_light_counts_the_close_in_each_document(session):
     query = session.sql(
         "SELECT d.id FROM documents d "
-        "WHERE AI_FILTER(PROMPT('Asks for a refund? {0}', d.body))")
+        "WHERE AI_FILTER(d.body, 'Asks for a refund?')")
     prompt = decode_plan_value(json.dumps(
         query.facts()["prompts"]["filters"]["d"][0]))
     lowered = quail.lower_prompt(prompt, session.tokenizer)
@@ -334,8 +334,8 @@ def test_a_mammoth_document_longer_than_a_chunk_is_refused():
             pa.table({"id": [1], "body": ["x" * (chunk - 225)]}), id_col="id"))
         for query in (
             "SELECT d.id FROM documents d "
-            "WHERE AI_FILTER(PROMPT('Asks for a refund? {0}', d.body))",
-            "SELECT d.id, AI.SCORE(PROMPT('Asks for a refund? {0}', d.body)) AS s "
+            "WHERE AI_FILTER(d.body, 'Asks for a refund?')",
+            "SELECT d.id, AI.SCORE(d.body, 'Asks for a refund?') AS s "
             "FROM documents d",
         ):
             refused = session.sql(query).plan()

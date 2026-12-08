@@ -12,12 +12,12 @@ from quail.api.context import SessionContext
 from quail.api.engine import Engine, engine_description
 
 QUERIES = [
-    "SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body))",
+    "SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'q1:')",
     "SELECT r.id, AI.CLASSIFY(r.body, ['good', 'bad']) AS label FROM reviews r "
-    "WHERE AI_FILTER(PROMPT('q1: {0}', r.body))",
+    "WHERE AI_FILTER(r.body, 'q1:')",
     "SELECT r.id, a.id FROM reviews r JOIN aspects a "
-    "ON AI_FILTER(PROMPT('q2: {0} {1}', r.body, a.aspect))",
-    "SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) LIMIT 2",
+    "ON AI_FILTER(r.body, a.aspect, 'q2: {0} {1}')",
+    "SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'q1:') LIMIT 2",
 ]
 
 

@@ -28,7 +28,7 @@ def session():
 
 def test_a_prompt_reads_a_struct_field_as_the_document(session):
     query = session.sql(
-        "SELECT r.id FROM docs r WHERE AI_FILTER(PROMPT('q: {0}', r.details.body))")
+        "SELECT r.id FROM docs r WHERE AI_FILTER(r.details.body, 'q:')")
     (scan,) = operators_of(query).scans
     assert str(scan.column) == "r.details.body"
     result = _run(query, make_executor({"r": {"q:": [1, 0, 1]}}))
@@ -41,7 +41,7 @@ def test_a_prompt_reads_a_struct_field_as_the_document(session):
     assert 'get_field(r.details, Utf8("body"))' in query.explain()
 
 
-FILTERED = "FROM docs r WHERE AI_FILTER(PROMPT('q: {0}', r.details.body))"
+FILTERED = "FROM docs r WHERE AI_FILTER(r.details.body, 'q:')"
 
 
 def test_select_order_and_group_take_expressions(session):
