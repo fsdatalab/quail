@@ -1,0 +1,51 @@
+name: Property search
+
+# The Ephyra search of tests/properties, outside CI: every night and on
+# request (`gh workflow run properties.yml`). The search runs on the
+# runner's CPU with the planted model of tests/helpers/oracle.py; it
+# starts no GPU and no Modal app. Each run takes a new seed, so a failed
+# run prints the shrunk query and the line that reproduces it.
+on:
+  schedule:
+    - cron: "23 10 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to search
+        default: "900"
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      # as in ci.yml: quailb installs from the private quail-bench repository
+      - name: Authorize the quail-bench repository
+        run: >
+          git config --global
+          url."https://x-access-token:${{ secrets.QUAILB_TOKEN }}@github.com/".insteadOf
+          "https://github.com/"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            tests/properties
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: tools/build.sh
+      - name: Search
+        working-directory: tests/properties
+        env:
+          EPHYRA_SEED: ${{ github.run_number }}
+          EPHYRA_TESTS: "100000"
+          EPHYRA_BUDGET_MS: ${{ inputs.seconds || '900' }}000
+        run: cargo test --locked -- --show-output
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: regressions
+          path: tests/properties/.ephyra/regressions
+          include-hidden-files: true
