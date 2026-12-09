@@ -347,6 +347,26 @@ rows 1, in order
 """)
 
 
+def test_a_question_named_selectivity_is_asked():
+    assert_transcript(_transcript(
+        "SELECT c.id, AI.EXTRACT(c.text, {'ends': 'When?', "
+        "'selectivity': 'Why?'}) AS lease FROM contracts c"), """\
+--- SELECT c.id, AI.EXTRACT(c.text, {'ends': 'When?', 'selectivity': 'Why?'}) AS lease
+    FROM contracts c ---
+plan
+  lease = ai_extract(c.text, named_struct('ends', 'When?', 'selectivity', 'Why?')),
+      returns: [lease]
+asked 8 of 8
+  'When?': c1 'March 3, 2027', c2 NULL, c3 'March 3, 2027', c4 NULL
+  'Why?': c1 'Rent', c2 NULL, c3 NULL, c4 NULL
+rows 4
+  c1, {'ends': 'March 3, 2027', 'selectivity': 'Rent'}
+  c2, {'ends': None, 'selectivity': None}
+  c3, {'ends': 'March 3, 2027', 'selectivity': None}
+  c4, {'ends': None, 'selectivity': None}
+""")
+
+
 def test_an_extraction_of_no_rows_returns_no_rows(session):
     query = session.sql(f"SELECT c.id, {LEASE_ENDS} AS lease FROM contracts c "
                         "WHERE c.id = 'none'")

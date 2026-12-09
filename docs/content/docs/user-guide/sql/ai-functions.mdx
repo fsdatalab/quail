@@ -82,15 +82,17 @@ builds the text the model reads: the document, then the instruction.
 - `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, and `AI.SAE_FEATURES` accept
   several input columns before the instruction, such as
   `AI.IF(r.title, r.body, 'Does the title fit the review?')`.
-- Columns of one table form one document. Columns of two tables form a
-  pair; see [Joining](#joining).
-- Write the instruction as a plain question. Quail shows the model each
-  input, then the instruction; the instruction needs no placeholder.
+- Columns of one table form one document: the model reads the columns
+  in order, each under a label, `DOCUMENT 0`, `DOCUMENT 1`.
+- One column from each of two tables forms a pair, for `AI.IF`,
+  `AI.SCORE`, and `AI.CLASSIFY`; see [Joining](#joining).
+- Write the instruction as a plain question. The model reads every
+  input and the instruction; the instruction needs no placeholder.
 - An instruction over several inputs may name an input by its position
   when the question needs to tell the inputs apart: `{0}` is the first
-  input and `{1}` is the second, as in
-  `'Does DOCUMENT {0} answer DOCUMENT {1}?'`. An instruction over one
-  input takes no placeholder.
+  input and `{1}` is the second, as in `'Does {0} answer {1}?'`. The
+  model reads each placeholder as the name of its input, such as
+  `DOCUMENT 0`. An instruction over one input takes no placeholder.
 
 ### `AI.IF(input, instruction[, options])`
 
@@ -263,7 +265,7 @@ FROM reviews r;
 | **Use in SQL** | Use `AI.SAE_FEATURES` in `SELECT`. Use `UNNEST` to return one row per feature. Use list functions to measure or filter the returned list. |
 | **Result** | `(1, [{feature: 18113, strength: 6.2}, {feature: 902, strength: 2.4}, ...])`, and so on for each row. |
 | **Alias** | `AI_SAE_FEATURES` |
-| **input** | One document column. |
+| **input** | One or more document columns of one table. |
 | **pooling** | `'last'` returns the features of the last token the model reads, at most 100. `'max'` returns each feature's largest strength over all tokens, often thousands of features. |
 | **Model** | `AI.SAE_FEATURES` runs on `qwen3.5-2b-sae-bf16` only, and `qwen3.5-2b-sae-bf16` runs no other AI function. |
 
@@ -315,8 +317,9 @@ Result: `(1, 'ending')`, `(2, 'ending')`, `(3, 'music')`.
 - `AI.CLASSIFY(r.body, a.aspect, ['praise', 'complaint'],
   {'task_description': 'How does the review judge the aspect?'})` labels
   each pair.
-- The model reads each row of the first table once and reuses its KV
-  for every pair of the row.
+- The model reads each row of one table, the anchor, once and reuses
+  its KV for every pair of the row. Quail chooses the anchor; the
+  `anchor` option of `AI.IF` names it.
 - `LEFT`, `RIGHT`, and `FULL` joins keep their unmatched rows as usual.
 
 ## EXISTS and NOT EXISTS

@@ -173,6 +173,6 @@ mod tests {
             ),
             None
         );
-        assert_eq!(likeness(&call("Is it rude?"), &call("Is {0} crude?")), None);
+        assert_eq!(likeness(&call("Is it rude?"), &call("Is it crude?")), None);
     }
 }

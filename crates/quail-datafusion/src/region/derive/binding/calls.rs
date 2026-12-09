@@ -296,15 +296,12 @@ impl Binder {
                 }
             }
         }
-        let template = match prompts::instruction_template(&task, count) {
-            Ok(template) => {
-                task.clear();
-                template
-            }
-            Err(_) if count == 1 => "{0}".to_string(),
-            Err(_) => String::new(),
+        let template = match (task.is_empty(), count) {
+            (false, _) => prompts::instruction_template(&task, count)?,
+            (true, 1) => "{0}".to_string(),
+            (true, _) => String::new(),
         };
-        let classify = Some((labels.as_slice(), descriptions.as_slice(), task.as_str()));
+        let classify = Some((labels.as_slice(), descriptions.as_slice(), ""));
         let references = self.bind_documents(&args[..count])?;
         let (prompt, aliases) =
             self.bind_prompt(template, references, "ai_classify", Some(false), classify)?;

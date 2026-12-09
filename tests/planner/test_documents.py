@@ -7,6 +7,7 @@ answered, and the rows (helpers/transcript.py).
 """
 
 import pyarrow as pa
+import pytest
 from helpers.transcript import Transcripts, assert_transcript
 
 REVIEWS = pa.table({
@@ -62,3 +63,20 @@ asked 3 of 3
 rows 1
   r1
 """)
+
+
+@pytest.mark.parametrize("call, message", [
+    ("AI.CLASSIFY(r.body, n.body, ['a', 'b'], {'task_description': 'Is {5} so?'})",
+     "placeholders [5] do not match 2 document(s)"),
+    ("AI.CLASSIFY(r.body, ['a', 'b'], {'task_description': 'The mood of {0}'})",
+     "must not contain a {N} placeholder"),
+    ("AI.CLASSIFY(r.body, ['a', 'b'], ['c', 'd'])",
+     "AI.CLASSIFY needs document columns and their categories."),
+    ("AI.IF(r.body, 'Is it kind?', {'selectivity': 0.3}, 'extra')",
+     "AI.IF takes document columns, then an instruction string"),
+])
+def test_a_misplaced_argument_or_placeholder_is_an_error(call, message):
+    with pytest.raises(RuntimeError) as error:
+        _transcript("SELECT r.id, n.id FROM reviews r CROSS JOIN notes n "
+                    f"WHERE {call} IS NOT NULL")
+    assert message in str(error.value)

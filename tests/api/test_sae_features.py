@@ -38,7 +38,7 @@ def _answer(kind, prompt, rows):
     r<d> has feature d at strength d + 1, and feature 100 at 0.5; asked
     the topic, every review has none.
     """
-    if prompt == "Topic? {0}":
+    if prompt == "Topic?":
         return []
     index = int(rows[0][1:])
     return [{"feature": index, "strength": float(index + 1)},
@@ -153,9 +153,7 @@ plan
   features = ai_sae_features(r.body, 'Topic?', named_struct('pooling', 'last')),
       inline_predicate: features IS NULL
 asked 3 of 3
-  'Topic?': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}], r1
-      [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
-      [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
+  'Topic?': r0 [], r1 [], r2 []
 rows 0
 
 --- SELECT r.id, AI.SAE_FEATURES(r.body, 'Topic?', {'pooling': 'last'}) AS features FROM
@@ -165,13 +163,11 @@ plan
   features = ai_sae_features(r.body, 'Topic?', named_struct('pooling', 'last')),
       inline_predicate: features IS NOT NULL
 asked 3 of 3
-  'Topic?': r0 [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}], r1
-      [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}], r2
-      [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
+  'Topic?': r0 [], r1 [], r2 []
 rows 3
-  r0, [{'feature': 0, 'strength': 1.0}, {'feature': 100, 'strength': 0.5}]
-  r1, [{'feature': 1, 'strength': 2.0}, {'feature': 100, 'strength': 0.5}]
-  r2, [{'feature': 2, 'strength': 3.0}, {'feature': 100, 'strength': 0.5}]
+  r0, []
+  r1, []
+  r2, []
 """)
 
 

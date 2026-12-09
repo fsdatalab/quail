@@ -339,41 +339,30 @@ fn selected_calls(plan: &LogicalPlan) -> Vec<(Expr, String)> {
     found
 }
 
-fn without_selectivity(options: &Expr) -> Option<Option<Expr>> {
-    let Expr::ScalarFunction(call) = options else {
-        return None;
-    };
-    if call.name() != "named_struct" {
-        return None;
-    }
-    let is_hint = |pair: &&[Expr]| {
-        matches!(&pair[0], Expr::Literal(value, _)
-            if value.try_as_str().flatten() == Some("selectivity"))
-    };
-    if !call.args.chunks(2).any(|pair| is_hint(&pair)) {
-        return None;
-    }
-    let kept: Vec<Expr> = (call.args.chunks(2))
-        .filter(|pair| !is_hint(pair))
-        .flatten()
-        .cloned()
-        .collect();
-    if kept.is_empty() {
-        return Some(None);
-    }
-    Some(Some(Expr::ScalarFunction(
-        datafusion::logical_expr::expr::ScalarFunction::new_udf(Arc::clone(&call.func), kept),
-    )))
-}
-
 fn base_call(call: &Expr) -> Expr {
     let Expr::ScalarFunction(found) = call else {
         return call.clone();
     };
     let mut args = found.args.clone();
-    if let Some(kept) = args.last().and_then(without_selectivity) {
+    let options = args.last().filter(|_| args.len() > 2).cloned();
+    if let Some(Expr::ScalarFunction(options)) = options
+        && options.name() == "named_struct"
+    {
+        let is_hint = |pair: &&[Expr]| {
+            matches!(&pair[0], Expr::Literal(key, _)
+                if key.try_as_str().flatten() == Some("selectivity"))
+        };
+        let kept: Vec<Expr> = (options.args.chunks(2))
+            .filter(|pair| !is_hint(pair))
+            .flatten()
+            .cloned()
+            .collect();
         args.pop();
-        args.extend(kept);
+        if !kept.is_empty() {
+            args.push(Expr::ScalarFunction(
+                datafusion::logical_expr::expr::ScalarFunction::new_udf(options.func, kept),
+            ));
+        }
     }
     let function = if found.name() == "ai_extract_span" {
         quail_function("ai_extract")
@@ -680,7 +669,10 @@ fn named_documents(text: &Expr, count: usize) -> Result<Option<Expr>> {
         .map_err(|error| datafusion::common::DataFusionError::Plan(error.to_string()))?;
     let mut question = instruction.to_string();
     for index in 0..count {
-        question = question.replace(&format!("{{{index}}}"), &format!("DOCUMENT {index}"));
+        let name = format!("DOCUMENT {index}");
+        question = question
+            .replace(&format!("DOCUMENT {{{index}}}"), &name)
+            .replace(&format!("{{{index}}}"), &name);
     }
     Ok(Some(Expr::Literal(
         datafusion::common::ScalarValue::Utf8(Some(question)),

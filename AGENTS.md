@@ -131,9 +131,9 @@ Run every check before you push:
               f"SELECT r.id FROM reviews r WHERE r.long OR {KIND}"), """\
       --- SELECT r.id FROM reviews r WHERE r.long OR AI_FILTER(...) ---
       plan
-        __quail_answer_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS NOT TRUE
+        __quail_answer_1 = ai_filter(r.body, 'kind:'), precondition: r.long IS NOT TRUE
       asked 3 of 6
-        'kind: {0}': r1 FALSE, r2 TRUE, r4 TRUE
+        'kind:': r1 FALSE, r2 TRUE, r4 TRUE
       rows 5
         r0
         ...

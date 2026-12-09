@@ -190,7 +190,8 @@ class Transcripts:
         found = [literal for literal in self._prompts
                  if (pieces := [piece.strip() for piece in
                                 re.split(r"\{\d\}", literal) if piece.strip()])
-                 and all(piece in question for piece in pieces)]
+                 and all(re.search(rf"(?<!\w){re.escape(piece)}(?!\w)", question)
+                         for piece in pieces)]
         return max(found, key=len) if found else "?"
 
     def _truth(self, kind, question, texts):

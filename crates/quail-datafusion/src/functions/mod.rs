@@ -211,20 +211,29 @@ fn is_categories(expr: &Expr) -> bool {
 }
 
 pub(crate) fn num_documents(name: &str, args: &[Expr]) -> usize {
-    match name {
+    let count = match name {
         "ai_filter" | "ai_score" | "ai_sae_features" => {
             let instructed = |count: usize| args.get(count).and_then(options::string_literal);
             let count = args.len().saturating_sub(1);
             if instructed(count).is_some() || count == 0 {
-                return count;
+                count
+            } else {
+                instructed(count - 1).map_or(0, |_| count - 1)
             }
-            instructed(count - 1).map_or(0, |_| count - 1)
         }
         "ai_classify" => {
             let last = args.last().cloned().map(options::unfolded);
             let has_options = args.len() > 2 && !last.is_some_and(|last| is_categories(&last));
             args.len().saturating_sub(1 + usize::from(has_options))
         }
-        _ => args.len().min(1),
+        _ => return args.len().min(1),
+    };
+    let misplaced = |document: &Expr| {
+        let document = options::unfolded(document.clone());
+        is_categories(&document) || options::object_fields(&document).is_some()
+    };
+    if args[..count].iter().any(misplaced) {
+        return 0;
     }
+    count
 }
