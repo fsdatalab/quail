@@ -15,7 +15,7 @@ TABLES = {
     "contracts": pa.table({"id": ["c0"], "text": ["Lease ends 2027."]}),
 }
 
-SENTIMENT = "AI.CLASSIFY(PROMPT('q5: {0}', r.body), ['positive', 'negative'])"
+SENTIMENT = "AI.CLASSIFY(r.body, ['positive', 'negative'], {'task_description': 'q5:'})"
 CLASSIFY = f"{SENTIMENT} AS sentiment"
 
 def test_a_label_filter_on_an_unknown_label_is_refused_with_its_reason():
@@ -38,8 +38,8 @@ def test_a_score_and_a_generative_predicate_both_filter_rows():
                                 (False, 0.75)):
             query = session.sql(
                 "SELECT r.id AS review_id FROM reviews r "
-                "WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) "
-                "AND AI.SCORE(PROMPT('q2: {0}', r.body)) > 0.5 ORDER BY r.id")
+                "WHERE AI_FILTER(r.body, 'q1:') "
+                "AND AI.SCORE(r.body, 'q2:') > 0.5 ORDER BY r.id")
             oracle = Oracle(filters=lambda *_, accepted=accepted: accepted,
                             scores=lambda *_, score=score: score)
             rows = finish(query, oracle).collect()

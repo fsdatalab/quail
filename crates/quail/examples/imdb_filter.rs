@@ -1,10 +1,7 @@
 const SQL: &str = r#"
 SELECT r.id
 FROM reviews AS r
-WHERE AI.IF(PROMPT(
-    'Does this review mention a positive aspect of the movie? {0}',
-    r.body
-))
+WHERE AI.IF(r.body, 'Does this review mention a positive aspect of the movie?')
 "#;
 
 use std::fs::File;

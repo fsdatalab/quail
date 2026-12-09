@@ -93,7 +93,7 @@ SELECT r.id,
        AI.CLASSIFY(r.text, ['positive', 'negative', 'mixed']) AS sentiment
 FROM reviews r
 WHERE r.year = 2024
-  AND AI.IF(PROMPT('Does the review mention the ending? {0}', r.text))
+  AND AI.IF(r.text, 'Does the review mention the ending?')
 LIMIT 10;
 ```
 
@@ -131,8 +131,8 @@ SELECT m.genre,
 FROM reviews r
 JOIN movies m ON r.movie_id = m.id
 JOIN critics c ON r.critic_id = c.id
-WHERE AI.IF(PROMPT('Is the review negative? {0}', r.text))
-  AND AI.IF(PROMPT('Does the plot involve time travel? {0}', m.plot))
+WHERE AI.IF(r.text, 'Is the review negative?')
+  AND AI.IF(m.plot, 'Does the plot involve time travel?')
   AND c.country = 'US'
 GROUP BY m.genre, topic;
 ```

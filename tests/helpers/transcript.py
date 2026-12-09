@@ -82,17 +82,6 @@ def _unheld(text) -> str:
 
 def _plan_line(line: str) -> str:
     line = line.strip().removeprefix("AiNode: ")
-    while (start := line.find('prompt(Utf8("')) >= 0:
-        # drop prompt( and its closing parenthesis, outside quoted text
-        depth, quoted = 0, False
-        for end in range(start + len("prompt"), len(line)):
-            if line[end] == '"':
-                quoted = not quoted
-            elif not quoted and line[end] in "()":
-                depth += 1 if line[end] == "(" else -1
-                if depth == 0:
-                    break
-        line = line[:start] + line[start + len("prompt("):end] + line[end + 1:]
     return re.sub(r'Utf8\("(.*?)"\)', r"'\1'", line)
 
 
@@ -201,7 +190,8 @@ class Transcripts:
         found = [literal for literal in self._prompts
                  if (pieces := [piece.strip() for piece in
                                 re.split(r"\{\d\}", literal) if piece.strip()])
-                 and all(piece in question for piece in pieces)]
+                 and all(re.search(rf"(?<!\w){re.escape(piece)}(?!\w)", question)
+                         for piece in pieces)]
         return max(found, key=len) if found else "?"
 
     def _truth(self, kind, question, texts):

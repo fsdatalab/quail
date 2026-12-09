@@ -18,7 +18,7 @@ the model.
 query = session.sql("""
     SELECT r.id
     FROM reviews r
-    WHERE AI.IF(PROMPT('Is the following review positive? {0}', r.body))
+    WHERE AI.IF(r.body, 'Is the following review positive?')
 """, dialect="bq")
 ```
 
@@ -33,7 +33,7 @@ print(query.explain())
 ```text title="Output"
 logical:
   Projection: r.id
-    AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("Is the following review positive? {0}"), r.body)), inline_predicate: __quail_answer_1, returns: []
+    AiNode: __quail_answer_1 = ai_filter(r.body, Utf8("Is the following review positive?")), inline_predicate: __quail_answer_1, returns: []
       SubqueryAlias: r
         TableScan: reviews projection=[id, body]
 
@@ -45,7 +45,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
                                                                   est. rows   est. pass   est. time
   AiFilter: r                                                           0.4                 1.09 ms
     KV: not stored
-    predicate 1  PROMPT('DOCUMENT:\n{0}\n\nIs the following …')           2        20%*
+    predicate 1  'DOCUMENT:\n{0}\n\nIs the following …'                   2        20%*
     Scan reviews as r                                                     2
       tokens=10, mean_document_tokens=5
   * no selectivity was given; the planner assumes 20%
@@ -114,7 +114,7 @@ row, on a local session or a remote one:
 ```python
 query = session.sql(
     "SELECT r.id FROM reviews r "
-    "WHERE AI.IF(PROMPT('Is the review positive? {0}', r.body))")
+    "WHERE AI.IF(r.body, 'Is the review positive?')")
 for batch in query.execute_stream():
     print(batch.to_pydict())
 ```

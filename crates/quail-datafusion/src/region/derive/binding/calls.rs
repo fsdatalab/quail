@@ -1,6 +1,6 @@
 use super::Binder;
-use crate::functions::function_name;
 use crate::functions::options::{Options, number_of, object_fields, parse_options, string_literal};
+use crate::functions::{function_name, num_documents};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, ScalarValue};
@@ -72,41 +72,44 @@ impl Binder {
         Ok(value)
     }
 
-    fn prompt_arguments(
-        &mut self,
-        prompt: &Expr,
-        function: &str,
-    ) -> Result<(String, Vec<ValueExpression>), CompileError> {
-        if !is_call(prompt, "prompt") {
-            return compile_error(format!(
-                "{} needs a PROMPT as its first argument.",
-                if function == "ai_filter" {
-                    "AI.IF".to_string()
-                } else {
-                    function.replacen("ai_", "AI.", 1).to_uppercase()
-                }
-            ));
-        }
-        let args = arguments(prompt);
-        let Some(template) = args.first().and_then(string_literal) else {
-            return compile_error("PROMPT needs a string template as its first argument.");
-        };
-        let mut references = Vec::new();
-        for argument in &args[1..] {
-            references.push(self.bind_document_value(argument)?);
-        }
-        Ok((template, references))
+    fn bind_documents(&mut self, documents: &[Expr]) -> Result<Vec<ValueExpression>, CompileError> {
+        documents
+            .iter()
+            .map(|document| self.bind_document_value(document))
+            .collect()
     }
 
-    fn bind_ai_call(
+    fn bind_instructed_call<'a>(
         &mut self,
-        prompt_expr: &Expr,
-        function: &str,
+        node: &'a Expr,
         join: Option<bool>,
-        classify: Option<(&[String], &[String], &str)>,
-    ) -> Result<(quail_planner::physical::Prompt, Vec<String>), CompileError> {
-        let (template, references) = self.prompt_arguments(prompt_expr, function)?;
-        self.bind_prompt(template, references, function, join, classify)
+    ) -> Result<
+        (
+            quail_planner::physical::Prompt,
+            Vec<String>,
+            Option<&'a Expr>,
+        ),
+        CompileError,
+    > {
+        let function = function_name(node).unwrap_or_default();
+        let args = arguments(node);
+        let count = num_documents(function, args);
+        let instruction = args.get(count).and_then(string_literal);
+        let Some(instruction) = instruction.filter(|_| count > 0) else {
+            return compile_error(format!(
+                "{} takes document columns, then an instruction string, then {}.",
+                shown_name(function),
+                if function == "ai_sae_features" {
+                    "its options"
+                } else {
+                    "optional options"
+                }
+            ));
+        };
+        let template = prompts::instruction_template(&instruction, count)?;
+        let references = self.bind_documents(&args[..count])?;
+        let (prompt, aliases) = self.bind_prompt(template, references, function, join, None)?;
+        Ok((prompt, aliases, args.get(count + 1)))
     }
 
     fn bind_prompt(
@@ -125,7 +128,7 @@ impl Binder {
             }
         }
         let join = join.unwrap_or(aliases.len() > 1);
-        if function == "ai_score" && join && template.matches("{0}").count() != 1 {
+        if function == "ai_score" && join && template.matches("{0}").count() > 1 {
             return super::unsupported(
                 "This pair score must run over a materialized input relation.",
             );
@@ -177,16 +180,11 @@ impl Binder {
                 "DataFusion must evaluate this expression of a model result.",
             );
         }
-        let args = arguments(term);
-        if args.is_empty() {
-            return compile_error("AI.IF needs a PROMPT as its first argument.");
-        }
-        if args.len() > 2 {
-            return compile_error("AI.IF takes a PROMPT and at most one options object.");
-        }
-        let options = parse_options(args.get(1), allowed)?;
-        let (prompt, _) = self.bind_ai_call(&args[0], "ai_filter", join, None)?;
-        Ok((model_call(prompt, "boolean"), options))
+        let (prompt, _, options) = self.bind_instructed_call(term, join)?;
+        Ok((
+            model_call(prompt, "boolean"),
+            parse_options(options, allowed)?,
+        ))
     }
 
     pub(crate) fn bind_ai_score_test(
@@ -210,15 +208,8 @@ impl Binder {
         if !(0.0..=1.0).contains(&value) {
             return compile_error("The AI.SCORE threshold must be between 0 and 1.");
         }
-        let args = arguments(call);
-        if args.len() > 2 {
-            return compile_error("AI.SCORE takes a PROMPT and at most one options object.");
-        }
-        let options = parse_options(args.get(1), allowed)?;
-        let Some(prompt) = args.first() else {
-            return compile_error("AI.SCORE needs a PROMPT as its first argument.");
-        };
-        let (prompt, _) = self.bind_ai_call(prompt, "ai_score", join, None)?;
+        let (prompt, _, options) = self.bind_instructed_call(call, join)?;
+        let options = parse_options(options, allowed)?;
         let call = model_call(prompt, "score");
         quail_planner::expressions::validate_score_test(&call, comparison.0, Some(value))?;
         let score = ColumnRef {
@@ -242,7 +233,8 @@ impl Binder {
         let mut options = None;
         let _ = written.apply(|node| {
             if is_call(node, "ai_classify") {
-                options = arguments(node).get(2).cloned();
+                let args = arguments(node);
+                options = args.get(num_documents("ai_classify", args) + 1).cloned();
                 return Ok(TreeNodeRecursion::Stop);
             }
             Ok(TreeNodeRecursion::Continue)
@@ -260,19 +252,18 @@ impl Binder {
 
     fn bind_ai_classify(&mut self, node: &Expr) -> Result<(ModelCall, Options), CompileError> {
         let args = arguments(node);
-        if args.len() < 2 {
-            return compile_error(
-                "AI.CLASSIFY needs a prompt or document column and its categories.",
-            );
+        let count = num_documents("ai_classify", args);
+        if count == 0 {
+            return compile_error("AI.CLASSIFY needs document columns and their categories.");
         }
-        let categories = match object_fields(&args[1]) {
+        let categories = match object_fields(&args[count]) {
             Some(fields) if fields.len() == 1 && fields[0].0 == "categories" => fields[0].1,
-            _ => &args[1],
+            _ => &args[count],
         };
         let (labels, descriptions) = parse_categories(categories)?;
         let mut options = Options::default();
         let (mut task, mut probabilities) = (String::new(), false);
-        if let Some(config) = args.get(2) {
+        if let Some(config) = args.get(count + 1) {
             let Some(fields) = object_fields(config) else {
                 return compile_error("AI.CLASSIFY options must be an object.");
             };
@@ -305,19 +296,15 @@ impl Binder {
                 }
             }
         }
-        let classify = Some((labels.as_slice(), descriptions.as_slice(), task.as_str()));
-        let (prompt, aliases) = if is_call(&args[0], "prompt") {
-            self.bind_ai_call(&args[0], "ai_classify", Some(false), classify)?
-        } else {
-            let reference = self.bind_document_value(&args[0])?;
-            self.bind_prompt(
-                "{0}".to_string(),
-                vec![reference],
-                "ai_classify",
-                Some(false),
-                classify,
-            )?
+        let template = match (task.is_empty(), count) {
+            (false, _) => prompts::instruction_template(&task, count)?,
+            (true, 1) => "{0}".to_string(),
+            (true, _) => String::new(),
         };
+        let classify = Some((labels.as_slice(), descriptions.as_slice(), ""));
+        let references = self.bind_documents(&args[..count])?;
+        let (prompt, aliases) =
+            self.bind_prompt(template, references, "ai_classify", Some(false), classify)?;
         if !(1..=2).contains(&aliases.len()) {
             return compile_error(
                 "AI.CLASSIFY needs one document column or one from each side of a join.",
@@ -429,20 +416,16 @@ impl Binder {
     }
 
     pub(crate) fn bind_ai_sae_features(&mut self, node: &Expr) -> Result<ModelCall, CompileError> {
-        let args = arguments(node);
-        let pooling = args.get(1).and_then(object_fields).and_then(|fields| {
+        let (prompt, aliases, options) = self.bind_instructed_call(node, Some(false))?;
+        let pooling = options.and_then(object_fields).and_then(|fields| {
             fields
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case("pooling"))
                 .and_then(|(_, value)| string_literal(value))
         });
-        let Some(pooling) = pooling.filter(|_| args.len() == 2) else {
-            return compile_error(
-                "AI.SAE_FEATURES needs a PROMPT and pooling set to 'last' or 'max'.",
-            );
+        let Some(pooling) = pooling else {
+            return compile_error("AI.SAE_FEATURES needs pooling set to 'last' or 'max'.");
         };
-        let (prompt, aliases) =
-            self.bind_ai_call(&args[0], "ai_sae_features", Some(false), None)?;
         if aliases.len() != 1 {
             return compile_error("AI.SAE_FEATURES needs one document column.");
         }
@@ -468,17 +451,17 @@ impl Binder {
         if is_call(node, "ai_classify") {
             return Ok(self.bind_ai_classify(node)?.0);
         }
-        let args = arguments(node);
-        if args.len() > 2 {
-            return compile_error("AI.SCORE takes a PROMPT and at most one options object.");
-        }
-        parse_options(args.get(1), &["selectivity"])?;
-        let Some(prompt) = args.first() else {
-            return compile_error("AI.SCORE needs a PROMPT as its first argument.");
-        };
-        let (prompt, _) = self.bind_ai_call(prompt, "ai_score", None, None)?;
+        let (prompt, _, options) = self.bind_instructed_call(node, None)?;
+        parse_options(options, &["selectivity"])?;
         Ok(model_call(prompt, "score"))
     }
+}
+
+fn shown_name(function: &str) -> String {
+    if function == "ai_filter" {
+        return "AI.IF".to_string();
+    }
+    function.replacen("ai_", "AI.", 1).to_uppercase()
 }
 
 fn comparison(op: Operator) -> Option<(&'static str, Operator)> {

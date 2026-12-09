@@ -25,7 +25,7 @@ def context():
 
 def test_an_aggregate_filter_counts_the_rows_its_test_keeps(context):
     result = context.sql(
-        "SELECT COUNT(*) FILTER (WHERE AI.IF(PROMPT('q1: {0}', r.body))) AS n "
+        "SELECT COUNT(*) FILTER (WHERE AI.IF(r.body, 'q1:')) AS n "
         "FROM reviews r")
     assert result.to_pylist() == [{"n": 3}]
     result = context.sql(
@@ -36,7 +36,7 @@ def test_an_aggregate_filter_counts_the_rows_its_test_keeps(context):
 def test_create_table_as_registers_its_rows_only_when_run(context):
     result = context.sql(
         "CREATE TABLE kept AS SELECT r.id FROM reviews r "
-        "WHERE AI.IF(PROMPT('q1: {0}', r.body))")
+        "WHERE AI.IF(r.body, 'q1:')")
     assert result.num_rows == 0
     assert context.sql("SELECT id FROM kept ORDER BY id").column(0).to_pylist() == [
         "r0", "r2", "r3"]
@@ -48,7 +48,7 @@ def test_create_table_as_registers_its_rows_only_when_run(context):
     # planning a CREATE TABLE does not run it
     context.region_plans(
         "CREATE TABLE planned AS SELECT r.id FROM reviews r "
-        "WHERE AI.IF(PROMPT('q1: {0}', r.body))")
+        "WHERE AI.IF(r.body, 'q1:')")
     with pytest.raises(RuntimeError, match="planned.*not found"):
         context.sql("SELECT * FROM planned")
 

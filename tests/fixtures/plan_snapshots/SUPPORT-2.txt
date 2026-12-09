@@ -9,7 +9,7 @@ CooperativeExec
 model region:
 logical:
   Projection: a.id, u.id
-    AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("Does the customer's reply in DOCUMENT {1} disagree with, correct, or push back on what the agent said in DOCUMENT {0}? Answer TRUE if the reply objects to the agent's statement, rejects its proposal, or says the agent got something wrong, FALSE otherwise."), a.content, u.content), named_struct(Utf8("selectivity"), Float64(0.052648790058862))), inline_predicate: __quail_answer_1, returns: []
+    AiNode: __quail_answer_1 = ai_filter(a.content, u.content, Utf8("Does the customer's reply in DOCUMENT {1} disagree with, correct, or push back on what the agent said in DOCUMENT {0}? Answer TRUE if the reply objects to the agent's statement, rejects its proposal, or says the agent got something wrong, FALSE otherwise."), named_struct(Utf8("selectivity"), Float64(0.052648790058862))), inline_predicate: __quail_answer_1, returns: []
       Inner Join: a.id = u.prev_assistant_id
         SubqueryAlias: a
           TableScan: support_messages projection=[id, content]
@@ -21,13 +21,13 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
-                                                                                                    est. rows   est. pass   est. time
-  AiJoin: anchor=a                                                                                                              <1 ms
+                                                                                            est. rows   est. pass   est. time
+  AiJoin: anchor=a                                                                                                      <1 ms
     KV: anchor=not resident, retain after join=no
-    join 1 full (a, u) over pairs from hash_join:a-u  PROMPT("Does the customer's reply in DOC…")           0       5.26%
-    Scan support_messages as a [1]                                                                          6
+    join 1 full (a, u) over pairs from hash_join:a-u  "Does the customer's reply in DOC…"           0       5.26%
+    Scan support_messages as a [1]                                                                  6
       tokens=144, mean_document_tokens=24
-    Scan support_messages as u [2]                                                                          0
+    Scan support_messages as u [2]                                                                  0
       tokens=0, mean_document_tokens=0
     HashJoin: a.id = u.prev_assistant_id
       pairs kept: 0 of the cross product

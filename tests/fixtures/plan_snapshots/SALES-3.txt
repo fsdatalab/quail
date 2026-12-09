@@ -1,6 +1,6 @@
 logical:
   Projection: c1.id, c2.id
-    AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("DOCUMENT {1} is the next call about the same deal as the sales call in DOCUMENT {0}. Does the sales rep in DOCUMENT {1} quote a price, discount, or payment term that differs from what the rep quoted for the same offer in DOCUMENT {0}? Answer TRUE if the two calls give different numbers for the same offer, FALSE if they give the same numbers or if one of the calls quotes none."), c1.transcript, c2.transcript), named_struct(Utf8("selectivity"), Float64(0.08763693270735524))), inline_predicate: __quail_answer_1, returns: []
+    AiNode: __quail_answer_1 = ai_filter(c1.transcript, c2.transcript, Utf8("DOCUMENT {1} is the next call about the same deal as the sales call in DOCUMENT {0}. Does the sales rep in DOCUMENT {1} quote a price, discount, or payment term that differs from what the rep quoted for the same offer in DOCUMENT {0}? Answer TRUE if the two calls give different numbers for the same offer, FALSE if they give the same numbers or if one of the calls quotes none."), named_struct(Utf8("selectivity"), Float64(0.08763693270735524))), inline_predicate: __quail_answer_1, returns: []
       Inner Join: c1.id = c2.prev_call_id
         SubqueryAlias: c1
           TableScan: sales_calls projection=[id, transcript]
@@ -12,13 +12,13 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
-                                                                                                        est. rows   est. pass   est. time
-  AiJoin: anchor=c1                                                                                                               2.18 ms
+                                                                                                est. rows   est. pass   est. time
+  AiJoin: anchor=c1                                                                                                       2.18 ms
     KV: anchor=not resident, retain after join=no
-    join 1 full (c1, c2) over pairs from hash_join:c1-c2  PROMPT('DOCUMENT {1} is the next call ab…')           1       8.76%
-    Scan sales_calls as c1 [1]                                                                                  6
+    join 1 full (c1, c2) over pairs from hash_join:c1-c2  'DOCUMENT {1} is the next call ab…'           1       8.76%
+    Scan sales_calls as c1 [1]                                                                          6
       tokens=132, mean_document_tokens=22
-    Scan sales_calls as c2 [2]                                                                                  6
+    Scan sales_calls as c2 [2]                                                                          6
       tokens=132, mean_document_tokens=22
     HashJoin: c1.id = c2.prev_call_id
       pairs kept: 0.02778 of the cross product

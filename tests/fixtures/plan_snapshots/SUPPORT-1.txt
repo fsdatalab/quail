@@ -9,7 +9,7 @@ CooperativeExec
 model region:
 logical:
   Projection: u.id
-    AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("Judge strictly from the customer message above whether the customer expresses frustration or dissatisfaction with the agent, such as repeating a request, objecting to a refusal, or complaining about the service.\n\n{0}\n\nInstruction: answer TRUE if the customer expresses frustration or dissatisfaction with the agent, FALSE otherwise."), u.content), named_struct(Utf8("selectivity"), Float64(0.022080185938407902))), inline_predicate: __quail_answer_1, returns: []
+    AiNode: __quail_answer_1 = ai_filter(u.content, Utf8("Judge strictly from the customer message above whether the customer expresses frustration or dissatisfaction with the agent, such as repeating a request, objecting to a refusal, or complaining about the service.\n\nInstruction: answer TRUE if the customer expresses frustration or dissatisfaction with the agent, FALSE otherwise."), named_struct(Utf8("selectivity"), Float64(0.022080185938407902))), inline_predicate: __quail_answer_1, returns: []
       SubqueryAlias: u
         TableScan: support_messages@u
 
@@ -18,11 +18,11 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
-                                                                  est. rows   est. pass   est. time
-  AiFilter: u                                                             0                   <1 ms
+                                                          est. rows   est. pass   est. time
+  AiFilter: u                                                     0                   <1 ms
     KV: not stored
-    predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')           0       2.21%
-    Scan support_messages as u                                            0
+    predicate 1  'DOCUMENT:\n{0}\n\nJudge strictly fr…'           0       2.21%
+    Scan support_messages as u                                    0
       tokens=0, mean_document_tokens=0
   est. time is each node's work alone; node times do not add up to the plan estimate
   because chunk packing shares forward passes across nodes

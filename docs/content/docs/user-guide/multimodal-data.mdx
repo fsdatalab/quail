@@ -71,7 +71,7 @@ rupiah, and `AI.CLASSIFY` labels what each receipt over the limit paid for:
 SELECT r.id,
        AI.CLASSIFY(r.image, ['meal', 'drinks only', 'bakery or snacks']) AS category
 FROM receipts r
-WHERE AI.IF(PROMPT('Is this receipt''s total over 100,000 rupiah? {0}', r.image));
+WHERE AI.IF(r.image, 'Is this receipt''s total over 100,000 rupiah?');
 ```
 
 | ![A receipt for coffees and chicken katsu](./receipts/meal.jpg) | ![A receipt for a fresh cream cake](./receipts/cake.jpg) | ![A receipt for 91,000 rupiah](./receipts/under.jpg) |
@@ -94,8 +94,8 @@ SELECT r.id,
        AI.CLASSIFY(AI.IMAGE(r.image, 1024),
                    ['meal', 'drinks only', 'bakery or snacks']) AS category
 FROM receipts r
-WHERE AI.IF(PROMPT('Is this receipt''s total over 100,000 rupiah? {0}',
-                   AI.IMAGE(r.image, 1024)));
+WHERE AI.IF(AI.IMAGE(r.image, 1024),
+            'Is this receipt''s total over 100,000 rupiah?');
 ```
 
 `AI.IMAGE(r.image, 1024)` runs 4 times faster on CORD's photos and lowers
@@ -128,8 +128,7 @@ party can owe the other:
 ```sql
 SELECT p.path, p.u['page'] AS page
 FROM (SELECT f.path, UNNEST(AI.PDF_PAGES(f.pdf, 1024)) AS u FROM files f) p
-WHERE AI.IF(PROMPT('Does this page cap either party''s liability? {0}',
-                   p.u['image']));
+WHERE AI.IF(p.u['image'], 'Does this page cap either party''s liability?');
 ```
 
 ### Ask about a whole PDF

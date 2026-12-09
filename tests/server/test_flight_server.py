@@ -27,7 +27,7 @@ REVIEWS = pa.table({
     "body": [f"review {index} " + "pad " * index for index in range(6)],
 })
 QUERY = ("SELECT r.id FROM reviews r "
-         "WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) ORDER BY r.id")
+         "WHERE AI_FILTER(r.body, 'q1:') ORDER BY r.id")
 
 pytestmark = pytest.mark.skipif(
     not SERVER.exists(),
@@ -245,7 +245,7 @@ def test_a_remote_stream_hands_out_kept_rows_while_the_query_runs(tmp_path):
         session.register("notes", quail.DocumentProvider.from_table(
             REVIEWS, id_col="id"))
         query = session.sql("SELECT r.id FROM notes r "
-                            "WHERE AI_FILTER(PROMPT('q1: {0}', r.body))")
+                            "WHERE AI_FILTER(r.body, 'q1:')")
         reader = query.execute_stream()
         first = reader.read_next_batch()
         (run,) = [found for found in _act(client, "list", "")

@@ -34,12 +34,13 @@ REVIEWS = pa.table({
     "body": [f"The {THINGS[(index + index // len(THINGS)) % len(THINGS)]} was "
              f"{TONES[index // len(THINGS)]}, and I would tell a friend so."
              for index in range(len(THINGS) * len(TONES))]})
-URGENT = "AI.IF(PROMPT('Did the editor mark the subject urgent?\n{0}', q.body))"
+URGENT = "AI.IF(q.body, 'Did the editor mark the subject urgent?')"
 CALLS = {
-    "score": ("AI.SCORE(PROMPT('Does the review cover the subject?\n{0}\n{1}', "
-              "q.body, r.body))"),
-    "classify": ("AI.CLASSIFY(PROMPT('How does the review judge the subject?"
-                 "\n{0}\n{1}', q.body, r.body), ['praise', 'complaint'])"),
+    "score": ("AI.SCORE(q.body, r.body, "
+              "'Does the review cover the subject?\n{0}\n{1}')"),
+    "classify": ("AI.CLASSIFY(q.body, r.body, ['praise', 'complaint'], "
+                 "{'task_description': "
+                 "'How does the review judge the subject?\n{0}\n{1}'})"),
 }
 TOLERANCE = 0.05
 

@@ -226,17 +226,35 @@ pub fn check_placeholders(template: &str, num_args: usize) -> Result<(), Compile
     let mut slots = placeholders(template);
     slots.sort_unstable();
     slots.dedup();
-    let expected: Vec<u64> = (0..num_args as u64).collect();
-    if slots != expected {
+    let named = slots.iter().all(|slot| *slot < num_args as u64);
+    if !named || (num_args == 1 && slots.is_empty()) {
         let listed: Vec<String> = slots.iter().map(u64::to_string).collect();
         return compile_error(format!(
-            "PROMPT placeholders [{}] do not match {num_args} argument(s): expected {{0}}..{{{}}} \
-             each used at least once",
+            "placeholders [{}] do not match {num_args} document(s): expected only {{0}}..{{{}}}",
             listed.join(", "),
             num_args as i64 - 1
         ));
     }
     Ok(())
+}
+
+pub fn instruction_template(
+    instruction: &str,
+    num_documents: usize,
+) -> Result<String, CompileError> {
+    if instruction.trim().is_empty() {
+        return compile_error("An AI function needs an instruction with at least one word.");
+    }
+    if num_documents > 1 {
+        check_placeholders(instruction, num_documents)?;
+        return Ok(instruction.to_string());
+    }
+    if !placeholders(instruction).is_empty() {
+        return compile_error(
+            "An instruction over one document must not contain a {N} placeholder.",
+        );
+    }
+    Ok(format!("{MAP_TEMPLATE_HEAD}{instruction}"))
 }
 
 fn split_template(template: &str) -> (String, String) {

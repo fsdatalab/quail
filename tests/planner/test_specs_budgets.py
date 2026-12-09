@@ -170,10 +170,10 @@ def test_only_a_plan_with_a_map_or_an_extraction_keeps_the_graph_memory():
 
     reviews = pa.table({"id": ["r0", "r1"], "body": ["kind words", "rude words"]})
     queries = {
-        "score": "SELECT r.id, AI.SCORE(PROMPT('kind: {0}', r.body)) AS s "
+        "score": "SELECT r.id, AI.SCORE(r.body, 'kind:') AS s "
                  "FROM reviews r",
         "filter": "SELECT r.id FROM reviews r "
-                  "WHERE AI_FILTER(PROMPT('kind: {0}', r.body))",
+                  "WHERE AI_FILTER(r.body, 'kind:')",
         "map": "SELECT r.id, AI.MAP(r.body, 'Is it kind?') AS v FROM reviews r",
         "extract": "SELECT r.id, AI.EXTRACT(r.body, {'w': 'Which word?'}) AS e "
                    "FROM reviews r",

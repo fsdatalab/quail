@@ -24,8 +24,8 @@ REVIEWS = pa.table({
     "id": ["r0", "r1", "r2", "r3", "r4", "r5"],
     "body": ["b0", "b1", "b2", "b3", "b4", "b5"],
 })
-AI_IF = "AI_FILTER(PROMPT('kind: {0}', r.body))"
-TONE = "AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b'])"
+AI_IF = "AI_FILTER(r.body, 'kind:')"
+TONE = "AI_CLASSIFY(r.body, ['a', 'b'], {'task_description': 'tone:'})"
 WHEN = "AI_EXTRACT(r.body, {'w': 'When?'})"
 
 
@@ -65,37 +65,40 @@ def test_a_call_written_twice_asks_the_model_once_per_row():
             f"(SELECT r.id, r.body, {TONE} AS t FROM reviews r) d",
             f"SELECT r.id, {WHEN} AS e FROM reviews r "
             f"WHERE {WHEN}['w'] IS NOT NULL")), """\
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('kind: {0}', r.body)) AND
-    AI_FILTER(PROMPT('kind: {0}', r.body)) ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'kind:') AND AI_FILTER(r.body,
+    'kind:') ---
 plan
-  __quail_answer_1 = ai_filter('kind: {0}', r.body), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.body, 'kind:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 6 of 10
-  'kind: {0}': r0 FALSE, r1 TRUE, r2 TRUE, r3 FALSE, r4 TRUE, r5 TRUE
+  'kind:': r0 FALSE, r1 TRUE, r2 TRUE, r3 FALSE, r4 TRUE, r5 TRUE
 rows 4
   r1
   r2
   r4
   r5
 
---- SELECT r.id, AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) AS t FROM reviews
-    r WHERE AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) = 'a' ---
+--- SELECT r.id, AI_CLASSIFY(r.body, ['a', 'b'], {'task_description': 'tone:'}) AS t
+    FROM reviews r WHERE AI_CLASSIFY(r.body, ['a', 'b'], {'task_description': 'tone:'})
+    = 'a' ---
 plan
-  t = ai_classify('tone: {0}', r.body, make_array('a', 'b')), inline_predicate: t = 'a'
+  t = ai_classify(r.body, make_array('a', 'b'), named_struct('task_description',
+      'tone:')), inline_predicate: t = 'a'
 asked 6 of 6
-  'tone: {0}': r0 'a', r1 'b', r2 'a', r3 'b', r4 'a', r5 'b'
+  'tone:': r0 'a', r1 'b', r2 'a', r3 'b', r4 'a', r5 'b'
 rows 3
   r0, 'a'
   r2, 'a'
   r4, 'a'
 
---- SELECT d.id, d.t, AI_CLASSIFY(PROMPT('tone: {0}', d.body), ['a', 'b']) AS u FROM
-    (SELECT r.id, r.body, AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) AS t FROM
-    reviews r) d ---
+--- SELECT d.id, d.t, AI_CLASSIFY(d.body, ['a', 'b'], {'task_description': 'tone:'}) AS
+    u FROM (SELECT r.id, r.body, AI_CLASSIFY(r.body, ['a', 'b'], {'task_description':
+    'tone:'}) AS t FROM reviews r) d ---
 plan
-  t = ai_classify('tone: {0}', r.body, make_array('a', 'b'))
+  t = ai_classify(r.body, make_array('a', 'b'), named_struct('task_description',
+      'tone:'))
 asked 6 of 12
-  'tone: {0}': r0 'a', r1 'b', r2 'a', r3 'b', r4 'a', r5 'b'
+  'tone:': r0 'a', r1 'b', r2 'a', r3 'b', r4 'a', r5 'b'
 rows 6
   r0, 'a', 'a'
   r1, 'b', 'b'
@@ -132,14 +135,14 @@ def test_a_query_of_two_model_regions_reports_each_region(sessions):
 
 
 def test_calls_a_spelling_apart_are_refused_and_calls_a_typo_apart_warn(sessions):
-    sql = ("SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('kind: {0}', r.body)) "
-           "AND AI_FILTER(PROMPT('Kind {0}', r.body))")
+    sql = ("SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'kind:') "
+           "AND AI_FILTER(r.body, 'Kind')")
     with pytest.raises(CompileError, match="differ only in case, whitespace"):
         sessions[0].sql(sql).explain()
 
     sql = ("SELECT r.id FROM reviews r "
-           "WHERE AI_FILTER(PROMPT('Is the review kind? {0}', r.body)) "
-           "AND AI_FILTER(PROMPT('Is the reveiw kind? {0}', r.body))")
+           "WHERE AI_FILTER(r.body, 'Is the review kind?') "
+           "AND AI_FILTER(r.body, 'Is the reveiw kind?')")
     with pytest.warns(SimilarCallWarning, match="differ in a few letters"):
         query = sessions[0].sql(sql)
         query.explain()

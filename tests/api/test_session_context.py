@@ -43,40 +43,40 @@ ORACLE = Oracle(
 # Each query has the shape of a check query, named after it.
 QUERIES = {
     "IMDB-1 one filter":
-        "SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body))",
+        "SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'q1:')",
     "IMDB-2 one join":
         "SELECT r.id, a.id FROM reviews r JOIN aspects a "
-        "ON AI_FILTER(PROMPT('q4: {0} {1}', r.body, a.aspect))",
+        "ON AI_FILTER(r.body, a.aspect, 'q4: {0} {1}')",
     "IMDB-4 two filters, then a join":
         "SELECT r.id, a.id FROM reviews r JOIN aspects a "
-        "ON AI_FILTER(PROMPT('q4: {0} {1}', r.body, a.aspect)) "
-        "WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) "
-        "AND AI_FILTER(PROMPT('q2: {0}', r.body))",
+        "ON AI_FILTER(r.body, a.aspect, 'q4: {0} {1}') "
+        "WHERE AI_FILTER(r.body, 'q1:') "
+        "AND AI_FILTER(r.body, 'q2:')",
     "IMDB-11 classify":
-        "SELECT r.id, AI.CLASSIFY(PROMPT('q5: {0}', r.body), "
-        "['positive', 'negative', 'mixed']) AS sentiment FROM reviews r",
+        "SELECT r.id, AI.CLASSIFY(r.body, ['positive', 'negative', 'mixed'], "
+        "{'task_description': 'q5:'}) AS sentiment FROM reviews r",
     "IMDB-15 classify filtered by the same call":
-        "SELECT r.id, AI.CLASSIFY(PROMPT('q5: {0}', r.body), "
-        "['positive', 'negative', 'mixed']) AS sentiment FROM reviews r "
-        "WHERE AI.CLASSIFY(PROMPT('q5: {0}', r.body), "
-        "['positive', 'negative', 'mixed']) IN ('negative', 'mixed')",
+        "SELECT r.id, AI.CLASSIFY(r.body, ['positive', 'negative', 'mixed'], "
+        "{'task_description': 'q5:'}) AS sentiment FROM reviews r "
+        "WHERE AI.CLASSIFY(r.body, ['positive', 'negative', 'mixed'], "
+        "{'task_description': 'q5:'}) IN ('negative', 'mixed')",
     "CUAD-1 extract":
         "SELECT c.id, AI.EXTRACT(c.text, {'end': 'q6: When does it end?'}) "
         "AS lease FROM contracts c",
     "CUAD-15 filter, extract, sort, and limit":
         "SELECT c.id, AI.EXTRACT(c.text, {'end': 'q6: When does it end?'}) "
-        "AS lease FROM contracts c WHERE AI_FILTER(PROMPT('q3: {0}', c.text)) "
+        "AS lease FROM contracts c WHERE AI_FILTER(c.text, 'q3:') "
         "ORDER BY c.id DESC LIMIT 1",
     "CUAD-11 classify, then aggregate":
-        "SELECT AI.CLASSIFY(PROMPT('q5: {0}', r.body), "
-        "['positive', 'negative', 'mixed']) AS sentiment, COUNT(*) AS reviews "
+        "SELECT AI.CLASSIFY(r.body, ['positive', 'negative', 'mixed'], "
+        "{'task_description': 'q5:'}) AS sentiment, COUNT(*) AS reviews "
         "FROM reviews r GROUP BY sentiment ORDER BY reviews DESC, sentiment",
     "SALES-5 relational filter, score, then top 2":
-        "SELECT r.id, AI.SCORE(PROMPT('q7: {0}', r.body)) AS score "
+        "SELECT r.id, AI.SCORE(r.body, 'q7:') AS score "
         "FROM reviews r WHERE r.stars > 1 ORDER BY score DESC, r.id LIMIT 2",
     "IMDB-24 filter, then maps":
         "SELECT r.id, AI.MAP(r.body, 'q8: Summarize.', 16) AS summary "
-        "FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body))",
+        "FROM reviews r WHERE AI_FILTER(r.body, 'q1:')",
 }
 
 
@@ -118,7 +118,7 @@ def test_a_region_plans_and_answers_as_the_written_query(context):
 
 
 def test_session_sql_runs_a_query_that_needs_sql_around_its_model_region(context):
-    text = ("SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) "
+    text = ("SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'q1:') "
             "UNION ALL SELECT a.id FROM aspects a ORDER BY id")
     query = context.session.sql(text)
     # one model region: a Query, with DataFusion's union and sort around it
@@ -129,9 +129,9 @@ def test_session_sql_runs_a_query_that_needs_sql_around_its_model_region(context
     assert _rows(table) == [("a0",), ("a1",), ("r0",), ("r2",), ("r3",)]
     # two model regions
     two = context.session.sql(
-        "SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) "
+        "SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'q1:') "
         "UNION ALL SELECT r.id FROM reviews r "
-        "WHERE AI_FILTER(PROMPT('q2: {0}', r.body)) ORDER BY id")
+        "WHERE AI_FILTER(r.body, 'q2:') ORDER BY id")
     assert two.num_regions == 2
     assert len(two.plan()) == 2
 
@@ -158,17 +158,17 @@ SMALL_PASS = 256
 # per operator family: a query of that operator alone, and the oracle
 # truth it is answered from; `answered` records each answer
 FAMILIES = {
-    "filter": ("SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body))",
+    "filter": ("SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'q1:')",
                lambda answered: Oracle(filters=lambda alias, document, position:
                                        answered(document % 2 == 0))),
     "classify": (QUERIES["IMDB-11 classify"],
                  lambda answered: Oracle(labels=lambda spec, ids:
                                          answered(LABELS[ids[0] % 4]))),
     "score documents": (
-        "SELECT r.id, AI.SCORE(PROMPT('q7: {0}', r.body)) AS score FROM reviews r",
+        "SELECT r.id, AI.SCORE(r.body, 'q7:') AS score FROM reviews r",
         lambda answered: Oracle(scores=lambda spec, ids: answered(ids[0] / 10))),
     "score pairs": (
-        "SELECT r.id, a.id, AI.SCORE(PROMPT('q9: {0} {1}', r.body, a.aspect)) "
+        "SELECT r.id, a.id, AI.SCORE(r.body, a.aspect, 'q9: {0} {1}') "
         "AS fit FROM reviews r CROSS JOIN aspects a",
         lambda answered: Oracle(scores=lambda spec, ids: answered(sum(ids) / 10))),
     "extract": (QUERIES["CUAD-1 extract"],
@@ -261,8 +261,8 @@ def test_a_region_plans_and_runs_once_over_its_whole_input(monkeypatch):
 
     context = SessionContext(session, physical_executor=run)
     context.register("reviews", quail.DocumentProvider.from_table(REVIEWS, id_col="id"))
-    text = ("SELECT r.id, AI.CLASSIFY(PROMPT('q5: {0}', r.body), "
-            "['positive', 'negative', 'mixed']) AS sentiment "
+    text = ("SELECT r.id, AI.CLASSIFY(r.body, ['positive', 'negative', 'mixed'], "
+            "{'task_description': 'q5:'}) AS sentiment "
             "FROM reviews r WHERE r.stars > 1")
     table = context.sql(text)
     assert len(calls) == 1
@@ -280,7 +280,7 @@ def test_a_failure_inside_a_region_names_its_line_in_the_error():
     context.register("reviews", quail.DocumentProvider.from_table(REVIEWS, id_col="id"))
     with pytest.raises(RuntimeError) as failure:
         context.sql("SELECT r.id FROM reviews r "
-                    "WHERE AI_FILTER(PROMPT('q1: {0}', r.body))")
+                    "WHERE AI_FILTER(r.body, 'q1:')")
     message = str(failure.value)
     assert "ValueError: the executor failed" in message
     # the Python traceback is lost once the error crosses Rust, so the
@@ -304,7 +304,7 @@ def _reviews_context(oracle, rows: int):
 
 
 def test_a_top_k_on_an_input_column_hands_the_region_its_threshold():
-    text = ("SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) "
+    text = ("SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'q1:') "
             "ORDER BY r.id LIMIT 2")
     # once r00 and r01 pass, the sort holds two rows and tightens
     every = Oracle(filters=lambda alias, document, position: True,
@@ -340,7 +340,7 @@ def _check_a_top_k_over_a_score_skips_rows(where):
     """Run a top 3 by score, with and without its LIMIT, and count scored rows."""
     # with a WHERE the region reads DataFusion's rows; without one it
     # reads the table; either way one run skips rows as the hint tightens
-    text = (f"SELECT r.id, AI.SCORE(PROMPT('q7: {{0}}', r.body)) AS score "
+    text = (f"SELECT r.id, AI.SCORE(r.body, 'q7:') AS score "
             f"FROM reviews r {where} ORDER BY score DESC, r.id LIMIT 3")
     # the sort holds three rows after r02, and r00, r02, and r04 at 1.0
     # after r04
@@ -365,7 +365,7 @@ def _check_a_top_k_over_a_score_skips_rows(where):
 
 def test_a_join_with_a_small_build_side_skips_probe_rows_whose_key_is_absent():
     text = ("SELECT r.id FROM picked p JOIN reviews r ON r.id = p.review "
-            "WHERE AI_FILTER(PROMPT('q1: {0}', r.body))")
+            "WHERE AI_FILTER(r.body, 'q1:')")
     every = Oracle(filters=lambda alias, document, position: True)
     context = _reviews_context(every, 12)
     picked = pa.table({"id": ["p0", "p1"], "review": ["r03", "r07"]})
@@ -385,14 +385,14 @@ def test_a_join_hint_that_skips_a_shared_prefix_still_asks_its_borrowers():
                       "n": pa.array([1, None], pa.int64())})
     with Transcripts({"r": table}, lambda kind, prompt, rows: 0.25) as runs:
         assert_transcript(runs.query(
-            "SELECT r.id, (SELECT MAX(AI.SCORE(PROMPT('k {0}', s.body))) "
+            "SELECT r.id, (SELECT MAX(AI.SCORE(s.body, 'k')) "
             "FROM r s WHERE s.n = r.n) AS m FROM r"), """\
---- SELECT r.id, (SELECT MAX(AI.SCORE(PROMPT('k {0}', s.body))) FROM r s WHERE s.n =
-    r.n) AS m FROM r ---
+--- SELECT r.id, (SELECT MAX(AI.SCORE(s.body, 'k')) FROM r s WHERE s.n = r.n) AS m FROM
+    r ---
 plan
-  __quail_call_1 = ai_score('k {0}', s.body)
+  __quail_call_1 = ai_score(s.body, 'k')
 asked 1 of 1
-  'k {0}': r0 0.25
+  'k': r0 0.25
 rows 2
   r0, 0.25
   r1, NULL
@@ -403,7 +403,7 @@ def test_a_top_k_over_a_join_skips_the_anchors_past_its_threshold():
     # the tables' id columns have different names: a test above the
     # region reads a column by its name
     text = ("SELECT r.id, t.tid FROM reviews r JOIN topics t "
-            "ON AI_FILTER(PROMPT('q4: {0} {1}', r.body, t.topic)) "
+            "ON AI_FILTER(r.body, t.topic, 'q4: {0} {1}') "
             "ORDER BY t.tid LIMIT 1")
     asked = []
 
@@ -462,30 +462,30 @@ def test_sql_around_a_region_runs_in_datafusion():
     assert_transcript(_transcript(
         tables,
         # a union's column belongs to no one table
-        ("SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) "
+        ("SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'q1:') "
          "UNION ALL SELECT a.id FROM aspects a ORDER BY id",
          {"ordered": True, "columns": True}),
         # the CTE's LIMIT runs in DataFusion between the two regions, so the
         # second region reads the first one's rows
         ("WITH kept AS (SELECT r.id, r.body FROM reviews r "
-         "WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) ORDER BY r.id LIMIT 2) "
-         "SELECT r.id FROM kept r WHERE AI_FILTER(PROMPT('q2: {0}', r.body)) "
+         "WHERE AI_FILTER(r.body, 'q1:') ORDER BY r.id LIMIT 2) "
+         "SELECT r.id FROM kept r WHERE AI_FILTER(r.body, 'q2:') "
          "ORDER BY r.id", {"ordered": True}),
         # a plain test cuts the table's rows into a region input
         "SELECT r.id FROM reviews__archive r WHERE r.stars > 1 "
-        "AND AI_FILTER(PROMPT('q1: {0}', r.body))",
+        "AND AI_FILTER(r.body, 'q1:')",
         # an extraction returns and filters on its answer positions
         (f"SELECT c.id, AI.EXTRACT({fields}) AS lease, "
          f"AI.EXTRACT_SPAN({fields}) AS lease_span FROM contracts c "
          f"WHERE AI.EXTRACT_SPAN({fields})['end']['start'] < 15",
          {"columns": True})), """\
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) UNION ALL
-    SELECT a.id FROM aspects a ORDER BY id ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'q1:') UNION ALL SELECT a.id FROM
+    aspects a ORDER BY id ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.body), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.body, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 4 of 4
-  'q1: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 TRUE
+  'q1:': r0 TRUE, r1 FALSE, r2 TRUE, r3 TRUE
 columns id string
 rows 5, in order
   a0
@@ -494,27 +494,27 @@ rows 5, in order
   r2
   r3
 
---- WITH kept AS (SELECT r.id, r.body FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}',
-    r.body)) ORDER BY r.id LIMIT 2) SELECT r.id FROM kept r WHERE AI_FILTER(PROMPT('q2:
-    {0}', r.body)) ORDER BY r.id ---
+--- WITH kept AS (SELECT r.id, r.body FROM reviews r WHERE AI_FILTER(r.body, 'q1:')
+    ORDER BY r.id LIMIT 2) SELECT r.id FROM kept r WHERE AI_FILTER(r.body, 'q2:') ORDER
+    BY r.id ---
 plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.column_1), inline_predicate:
-      __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.body), inline_predicate: __quail_answer_1,
+  __quail_answer_2 = ai_filter(r.column_1, 'q2:'), inline_predicate: __quail_answer_2,
+      returns: []
+  __quail_answer_1 = ai_filter(r.body, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 6 of 6
-  'q1: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 TRUE
-  'q2: {0}': r0 TRUE, r2 FALSE
+  'q1:': r0 TRUE, r1 FALSE, r2 TRUE, r3 TRUE
+  'q2:': r0 TRUE, r2 FALSE
 rows 1, in order
   r0
 
---- SELECT r.id FROM reviews__archive r WHERE r.stars > 1 AND AI_FILTER(PROMPT('q1:
-    {0}', r.body)) ---
+--- SELECT r.id FROM reviews__archive r WHERE r.stars > 1 AND AI_FILTER(r.body, 'q1:')
+    ---
 plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.body), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.body, 'q1:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 3 of 3
-  'q1: {0}': r0 TRUE, r1 FALSE, r2 TRUE
+  'q1:': r0 TRUE, r1 FALSE, r2 TRUE
 rows 2
   r0
   r2
@@ -556,55 +556,53 @@ def test_an_ai_call_beside_or_inside_a_join_is_answered_once_per_row(monkeypatch
         "vendors": pa.table({"id": ["n0"], "name": ["Acme"]}),
         "names": pa.table({"id": ["x0"], "name": ["x"]}),
     }
-    test = "r.id = v.rid AND AI.IF(PROMPT('q: {0}', r.body))"
+    test = "r.id = v.rid AND AI.IF(r.body, 'q:')"
     call = "AI.MAP(r.body, 'Name the vendor.', 16)"
     assert_transcript(_transcript(
         tables,
         # the region returns r.id and t.id; the join's filter of r.id must
         # not reach it reading t.id
         "SELECT r.id, t.id, v.id FROM r CROSS JOIN t JOIN v ON v.rid = r.id "
-        "WHERE AI.IF(PROMPT('q: {0}', concat(r.body, ' ', t.body)))",
+        "WHERE AI.IF(concat(r.body, ' ', t.body), 'q:')",
         # an AI call of one table in a join's ON runs below the join
         f"SELECT r.id, v.id FROM r JOIN v ON {test}",
         f"SELECT r.id, v.id FROM r LEFT JOIN v ON {test}",
         # a join key's answer is also returned
         f"SELECT r.id, v.id, {call} AS m FROM r JOIN vendors v ON v.name = {call}",
         # the AI.IF's answer is a column of r, which the join must pass on
-        "SELECT r.id, AI.IF(PROMPT('q: {0}', r.body)) AS k FROM r "
+        "SELECT r.id, AI.IF(r.body, 'q:') AS k FROM r "
         "JOIN names v ON AI.MAP(r.body, 'Name it.', 8) <> v.name",
         # an AI call in a correlated subquery
         f"SELECT v.id FROM v WHERE EXISTS (SELECT 1 FROM r WHERE {test})",
         f"SELECT v.id FROM v WHERE NOT EXISTS (SELECT 1 FROM r WHERE {test})",
         f"SELECT v.id, (SELECT COUNT(*) FROM r WHERE {test}) AS n FROM v"), """\
 --- SELECT r.id, t.id, v.id FROM r CROSS JOIN t JOIN v ON v.rid = r.id WHERE
-    AI.IF(PROMPT('q: {0}', concat(r.body, ' ', t.body))) ---
+    AI.IF(concat(r.body, ' ', t.body), 'q:') ---
 plan
-  __quail_answer_1 = ai_filter('q: {0}', __quail_rows_0.column_4)
+  __quail_answer_1 = ai_filter(__quail_rows_0.column_4, 'q:')
 asked 4 of 4
-  'q: {0}': 'a c' TRUE, 'a d' TRUE, 'b c' TRUE, 'b d' TRUE
+  'q:': 'a c' TRUE, 'a d' TRUE, 'b c' TRUE, 'b d' TRUE
 rows 4
   r0, t0, v0
   r0, t1, v0
   r1, t0, v1
   r1, t1, v1
 
---- SELECT r.id, v.id FROM r JOIN v ON r.id = v.rid AND AI.IF(PROMPT('q: {0}', r.body))
-    ---
+--- SELECT r.id, v.id FROM r JOIN v ON r.id = v.rid AND AI.IF(r.body, 'q:') ---
 plan
-  __quail_call_1 = ai_filter('q: {0}', r.body), inline_predicate: __quail_call_1,
-      returns: []
+  __quail_call_1 = ai_filter(r.body, 'q:'), inline_predicate: __quail_call_1, returns:
+      []
 asked 2 of 2
-  'q: {0}': r0 TRUE, r1 TRUE
+  'q:': r0 TRUE, r1 TRUE
 rows 2
   r0, v0
   r1, v1
 
---- SELECT r.id, v.id FROM r LEFT JOIN v ON r.id = v.rid AND AI.IF(PROMPT('q: {0}',
-    r.body)) ---
+--- SELECT r.id, v.id FROM r LEFT JOIN v ON r.id = v.rid AND AI.IF(r.body, 'q:') ---
 plan
-  __quail_call_1 = ai_filter('q: {0}', r.body)
+  __quail_call_1 = ai_filter(r.body, 'q:')
 asked 2 of 2
-  'q: {0}': r0 TRUE, r1 TRUE
+  'q:': r0 TRUE, r1 TRUE
 rows 2
   r0, v0
   r1, v1
@@ -618,46 +616,46 @@ asked 2 of 2
 rows 1
   r0, n0, 'Acme'
 
---- SELECT r.id, AI.IF(PROMPT('q: {0}', r.body)) AS k FROM r JOIN names v ON
-    AI.MAP(r.body, 'Name it.', 8) <> v.name ---
+--- SELECT r.id, AI.IF(r.body, 'q:') AS k FROM r JOIN names v ON AI.MAP(r.body, 'Name
+    it.', 8) <> v.name ---
 plan
   __quail_call_1 = ai_map(r.body, 'Name it.', Int64(8))
-  k = ai_filter('q: {0}', r.body)
+  k = ai_filter(r.body, 'q:')
 asked 4 of 4
-  'q: {0}': r0 TRUE, r1 TRUE
+  'q:': r0 TRUE, r1 TRUE
   'Name it.': r0 'Acme', r1 'Globex'
 rows 2
   r0, TRUE
   r1, TRUE
 
 --- SELECT v.id FROM v WHERE EXISTS (SELECT 1 FROM r WHERE r.id = v.rid AND
-    AI.IF(PROMPT('q: {0}', r.body))) ---
+    AI.IF(r.body, 'q:')) ---
 plan
-  __quail_answer_1 = ai_filter('q: {0}', r.body), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.body, 'q:'), inline_predicate: __quail_answer_1,
       row_limit: 1 per [id], returns: []
 asked 2 of 2
-  'q: {0}': r0 TRUE, r1 TRUE
+  'q:': r0 TRUE, r1 TRUE
 rows 2
   v0
   v1
 
 --- SELECT v.id FROM v WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.id = v.rid AND
-    AI.IF(PROMPT('q: {0}', r.body))) ---
+    AI.IF(r.body, 'q:')) ---
 plan
-  __quail_answer_1 = ai_filter('q: {0}', r.body), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.body, 'q:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 2 of 2
-  'q: {0}': r0 TRUE, r1 TRUE
+  'q:': r0 TRUE, r1 TRUE
 rows 1
   v2
 
---- SELECT v.id, (SELECT COUNT(*) FROM r WHERE r.id = v.rid AND AI.IF(PROMPT('q: {0}',
-    r.body))) AS n FROM v ---
+--- SELECT v.id, (SELECT COUNT(*) FROM r WHERE r.id = v.rid AND AI.IF(r.body, 'q:')) AS
+    n FROM v ---
 plan
-  __quail_answer_1 = ai_filter('q: {0}', r.body), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.body, 'q:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 2 of 2
-  'q: {0}': r0 TRUE, r1 TRUE
+  'q:': r0 TRUE, r1 TRUE
 rows 3
   v0, 1
   v1, 1
@@ -678,14 +676,14 @@ def test_a_join_filter_keeps_a_document_while_it_keeps_one_of_its_copies(
     assert_transcript(_transcript(
         tables,
         "SELECT r.id, d.id FROM r JOIN d ON r.id = d.rid "
-        "WHERE r.stars >= 2 AND AI.IF(PROMPT('ok? {0}', d.name))"), """\
---- SELECT r.id, d.id FROM r JOIN d ON r.id = d.rid WHERE r.stars >= 2 AND
-    AI.IF(PROMPT('ok? {0}', d.name)) ---
+        "WHERE r.stars >= 2 AND AI.IF(d.name, 'ok?')"), """\
+--- SELECT r.id, d.id FROM r JOIN d ON r.id = d.rid WHERE r.stars >= 2 AND AI.IF(d.name,
+    'ok?') ---
 plan
-  __quail_answer_1 = ai_filter('ok? {0}', d.name), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(d.name, 'ok?'), inline_predicate: __quail_answer_1,
       returns: []
 asked 3 of 3
-  'ok? {0}': d0/d2 TRUE, d1 TRUE, d3 TRUE
+  'ok?': d0/d2 TRUE, d1 TRUE, d3 TRUE
 rows 3
   r1, d1
   r2, d2
@@ -693,7 +691,7 @@ rows 3
 """)
 
 
-NULL_DOCUMENT_CALL = "AI.CLASSIFY(PROMPT('q: {0}', r.body), ['a', 'b'])"
+NULL_DOCUMENT_CALL = "AI.CLASSIFY(r.body, ['a', 'b'], {'task_description': 'q:'})"
 
 
 def _null_document_transcript(*queries) -> str:
@@ -711,13 +709,14 @@ def _null_document_transcript(*queries) -> str:
 def test_a_test_of_a_null_documents_label_keeps_the_null_row():
     assert_transcript(_null_document_transcript(
         f"SELECT r.id FROM r WHERE {NULL_DOCUMENT_CALL} IS NULL"), """\
---- SELECT r.id FROM r WHERE AI.CLASSIFY(PROMPT('q: {0}', r.body), ['a', 'b']) IS NULL
-    ---
+--- SELECT r.id FROM r WHERE AI.CLASSIFY(r.body, ['a', 'b'], {'task_description': 'q:'})
+    IS NULL ---
 plan
-  __quail_column_1 = ai_classify('q: {0}', r.body, make_array('a', 'b')),
-      inline_predicate: __quail_column_1 IS NULL
+  __quail_column_1 = ai_classify(r.body, make_array('a', 'b'),
+      named_struct('task_description', 'q:')), inline_predicate: __quail_column_1 IS
+      NULL
 asked 1 of 1
-  'q: {0}': r0 'a'
+  'q:': r0 'a'
 rows 1
   r1
 """)
@@ -727,45 +726,46 @@ def test_an_ai_call_of_a_null_document_is_null_and_asks_no_model():
     call = NULL_DOCUMENT_CALL
     assert_transcript(_null_document_transcript(
         f"SELECT r.id, {call} AS c FROM r",
-        "SELECT r.id FROM r WHERE AI.IF(PROMPT('q: {0}', r.body))",
-        "SELECT r.id FROM r WHERE NOT AI.IF(PROMPT('q: {0}', r.body))",
+        "SELECT r.id FROM r WHERE AI.IF(r.body, 'q:')",
+        "SELECT r.id FROM r WHERE NOT AI.IF(r.body, 'q:')",
         # a pair with a NULL document has no score
-        "SELECT r.id, v.id, AI.SCORE(PROMPT('q: {0} {1}', r.body, v.name)) "
+        "SELECT r.id, v.id, AI.SCORE(r.body, v.name, 'q: {0} {1}') "
         "AS s FROM r CROSS JOIN v",
         # a NULL written without a type is a NULL document too
-        "SELECT AI.IF(PROMPT('q: {0}', NULL)) AS k",
+        "SELECT AI.IF(NULL, 'q:') AS k",
         # v1 has no partner; its row has no document, so no answer
         f"SELECT v.id, {call} AS c FROM r RIGHT JOIN v ON {call} = v.name"), """\
---- SELECT r.id, AI.CLASSIFY(PROMPT('q: {0}', r.body), ['a', 'b']) AS c FROM r ---
+--- SELECT r.id, AI.CLASSIFY(r.body, ['a', 'b'], {'task_description': 'q:'}) AS c FROM r
+    ---
 plan
-  c = ai_classify('q: {0}', r.body, make_array('a', 'b'))
+  c = ai_classify(r.body, make_array('a', 'b'), named_struct('task_description', 'q:'))
 asked 1 of 1
-  'q: {0}': r0 'a'
+  'q:': r0 'a'
 rows 2
   r0, 'a'
   r1, NULL
 
---- SELECT r.id FROM r WHERE AI.IF(PROMPT('q: {0}', r.body)) ---
+--- SELECT r.id FROM r WHERE AI.IF(r.body, 'q:') ---
 plan
-  __quail_answer_1 = ai_filter('q: {0}', r.body), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.body, 'q:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 1 of 1
-  'q: {0}': r0 TRUE
+  'q:': r0 TRUE
 rows 1
   r0
 
---- SELECT r.id FROM r WHERE NOT AI.IF(PROMPT('q: {0}', r.body)) ---
+--- SELECT r.id FROM r WHERE NOT AI.IF(r.body, 'q:') ---
 plan
-  __quail_answer_1 = ai_filter('q: {0}', r.body), inline_predicate: NOT
-      __quail_answer_1, returns: []
+  __quail_answer_1 = ai_filter(r.body, 'q:'), inline_predicate: NOT __quail_answer_1,
+      returns: []
 asked 1 of 1
-  'q: {0}': r0 TRUE
+  'q:': r0 TRUE
 rows 0
 
---- SELECT r.id, v.id, AI.SCORE(PROMPT('q: {0} {1}', r.body, v.name)) AS s FROM r CROSS
-    JOIN v ---
+--- SELECT r.id, v.id, AI.SCORE(r.body, v.name, 'q: {0} {1}') AS s FROM r CROSS JOIN v
+    ---
 plan
-  s = ai_score('q: {0} {1}', r.body, v.name)
+  s = ai_score(r.body, v.name, 'q: {0} {1}')
 asked 2 of 2
   'q: {0} {1}': r0+v0 0.5, r0+v1 0.5
 rows 4
@@ -774,19 +774,20 @@ rows 4
   r1, v0, NULL
   r1, v1, NULL
 
---- SELECT AI.IF(PROMPT('q: {0}', NULL)) AS k ---
+--- SELECT AI.IF(NULL, 'q:') AS k ---
 plan
-  k = ai_filter('q: {0}', __quail_rows_1.column_0)
+  k = ai_filter(__quail_rows_1.column_0, 'q:')
 asked 0 of 0
 rows 1
   NULL
 
---- SELECT v.id, AI.CLASSIFY(PROMPT('q: {0}', r.body), ['a', 'b']) AS c FROM r RIGHT
-    JOIN v ON AI.CLASSIFY(PROMPT('q: {0}', r.body), ['a', 'b']) = v.name ---
+--- SELECT v.id, AI.CLASSIFY(r.body, ['a', 'b'], {'task_description': 'q:'}) AS c FROM r
+    RIGHT JOIN v ON AI.CLASSIFY(r.body, ['a', 'b'], {'task_description': 'q:'}) = v.name
+    ---
 plan
-  c = ai_classify('q: {0}', r.body, make_array('a', 'b'))
+  c = ai_classify(r.body, make_array('a', 'b'), named_struct('task_description', 'q:'))
 asked 1 of 1
-  'q: {0}': r0 'a'
+  'q:': r0 'a'
 rows 2
   v0, 'a'
   v1, NULL

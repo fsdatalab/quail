@@ -17,7 +17,7 @@ use quail_datafusion::{
 };
 
 pub const SQL: &str = "SELECT r.id, shout(r.body) AS loud FROM reviews r \
-                       WHERE AI.IF(PROMPT('Is the review negative? {0}', r.body))";
+                       WHERE AI.IF(r.body, 'Is the review negative?')";
 
 #[derive(Debug)]
 struct FirstRow;

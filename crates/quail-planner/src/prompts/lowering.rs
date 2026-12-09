@@ -370,7 +370,11 @@ pub fn score_query_template(prompt: &Prompt) -> Result<String, CompileError> {
         return Ok(without_document(&prompt.template, "{0}"));
     }
     if aliases.len() == 2 && prompt.args.len() == 2 {
-        return Ok(without_document(&prompt.template, "{1}"));
+        let query = without_document(&prompt.template, "{1}");
+        if query.contains("{0}") {
+            return Ok(query);
+        }
+        return Ok(format!("{{0}}\n\n{query}"));
     }
     compile_error("AI.SCORE supports one document or one document pair")
 }

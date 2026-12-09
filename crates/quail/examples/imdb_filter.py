@@ -9,10 +9,7 @@ import quail
 SQL = """
 SELECT r.id
 FROM reviews r
-WHERE AI.IF(PROMPT(
-    'Does this review mention a positive aspect of the movie? {0}',
-    r.body
-))
+WHERE AI.IF(r.body, 'Does this review mention a positive aspect of the movie?')
 """
 
 path = sys.argv[1] if len(sys.argv) > 1 else "reviews.arrow"

@@ -56,7 +56,7 @@ def test_custom_engine_inspection_does_not_materialize_named_tables():
 
 def document_query(expression):
     return ("SELECT r.id FROM reviews r "
-            f"WHERE AI_FILTER(PROMPT('q1: {{0}}', {expression}))")
+            f"WHERE AI_FILTER({expression}, 'q1:')")
 
 
 def run_inputs(session, context, recorder, sql, mode):
@@ -94,7 +94,7 @@ def test_generated_expression_names_preserve_registered_user_columns():
     with input_context() as (_, context, recorder, _):
         result = context.sql(
             "SELECT r.id, r.__quail_expr_0 FROM reviews r "
-            "WHERE AI_FILTER(PROMPT('q1: {0}', LOWER(r.body))) ORDER BY r.id"
+            "WHERE AI_FILTER(LOWER(r.body), 'q1:') ORDER BY r.id"
         )
         assert result.column(0).to_pylist() == REVIEWS.column("id").to_pylist()
         assert result.column(1).to_pylist() == (
@@ -109,7 +109,7 @@ def test_named_tables_materialize_only_required_columns_once():
         with input_context() as (_, context, _, provider):
             sql = (
                 "SELECT r.id, s.id FROM reviews r JOIN reviews s "
-                "ON AI_FILTER(PROMPT('q1: {0} {1}', r.body, s.other))"
+                "ON AI_FILTER(r.body, s.other, 'q1: {0} {1}')"
                 if self_join else document_query("r.body")
             )
             # Repeated queries cover both token-store construction and cache hits.
@@ -144,7 +144,7 @@ def _check_join_hint(projected, warm_cache):
         recorder.inputs.clear()
         hinted = (
             "SELECT r.id FROM picked p JOIN reviews r ON r.id = p.review "
-            f"WHERE AI_FILTER(PROMPT('q1: {{0}}', {expression}))"
+            f"WHERE AI_FILTER({expression}, 'q1:')"
         )
         assert "ModelRegionExec: hint=[DynamicFilter" in context.explain(hinted), case
         provider.requests.clear()

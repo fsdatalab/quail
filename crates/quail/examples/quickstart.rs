@@ -30,7 +30,7 @@ fn main() -> datafusion::common::Result<()> {
     )?;
     let rows = session.sql(
         "SELECT r.id FROM reviews r \
-         WHERE AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))",
+         WHERE AI.IF(r.body, 'Does the reviewer ask for a refund?')",
     )?;
     print_batches(&rows)?;
     Ok(())

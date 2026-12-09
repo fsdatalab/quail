@@ -79,10 +79,7 @@ with pa.memory_map(path, "r") as source:
 sql = """
 SELECT r.id
 FROM reviews r
-WHERE AI.IF(PROMPT(
-    'Does this review mention a positive aspect of the movie? {0}',
-    r.body
-))
+WHERE AI.IF(r.body, 'Does this review mention a positive aspect of the movie?')
 """
 
 config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
@@ -132,10 +129,7 @@ use quail::{EngineConfig, Session};
 const SQL: &str = r#"
 SELECT r.id
 FROM reviews r
-WHERE AI.IF(PROMPT(
-    'Does this review mention a positive aspect of the movie? {0}',
-    r.body
-))
+WHERE AI.IF(r.body, 'Does this review mention a positive aspect of the movie?')
 "#;
 
 fn main() -> Result<()> {

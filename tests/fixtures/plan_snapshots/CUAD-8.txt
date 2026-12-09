@@ -1,8 +1,8 @@
 logical:
   Projection: c.id, contract
     AiNode: contract = ai_extract(c.text, named_struct(Utf8("liability_cap"), Utf8("Does the contract include a cap on liability upon the breach of a party’s obligation? This includes time limitation for the counterparty to bring claims or maximum amount for recovery."))), returns: [contract]
-      AiNode: __quail_answer_2 = ai_filter(prompt(Utf8("{0}\n\nIs there a requirement for insurance that must be maintained by one party for the benefit of the counterparty?"), c.text), named_struct(Utf8("selectivity"), Float64(0.26280623608017817))), inline_predicate: __quail_answer_2, returns: []
-        AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("{0}\n\nDoes the contract include a cap on liability upon the breach of a party’s obligation? This includes time limitation for the counterparty to bring claims or maximum amount for recovery."), c.text), named_struct(Utf8("selectivity"), Float64(0.48997772828507796))), inline_predicate: __quail_answer_1, returns: []
+      AiNode: __quail_answer_2 = ai_filter(c.text, Utf8("Is there a requirement for insurance that must be maintained by one party for the benefit of the counterparty?"), named_struct(Utf8("selectivity"), Float64(0.26280623608017817))), inline_predicate: __quail_answer_2, returns: []
+        AiNode: __quail_answer_1 = ai_filter(c.text, Utf8("Does the contract include a cap on liability upon the breach of a party’s obligation? This includes time limitation for the counterparty to bring claims or maximum amount for recovery."), named_struct(Utf8("selectivity"), Float64(0.48997772828507796))), inline_predicate: __quail_answer_1, returns: []
           SubqueryAlias: c
             TableScan: contracts projection=[id, text]
 
@@ -16,10 +16,10 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
     question='Does the contract include a cap on liability upon the breach of a party’s obligation? This includes time limitation for the counterparty to bring claims or maximum amount for recovery.', up to 64 answer tokens
     AiFilter: c                                                                                                                                                                                                                       0.773                 1.62 ms
       KV rewind=on
-      predicate 1  PROMPT('DOCUMENT:\n{0}\n\nDoes the contract…')                                                                                                                                                                       1.6         49%
+      predicate 1  'DOCUMENT:\n{0}\n\nDoes the contract…'                                                                                                                                                                               1.6         49%
       AiFilter: c                                                                                                                                                                                                                       1.6                 7.05 ms
         KV rewind=on
-        predicate 2  PROMPT('DOCUMENT:\n{0}\n\nIs there a requir…')                                                                                                                                                                       6       26.3%
+        predicate 2  'DOCUMENT:\n{0}\n\nIs there a requir…'                                                                                                                                                                               6       26.3%
         Scan contracts as c                                                                                                                                                                                                               6
           tokens=78, mean_document_tokens=13
   Pipeline on c: ai_filter:c -> ai_filter:c:0 -> ai-extract:0 (each document runs every operator with its KV resident)

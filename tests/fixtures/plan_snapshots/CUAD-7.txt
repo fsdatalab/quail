@@ -1,7 +1,7 @@
 logical:
   Projection: c.id, contract
     AiNode: contract = ai_extract(c.text, named_struct(Utf8("audit_rights"), Utf8("Does a party have the right to  audit the books, records, or physical locations of the counterparty to ensure compliance with the contract?"))), returns: [contract]
-      AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("{0}\n\nDoes a party have the right to  audit the books, records, or physical locations of the counterparty to ensure compliance with the contract?"), c.text), named_struct(Utf8("selectivity"), Float64(0.36525612472160357))), inline_predicate: __quail_answer_1, returns: []
+      AiNode: __quail_answer_1 = ai_filter(c.text, Utf8("Does a party have the right to  audit the books, records, or physical locations of the counterparty to ensure compliance with the contract?"), named_struct(Utf8("selectivity"), Float64(0.36525612472160357))), inline_predicate: __quail_answer_1, returns: []
         SubqueryAlias: c
           TableScan: contracts projection=[id, text]
 
@@ -15,7 +15,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
     question='Does a party have the right to\xa0 audit the books, records, or physical locations of the counterparty to ensure compliance with the contract?', up to 64 answer tokens
     AiFilter: c                                                                                                                                                                               2.2                 7.63 ms
       KV rewind=on
-      predicate 1  PROMPT('DOCUMENT:\n{0}\n\nDoes a party have…')                                                                                                                               6       36.5%
+      predicate 1  'DOCUMENT:\n{0}\n\nDoes a party have…'                                                                                                                                       6       36.5%
       Scan contracts as c                                                                                                                                                                       6
         tokens=78, mean_document_tokens=13
   Pipeline on c: ai_filter:c -> ai-extract:0 (each document runs every operator with its KV resident)
