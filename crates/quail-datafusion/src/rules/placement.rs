@@ -31,7 +31,7 @@ impl OptimizerRule for PlaceAiNodes {
         let mut plan = lifted.data;
         let mut changed = lifted.transformed;
         for _ in 0..256 {
-            let step = plan.transform_down(push_down)?;
+            let step = push_down(plan, false)?;
             plan = step.data;
             if !step.transformed {
                 break;
@@ -116,11 +116,15 @@ enum Role {
     Column,
 }
 
+fn is_cross_table(node: &AiNode) -> bool {
+    node.is_join() || expr_tables(&node.call(), &[]).len() >= 2
+}
+
 fn role(node: &AiNode) -> Role {
     if !node.is_predicate() {
         return Role::Column;
     }
-    if !node.is_join() && expr_tables(&node.call(), &[]).len() < 2 {
+    if !is_cross_table(node) {
         return Role::TableFilter;
     }
     Role::Join
@@ -306,8 +310,8 @@ fn push_into_join(
     node: &LogicalPlan,
     moving: &Mover,
     input: &LogicalPlan,
+    under_ai_join: bool,
 ) -> Result<Option<LogicalPlan>> {
-    let under_ai_join = ai_join(input).is_some();
     let (above, input) = AiNode::run(input);
     let LogicalPlan::Join(join) = input else {
         return Ok(None);
@@ -326,7 +330,7 @@ fn push_into_join(
     {
         return Ok(None);
     }
-    if !above.is_empty() && !under_ai_join {
+    if !above.is_empty() {
         let (side, opposite) = if push_left {
             (&join.left, &join.right)
         } else {
@@ -361,7 +365,23 @@ fn push_into_join(
     Ok(Some(plan))
 }
 
-fn push_down(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+fn push_down(plan: LogicalPlan, under_ai_join: bool) -> Result<Transformed<LogicalPlan>> {
+    push_node(plan, under_ai_join)?.transform_children(|plan| {
+        let under_ai_join = match &plan {
+            LogicalPlan::Extension(_) if let Some(ai) = as_node::<AiNode>(&plan) => {
+                under_ai_join || is_cross_table(ai)
+            }
+            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) => {
+                under_ai_join
+            }
+            LogicalPlan::Join(join) => under_ai_join && join.join_type == JoinType::Inner,
+            _ => false,
+        };
+        plan.map_children(|child| push_down(child, under_ai_join))
+    })
+}
+
+fn push_node(node: LogicalPlan, under_ai_join: bool) -> Result<Transformed<LogicalPlan>> {
     let Some(moving) = mover(&node) else {
         return Ok(Transformed::no(node));
     };
@@ -377,21 +397,25 @@ fn push_down(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     };
     let moved = match &input {
         LogicalPlan::Extension(_) if let Some(join) = ai_join(&input) => {
-            let sides = join_sides(join.inputs()[0]);
+            let join_input = join.inputs()[0];
+            let sides = join_sides(join_input);
             let fits = sides.is_some_and(|(left, right)| {
                 moving.tables.is_subset(&left) || moving.tables.is_subset(&right)
             });
             let same_pair = moving.pairs && expr_tables(&join.call(), &[]) == moving.tables;
             if !fits || same_pair {
                 None
-            } else if let Some(plan) = push_into_join(&node, &moving, &input)? {
-                Some(plan)
             } else {
-                let below = with_input(&node, join.inputs()[0].clone())?;
-                Some(with_input(&input, below)?)
+                let below = match push_into_join(&node, &moving, join_input, true)? {
+                    Some(plan) => plan,
+                    None => with_input(&node, join_input.clone())?,
+                };
+                Some(extension_node(join.with_input(below)?))
             }
         }
-        LogicalPlan::Join(_) | LogicalPlan::Extension(_) => push_into_join(&node, &moving, &input)?,
+        LogicalPlan::Join(_) | LogicalPlan::Extension(_) => {
+            push_into_join(&node, &moving, &input, under_ai_join)?
+        }
         LogicalPlan::Filter(filter) => {
             let answers = plan_answers(&filter.input);
             let below_tables = expr_tables(&filter.predicate, &answers);

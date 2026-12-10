@@ -811,6 +811,94 @@ rows 2
 """)
 
 
+def test_a_step_filter_shares_kv_with_a_cross_table_ai_call(step_tables):
+    join = "FROM steps s JOIN runs r ON s.run_id = r.id"
+    step = "AI.IF(PROMPT('ok? step {0}', s.text))"
+    pair = "AI.IF(PROMPT('ok? pair {0} {1}', s.text, r.name))"
+    label = ("AI.CLASSIFY(PROMPT('kind: {0} {1}', s.text, r.name), "
+             "['positive', 'negative', 'mixed'])")
+    with Transcripts(step_tables, _answer) as runs:
+        step_first = f"SELECT s.id {join} WHERE {step} AND {pair}"
+        assert_transcript(runs.query(step_first), """\
+--- SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id WHERE AI.IF(PROMPT('ok? step
+    {0}', s.text)) AND AI.IF(PROMPT('ok? pair {0} {1}', s.text, r.name)) ---
+plan
+  __quail_answer_2 = ai_filter('ok? pair {0} {1}', s.text, r.name), inline_predicate:
+      __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter('ok? step {0}', s.text), inline_predicate:
+      __quail_answer_1, returns: []
+asked 6 of 6
+  'ok? step {0}': s1 TRUE, s2 TRUE, s3 TRUE
+  'ok? pair {0} {1}': s1+r1 TRUE, s2+r1 TRUE, s3+r3 TRUE
+rows 3
+  s1
+  s2
+  s3
+""")
+        for sql, pipeline in (
+            (step_first, "ai_filter:s -> ai_join:s"),
+            (f"SELECT s.id {join} WHERE {pair} AND {step}", "ai_filter:s -> ai_join:s"),
+            (f"SELECT s.id, {label} AS kind {join} WHERE {step}",
+             "ai_filter:s -> ai-classify:0"),
+        ):
+            query = runs.session.sql(sql)
+            assert query.num_regions == 1
+            assert pipeline in query.explain()
+
+
+def test_a_limit_keeps_an_outer_ai_join_from_pushing_an_inner_filter(step_tables):
+    steps = ("SELECT s.id, s.text, s.run_id FROM steps s "
+             "JOIN runs r ON s.run_id = r.id WHERE r.baseline "
+             "AND AI.IF(PROMPT('ok? step {0}', s.text))")
+    join = ("JOIN runs t ON a.run_id = t.id "
+            "AND AI.IF(PROMPT('ok? outer {0} {1}', a.text, t.name))")
+    assert_transcript(_transcript(
+        step_tables, f"SELECT a.id FROM ({steps}) a {join}",
+        f"SELECT a.id FROM ({steps} ORDER BY s.id LIMIT 1) a {join}"), """\
+--- SELECT a.id FROM (SELECT s.id, s.text, s.run_id FROM steps s JOIN runs r ON s.run_id
+    = r.id WHERE r.baseline AND AI.IF(PROMPT('ok? step {0}', s.text))) a JOIN runs t ON
+    a.run_id = t.id AND AI.IF(PROMPT('ok? outer {0} {1}', a.text, t.name)) ---
+plan
+  __quail_answer_2 = ai_filter('ok? outer {0} {1}', a.text, t.name), inline_predicate:
+      __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter('ok? step {0}', s.text), inline_predicate:
+      __quail_answer_1, returns: []
+asked 5 of 4
+  'ok? step {0}': s1 TRUE, s2 TRUE, s3 TRUE
+  'ok? outer {0} {1}': s1+r1 TRUE, s2+r1 TRUE
+rows 2
+  s1
+  s2
+
+--- SELECT a.id FROM (SELECT s.id, s.text, s.run_id FROM steps s JOIN runs r ON s.run_id
+    = r.id WHERE r.baseline AND AI.IF(PROMPT('ok? step {0}', s.text)) ORDER BY s.id
+    LIMIT 1) a JOIN runs t ON a.run_id = t.id AND AI.IF(PROMPT('ok? outer {0} {1}',
+    a.text, t.name)) ---
+plan
+  __quail_answer_2 = ai_filter('ok? outer {0} {1}', a.text, t.name), inline_predicate:
+      __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter('ok? step {0}', __quail_rows_0.column_2),
+      inline_predicate: __quail_answer_1, returns: []
+asked 3 of 3
+  'ok? step {0}': s1 TRUE, s2 TRUE
+  'ok? outer {0} {1}': s1+r1 TRUE
+rows 1
+  s1
+""")
+
+
+def test_an_ai_join_only_affects_its_own_union_branch(step_tables):
+    join = "FROM steps s JOIN runs r ON s.run_id = r.id"
+    pair = "AI.IF(PROMPT('ok? pair {0} {1}', s.text, r.name))"
+    step = "AI.IF(PROMPT('ok? step {0}', s.text))"
+    sql = (f"SELECT s.id {join} WHERE {pair} UNION ALL "
+           f"SELECT s.id {join} WHERE r.baseline AND {step}")
+    with Transcripts(step_tables, _answer) as runs:
+        regions = runs.session.sql(sql).regions()
+        (step_region,) = (region for region in regions if "ok? step" in region.logical)
+        assert step_region.has_inputs()
+
+
 def test_a_repeated_or_computed_run_key_allows_step_ai_pushdown(step_tables):
     predicate = "AI.IF(PROMPT('ok? {0}', s.text))"
     assert_transcript(_transcript(
