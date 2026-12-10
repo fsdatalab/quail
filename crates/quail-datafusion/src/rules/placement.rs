@@ -371,9 +371,7 @@ fn push_down(plan: LogicalPlan, under_ai_join: bool) -> Result<Transformed<Logic
             LogicalPlan::Extension(_) if let Some(ai) = as_node::<AiNode>(&plan) => {
                 under_ai_join || is_cross_table(ai)
             }
-            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) => {
-                under_ai_join
-            }
+            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => under_ai_join,
             LogicalPlan::Join(join) => under_ai_join && join.join_type == JoinType::Inner,
             _ => false,
         };

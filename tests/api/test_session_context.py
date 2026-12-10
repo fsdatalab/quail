@@ -846,7 +846,7 @@ rows 3
             assert pipeline in query.explain()
 
 
-def test_a_limit_keeps_an_outer_ai_join_from_pushing_an_inner_filter(step_tables):
+def test_a_subquery_alias_keeps_an_outer_ai_join_from_pushing_a_filter(step_tables):
     steps = ("SELECT s.id, s.text, s.run_id FROM steps s "
              "JOIN runs r ON s.run_id = r.id WHERE r.baseline "
              "AND AI.IF(PROMPT('ok? step {0}', s.text))")
@@ -861,10 +861,10 @@ def test_a_limit_keeps_an_outer_ai_join_from_pushing_an_inner_filter(step_tables
 plan
   __quail_answer_2 = ai_filter('ok? outer {0} {1}', a.text, t.name), inline_predicate:
       __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('ok? step {0}', s.text), inline_predicate:
-      __quail_answer_1, returns: []
-asked 5 of 4
-  'ok? step {0}': s1 TRUE, s2 TRUE, s3 TRUE
+  __quail_answer_1 = ai_filter('ok? step {0}', __quail_rows_0.column_2),
+      inline_predicate: __quail_answer_1, returns: []
+asked 4 of 4
+  'ok? step {0}': s1 TRUE, s2 TRUE
   'ok? outer {0} {1}': s1+r1 TRUE, s2+r1 TRUE
 rows 2
   s1
