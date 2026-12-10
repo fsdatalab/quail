@@ -682,14 +682,256 @@ def test_a_join_filter_keeps_a_document_while_it_keeps_one_of_its_copies(
 --- SELECT r.id, d.id FROM r JOIN d ON r.id = d.rid WHERE r.stars >= 2 AND
     AI.IF(PROMPT('ok? {0}', d.name)) ---
 plan
-  __quail_answer_1 = ai_filter('ok? {0}', d.name), inline_predicate: __quail_answer_1,
-      returns: []
+  __quail_answer_1 = ai_filter('ok? {0}', __quail_rows_0.column_2), inline_predicate:
+      __quail_answer_1, returns: []
 asked 3 of 3
   'ok? {0}': d0/d2 TRUE, d1 TRUE, d3 TRUE
 rows 3
   r1, d1
   r2, d2
   r3, d3
+""")
+
+
+@pytest.fixture
+def step_tables(monkeypatch):
+    monkeypatch.setenv("DATAFUSION_OPTIMIZER_ENABLE_DYNAMIC_FILTER_PUSHDOWN", "false")
+    return {
+        "steps": pa.table({"id": ["s1", "s2", "s3"], "run_id": ["r1", "r1", "r3"],
+                           "text": ["first", "second", "third"]}),
+        "runs": pa.table({"id": ["r1", "R1", "r3"], "run_key": ["r1", "r1", "r3"],
+                          "name": ["one", "two", "three"],
+                          "baseline": [True, True, False]}),
+    }
+
+
+def test_a_step_filter_stays_above_a_unique_run_key_in_either_join_order(step_tables):
+    predicate = "AI.IF(PROMPT('ok? {0}', s.text))"
+    assert_transcript(_transcript(
+        step_tables,
+        "SELECT s.id FROM steps s JOIN runs r ON r.id = s.run_id "
+        f"WHERE r.baseline AND {predicate}",
+        "SELECT s.id FROM runs r JOIN steps s ON r.id = s.run_id "
+        f"WHERE r.baseline AND {predicate}"), """\
+--- SELECT s.id FROM steps s JOIN runs r ON r.id = s.run_id WHERE r.baseline AND
+    AI.IF(PROMPT('ok? {0}', s.text)) ---
+plan
+  __quail_answer_1 = ai_filter('ok? {0}', __quail_rows_0.column_2), inline_predicate:
+      __quail_answer_1, returns: []
+asked 2 of 2
+  'ok? {0}': s1 TRUE, s2 TRUE
+rows 2
+  s1
+  s2
+
+--- SELECT s.id FROM runs r JOIN steps s ON r.id = s.run_id WHERE r.baseline AND
+    AI.IF(PROMPT('ok? {0}', s.text)) ---
+plan
+  __quail_answer_1 = ai_filter('ok? {0}', __quail_rows_0.column_3), inline_predicate:
+      __quail_answer_1, returns: []
+asked 2 of 2
+  'ok? {0}': s1 TRUE, s2 TRUE
+rows 2
+  s1
+  s2
+""")
+
+
+def test_a_step_projection_stays_above_a_unique_run_key(step_tables):
+    assert_transcript(_transcript(
+        step_tables,
+        "SELECT s.id, AI.CLASSIFY(PROMPT('kind: {0}', s.text), "
+        "['positive', 'negative', 'mixed']) AS kind FROM steps s "
+        "JOIN (SELECT id AS run_id FROM runs WHERE baseline) r USING (run_id)",
+        "SELECT s.id, AI.IF(PROMPT('ok? {0}', s.text)) AS accepted FROM steps s "
+        "JOIN runs r ON s.run_id = r.id AND r.baseline "
+        "WHERE AI.IF(PROMPT('ok? run {0}', r.name))"), """\
+--- SELECT s.id, AI.CLASSIFY(PROMPT('kind: {0}', s.text), ['positive', 'negative',
+    'mixed']) AS kind FROM steps s JOIN (SELECT id AS run_id FROM runs WHERE baseline) r
+    USING (run_id) ---
+plan
+  kind = ai_classify('kind: {0}', __quail_rows_0.column_2, make_array('positive',
+      'negative', 'mixed'))
+asked 2 of 2
+  'kind: {0}': s1 'negative', s2 'positive'
+rows 2
+  s1, 'negative'
+  s2, 'positive'
+
+--- SELECT s.id, AI.IF(PROMPT('ok? {0}', s.text)) AS accepted FROM steps s JOIN runs r
+    ON s.run_id = r.id AND r.baseline WHERE AI.IF(PROMPT('ok? run {0}', r.name)) ---
+plan
+  accepted = ai_filter('ok? {0}', __quail_rows_0.column_2)
+  __quail_answer_1 = ai_filter('ok? run {0}', r.name), inline_predicate:
+      __quail_answer_1, returns: []
+asked 4 of 4
+  'ok? run {0}': R1 TRUE, r1 TRUE
+  'ok? {0}': s1 TRUE, s2 TRUE
+rows 2
+  s1, TRUE
+  s2, TRUE
+""")
+
+
+def test_each_ai_filter_follows_its_opposite_key_in_either_predicate_order(step_tables):
+    select = "SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id WHERE r.baseline"
+    step = "AI.IF(PROMPT('ok? step {0}', s.text))"
+    run = "AI.IF(PROMPT('ok? run {0}', r.name))"
+    assert_transcript(_transcript(
+        step_tables,
+        f"{select} AND {step} AND {run}",
+        f"{select} AND {run} AND {step}"), """\
+--- SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id WHERE r.baseline AND
+    AI.IF(PROMPT('ok? step {0}', s.text)) AND AI.IF(PROMPT('ok? run {0}', r.name)) ---
+plan
+  __quail_answer_1 = ai_filter('ok? step {0}', __quail_rows_0.column_2),
+      inline_predicate: __quail_answer_1, returns: []
+  __quail_answer_2 = ai_filter('ok? run {0}', r.name), inline_predicate:
+      __quail_answer_2, returns: []
+asked 4 of 4
+  'ok? run {0}': R1 TRUE, r1 TRUE
+  'ok? step {0}': s1 TRUE, s2 TRUE
+rows 2
+  s1
+  s2
+
+--- SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id WHERE r.baseline AND
+    AI.IF(PROMPT('ok? run {0}', r.name)) AND AI.IF(PROMPT('ok? step {0}', s.text)) ---
+plan
+  __quail_answer_2 = ai_filter('ok? step {0}', __quail_rows_0.column_2),
+      inline_predicate: __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter('ok? run {0}', r.name), inline_predicate:
+      __quail_answer_1, returns: []
+asked 4 of 4
+  'ok? run {0}': R1 TRUE, r1 TRUE
+  'ok? step {0}': s1 TRUE, s2 TRUE
+rows 2
+  s1
+  s2
+""")
+
+
+def test_a_step_filter_shares_kv_with_a_cross_table_ai_call(step_tables):
+    join = "FROM steps s JOIN runs r ON s.run_id = r.id"
+    step = "AI.IF(PROMPT('ok? step {0}', s.text))"
+    pair = "AI.IF(PROMPT('ok? pair {0} {1}', s.text, r.name))"
+    label = ("AI.CLASSIFY(PROMPT('kind: {0} {1}', s.text, r.name), "
+             "['positive', 'negative', 'mixed'])")
+    with Transcripts(step_tables, _answer) as runs:
+        step_first = f"SELECT s.id {join} WHERE {step} AND {pair}"
+        assert_transcript(runs.query(step_first), """\
+--- SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id WHERE AI.IF(PROMPT('ok? step
+    {0}', s.text)) AND AI.IF(PROMPT('ok? pair {0} {1}', s.text, r.name)) ---
+plan
+  __quail_answer_2 = ai_filter('ok? pair {0} {1}', s.text, r.name), inline_predicate:
+      __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter('ok? step {0}', s.text), inline_predicate:
+      __quail_answer_1, returns: []
+asked 6 of 6
+  'ok? step {0}': s1 TRUE, s2 TRUE, s3 TRUE
+  'ok? pair {0} {1}': s1+r1 TRUE, s2+r1 TRUE, s3+r3 TRUE
+rows 3
+  s1
+  s2
+  s3
+""")
+        for sql, pipeline in (
+            (step_first, "ai_filter:s -> ai_join:s"),
+            (f"SELECT s.id {join} WHERE {pair} AND {step}", "ai_filter:s -> ai_join:s"),
+            (f"SELECT s.id, {label} AS kind {join} WHERE {step}",
+             "ai_filter:s -> ai-classify:0"),
+        ):
+            query = runs.session.sql(sql)
+            assert query.num_regions == 1
+            assert pipeline in query.explain()
+
+
+def test_a_subquery_alias_keeps_an_outer_ai_join_from_pushing_a_filter(step_tables):
+    steps = ("SELECT s.id, s.text, s.run_id FROM steps s "
+             "JOIN runs r ON s.run_id = r.id WHERE r.baseline "
+             "AND AI.IF(PROMPT('ok? step {0}', s.text))")
+    join = ("JOIN runs t ON a.run_id = t.id "
+            "AND AI.IF(PROMPT('ok? outer {0} {1}', a.text, t.name))")
+    assert_transcript(_transcript(
+        step_tables, f"SELECT a.id FROM ({steps}) a {join}",
+        f"SELECT a.id FROM ({steps} ORDER BY s.id LIMIT 1) a {join}"), """\
+--- SELECT a.id FROM (SELECT s.id, s.text, s.run_id FROM steps s JOIN runs r ON s.run_id
+    = r.id WHERE r.baseline AND AI.IF(PROMPT('ok? step {0}', s.text))) a JOIN runs t ON
+    a.run_id = t.id AND AI.IF(PROMPT('ok? outer {0} {1}', a.text, t.name)) ---
+plan
+  __quail_answer_2 = ai_filter('ok? outer {0} {1}', a.text, t.name), inline_predicate:
+      __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter('ok? step {0}', __quail_rows_0.column_2),
+      inline_predicate: __quail_answer_1, returns: []
+asked 4 of 4
+  'ok? step {0}': s1 TRUE, s2 TRUE
+  'ok? outer {0} {1}': s1+r1 TRUE, s2+r1 TRUE
+rows 2
+  s1
+  s2
+
+--- SELECT a.id FROM (SELECT s.id, s.text, s.run_id FROM steps s JOIN runs r ON s.run_id
+    = r.id WHERE r.baseline AND AI.IF(PROMPT('ok? step {0}', s.text)) ORDER BY s.id
+    LIMIT 1) a JOIN runs t ON a.run_id = t.id AND AI.IF(PROMPT('ok? outer {0} {1}',
+    a.text, t.name)) ---
+plan
+  __quail_answer_2 = ai_filter('ok? outer {0} {1}', a.text, t.name), inline_predicate:
+      __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter('ok? step {0}', __quail_rows_0.column_2),
+      inline_predicate: __quail_answer_1, returns: []
+asked 3 of 3
+  'ok? step {0}': s1 TRUE, s2 TRUE
+  'ok? outer {0} {1}': s1+r1 TRUE
+rows 1
+  s1
+""")
+
+
+def test_an_ai_join_only_affects_its_own_union_branch(step_tables):
+    join = "FROM steps s JOIN runs r ON s.run_id = r.id"
+    pair = "AI.IF(PROMPT('ok? pair {0} {1}', s.text, r.name))"
+    step = "AI.IF(PROMPT('ok? step {0}', s.text))"
+    sql = (f"SELECT s.id {join} WHERE {pair} UNION ALL "
+           f"SELECT s.id {join} WHERE r.baseline AND {step}")
+    with Transcripts(step_tables, _answer) as runs:
+        regions = runs.session.sql(sql).regions()
+        (step_region,) = (region for region in regions if "ok? step" in region.logical)
+        assert step_region.has_inputs()
+
+
+def test_a_repeated_or_computed_run_key_allows_step_ai_pushdown(step_tables):
+    predicate = "AI.IF(PROMPT('ok? {0}', s.text))"
+    assert_transcript(_transcript(
+        step_tables,
+        "SELECT s.id, r.id FROM steps s JOIN runs r ON s.run_id = r.run_key "
+        f"WHERE r.baseline AND {predicate}",
+        "SELECT s.id, r.id FROM steps s JOIN runs r ON lower(s.run_id) = lower(r.id) "
+        f"WHERE r.baseline AND {predicate}"), """\
+--- SELECT s.id, r.id FROM steps s JOIN runs r ON s.run_id = r.run_key WHERE r.baseline
+    AND AI.IF(PROMPT('ok? {0}', s.text)) ---
+plan
+  __quail_answer_1 = ai_filter('ok? {0}', s.text), inline_predicate: __quail_answer_1,
+      returns: []
+asked 3 of 4
+  'ok? {0}': s1 TRUE, s2 TRUE, s3 TRUE
+rows 4
+  s1, R1
+  s1, r1
+  s2, R1
+  s2, r1
+
+--- SELECT s.id, r.id FROM steps s JOIN runs r ON lower(s.run_id) = lower(r.id) WHERE
+    r.baseline AND AI.IF(PROMPT('ok? {0}', s.text)) ---
+plan
+  __quail_answer_1 = ai_filter('ok? {0}', s.text), inline_predicate: __quail_answer_1,
+      returns: []
+asked 3 of 4
+  'ok? {0}': s1 TRUE, s2 TRUE, s3 TRUE
+rows 4
+  s1, R1
+  s1, r1
+  s2, R1
+  s2, r1
 """)
 
 

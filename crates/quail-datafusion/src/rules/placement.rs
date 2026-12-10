@@ -2,15 +2,17 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, Result};
-use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::common::{Column, NullEquality, Result};
+use datafusion::logical_expr::utils::{find_valid_equijoin_key_pair, split_conjunction};
 use datafusion::logical_expr::{
-    Expr, Filter, JoinType, LogicalPlan, Projection, Sort, SortExpr, UserDefinedLogicalNodeCore,
+    Expr, Filter, Join, JoinType, LogicalPlan, Operator, Projection, Sort, SortExpr,
+    UserDefinedLogicalNodeCore,
 };
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::ai::AiNode;
 use crate::plan::{as_node, extension_node};
+use crate::rules::distinct::is_unique;
 
 #[derive(Debug, Default)]
 pub struct PlaceAiNodes;
@@ -29,7 +31,7 @@ impl OptimizerRule for PlaceAiNodes {
         let mut plan = lifted.data;
         let mut changed = lifted.transformed;
         for _ in 0..256 {
-            let step = plan.transform_down(push_down)?;
+            let step = push_down(plan, false)?;
             plan = step.data;
             if !step.transformed {
                 break;
@@ -114,11 +116,15 @@ enum Role {
     Column,
 }
 
+fn is_cross_table(node: &AiNode) -> bool {
+    node.is_join() || expr_tables(&node.call(), &[]).len() >= 2
+}
+
 fn role(node: &AiNode) -> Role {
     if !node.is_predicate() {
         return Role::Column;
     }
-    if !node.is_join() && expr_tables(&node.call(), &[]).len() < 2 {
+    if !is_cross_table(node) {
         return Role::TableFilter;
     }
     Role::Join
@@ -268,7 +274,112 @@ fn preserved_sides(join_type: JoinType) -> (bool, bool) {
     }
 }
 
-fn push_down(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+fn opposite_is_unique(join: &Join, push_left: bool) -> Result<bool> {
+    let opposite = if push_left { &join.right } else { &join.left };
+    let mut keys = BTreeSet::new();
+    let mut add_key = |left: &Expr, right: &Expr| {
+        if let (Expr::Column(left), Expr::Column(right)) = (left, right)
+            && let Ok(left) = join.left.schema().qualified_field_from_column(left)
+            && let Ok(right) = join.right.schema().qualified_field_from_column(right)
+        {
+            keys.insert(Column::from(if push_left { right } else { left }));
+        }
+    };
+    if join.null_equality == NullEquality::NullEqualsNothing {
+        for (left, right) in &join.on {
+            add_key(left, right);
+        }
+    }
+    for term in join.filter.iter().flat_map(split_conjunction) {
+        if let Expr::BinaryExpr(binary) = term
+            && binary.op == Operator::Eq
+            && let Some((left, right)) = find_valid_equijoin_key_pair(
+                &binary.left,
+                &binary.right,
+                join.left.schema(),
+                join.right.schema(),
+            )?
+        {
+            add_key(&left, &right);
+        }
+    }
+    Ok(!keys.is_empty() && is_unique(opposite, &keys))
+}
+
+fn push_into_join(
+    node: &LogicalPlan,
+    moving: &Mover,
+    input: &LogicalPlan,
+    under_ai_join: bool,
+) -> Result<Option<LogicalPlan>> {
+    let (above, input) = AiNode::run(input);
+    let LogicalPlan::Join(join) = input else {
+        return Ok(None);
+    };
+    let (keeps_left, keeps_right) = preserved_sides(join.join_type);
+    let push_left = keeps_left && moving.tables.is_subset(&plan_tables(&join.left));
+    if !(push_left || keeps_right && moving.tables.is_subset(&plan_tables(&join.right))) {
+        return Ok(None);
+    }
+    let ai = as_node::<AiNode>(node);
+    if !under_ai_join
+        && ai.is_some()
+        && join.join_type == JoinType::Inner
+        && !moving.tables.is_empty()
+        && opposite_is_unique(join, push_left)?
+    {
+        return Ok(None);
+    }
+    if !above.is_empty() {
+        let (side, opposite) = if push_left {
+            (&join.left, &join.right)
+        } else {
+            (&join.right, &join.left)
+        };
+        let reads_only = |ai: &AiNode, plan: &LogicalPlan| {
+            ai.reads()
+                .iter()
+                .all(|column| plan.schema().has_column(column))
+        };
+        if join.join_type != JoinType::Inner
+            || moving.tables.is_empty()
+            || !ai.is_some_and(|ai| reads_only(ai, side))
+            || !above
+                .iter()
+                .all(|ai| !ai.limits_rows() && reads_only(ai, opposite))
+            || !opposite_is_unique(join, !push_left)?
+        {
+            return Ok(None);
+        }
+    }
+    let (left, right) = (join.left.as_ref().clone(), join.right.as_ref().clone());
+    let inputs = if push_left {
+        vec![with_input(node, left)?, right]
+    } else {
+        vec![left, with_input(node, right)?]
+    };
+    let mut plan = crate::plan::with_inputs(input, inputs)?;
+    for held in above.into_iter().rev() {
+        plan = extension_node(held.with_input(plan)?);
+    }
+    Ok(Some(plan))
+}
+
+fn push_down(plan: LogicalPlan, under_ai_join: bool) -> Result<Transformed<LogicalPlan>> {
+    push_node(plan, under_ai_join)?.transform_children(|plan| {
+        let under_ai_join = match &plan {
+            LogicalPlan::Extension(_) if let Some(ai) = as_node::<AiNode>(&plan) => {
+                under_ai_join || is_cross_table(ai)
+            }
+            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => under_ai_join,
+            LogicalPlan::Join(join) => under_ai_join && join.join_type == JoinType::Inner,
+            _ => false,
+        };
+        plan.map_children(|child| push_down(child, under_ai_join))
+    })
+}
+
+fn push_node(node: LogicalPlan, under_ai_join: bool) -> Result<Transformed<LogicalPlan>> {
     let Some(moving) = mover(&node) else {
         return Ok(Transformed::no(node));
     };
@@ -283,37 +394,25 @@ fn push_down(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             .any(|expr| !expr_answers(expr).is_disjoint(&moving.added))
     };
     let moved = match &input {
-        LogicalPlan::Join(join) => {
-            let (left, right) = (plan_tables(&join.left), plan_tables(&join.right));
-            let (keeps_left, keeps_right) = preserved_sides(join.join_type);
-            if keeps_left && moving.tables.is_subset(&left) {
-                let below = with_input(&node, join.left.as_ref().clone())?;
-                Some(crate::plan::with_inputs(
-                    &input,
-                    vec![below, join.right.as_ref().clone()],
-                )?)
-            } else if keeps_right && moving.tables.is_subset(&right) {
-                let below = with_input(&node, join.right.as_ref().clone())?;
-                Some(crate::plan::with_inputs(
-                    &input,
-                    vec![join.left.as_ref().clone(), below],
-                )?)
-            } else {
-                None
-            }
-        }
         LogicalPlan::Extension(_) if let Some(join) = ai_join(&input) => {
-            let sides = join_sides(join.inputs()[0]);
+            let join_input = join.inputs()[0];
+            let sides = join_sides(join_input);
             let fits = sides.is_some_and(|(left, right)| {
                 moving.tables.is_subset(&left) || moving.tables.is_subset(&right)
             });
             let same_pair = moving.pairs && expr_tables(&join.call(), &[]) == moving.tables;
-            if fits && !same_pair {
-                let below = with_input(&node, join.inputs()[0].clone())?;
-                Some(with_input(&input, below)?)
-            } else {
+            if !fits || same_pair {
                 None
+            } else {
+                let below = match push_into_join(&node, &moving, join_input, true)? {
+                    Some(plan) => plan,
+                    None => with_input(&node, join_input.clone())?,
+                };
+                Some(extension_node(join.with_input(below)?))
             }
+        }
+        LogicalPlan::Join(_) | LogicalPlan::Extension(_) => {
+            push_into_join(&node, &moving, &input, under_ai_join)?
         }
         LogicalPlan::Filter(filter) => {
             let answers = plan_answers(&filter.input);
