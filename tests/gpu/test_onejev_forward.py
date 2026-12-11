@@ -114,12 +114,9 @@ def _reference(model):
         return torch.softmax(last.float() @ head[slots].float().T, 0).tolist()
 
     with torch.inference_mode():
-        found = [(probabilities(review, NOUL_TEXT, "AB")[0],
-                  probabilities(review, CHOICE_TEXT, "ABC"))
-                 for review in REVIEWS]
-    del network
-    torch.cuda.empty_cache()
-    return found
+        return [(probabilities(review, NOUL_TEXT, "AB")[0],
+                 probabilities(review, CHOICE_TEXT, "ABC"))
+                for review in REVIEWS]
 
 
 @pytest.mark.parametrize("model", MODELS)
