@@ -48,7 +48,8 @@ def engine_args(path, architecture: str = "") -> dict:
     package root.
 
     A checkpoint whose text config names another dtype than its top
-    level loads in the text config's dtype.
+    level loads in the text config's dtype. A float32 text config loads
+    in bfloat16, the dtype the executor runs.
 
     Args:
         path: The local checkpoint directory.
@@ -74,7 +75,9 @@ def engine_args(path, architecture: str = "") -> dict:
         return settings
     fields = json.loads(config.read_text())
     text_dtype = fields.get("text_config", {}).get("dtype")
-    if text_dtype and fields.get("dtype", text_dtype) != text_dtype:
+    if text_dtype == "float32":
+        settings["dtype"] = "bfloat16"
+    elif text_dtype and fields.get("dtype", text_dtype) != text_dtype:
         settings["dtype"] = text_dtype
     return settings
 

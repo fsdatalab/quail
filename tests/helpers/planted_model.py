@@ -25,6 +25,7 @@ from quail.backends.quail.executor.arena import KVArena
 from quail.backends.quail.executor.chunk import InputStaging
 from quail.backends.quail.executor.extract.vocabulary import same_word
 from quail.backends.quail.executor.models.diffusion_gemma import canvas_token_ids
+from quail.backends.quail.executor.readout import LetterReadout
 from quail.backends.quail.executor.sae import SaeEncoder
 from quail.backends.quail.prompts import join_request
 from quail.physical import (
@@ -78,6 +79,8 @@ class PlantedModel:
         self.vocabulary = gpu.execution.loaded_model.vocabulary
         self.yes = min(settings["true_ids"])
         self.no = min(settings["false_ids"])
+        # a letter readout's option tokens, in option order
+        self.letters = gpu.letters
         self.pages = {}         # arena page -> the prefix tokens it holds
         self.kv = {}            # arena key -> the tokens its KV holds
         self.prefix_tokens = {}  # arena key -> the tokens before its questions
@@ -351,7 +354,13 @@ class PlantedModel:
             if partners is None:
                 return False
             ids = (document, *partners)
-            row[self.yes] = self._planted(node, ids, lambda: oracle.score(spec, ids))
+            score = self._planted(node, ids, lambda: oracle.score(spec, ids))
+            if self.letters:
+                # the readout takes the sigmoid of yes's score over no's
+                row[self.letters[0]] = math.log(score / (1 - score))
+                row[self.letters[1]] = 0.0
+            else:
+                row[self.yes] = score
         elif isinstance(node, AiClassify) and spec.partner is not None:
             partners = self._documents(rest, [(spec.partner, ())],
                                        tuple(spec.prompt_token_parts[1]))
@@ -424,6 +433,10 @@ class PlantedModel:
         return None
 
     def _bit(self, row, answer) -> None:
+        if self.letters:
+            # a filter lists yes under the first letter and no under the second
+            row[self.letters[0 if answer else 1]] = 0.0
+            return
         row[self.yes if answer else self.no] = 0.0 if answer else SURE
 
     def _label(self, row, node, ids, path) -> None:
@@ -441,6 +454,9 @@ class PlantedModel:
             # the executor's readout always chooses one of the labels
             raise ValueError(f"{spec.name!r} has no label {label!r}; the model "
                              f"answers one of {list(spec.labels)}")
+        if self.letters and not spec.label_token_ids:
+            row[self.letters[spec.labels.index(label)]] = 0.0
+            return
         label_ids = [tuple(found) for found in spec.label_token_ids]
         path = tuple(path)
         wanted = label_ids[spec.labels.index(label)]
@@ -626,13 +642,23 @@ def load(spec, device, gpu_index, gpus, *, arena_pages=None,
     execution = QuailModelExecution(SimpleNamespace(
         model=spec, device=device, gpu_index=gpu_index, gpus=gpus))
     head = torch.eye(len(tokenizer))
+    letters, decision_head = (), None
+    if spec.readout == "slot_lm":
+        from quail.physical.lowering import code_letters
+
+        # the tests' tokenizer keeps 30 one-token codes
+        letters = tuple(
+            tokenizer(letter)[0] for letter in code_letters(
+                26, encoder(), spec.turn_suffix))
+        decision_head = LetterReadout(F, head[list(letters)])
     execution.bind_loaded_model(
         model=SimpleNamespace(quail_full_head=head), arena=arena,
-        pipeline=pipeline, tokenizer=tokenizer)
+        pipeline=pipeline, tokenizer=tokenizer, decision_head=decision_head)
     loaded = execution.loaded_model
     host = host_torch()
     loaded.input_staging = HostStaging(host)
     loaded.sae = SaeEncoder(host, F, head.to(torch.bfloat16),
                             torch.zeros(len(tokenizer)), KEPT_FEATURES)
     return SimpleNamespace(torch=host, arena=arena, pipeline=pipeline,
-                           execution=execution, spec=spec, idle=idle)
+                           execution=execution, spec=spec, idle=idle,
+                           letters=letters)

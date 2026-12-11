@@ -18,6 +18,8 @@ import numpy as np
 from quail.backends.quail.executor.model_loading import answer_weights
 from quail.common.budgets import READOUT_BLOCK_ROWS
 
+HEAD_TENSORS = ("lm_head.weight", "model.language_model.embed_tokens.weight")
+
 
 class AnswerRows:
     """The retained output rows for one query's two answer classes.
@@ -567,8 +569,9 @@ class LetterReadout:
             torch: The torch module.
             F: torch.nn.functional.
             path: The checkpoint directory, with tokenizer.json and
-                either a safetensors index naming lm_head.weight's shard
-                or one model.safetensors holding it.
+                either a safetensors index naming the output head's
+                shard or one model.safetensors holding it. A checkpoint
+                with a tied head stores the embedding table alone.
             letters: The option letters in option order, or None to
                 select MAX_LETTERS codes with code_letters.
             turn_suffix: The assistant turn opener code_letters checks.
@@ -592,10 +595,13 @@ class LetterReadout:
         ids = [encode(letter) for letter in letters]
         assert all(len(token) == 1 for token in ids)
         index_path = path / "model.safetensors.index.json"
-        shard = (json.loads(index_path.read_text())["weight_map"]["lm_head.weight"]
-                 if index_path.exists() else "model.safetensors")
+        shards = (json.loads(index_path.read_text())["weight_map"]
+                  if index_path.exists() else {})
+        shard = next((shards[name] for name in HEAD_TENSORS if name in shards),
+                     "model.safetensors")
         with safe_open(str(path / shard), framework="pt") as tensors:
-            head = tensors.get_slice("lm_head.weight")
+            head = tensors.get_slice(next(
+                name for name in HEAD_TENSORS if name in tensors.keys()))
             rows = torch.cat([head[token:token + 1] for (token,) in ids])
         return cls(F, rows.to(device))
 

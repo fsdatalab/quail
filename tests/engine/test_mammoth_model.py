@@ -142,6 +142,43 @@ def test_the_readout_reads_an_unsharded_checkpoint(tmp_path):
     assert torch.equal(readout.weight, head[ids[:2]])
 
 
+def test_the_readout_reads_a_tied_head_from_the_embedding(tmp_path):
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import save_file
+
+    head, ids = _checkpoint(tmp_path, torch)
+    (tmp_path / "model.safetensors.index.json").unlink()
+    (tmp_path / "model-00002.safetensors").unlink()
+    save_file({"model.language_model.embed_tokens.weight": head},
+              str(tmp_path / "model.safetensors"))
+    readout = LetterReadout.load(torch, torch.nn.functional, tmp_path,
+                               ["A", "B"], device="cpu")
+    assert torch.equal(readout.weight, head[ids[:2]])
+
+
+def test_vllm_loads_a_float32_config_in_bfloat16(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_5", "dtype": "float32",
+        "text_config": {"dtype": "float32"}}))
+    assert model_loading.engine_args(tmp_path) == {
+        "model": str(tmp_path), "dtype": "bfloat16"}
+
+
+def test_onejev_runs_mammoths_prompt_and_readout_under_the_causal_mask():
+    bases = {"onejev-1.6-0.8b-bf16": None, "onejev-1.6-4b-bf16": "qwen3.5-4b-bf16",
+             "onejev-1.6-9b-bf16": "qwen3.5-9b-bf16",
+             "onejev-1.6-27b-bf16": "qwen3.5-27b-bf16"}
+    for name, base in bases.items():
+        spec = MODELS[name]
+        for field in ("prompt_layout", "turn_prefix", "turn_suffix",
+                      "prompt_format", "readout", "role"):
+            assert getattr(spec, field) == getattr(MAMMOTH, field)
+        assert not spec.bidirectional
+        if base:
+            assert (spec.layers, spec.hidden, spec.params) == (
+                MODELS[base].layers, MODELS[base].hidden, MODELS[base].params)
+
+
 def test_the_mammoth_readout_scores_each_option_by_its_letter_row(tmp_path):
     torch = pytest.importorskip("torch")
     head, ids = _checkpoint(tmp_path, torch)
@@ -199,7 +236,8 @@ def test_a_mammoth_plan_sends_the_close_and_shares_no_prefix(session):
         "body": ["refund order " * 20 + "yesterday",
                  "refund order " * 20 + "today"],
     })
-    for model, expected in (("qwen3.5-27b-bf16", True), (MAMMOTH.name, False)):
+    for model, expected in (("qwen3.5-27b-bf16", True), (MAMMOTH.name, False),
+                            ("onejev-1.6-27b-bf16", True)):
         with quail.Session(EngineConfig(model=model, device="h100-sxm"),
                            tokenizer=TOKENIZER) as other:
             other.register("documents",

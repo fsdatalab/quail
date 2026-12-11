@@ -323,3 +323,29 @@ def test_a_join_and_a_classification_fit_a_small_arena():
         for d in range(4) if (c + d) % 3 == 0
     ]
     assert rows == expected
+
+
+def test_a_causal_decision_model_filters_classifies_and_scores():
+    tables = _shared_corpus(6)
+    with _session("onejev-1.6-4b-bf16", tables) as session:
+        query = session.sql("""
+            SELECT c.id,
+                   AI.CLASSIFY(PROMPT('Risk of {0}?', c.body),
+                               ARRAY['low', 'high']) AS risk,
+                   AI.SCORE(PROMPT('Is {0} fair?', c.body)) AS score
+            FROM contracts c
+            WHERE AI_FILTER(PROMPT('Is {0} valid?', c.body))
+            ORDER BY c.id
+        """)
+        oracle = Oracle(
+            filters={"c": {"valid": [True, False, True, True, False, True]}},
+            labels=lambda spec, ids: "high" if ids[0] % 2 else "low",
+            scores=lambda spec, ids: 0.8 if ids[0] == 0 else 0.2,
+            chunk_tokens=256,
+            check_kv=True,
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    assert [(row["c.id"], row["risk"]) for row in rows] == [
+        ("c0", "low"), ("c2", "low"), ("c3", "high"), ("c5", "high")]
+    assert [row["score"] for row in rows] == pytest.approx(
+        [0.8, 0.2, 0.2, 0.2], abs=1e-3)
