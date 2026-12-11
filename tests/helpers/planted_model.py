@@ -631,7 +631,7 @@ def load(spec, device, gpu_index, gpus, *, arena_pages=None,
         pipeline_kwargs["images"] = None
     if spec.attention_mask == "set":
         pipeline_kwargs["whole_sequences"] = True
-    if spec.arch == "diffusion_gemma":
+    if spec.arch in ("diffusion_gemma", "gemma4"):
         pipeline_kwargs["needs_pages"] = True
         pipeline_kwargs["tree_attention"] = False
         if spec.canvas_tokens:

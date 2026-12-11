@@ -225,7 +225,9 @@ fn extraction_refusal(model: &ModelSpec, function: &str) -> Result<Option<Refusa
 }
 
 fn attention_device_refusal(model: &ModelSpec, device: &DeviceSpec) -> Option<Refusal> {
-    if device.name != "l40s" || !["diffusion_gemma", "qwen3_5"].contains(&model.arch.as_str()) {
+    if device.name != "l40s"
+        || !["diffusion_gemma", "gemma4", "qwen3_5"].contains(&model.arch.as_str())
+    {
         return None;
     }
     Some(Refusal::new(

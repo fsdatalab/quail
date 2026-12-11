@@ -11,9 +11,12 @@ The two sides run different attention and convolution kernels in bf16,
 and Quail tokenizes a document apart from its question, so the
 probabilities differ slightly.
 
-Skipped without a CUDA device; runs through
-`uv run modal run experiments/run_gpu_tests.py --keyword onejev`.
+Skipped without a CUDA device. Quail keeps the GPU's memory after a
+session ends, so run one model per call:
+`uv run modal run experiments/run_gpu_tests.py --keyword "onejev and 9b"`.
 """
+
+import gc
 
 import pyarrow as pa
 import pytest
@@ -121,8 +124,11 @@ def _reference(model):
 
 @pytest.mark.parametrize("model", MODELS)
 def test_onejev_scores_and_labels_match_transformers(model):
-    rows = _quail_rows(model)
+    # the reference runs first: Quail's arena then takes the whole GPU
     reference = _reference(model)
+    gc.collect()
+    torch.cuda.empty_cache()
+    rows = _quail_rows(model)
     assert len(rows) == len(REVIEWS)
     decided = 0
     for row, (p_yes, tones) in zip(rows, reference):
