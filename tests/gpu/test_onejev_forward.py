@@ -20,6 +20,7 @@ import gc
 
 import pyarrow as pa
 import pytest
+from reviews import REVIEWS as ALL_REVIEWS
 
 torch = pytest.importorskip("torch")
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(),
@@ -34,21 +35,8 @@ SYSTEM_TEXT = (
 QUESTION = "Does the review praise the acting?"
 TONE = "What is the overall sentiment of the review?"
 TONES = ("positive", "negative", "mixed")
-REVIEWS = [
-    "The acting was superb, every scene carried by the lead's quiet "
-    "intensity. The script drags in the middle but the final act "
-    "lands with real weight.",
-    "Two hours I will never get back. Wooden performances, a plot "
-    "that makes no sense, and a soundtrack that never stops.",
-    "A charming little film. The cast has chemistry, the jokes are "
-    "gentle, and the ending is earned. Nothing more, nothing less.",
-    "Visually stunning but hollow. The leads recite their lines as if "
-    "reading a manual; only the cinematography deserves praise.",
-    "I laughed, I cried, and I bought the ticket twice. The ensemble "
-    "cast is the best I have seen this year, especially the villain.",
-    "Loud, long, and lifeless. The stunts are impressive; the "
-    "performances are not. Skip it unless explosions are enough.",
-]
+# six of the reviews: three that praise the acting and three that do not
+REVIEWS = [ALL_REVIEWS[index] for index in (0, 1, 2, 3, 4, 8)]
 NOUL_TEXT = (
     f"Question: {QUESTION}\n\nOptions:\n"
     "A. yes: the statement is true / the answer is yes\n"

@@ -46,7 +46,7 @@ pub struct PromptLayout {
     pub options_label: Option<&'static str>,
     pub empty_question: &'static str,
     pub document_close: &'static str,
-    pub choice_closings: (&'static str, &'static str),
+    pub choice_closings: Option<(&'static str, &'static str)>,
 }
 
 impl PromptLayout {
@@ -68,7 +68,7 @@ impl PromptLayout {
             options_label: None,
             empty_question: "",
             document_close: "",
-            choice_closings: (MAMMOTH_CLOSING, MAMMOTH_LABEL_CLOSING),
+            choice_closings: None,
         }
     }
 
@@ -179,6 +179,7 @@ pub fn prompt_layout(name: &str) -> Result<PromptLayout, CompileError> {
             choice_label: Some("Question: "),
             options_label: Some(MAMMOTH_OPTIONS_LABEL),
             empty_question: "Which option applies to the state?",
+            choice_closings: Some((MAMMOTH_CLOSING, MAMMOTH_LABEL_CLOSING)),
             ..PromptLayout::plain("mammoth")
         }),
         "onejev-gemma" => Ok(PromptLayout {
@@ -189,7 +190,7 @@ pub fn prompt_layout(name: &str) -> Result<PromptLayout, CompileError> {
             choice_label: Some("Question: "),
             options_label: Some(ONEJEV_GEMMA_OPTIONS_LABEL),
             empty_question: "Which option applies to the state?",
-            choice_closings: (ONEJEV_GEMMA_CLOSING, ONEJEV_GEMMA_LABEL_CLOSING),
+            choice_closings: Some((ONEJEV_GEMMA_CLOSING, ONEJEV_GEMMA_LABEL_CLOSING)),
             ..PromptLayout::plain("onejev-gemma")
         }),
         other => compile_error(format!("unknown prompt layout {}", repr_str(other))),
@@ -764,10 +765,11 @@ fn choice_segments(
                 _ => format!("\n{letter}. {label}"),
             })
             .collect();
+        let (letter_closing, label_closing) = layout.choice_closings.expect("a coded layout");
         let closing = if letters.iter().any(|letter| letter.chars().count() > 1) {
-            layout.choice_closings.1
+            label_closing
         } else {
-            layout.choice_closings.0
+            letter_closing
         };
         let question = if question.is_empty() {
             layout.empty_question

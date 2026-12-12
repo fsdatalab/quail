@@ -116,8 +116,7 @@ class LoadedGpu:
                                       None if model_path else spec.revision)
             if spec.readout == "slot_lm":
                 self.decision_head = LetterReadout.load(
-                    torch, F, path, turn_suffix=spec.turn_suffix,
-                    softcap=spec.logit_softcap)
+                    torch, F, path, turn_suffix=spec.turn_suffix)
                 self.decision_offsets = (0, 0, 0)
             else:
                 self.decision_head = DecisionHead.load(torch, F, path)

@@ -20,9 +20,8 @@ turn_prefix = "<bos><|turn>user\n"
 prompt_format = "flide-template-v1"  # decision_config.json's format_id
 role = "decision"
 # the output head's logits of the option letters at the prompt's last
-# row, under Gemma 4's cap: 30 * tanh(logit / 30)
+# row, under the cap the checkpoint's config names: 30 * tanh(logit / 30)
 readout = "slot_lm"
-logit_softcap = 30.0
 # reads text only: the worker loads no vision tower
 vision_tower = true
 vision_mem_bytes = 0

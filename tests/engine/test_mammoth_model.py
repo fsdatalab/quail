@@ -456,8 +456,14 @@ def test_onejev_gemma_asks_each_question_after_the_document():
             "\nAnswer with one letter." + turn_close)
 
 
-def test_a_capped_readout_scores_the_tanh_of_each_logit():
+def test_a_capped_readout_scores_the_tanh_of_each_logit(tmp_path):
     torch = pytest.importorskip("torch")
+    _checkpoint(tmp_path, torch)
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"text_config": {"final_logit_softcapping": 30.0}}))
+    loaded = LetterReadout.load(torch, torch.nn.functional, tmp_path,
+                                ["A", "B"], device="cpu")
+    assert loaded.softcap == 30.0
     weight = torch.tensor([[40.0, 0.0], [0.0, 3.0]])
     last = torch.tensor([[1.0, 1.0]])
     options = torch.zeros(1, 2, 2)

@@ -565,7 +565,7 @@ class LetterReadout:
 
     @classmethod
     def load(cls, torch, F, path, letters=None, *, turn_suffix="",
-             device="cuda", softcap=0.0):
+             device="cuda"):
         """Read the output head's rows of the option letters.
 
         Args:
@@ -574,12 +574,12 @@ class LetterReadout:
             path: The checkpoint directory, with tokenizer.json and
                 either a safetensors index naming the output head's
                 shard or one model.safetensors holding it. A checkpoint
-                with a tied head stores the embedding table alone.
+                with a tied head stores the embedding table alone. Its
+                config.json names the logit cap, final_logit_softcapping.
             letters: The option letters in option order, or None to
                 select MAX_LETTERS codes with code_letters.
             turn_suffix: The assistant turn opener code_letters checks.
             device: Where the readout lives.
-            softcap: The model's logit cap, or 0.
         """
         import json
 
@@ -607,7 +607,10 @@ class LetterReadout:
             head = tensors.get_slice(next(
                 name for name in HEAD_TENSORS if name in tensors.keys()))
             rows = torch.cat([head[token:token + 1] for (token,) in ids])
-        return cls(F, rows.to(device), softcap)
+        config_path = path / "config.json"
+        config = json.loads(config_path.read_text()) if config_path.exists() else {}
+        softcap = config.get("text_config", config).get("final_logit_softcapping")
+        return cls(F, rows.to(device), softcap or 0.0)
 
     def reordered(self, order):
         """Return a LetterReadout with rows taken in the given order."""

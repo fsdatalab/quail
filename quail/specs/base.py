@@ -106,7 +106,6 @@ class ModelSpec:
     arch: str = "qwen3"
     role: Role = "generative"
     readout: str = ""
-    logit_softcap: float = 0.0
     decision_head_dim: int = 0
     full_num_kv_heads: int = 0
     full_d_head: int = 0
