@@ -46,6 +46,7 @@ pub(crate) struct Binder {
     document_columns: Vec<(String, ValueExpression)>,
     answers: Vec<AnswerColumn>,
     answer_types: Vec<(String, String, DataType)>,
+    pub(crate) questions: Vec<String>,
 }
 
 impl Binder {
@@ -57,6 +58,7 @@ impl Binder {
             document_columns: Vec::new(),
             answers: Vec::new(),
             answer_types: Vec::new(),
+            questions: Vec::new(),
         }
     }
 

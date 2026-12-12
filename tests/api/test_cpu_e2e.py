@@ -379,3 +379,32 @@ def test_a_dense_sliding_window_model_filters_classifies_and_maps():
          "month": f"march {c}"}
         for c in (0, 1, 3)
     ]
+
+
+def test_a_question_first_decision_model_shares_one_preamble_across_operators():
+    tables = _shared_corpus(6)
+    with _session("onejev-1.7g-31b-fp8", tables) as session:
+        query = session.sql("""
+            SELECT c.id,
+                   AI.CLASSIFY(PROMPT('Risk of {0}?', c.body),
+                               ARRAY['low', 'high']) AS risk,
+                   AI.SCORE(PROMPT('Is {0} fair?', c.body)) AS score
+            FROM contracts c
+            WHERE AI_FILTER(PROMPT('Is {0} valid?', c.body))
+            ORDER BY c.id
+        """)
+        oracle = Oracle(
+            filters={"c": {"\n\nQuestion: Is valid?": [
+                True, False, True, True, False, True]}},
+            labels=lambda spec, ids: "high" if ids[0] % 2 else "low",
+            scores=lambda spec, ids: 0.8 if ids[0] == 0 else 0.2,
+            arena_pages=160,
+            sliding_pages=160,
+            chunk_tokens=256,
+            check_kv=True,
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    assert [(row["c.id"], row["risk"]) for row in rows] == [
+        ("c0", "low"), ("c2", "low"), ("c3", "high"), ("c5", "high")]
+    assert [row["score"] for row in rows] == pytest.approx(
+        [0.8, 0.2, 0.2, 0.2], abs=1e-3)

@@ -41,7 +41,11 @@ pub fn derive_region(
     {
         return compile_error(found.message());
     }
-    let operators = derive_operators(&plan, turn, layout)?;
+    let (mut operators, questions) = derive_operators(&plan, turn, layout)?;
+    if !questions.is_empty() {
+        let turn = quail_planner::prompts::leading_turn(turn, &questions);
+        operators = derive_operators(&plan, &turn, layout)?.0;
+    }
     let ored = operators
         .filters
         .iter()
@@ -70,7 +74,7 @@ fn derive_operators(
     plan: &LogicalPlan,
     turn: &Turn,
     layout: &str,
-) -> Result<Operators, CompileError> {
+) -> Result<(Operators, Vec<String>), CompileError> {
     let listed = with_select_list(plan);
     let top = read_top(&listed)?;
     let fetch = read_fetch(&top).ok_or_else(|| unplaced(plan))?;
@@ -146,7 +150,7 @@ fn derive_operators(
         return unsupported("DataFusion must apply a non-positive LIMIT outside the model region.");
     }
     set_scan_columns(&mut found);
-    Ok(found)
+    Ok((found, binder.questions))
 }
 
 fn unplaced(_plan: &LogicalPlan) -> CompileError {

@@ -46,6 +46,8 @@ pub struct PromptLayout {
     pub options_label: Option<&'static str>,
     pub empty_question: &'static str,
     pub document_close: &'static str,
+    pub choice_closings: (&'static str, &'static str),
+    pub leading_questions: bool,
 }
 
 impl PromptLayout {
@@ -67,6 +69,8 @@ impl PromptLayout {
             options_label: None,
             empty_question: "",
             document_close: "",
+            choice_closings: (MAMMOTH_CLOSING, MAMMOTH_LABEL_CLOSING),
+            leading_questions: false,
         }
     }
 
@@ -117,6 +121,14 @@ const MAMMOTH_FILTER_END: &str = "\n\nOptions:\
     \nA. yes: the statement is true / the answer is yes\
     \nB. no: the statement is false / the answer is no\
     \n\nAnswer with one letter: A, B.";
+
+const ONEJEV_GEMMA_OPTIONS_LABEL: &str = "\nOptions:";
+const ONEJEV_GEMMA_CLOSING: &str = "\nAnswer with one letter.";
+const ONEJEV_GEMMA_LABEL_CLOSING: &str = "\nAnswer with one label.";
+const ONEJEV_GEMMA_FILTER_END: &str = "\nOptions:\
+    \nA. yes: the statement is true / the answer is yes\
+    \nB. no: the statement is false / the answer is no\
+    \nAnswer with one letter.";
 
 fn decision2_option(key: &str, description: Option<&str>) -> String {
     let mut fields = BTreeMap::new();
@@ -170,6 +182,18 @@ pub fn prompt_layout(name: &str) -> Result<PromptLayout, CompileError> {
             options_label: Some(MAMMOTH_OPTIONS_LABEL),
             empty_question: "Which option applies to the state?",
             ..PromptLayout::plain("mammoth")
+        }),
+        "onejev-gemma" => Ok(PromptLayout {
+            document_label: "",
+            question_label: "Question: ",
+            question_end: ONEJEV_GEMMA_FILTER_END,
+            question_separator: Some("\n\n"),
+            choice_label: Some("Question: "),
+            options_label: Some(ONEJEV_GEMMA_OPTIONS_LABEL),
+            empty_question: "Which option applies to the state?",
+            choice_closings: (ONEJEV_GEMMA_CLOSING, ONEJEV_GEMMA_LABEL_CLOSING),
+            leading_questions: true,
+            ..PromptLayout::plain("onejev-gemma")
         }),
         other => compile_error(format!("unknown prompt layout {}", repr_str(other))),
     }
@@ -744,9 +768,9 @@ fn choice_segments(
             })
             .collect();
         let closing = if letters.iter().any(|letter| letter.chars().count() > 1) {
-            MAMMOTH_LABEL_CLOSING
+            layout.choice_closings.1
         } else {
-            MAMMOTH_CLOSING
+            layout.choice_closings.0
         };
         let question = if question.is_empty() {
             layout.empty_question
@@ -1047,6 +1071,41 @@ pub fn bind_join_prompt(
     Ok(bound)
 }
 
+pub fn leading_question(
+    prompt: &Prompt,
+    turn: &Turn,
+    layout: &str,
+) -> Result<Option<String>, CompileError> {
+    let layout = prompt_layout(layout)?;
+    if !layout.leading_questions || !["filter", "label", "score"].contains(&prompt.kind.as_str()) {
+        return Ok(None);
+    }
+    let bound;
+    let prompt = if prompt.kind == "score" {
+        bound = bind_prompt(&prompt.template, &prompt.args, turn, &layout)?;
+        &bound
+    } else {
+        prompt
+    };
+    let Some(segment) = prompt.tail_segments.first() else {
+        return Ok(None);
+    };
+    let separator = layout.question_separator.unwrap_or_default();
+    let question = segment.strip_prefix(separator).unwrap_or(segment);
+    let end = layout
+        .options_label
+        .and_then(|label| question.find(label))
+        .unwrap_or(question.len());
+    Ok(Some(question[..end].to_string()))
+}
+
+pub fn leading_turn(turn: &Turn, questions: &[String]) -> Turn {
+    (
+        format!("{}{}\n\n", turn.0, questions.join("\n\n")),
+        turn.1.clone(),
+    )
+}
+
 pub fn bind(
     kind: &str,
     template: &str,
@@ -1063,7 +1122,13 @@ pub fn bind(
         "label" => bind_classify_prompt(template, args, classify, turn, &layout, &[]),
         "filter" => bind_prompt(template, args, turn, &layout),
         "join" => bind_join_prompt(template, args, turn, &layout),
-        "score" => bind_score_prompt(template, args),
+        "score" => {
+            let mut bound = bind_score_prompt(template, args)?;
+            if layout.leading_questions {
+                bound.turn = turn.clone();
+            }
+            Ok(bound)
+        }
         other => compile_error(format!("unknown prompt kind {}", repr_str(other))),
     }
 }

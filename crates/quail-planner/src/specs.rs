@@ -115,6 +115,8 @@ pub struct ModelSpec {
     #[serde(default)]
     pub readout: String,
     #[serde(default)]
+    pub logit_softcap: f64,
+    #[serde(default)]
     pub decision_head_dim: i64,
     #[serde(default)]
     pub full_num_kv_heads: i64,

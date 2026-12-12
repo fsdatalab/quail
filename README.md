@@ -90,8 +90,8 @@ lists the models and the GPU each one needs. They include Qwen3, Qwen3.5
 (4B, 9B, and 27B), Qwen3.6, Qwen3.8, Gemma 4 31B, and LFM2, and Base Labs' decision
 models mammoth-1 and elephant-1. mammoth-1 and elephant-1 are fine-tunes
 of Qwen3.5 27B and 9B, and run `AI.IF` filters, `AI.SCORE`, and
-`AI.CLASSIFY` on H100 and B200. OmniJev's OneJev 1.6 decision models
-(0.8B, 4B, 9B, and 27B) run the same three functions.
+`AI.CLASSIFY` on H100 and B200. OmniJev's OneJev decision models (1.6
+in 0.8B, 4B, 9B, and 27B, and 1.7g in 31B) run the same three functions.
 
 ## Quail Server
 

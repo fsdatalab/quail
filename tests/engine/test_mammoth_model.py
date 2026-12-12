@@ -423,3 +423,64 @@ def test_stock_vllm_refuses_mammoth_which_it_would_run_causal():
     support = stock_vllm_backend().supports(MAMMOTH, H100_SXM, 1)
     assert not support.supported
     assert "document_isolated" in support.reason
+
+
+def test_onejev_gemma_lists_every_question_before_the_document():
+    # decision_config.json of OneJev1.7g-31B at aa3531c, through the
+    # checkpoint's chat template with thinking off
+    turn_open = "<bos><|turn>user\n"
+    turn_close = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    heads = "Question: Which team?\n\nQuestion: Asks for a refund?\n\n"
+    with quail.Session(
+            EngineConfig(model="onejev-1.7g-31b-fp8", device="h100-sxm"),
+            tokenizer=TOKENIZER) as other:
+        other.register("documents", DocumentProvider.from_table(
+            pa.table({"id": [1], "body": [DOCUMENT]}), id_col="id"))
+        plan = other.sql(
+            "SELECT d.id, AI.CLASSIFY(PROMPT('Which team? {0}', d.body), "
+            "ARRAY['returns', 'billing']) AS team "
+            "FROM documents d "
+            "WHERE AI_FILTER(PROMPT('Asks for a refund? {0}', d.body))").plan()
+        (asked,) = [n for n in plan.nodes if isinstance(n, AiFilter)]
+        (labeled,) = [n for n in plan.nodes if isinstance(n, AiClassify)]
+        head, tail = labeled.spec.prompt_token_parts
+        assert _text(other, asked.document_head) == turn_open + heads
+        assert _text(other, head) == turn_open + heads
+        assert _text(other, asked.question_token_ids) == (
+            "\n\nQuestion: Asks for a refund?\nOptions:"
+            "\nA. yes: the statement is true / the answer is yes"
+            "\nB. no: the statement is false / the answer is no"
+            "\nAnswer with one letter." + turn_close)
+        assert _text(other, tail) == (
+            "\n\nQuestion: Which team?\nOptions:"
+            "\nA. returns\nB. billing"
+            "\nAnswer with one letter." + turn_close)
+
+
+def test_a_capped_readout_scores_the_tanh_of_each_logit():
+    torch = pytest.importorskip("torch")
+    weight = torch.tensor([[40.0, 0.0], [0.0, 3.0]])
+    last = torch.tensor([[1.0, 1.0]])
+    options = torch.zeros(1, 2, 2)
+    capped = LetterReadout(torch.nn.functional, weight, softcap=30.0)
+    assert torch.allclose(
+        capped.scores(options, last),
+        torch.tanh(torch.tensor([[40.0, 3.0]]) / 30.0) * 30.0)
+    assert torch.equal(capped.reordered((1, 0)).scores(options, last),
+                       capped.scores(options, last).flip(1))
+    plain = LetterReadout(torch.nn.functional, weight)
+    assert torch.equal(plain.scores(options, last),
+                       torch.tensor([[40.0, 3.0]]))
+
+
+def test_vllm_loads_an_axial_vision_tower_under_its_older_name(tmp_path):
+    from types import SimpleNamespace
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "gemma4",
+        "vision_config": {"rope_parameters": {"rope_type": "axial"}}}))
+    override = model_loading.engine_args(tmp_path)["hf_overrides"]
+    config = SimpleNamespace(vision_config=SimpleNamespace(
+        rope_parameters={"rope_type": "axial", "rope_theta": 100.0}))
+    assert override(config).vision_config.rope_parameters == {
+        "rope_type": "default", "rope_theta": 100.0}

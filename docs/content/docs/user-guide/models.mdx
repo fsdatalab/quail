@@ -77,6 +77,7 @@ of Google's Gemma 4 31B. Quail reads text with Gemma 4.
 | OneJev 1.6 4B | `onejev-1.6-4b-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY` |
 | OneJev 1.6 9B | `onejev-1.6-9b-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY` |
 | OneJev 1.6 27B | `onejev-1.6-27b-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY` |
+| OneJev 1.7g 31B | `onejev-1.7g-31b-fp8` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY` |
 | Qwen3 Reranker 0.6B | `qwen3-reranker-0.6b-bf16` | `AI.SCORE` |
 | Qwen3 Reranker 4B | `qwen3-reranker-4b-bf16` | `AI.SCORE` |
 | d1-2B | `d1-2b-bf16` | `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, `AI.EXTRACT`, `AI.EXTRACT_SPAN` |
@@ -120,15 +121,45 @@ config = quail.EngineConfig(model="mammoth-1-bf16", device="h100-sxm")
 
 [OneJev 1.6](https://github.com/OmniJev/OneJev) is OmniJev's family of
 decision models: fine-tunes of Qwen3.5 0.8B, 4B, and 9B and of Qwen3.8 27B.
-OneJev reads the prompt mammoth-1 reads and answers the same way, from the
+OneJev 1.6 reads the prompt mammoth-1 reads and answers the same way, from the
 output head's logits of the option letters.
 
-OneJev runs the causal mask, so documents with a shared beginning share KV,
-and every question about a document reads the document's saved KV. Quail
+OneJev 1.6 runs the causal mask, so documents with a shared beginning share
+KV, and every question about a document reads the document's saved KV. Quail
 reads text with OneJev; an image or a video needs a general-purpose model.
 
 ```python
 config = quail.EngineConfig(model="onejev-1.6-4b-bf16", device="h100-sxm")
+```
+
+OneJev 1.7g 31B is OmniJev's fine-tune of Gemma 4 31B. OmniJev publishes
+BF16 weights; Quail converts the linear weights to FP8 while loading them,
+and reads the option letters' logits under Gemma 4's cap.
+
+OneJev 1.7g reads the questions before the document. Each prompt starts
+with one header line for every question the query asks, as a request to
+OmniJev's own engine does:
+
+```text
+Question: What is the sentiment of the review?
+
+Question: Does the review praise the acting?
+
+<the document>
+
+Question: Does the review praise the acting?
+Options:
+A. yes: the statement is true / the answer is yes
+B. no: the statement is false / the answer is no
+Answer with one letter.
+```
+
+Every AI function in a query shares the header lines, so Quail computes each
+document once and every question reads the document's saved KV. Two queries
+with different questions share no KV, because the header lines differ.
+
+```python
+config = quail.EngineConfig(model="onejev-1.7g-31b-fp8", device="h100-sxm")
 ```
 
 ## GPUs

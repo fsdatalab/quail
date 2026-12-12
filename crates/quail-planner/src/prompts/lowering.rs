@@ -418,8 +418,13 @@ fn answer_token_parts(
     let layout = prompt_layout(&model.prompt_layout)?;
     let aliases = prompt_aliases(prompt);
     if aliases.len() == 1 {
+        let turn = if layout.leading_questions {
+            &prompt.turn
+        } else {
+            &model.turn
+        };
         let bound = lower_prompt(
-            &bind_prompt(&prompt.template, &prompt.args, &model.turn, &layout)?,
+            &bind_prompt(&prompt.template, &prompt.args, turn, &layout)?,
             tokenizer,
         )?;
         return Ok(vec![bound.preamble_token_ids, bound.tail_token_ids]);

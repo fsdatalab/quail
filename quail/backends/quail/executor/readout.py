@@ -554,15 +554,18 @@ class LetterReadout:
     Args:
         F: torch.nn.functional.
         weight: The (letters, hidden) rows of the output head.
+        softcap: The cap c of a model that reads tanh(x / c) * c of
+            its logits, as Gemma 4 does; 0 reads the logits.
     """
 
-    def __init__(self, F, weight):
+    def __init__(self, F, weight, softcap=0.0):
         self.F = F
         self.weight = weight.float()
+        self.softcap = softcap
 
     @classmethod
     def load(cls, torch, F, path, letters=None, *, turn_suffix="",
-             device="cuda"):
+             device="cuda", softcap=0.0):
         """Read the output head's rows of the option letters.
 
         Args:
@@ -576,6 +579,7 @@ class LetterReadout:
                 select MAX_LETTERS codes with code_letters.
             turn_suffix: The assistant turn opener code_letters checks.
             device: Where the readout lives.
+            softcap: The model's logit cap, or 0.
         """
         import json
 
@@ -603,11 +607,11 @@ class LetterReadout:
             head = tensors.get_slice(next(
                 name for name in HEAD_TENSORS if name in tensors.keys()))
             rows = torch.cat([head[token:token + 1] for (token,) in ids])
-        return cls(F, rows.to(device))
+        return cls(F, rows.to(device), softcap)
 
     def reordered(self, order):
         """Return a LetterReadout with rows taken in the given order."""
-        return type(self)(self.F, self.weight[list(order)])
+        return type(self)(self.F, self.weight[list(order)], self.softcap)
 
     def scores(self, options, last):
         """Per prompt, one score per option.
@@ -619,7 +623,10 @@ class LetterReadout:
         Returns:
             (prompts, options) float32 scores.
         """
-        return self.F.linear(last.float(), self.weight[:options.shape[1]])
+        scores = self.F.linear(last.float(), self.weight[:options.shape[1]])
+        if self.softcap:
+            return (scores / self.softcap).tanh() * self.softcap
+        return scores
 
 
 class DecisionRows:
