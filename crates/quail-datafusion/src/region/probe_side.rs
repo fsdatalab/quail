@@ -7,10 +7,15 @@ use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 
 use super::exec::ModelRegionExec;
 
 pub(crate) const AFTER_RULE: &str = "join_selection";
+
+const MAX_BUILD_ROWS: usize = 1_000_000;
+
+const MAX_BUILD_BYTES: usize = 1 << 30;
 
 #[derive(Debug, Default)]
 pub struct ProbeModelRegions;
@@ -45,9 +50,12 @@ fn probe_region(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn Exec
         return Ok(Transformed::no(plan));
     }
     let (build_keys, probe_keys): (Vec<_>, Vec<_>) = join.on().iter().cloned().unzip();
-    if reads_region(join.right())
-        && (has_unique_key(join.left(), &build_keys) || !has_unique_key(join.right(), &probe_keys))
-    {
+    let swaps = if reads_region(join.right()) {
+        !has_unique_key(join.left(), &build_keys) && has_unique_key(join.right(), &probe_keys)
+    } else {
+        fits_in_memory(join.right())
+    };
+    if !swaps {
         return Ok(Transformed::no(plan));
     }
     Ok(Transformed::yes(join.swap_inputs(*join.partition_mode())?))
@@ -61,4 +69,16 @@ fn reads_region(plan: &Arc<dyn ExecutionPlan>) -> bool {
 fn has_unique_key(plan: &Arc<dyn ExecutionPlan>, keys: &[PhysicalExprRef]) -> bool {
     plan.downcast_ref::<ModelRegionExec>()
         .is_some_and(|region| region.has_unique_key(keys))
+}
+
+fn fits_in_memory(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let Ok(statistics) = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new())
+    else {
+        return false;
+    };
+    let rows = statistics.num_rows.get_value();
+    let bytes = statistics.total_byte_size.get_value();
+    (rows.is_some() || bytes.is_some())
+        && rows.is_none_or(|rows| *rows <= MAX_BUILD_ROWS)
+        && bytes.is_none_or(|bytes| *bytes <= MAX_BUILD_BYTES)
 }

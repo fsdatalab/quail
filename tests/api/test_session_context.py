@@ -16,6 +16,7 @@ from helpers.transcript import Transcripts, assert_transcript
 import quail
 from quail.api.context import SessionContext
 from quail.api.engine import Engine
+from quail.catalog.providers import TableStatistics
 
 pytest.importorskip("_quail_native")
 
@@ -379,24 +380,47 @@ def test_a_join_with_a_small_build_side_skips_probe_rows_whose_key_is_absent():
     context.session.close()
 
 
-def test_a_region_written_first_probes_a_join_with_a_table_without_statistics():
+class Uncounted:
+    """A provider that reports no row count."""
+
+    def __init__(self, provider):
+        self.provider = provider
+
+    def __getattr__(self, name):
+        return getattr(self.provider, name)
+
+    def statistics(self):
+        return TableStatistics()
+
+
+def _picked(rows: int) -> pa.Table:
+    """A table of `rows` picks, two of them the reviews r03 and r07."""
+    review = ["r03", "r07"] + ["none"] * (rows - 2)
+    return pa.table({"id": pa.array(range(rows)).cast(pa.string()), "review": review})
+
+
+@pytest.mark.parametrize("provider, asked", [
+    # DataFusion builds from a table under 128,000 rows by itself, once an
+    # Arrow dataset's row count reaches it
+    (quail.DocumentProvider.from_dataset(dataset.dataset(_picked(2)), id_col="id"), 2),
+    (quail.DocumentProvider.from_table(_picked(200_000), id_col="id"), 2),
+    # a hash table of over a million rows, or of an unknown size, may not fit
+    (quail.DocumentProvider.from_table(_picked(1_000_001), id_col="id"), 12),
+    (Uncounted(quail.DocumentProvider.from_table(_picked(2), id_col="id")), 12),
+])
+def test_a_region_written_first_probes_a_join_whose_other_table_fits_in_memory(
+        provider, asked):
     question = "AI_FILTER(PROMPT('q1: {0}', r.body))"
-    picked = pa.table({"id": ["p0", "p1"], "review": ["r03", "r07"]})
-    for text, rows in (
-        (f"SELECT r.id, p.id FROM reviews r JOIN picked p ON r.id = p.review "
-         f"WHERE {question}", [("r03", "p0"), ("r07", "p1")]),
-        (f"SELECT r.id FROM reviews r WHERE r.id IN (SELECT review FROM picked) "
-         f"AND {question}", [("r03",), ("r07",)]),
+    for text in (
+        f"SELECT r.id FROM reviews r JOIN picked p ON r.id = p.review WHERE {question}",
+        f"SELECT r.id FROM reviews r WHERE r.id IN (SELECT review FROM picked) "
+        f"AND {question}",
     ):
         every = Oracle(filters=lambda alias, document, position: True)
         context = _reviews_context(every, 12)
-        # an Arrow dataset reports no row count, so DataFusion keeps the
-        # written join order and would build the hash table from the region
-        context.register("picked", quail.DocumentProvider.from_dataset(
-            dataset.dataset(picked), id_col="id"))
-        assert "ModelRegionExec: hint=[DynamicFilter" in context._native.explain(text)
-        assert sorted(_rows(context.sql(text))) == rows, text
-        assert sorted(every.asked) == [("r", 3), ("r", 7)], text
+        context.register("picked", provider)
+        assert sorted(_rows(context.sql(text))) == [("r03",), ("r07",)], text
+        assert len(every.asked) == asked, text
         context.session.close()
 
 
