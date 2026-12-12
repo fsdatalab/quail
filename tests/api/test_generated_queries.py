@@ -20,7 +20,7 @@ pytest.importorskip("_quail_native")
 NUM_QUERIES = 40
 # Quail's logical rewrites, and the executor's ways to ask fewer rows
 QUAIL_RULES = ("merge_repeated_ai_calls", "derive",
-               "place_ai_nodes")
+               "place_ai_nodes", "semi_join_reduction")
 EARLY_STOPS = ("should_stop_answers_early", "should_deduplicate",
                "should_push_down_limit")
 

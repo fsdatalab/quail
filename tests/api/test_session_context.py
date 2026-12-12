@@ -16,6 +16,7 @@ from helpers.transcript import Transcripts, assert_transcript
 import quail
 from quail.api.context import SessionContext
 from quail.api.engine import Engine
+from quail.builtins import built_in_registry, logical_rules_without
 from quail.catalog.providers import TableStatistics
 
 pytest.importorskip("_quail_native")
@@ -292,9 +293,15 @@ def test_a_failure_inside_a_region_names_its_line_in_the_error():
     session.close()
 
 
-def _reviews_context(oracle, rows: int):
+def _no_reduction():
+    """A registry with semi_join_reduction off, so a join's hint reaches its region."""
+    return built_in_registry(
+        logical_rules=logical_rules_without("semi_join_reduction"))
+
+
+def _reviews_context(oracle, rows: int, registry=None):
     """A context over `rows` reviews r00, r01, ..., answered by `oracle`."""
-    session = quail.Session(CONFIG, tokenizer=TOKENIZER)
+    session = quail.Session(CONFIG, tokenizer=TOKENIZER, registry=registry)
     context = SessionContext(session, physical_executor=oracle_executor(oracle))
     reviews = pa.table({
         "id": [f"r{index:02d}" for index in range(rows)],
@@ -369,7 +376,7 @@ def test_a_join_with_a_small_build_side_skips_probe_rows_whose_key_is_absent():
     text = ("SELECT r.id FROM picked p JOIN reviews r ON r.id = p.review "
             "WHERE AI_FILTER(PROMPT('q1: {0}', r.body))")
     every = Oracle(filters=lambda alias, document, position: True)
-    context = _reviews_context(every, 12)
+    context = _reviews_context(every, 12, _no_reduction())
     picked = pa.table({"id": ["p0", "p1"], "review": ["r03", "r07"]})
     context.register("picked", quail.DocumentProvider.from_table(picked, id_col="id"))
     plan = context._native.explain(text)
@@ -404,7 +411,8 @@ def _picked(rows: int) -> pa.Table:
     # Arrow dataset's row count reaches it
     (quail.DocumentProvider.from_dataset(dataset.dataset(_picked(2)), id_col="id"), 2),
     (quail.DocumentProvider.from_table(_picked(200_000), id_col="id"), 2),
-    # a hash table of over a million rows, or of an unknown size, may not fit
+    # a hash table of over a million rows, or of an unknown size, may not fit;
+    # semi_join_reduction trims the reviews whatever the other table's size
     (quail.DocumentProvider.from_table(_picked(1_000_001), id_col="id"), 12),
     (Uncounted(quail.DocumentProvider.from_table(_picked(2), id_col="id")), 12),
 ])
@@ -416,12 +424,13 @@ def test_a_region_written_first_probes_a_join_whose_other_table_fits_in_memory(
         f"SELECT r.id FROM reviews r WHERE r.id IN (SELECT review FROM picked) "
         f"AND {question}",
     ):
-        every = Oracle(filters=lambda alias, document, position: True)
-        context = _reviews_context(every, 12)
-        context.register("picked", provider)
-        assert sorted(_rows(context.sql(text))) == [("r03",), ("r07",)], text
-        assert len(every.asked) == asked, text
-        context.session.close()
+        for registry, expected in ((_no_reduction(), asked), (None, 2)):
+            every = Oracle(filters=lambda alias, document, position: True)
+            context = _reviews_context(every, 12, registry)
+            context.register("picked", provider)
+            assert sorted(_rows(context.sql(text))) == [("r03",), ("r07",)], text
+            assert len(every.asked) == expected, text
+            context.session.close()
 
 
 def test_a_join_hint_that_skips_a_shared_prefix_still_asks_its_borrowers():
@@ -637,7 +646,7 @@ rows 4
 --- SELECT r.id, v.id FROM r JOIN v ON r.id = v.rid AND AI.IF(PROMPT('q: {0}', r.body))
     ---
 plan
-  __quail_call_1 = ai_filter('q: {0}', r.body), inline_predicate: __quail_call_1,
+  __quail_call_1 = ai_filter('q: {0}', r.column_1), inline_predicate: __quail_call_1,
       returns: []
 asked 2 of 2
   'q: {0}': r0 TRUE, r1 TRUE
@@ -728,8 +737,8 @@ def test_a_join_filter_keeps_a_document_while_it_keeps_one_of_its_copies(
 --- SELECT r.id, d.id FROM r JOIN d ON r.id = d.rid WHERE r.stars >= 2 AND
     AI.IF(PROMPT('ok? {0}', d.name)) ---
 plan
-  __quail_answer_1 = ai_filter('ok? {0}', d.name), inline_predicate: __quail_answer_1,
-      returns: []
+  __quail_answer_1 = ai_filter('ok? {0}', d.column_1), inline_predicate:
+      __quail_answer_1, returns: []
 asked 3 of 3
   'ok? {0}': d0/d2 TRUE, d1 TRUE, d3 TRUE
 rows 3
@@ -752,12 +761,16 @@ def test_a_join_with_ai_filters_on_both_tables_builds_from_the_unique_key(
     }
     where = ("WHERE r.baseline AND AI.IF(PROMPT('ok? step {0}', s.text)) "
              "AND AI.IF(PROMPT('ok? run {0}', r.name))")
-    assert_transcript(_transcript(
-        tables,
+    queries = (
         f"SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id {where}",
         f"SELECT s.id FROM runs r JOIN steps s ON s.run_id = r.id {where}",
         f"SELECT s.id, r.id FROM steps s JOIN runs r ON s.run_id = r.run_key {where}",
-    ), """\
+    )
+    # semi_join_reduction trims both tables first, whichever side builds
+    with Transcripts(tables, _answer,
+                     rules=logical_rules_without("semi_join_reduction")) as runs:
+        transcript = "\n".join(runs.query(query) for query in queries)
+    assert_transcript(transcript, """\
 --- SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id WHERE r.baseline AND
     AI.IF(PROMPT('ok? step {0}', s.text)) AND AI.IF(PROMPT('ok? run {0}', r.name)) ---
 plan
