@@ -218,6 +218,12 @@ fn extraction_refusal(model: &ModelSpec, function: &str) -> Result<Option<Refusa
             "{function} writes text, and {} answers only by scoring options",
             repr_str(&model.name)
         )
+    } else if model.arch == "gemma4" && function != "AI.MAP" {
+        format!(
+            "{function} copies the document's text by token, and the tokens of {} do not keep \
+             the document's bytes",
+            repr_str(&model.name)
+        )
     } else {
         return Ok(None);
     };
@@ -225,7 +231,9 @@ fn extraction_refusal(model: &ModelSpec, function: &str) -> Result<Option<Refusa
 }
 
 fn attention_device_refusal(model: &ModelSpec, device: &DeviceSpec) -> Option<Refusal> {
-    if device.name != "l40s" || !["diffusion_gemma", "qwen3_5"].contains(&model.arch.as_str()) {
+    if device.name != "l40s"
+        || !["diffusion_gemma", "gemma4", "qwen3_5"].contains(&model.arch.as_str())
+    {
         return None;
     }
     Some(Refusal::new(

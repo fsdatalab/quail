@@ -1,0 +1,60 @@
+# Red Hat's fp8 checkpoint of Google's Gemma 4 31B: fp8 linear weights
+# with per-channel scales, and bf16 embeddings, norms, and vision tower.
+name = "gemma-4-31b-fp8"
+params = 29_286_727_680  # the fp8 linear weights of the text model, from
+                         # the checkpoint's tensors; the embedding and
+                         # norms excluded
+layers = 60
+hidden = 5376
+# Attention runs with softmax scale 1.0. 50 layers slide over a
+# 1024-token window with 256-wide heads; every sixth layer keeps
+# every token with 512-wide heads and four KV heads, and projects K
+# and V with the same weights.
+num_q_heads = 32
+num_kv_heads = 16
+d_head = 256
+layer_kinds = [
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+]
+full_num_kv_heads = 4
+full_d_head = 512
+sliding_window = 1024
+ffn_width = 43008  # gate_up output: 2 x 21504 intermediate
+w_bytes = 1.0  # fp8 weights, per-channel scales
+hf_name = "RedHatAI/gemma-4-31B-it-FP8-dynamic"
+revision = "260f2143947c491ee6c2885706df5564d80473b7"
+kv_bytes = 2.0
+w_mem_bytes = 33_823_145_984  # measured on a B200 after loading, with
+                              # the vision tower; /results/benchmarks/
+                              # quailb/20261212T065400Z-ea40f8be/quail/
+                              # imdb/run.json
+vocab = 262_144
+tied_head = true
+weight_precision = "fp8"
+arch = "gemma4"
+# the chat template's turn with thinking off: an empty thinking channel
+turn_prefix = "<bos><|turn>system\nYou are an expert at text analysis<turn|>\n<|turn>user\n"
+turn_suffix = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+prompt_format = "gemma4-chat-text-analysis-v1"
+# A chunk's sliding KV, 819,200 bytes a token over the 50 sliding
+# layers, must fit the memory an H100 has left beside the weights.
+chunk_cap_tokens = 16_384

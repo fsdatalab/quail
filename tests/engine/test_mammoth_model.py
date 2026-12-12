@@ -142,6 +142,43 @@ def test_the_readout_reads_an_unsharded_checkpoint(tmp_path):
     assert torch.equal(readout.weight, head[ids[:2]])
 
 
+def test_the_readout_reads_a_tied_head_from_the_embedding(tmp_path):
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import save_file
+
+    head, ids = _checkpoint(tmp_path, torch)
+    (tmp_path / "model.safetensors.index.json").unlink()
+    (tmp_path / "model-00002.safetensors").unlink()
+    save_file({"model.language_model.embed_tokens.weight": head},
+              str(tmp_path / "model.safetensors"))
+    readout = LetterReadout.load(torch, torch.nn.functional, tmp_path,
+                               ["A", "B"], device="cpu")
+    assert torch.equal(readout.weight, head[ids[:2]])
+
+
+def test_vllm_loads_a_float32_config_in_bfloat16(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_5", "dtype": "float32",
+        "text_config": {"dtype": "float32"}}))
+    assert model_loading.engine_args(tmp_path) == {
+        "model": str(tmp_path), "dtype": "bfloat16"}
+
+
+def test_onejev_runs_mammoths_prompt_and_readout_under_the_causal_mask():
+    bases = {"onejev-1.6-0.8b-bf16": None, "onejev-1.6-4b-bf16": "qwen3.5-4b-bf16",
+             "onejev-1.6-9b-bf16": "qwen3.5-9b-bf16",
+             "onejev-1.6-27b-bf16": "qwen3.5-27b-bf16"}
+    for name, base in bases.items():
+        spec = MODELS[name]
+        for field in ("prompt_layout", "turn_prefix", "turn_suffix",
+                      "prompt_format", "readout", "role"):
+            assert getattr(spec, field) == getattr(MAMMOTH, field)
+        assert not spec.bidirectional
+        if base:
+            assert (spec.layers, spec.hidden, spec.params) == (
+                MODELS[base].layers, MODELS[base].hidden, MODELS[base].params)
+
+
 def test_the_mammoth_readout_scores_each_option_by_its_letter_row(tmp_path):
     torch = pytest.importorskip("torch")
     head, ids = _checkpoint(tmp_path, torch)
@@ -199,7 +236,8 @@ def test_a_mammoth_plan_sends_the_close_and_shares_no_prefix(session):
         "body": ["refund order " * 20 + "yesterday",
                  "refund order " * 20 + "today"],
     })
-    for model, expected in (("qwen3.5-27b-bf16", True), (MAMMOTH.name, False)):
+    for model, expected in (("qwen3.5-27b-bf16", True), (MAMMOTH.name, False),
+                            ("onejev-1.6-27b-bf16", True)):
         with quail.Session(EngineConfig(model=model, device="h100-sxm"),
                            tokenizer=TOKENIZER) as other:
             other.register("documents",
@@ -385,3 +423,63 @@ def test_stock_vllm_refuses_mammoth_which_it_would_run_causal():
     support = stock_vllm_backend().supports(MAMMOTH, H100_SXM, 1)
     assert not support.supported
     assert "document_isolated" in support.reason
+
+
+def test_onejev_gemma_asks_each_question_after_the_document():
+    # decision_config.json of OneJev1.7g-31B at aa3531c without its
+    # header lines, through the checkpoint's chat template with thinking off
+    turn_open = "<bos><|turn>user\n"
+    turn_close = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    with quail.Session(
+            EngineConfig(model="onejev-1.7g-31b-fp8", device="h100-sxm"),
+            tokenizer=TOKENIZER) as other:
+        other.register("documents", DocumentProvider.from_table(
+            pa.table({"id": [1], "body": [DOCUMENT]}), id_col="id"))
+        plan = other.sql(
+            "SELECT d.id, AI.CLASSIFY(PROMPT('Which team? {0}', d.body), "
+            "ARRAY['returns', 'billing']) AS team "
+            "FROM documents d "
+            "WHERE AI_FILTER(PROMPT('Asks for a refund? {0}', d.body))").plan()
+        (asked,) = [n for n in plan.nodes if isinstance(n, AiFilter)]
+        (labeled,) = [n for n in plan.nodes if isinstance(n, AiClassify)]
+        head, tail = labeled.spec.prompt_token_parts
+        assert _text(other, asked.document_head) == turn_open
+        assert _text(other, head) == turn_open
+        assert _text(other, asked.question_token_ids) == (
+            "\n\nQuestion: Asks for a refund?\nOptions:"
+            "\nA. yes: the statement is true / the answer is yes"
+            "\nB. no: the statement is false / the answer is no"
+            "\nAnswer with one letter." + turn_close)
+        assert _text(other, tail) == (
+            "\n\nQuestion: Which team?\nOptions:"
+            "\nA. returns\nB. billing"
+            "\nAnswer with one letter." + turn_close)
+
+
+def test_a_capped_readout_scores_the_tanh_of_each_logit():
+    torch = pytest.importorskip("torch")
+    weight = torch.tensor([[40.0, 0.0], [0.0, 3.0]])
+    last = torch.tensor([[1.0, 1.0]])
+    options = torch.zeros(1, 2, 2)
+    capped = LetterReadout(torch.nn.functional, weight, softcap=30.0)
+    assert torch.allclose(
+        capped.scores(options, last),
+        torch.tanh(torch.tensor([[40.0, 3.0]]) / 30.0) * 30.0)
+    assert torch.equal(capped.reordered((1, 0)).scores(options, last),
+                       capped.scores(options, last).flip(1))
+    plain = LetterReadout(torch.nn.functional, weight)
+    assert torch.equal(plain.scores(options, last),
+                       torch.tensor([[40.0, 3.0]]))
+
+
+def test_vllm_loads_an_axial_vision_tower_under_its_older_name(tmp_path):
+    from types import SimpleNamespace
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "gemma4",
+        "vision_config": {"rope_parameters": {"rope_type": "axial"}}}))
+    override = model_loading.engine_args(tmp_path)["hf_overrides"]
+    config = SimpleNamespace(vision_config=SimpleNamespace(
+        rope_parameters={"rope_type": "axial", "rope_theta": 100.0}))
+    assert override(config).vision_config.rope_parameters == {
+        "rope_type": "default", "rope_theta": 100.0}

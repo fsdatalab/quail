@@ -323,3 +323,99 @@ def test_a_join_and_a_classification_fit_a_small_arena():
         for d in range(4) if (c + d) % 3 == 0
     ]
     assert rows == expected
+
+
+def test_a_causal_decision_model_filters_classifies_and_scores():
+    tables = _shared_corpus(6)
+    with _session("onejev-1.6-4b-bf16", tables) as session:
+        query = session.sql("""
+            SELECT c.id,
+                   AI.CLASSIFY(PROMPT('Risk of {0}?', c.body),
+                               ARRAY['low', 'high']) AS risk,
+                   AI.SCORE(PROMPT('Is {0} fair?', c.body)) AS score
+            FROM contracts c
+            WHERE AI_FILTER(PROMPT('Is {0} valid?', c.body))
+            ORDER BY c.id
+        """)
+        oracle = Oracle(
+            filters={"c": {"valid": [True, False, True, True, False, True]}},
+            labels=lambda spec, ids: "high" if ids[0] % 2 else "low",
+            scores=lambda spec, ids: 0.8 if ids[0] == 0 else 0.2,
+            chunk_tokens=256,
+            check_kv=True,
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    assert [(row["c.id"], row["risk"]) for row in rows] == [
+        ("c0", "low"), ("c2", "low"), ("c3", "high"), ("c5", "high")]
+    assert [row["score"] for row in rows] == pytest.approx(
+        [0.8, 0.2, 0.2, 0.2], abs=1e-3)
+
+
+def test_a_dense_sliding_window_model_filters_classifies_and_maps():
+    # each contract is about 1,280 tokens; the model's window is 1,024
+    tables = _shared_corpus(5, repeats=28)
+    with _session("gemma-4-31b-fp8", tables) as session:
+        query = session.sql("""
+            SELECT c.id,
+                   AI.CLASSIFY(PROMPT('Tone of {0}?', c.body),
+                               ARRAY['formal', 'formal letter', 'casual'])
+                       AS tone,
+                   AI.MAP(c.body, 'Name the month.', 8) AS month
+            FROM contracts c
+            WHERE AI_FILTER(PROMPT('Is {0} signed?', c.body))
+            ORDER BY c.id
+        """)
+        oracle = Oracle(
+            filters={"c": {"signed": [True, True, False, True, False]}},
+            labels=lambda spec, ids: "formal" if ids[0] == 0 else "casual",
+            maps=lambda spec, doc: f"march {doc}",
+            arena_pages=160,
+            sliding_pages=160,
+            chunk_tokens=256,
+            check_kv=True,
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    assert rows == [
+        {"c.id": f"c{c}", "tone": "formal" if c == 0 else "casual",
+         "month": f"march {c}"}
+        for c in (0, 1, 3)
+    ]
+
+
+def test_a_capped_decision_model_filters_classifies_and_scores():
+    tables = _shared_corpus(6)
+    with _session("onejev-1.7g-31b-fp8", tables) as session:
+        query = session.sql("""
+            SELECT c.id,
+                   AI.CLASSIFY(PROMPT('Risk of {0}?', c.body),
+                               ARRAY['low', 'high']) AS risk,
+                   AI.SCORE(PROMPT('Is {0} fair?', c.body)) AS score
+            FROM contracts c
+            WHERE AI_FILTER(PROMPT('Is {0} valid?', c.body))
+            ORDER BY c.id
+        """)
+        oracle = Oracle(
+            filters={"c": {"\n\nQuestion: Is valid?": [
+                True, False, True, True, False, True]}},
+            labels=lambda spec, ids: "high" if ids[0] % 2 else "low",
+            scores=lambda spec, ids: 0.8 if ids[0] == 0 else 0.2,
+            arena_pages=160,
+            sliding_pages=160,
+            chunk_tokens=256,
+            check_kv=True,
+        )
+        rows = finish(query, oracle).collect().to_pylist()
+    assert [(row["c.id"], row["risk"]) for row in rows] == [
+        ("c0", "low"), ("c2", "low"), ("c3", "high"), ("c5", "high")]
+    assert [row["score"] for row in rows] == pytest.approx(
+        [0.8, 0.2, 0.2, 0.2], abs=1e-3)
+
+
+def test_gemma4_refuses_to_copy_text_from_a_document():
+    tables = _shared_corpus(2)
+    with _session("gemma-4-31b-fp8", tables) as session:
+        query = session.sql(
+            "SELECT c.id, AI.EXTRACT(c.body, {'end_date': 'End date?'}) AS info "
+            "FROM contracts c")
+        with pytest.raises(Exception, match="do not keep the document's bytes"):
+            finish(query, Oracle())

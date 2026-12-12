@@ -529,11 +529,14 @@ class Engine:
 
         x may have any rank; weight is a vector over the last
         dimension. Bypasses the module's own dispatch, which runs the
-        unfused PyTorch path on this build.
+        unfused PyTorch path on this build. An x with no rows comes back
+        as it is: the kernel cannot launch over zero rows.
         """
         from vllm import _custom_ops as ops
         width = x.shape[-1]
         rows = x.reshape(-1, width)
+        if not rows.shape[0]:
+            return x.clone()
         if not rows.is_contiguous():
             rows = rows.contiguous()
         out = self.torch.empty_like(rows)

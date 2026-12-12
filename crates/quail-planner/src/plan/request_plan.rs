@@ -189,6 +189,12 @@ fn extraction_refusal(
                 "{function} writes text, and {} answers only by scoring options",
                 py_repr(&model.name)
             )
+        } else if model.arch == "gemma4" && function != "AI.MAP" {
+            format!(
+                "{function} copies the document's text by token, and the tokens of {} do not \
+                 keep the document's bytes",
+                py_repr(&model.name)
+            )
         } else {
             return Ok(None);
         };

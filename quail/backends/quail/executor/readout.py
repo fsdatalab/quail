@@ -18,6 +18,8 @@ import numpy as np
 from quail.backends.quail.executor.model_loading import answer_weights
 from quail.common.budgets import READOUT_BLOCK_ROWS
 
+HEAD_TENSORS = ("lm_head.weight", "model.language_model.embed_tokens.weight")
+
 
 class AnswerRows:
     """The retained output rows for one query's two answer classes.
@@ -552,27 +554,32 @@ class LetterReadout:
     Args:
         F: torch.nn.functional.
         weight: The (letters, hidden) rows of the output head.
+        softcap: The cap c of a model that reads tanh(x / c) * c of
+            its logits, as Gemma 4 does; 0 reads the logits.
     """
 
-    def __init__(self, F, weight):
+    def __init__(self, F, weight, softcap=0.0):
         self.F = F
         self.weight = weight.float()
+        self.softcap = softcap
 
     @classmethod
     def load(cls, torch, F, path, letters=None, *, turn_suffix="",
-             device="cuda"):
+             device="cuda", softcap=0.0):
         """Read the output head's rows of the option letters.
 
         Args:
             torch: The torch module.
             F: torch.nn.functional.
             path: The checkpoint directory, with tokenizer.json and
-                either a safetensors index naming lm_head.weight's shard
-                or one model.safetensors holding it.
+                either a safetensors index naming the output head's
+                shard or one model.safetensors holding it. A checkpoint
+                with a tied head stores the embedding table alone.
             letters: The option letters in option order, or None to
                 select MAX_LETTERS codes with code_letters.
             turn_suffix: The assistant turn opener code_letters checks.
             device: Where the readout lives.
+            softcap: The model's logit cap, or 0.
         """
         import json
 
@@ -592,16 +599,19 @@ class LetterReadout:
         ids = [encode(letter) for letter in letters]
         assert all(len(token) == 1 for token in ids)
         index_path = path / "model.safetensors.index.json"
-        shard = (json.loads(index_path.read_text())["weight_map"]["lm_head.weight"]
-                 if index_path.exists() else "model.safetensors")
+        shards = (json.loads(index_path.read_text())["weight_map"]
+                  if index_path.exists() else {})
+        shard = next((shards[name] for name in HEAD_TENSORS if name in shards),
+                     "model.safetensors")
         with safe_open(str(path / shard), framework="pt") as tensors:
-            head = tensors.get_slice("lm_head.weight")
+            head = tensors.get_slice(next(
+                name for name in HEAD_TENSORS if name in tensors.keys()))
             rows = torch.cat([head[token:token + 1] for (token,) in ids])
-        return cls(F, rows.to(device))
+        return cls(F, rows.to(device), softcap)
 
     def reordered(self, order):
         """Return a LetterReadout with rows taken in the given order."""
-        return type(self)(self.F, self.weight[list(order)])
+        return type(self)(self.F, self.weight[list(order)], self.softcap)
 
     def scores(self, options, last):
         """Per prompt, one score per option.
@@ -613,7 +623,10 @@ class LetterReadout:
         Returns:
             (prompts, options) float32 scores.
         """
-        return self.F.linear(last.float(), self.weight[:options.shape[1]])
+        scores = self.F.linear(last.float(), self.weight[:options.shape[1]])
+        if self.softcap:
+            return (scores / self.softcap).tanh() * self.softcap
+        return scores
 
 
 class DecisionRows:

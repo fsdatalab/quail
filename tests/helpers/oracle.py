@@ -340,7 +340,12 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
         gpus: How many GPUs the run has.
     """
     from helpers.fakes import fake_readout
-    from quail.backends.quail.executor.readout import AnswerRows, AsyncAnswers
+    from quail.backends.quail.executor.readout import (
+        AnswerRows,
+        AsyncAnswers,
+        AsyncDecisions,
+        AsyncDecisionScores,
+    )
     from quail.backends.quail.graph import payload_tables, serve_region
     from quail.builtins import built_in_registry
 
@@ -383,13 +388,23 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
             answer_rows = AnswerRows(
                 gpu.torch, gpu.torch.nn.functional, loaded_model,
                 payload["true_ids"], payload["false_ids"])
+            head = gpu.execution.loaded_model.decision_head
+            if head is None:
+                readouts = {
+                    "async_answers": AsyncAnswers(gpu.torch, answer_rows),
+                    "async_scores": fake_readout(
+                        dtype=np.float32,
+                        submit=lambda rows: rows[:, model.yes].numpy())}
+            else:
+                # as the GPU worker does, the yes/no readouts take no first
+                yes_no = head.reordered((1, 0))
+                readouts = {
+                    "async_answers": AsyncDecisions(gpu.torch, yes_no, (0, 0, 0)),
+                    "async_scores": AsyncDecisionScores(
+                        gpu.torch, yes_no, (0, 0, 0))}
             gpu.execution.bind_query(
                 torch=gpu.torch, answer_rows=answer_rows,
-                chunk_tokens=chunk_tokens,
-                async_answers=AsyncAnswers(gpu.torch, answer_rows),
-                async_scores=fake_readout(
-                    dtype=np.float32,
-                    submit=lambda rows: rows[:, model.yes].numpy()))
+                chunk_tokens=chunk_tokens, **readouts)
             state = {
                 "gpu": gpu, "documents": payload["documents"],
                 "texts": payload["texts"], "columns": payload["columns"],

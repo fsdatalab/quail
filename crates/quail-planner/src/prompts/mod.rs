@@ -46,6 +46,7 @@ pub struct PromptLayout {
     pub options_label: Option<&'static str>,
     pub empty_question: &'static str,
     pub document_close: &'static str,
+    pub choice_closings: (&'static str, &'static str),
 }
 
 impl PromptLayout {
@@ -67,6 +68,7 @@ impl PromptLayout {
             options_label: None,
             empty_question: "",
             document_close: "",
+            choice_closings: (MAMMOTH_CLOSING, MAMMOTH_LABEL_CLOSING),
         }
     }
 
@@ -117,6 +119,14 @@ const MAMMOTH_FILTER_END: &str = "\n\nOptions:\
     \nA. yes: the statement is true / the answer is yes\
     \nB. no: the statement is false / the answer is no\
     \n\nAnswer with one letter: A, B.";
+
+const ONEJEV_GEMMA_OPTIONS_LABEL: &str = "\nOptions:";
+const ONEJEV_GEMMA_CLOSING: &str = "\nAnswer with one letter.";
+const ONEJEV_GEMMA_LABEL_CLOSING: &str = "\nAnswer with one label.";
+const ONEJEV_GEMMA_FILTER_END: &str = "\nOptions:\
+    \nA. yes: the statement is true / the answer is yes\
+    \nB. no: the statement is false / the answer is no\
+    \nAnswer with one letter.";
 
 fn decision2_option(key: &str, description: Option<&str>) -> String {
     let mut fields = BTreeMap::new();
@@ -170,6 +180,17 @@ pub fn prompt_layout(name: &str) -> Result<PromptLayout, CompileError> {
             options_label: Some(MAMMOTH_OPTIONS_LABEL),
             empty_question: "Which option applies to the state?",
             ..PromptLayout::plain("mammoth")
+        }),
+        "onejev-gemma" => Ok(PromptLayout {
+            document_label: "",
+            question_label: "Question: ",
+            question_end: ONEJEV_GEMMA_FILTER_END,
+            question_separator: Some("\n\n"),
+            choice_label: Some("Question: "),
+            options_label: Some(ONEJEV_GEMMA_OPTIONS_LABEL),
+            empty_question: "Which option applies to the state?",
+            choice_closings: (ONEJEV_GEMMA_CLOSING, ONEJEV_GEMMA_LABEL_CLOSING),
+            ..PromptLayout::plain("onejev-gemma")
         }),
         other => compile_error(format!("unknown prompt layout {}", repr_str(other))),
     }
@@ -744,9 +765,9 @@ fn choice_segments(
             })
             .collect();
         let closing = if letters.iter().any(|letter| letter.chars().count() > 1) {
-            MAMMOTH_LABEL_CLOSING
+            layout.choice_closings.1
         } else {
-            MAMMOTH_CLOSING
+            layout.choice_closings.0
         };
         let question = if question.is_empty() {
             layout.empty_question
