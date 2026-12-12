@@ -71,7 +71,11 @@ failed rows, and returns finished rows to DataFusion.
 
 DataFusion can send a dynamic filter from a join or sort while the model
 region runs. A dynamic filter contains values produced during the query and
-removes rows no longer able to reach the result.
+removes rows no longer able to reach the result. A hash join sends its
+dynamic filter to its probe side only, so Quail makes a model region the
+probe side whichever table the query names first. When both sides hold a
+model region, Quail builds the hash table from the side whose join key is
+unique, such as a primary key, and the other side receives the filter.
 
 <PlannerAlgorithm name="execute" />
 

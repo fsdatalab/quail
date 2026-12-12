@@ -7,6 +7,7 @@ questions the model answered, and the rows (helpers/transcript.py).
 import threading
 
 import pyarrow as pa
+import pyarrow.dataset as dataset
 import pytest
 from helpers.oracle import Oracle, finish, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER, check_table
@@ -378,6 +379,27 @@ def test_a_join_with_a_small_build_side_skips_probe_rows_whose_key_is_absent():
     context.session.close()
 
 
+def test_a_region_written_first_probes_a_join_with_a_table_without_statistics():
+    question = "AI_FILTER(PROMPT('q1: {0}', r.body))"
+    picked = pa.table({"id": ["p0", "p1"], "review": ["r03", "r07"]})
+    for text, rows in (
+        (f"SELECT r.id, p.id FROM reviews r JOIN picked p ON r.id = p.review "
+         f"WHERE {question}", [("r03", "p0"), ("r07", "p1")]),
+        (f"SELECT r.id FROM reviews r WHERE r.id IN (SELECT review FROM picked) "
+         f"AND {question}", [("r03",), ("r07",)]),
+    ):
+        every = Oracle(filters=lambda alias, document, position: True)
+        context = _reviews_context(every, 12)
+        # an Arrow dataset reports no row count, so DataFusion keeps the
+        # written join order and would build the hash table from the region
+        context.register("picked", quail.DocumentProvider.from_dataset(
+            dataset.dataset(picked), id_col="id"))
+        assert "ModelRegionExec: hint=[DynamicFilter" in context._native.explain(text)
+        assert sorted(_rows(context.sql(text))) == rows, text
+        assert sorted(every.asked) == [("r", 3), ("r", 7)], text
+        context.session.close()
+
+
 def test_a_join_hint_that_skips_a_shared_prefix_still_asks_its_borrowers():
     # the empty document's prompt is a prefix of r0's, and its NULL key
     # makes the join's hint skip it
@@ -690,6 +712,72 @@ rows 3
   r1, d1
   r2, d2
   r3, d3
+""")
+
+
+def test_a_join_with_ai_filters_on_both_tables_builds_from_the_unique_key(
+        monkeypatch):
+    monkeypatch.setenv("DATAFUSION_OPTIMIZER_ENABLE_DYNAMIC_FILTER_PUSHDOWN", "true")
+    tables = {
+        "steps": pa.table({"id": ["s1", "s2", "s3"], "run_id": ["r1", "r1", "r3"],
+                           "text": ["first", "second", "third"]}),
+        # r1 and r2 share a run_key, so run_key is no unique key
+        "runs": pa.table({"id": ["r1", "r2", "r3"], "run_key": ["r1", "r1", "r3"],
+                          "name": ["one", "two", "three"],
+                          "baseline": [True, True, False]}),
+    }
+    where = ("WHERE r.baseline AND AI.IF(PROMPT('ok? step {0}', s.text)) "
+             "AND AI.IF(PROMPT('ok? run {0}', r.name))")
+    assert_transcript(_transcript(
+        tables,
+        f"SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id {where}",
+        f"SELECT s.id FROM runs r JOIN steps s ON s.run_id = r.id {where}",
+        f"SELECT s.id, r.id FROM steps s JOIN runs r ON s.run_id = r.run_key {where}",
+    ), """\
+--- SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id WHERE r.baseline AND
+    AI.IF(PROMPT('ok? step {0}', s.text)) AND AI.IF(PROMPT('ok? run {0}', r.name)) ---
+plan
+  __quail_answer_1 = ai_filter('ok? step {0}', s.text), inline_predicate:
+      __quail_answer_1, returns: []
+  __quail_answer_2 = ai_filter('ok? run {0}', r.name), inline_predicate:
+      __quail_answer_2, row_limit: 1 per [id], returns: []
+asked 4 of 4
+  'ok? run {0}': r1 TRUE, r2 TRUE
+  'ok? step {0}': s1 TRUE, s2 TRUE
+rows 2
+  s1
+  s2
+
+--- SELECT s.id FROM runs r JOIN steps s ON s.run_id = r.id WHERE r.baseline AND
+    AI.IF(PROMPT('ok? step {0}', s.text)) AND AI.IF(PROMPT('ok? run {0}', r.name)) ---
+plan
+  __quail_answer_2 = ai_filter('ok? run {0}', r.name), inline_predicate:
+      __quail_answer_2, row_limit: 1 per [id], returns: []
+  __quail_answer_1 = ai_filter('ok? step {0}', s.text), inline_predicate:
+      __quail_answer_1, returns: []
+asked 4 of 4
+  'ok? run {0}': r1 TRUE, r2 TRUE
+  'ok? step {0}': s1 TRUE, s2 TRUE
+rows 2
+  s1
+  s2
+
+--- SELECT s.id, r.id FROM steps s JOIN runs r ON s.run_id = r.run_key WHERE r.baseline
+    AND AI.IF(PROMPT('ok? step {0}', s.text)) AND AI.IF(PROMPT('ok? run {0}', r.name))
+    ---
+plan
+  __quail_answer_1 = ai_filter('ok? step {0}', s.text), inline_predicate:
+      __quail_answer_1, returns: []
+  __quail_answer_2 = ai_filter('ok? run {0}', r.name), inline_predicate:
+      __quail_answer_2, returns: []
+asked 5 of 8
+  'ok? step {0}': s1 TRUE, s2 TRUE, s3 TRUE
+  'ok? run {0}': r1 TRUE, r2 TRUE
+rows 4
+  s1, r1
+  s1, r2
+  s2, r1
+  s2, r2
 """)
 
 
