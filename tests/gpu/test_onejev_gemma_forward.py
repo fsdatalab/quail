@@ -2,8 +2,8 @@
 
 Quail runs one query with an AI.SCORE and an AI.CLASSIFY over the
 reviews, on the checkpoint's weights quantized to fp8. The reference
-renders each prompt as the checkpoint's decision_config.json does:
-the header of both questions, the review, then one question with its
+renders each prompt as the checkpoint's decision_config.json does,
+without its header lines: the review, then one question with its
 options, through the chat template with thinking off. The reference
 runs the bf16 checkpoint in transformers and reads its capped logits
 of the option letters at the prompt's last row.
@@ -44,8 +44,6 @@ REVIEWS = [
     "Loud, long, and lifeless. The stunts are impressive; the "
     "performances are not. Skip it unless explosions are enough.",
 ]
-# Quail lists the classification's header before the score's
-HEADS_TEXT = f"Question: {TONE}\n\nQuestion: {QUESTION}\n\n"
 NOUL_TEXT = (
     f"Question: {QUESTION}\nOptions:\n"
     "A. yes: the statement is true / the answer is yes\n"
@@ -106,7 +104,7 @@ def _reference():
     def probabilities(review, question, letters):
         text = tokenizer.apply_chat_template(
             [{"role": "user",
-              "content": f"{HEADS_TEXT}{review}\n\n{question}"}],
+              "content": f"{review}\n\n{question}"}],
             tokenize=False, add_generation_prompt=True, enable_thinking=False)
         ids = torch.tensor(
             [tokenizer.encode(text, add_special_tokens=False)], device="cuda")

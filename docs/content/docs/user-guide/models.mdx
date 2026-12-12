@@ -51,7 +51,6 @@ Every model in the table supports `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`,
 | Qwen3.8 27B | `qwen3.8-27b-nvfp4` | NVFP4 and FP8; B200 only |
 | Qwen4 35B-A3B | `qwen4-35b-a3b-fp8` | FP8 and BF16 |
 | LFM2 2.6B | `lfm2-2.6b-bf16` | BF16 |
-| Gemma 4 31B | `gemma-4-31b-fp8` | FP8 |
 
 FP8 stores each model weight as an 8-bit floating-point number. BF16 stores
 each model weight as a 16-bit floating-point number. NVFP4 stores each
@@ -61,15 +60,13 @@ weight as a 4-bit floating-point number, with one FP8 scale for each group of
 Qwen3.8 27B: NVFP4 MLP weights and FP8 attention weights. It needs the FP4
 tensor cores of a B200.
 
-`gemma-4-31b-fp8` is
-[Red Hat's FP8 checkpoint](https://huggingface.co/RedHatAI/gemma-4-31B-it-FP8-dynamic)
-of Google's Gemma 4 31B. Quail reads text with Gemma 4.
 
 ## Models with limited functions
 
 | Model | `model` value | Supported AI functions |
 | --- | --- | --- |
 | DiffusionGemma 26B-A4B | `diffusion-gemma-26b-a4b-fp8` | `AI.IF`, `AI.SCORE`, `AI.CLASSIFY` |
+| Gemma 4 31B | `gemma-4-31b-fp8` | `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, `AI.MAP` |
 | Decision 2.0 Kai 0.6B | `decision-2.0-kai-0.6b-bf16` | `AI.IF`, `AI.SCORE`, `AI.CLASSIFY` |
 | Base Labs mammoth-1 | `mammoth-1-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY`; H100 SXM and B200 only |
 | Base Labs elephant-1 | `elephant-1-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY`; H100 SXM and B200 only |
@@ -90,6 +87,12 @@ converts the published BF16 weights to FP8 while loading them.
 DiffusionGemma needs a Hugging Face token with access to the
 [`RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic`](https://huggingface.co/RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic)
 weights. Set the token in `HF_TOKEN` before Quail loads the model.
+
+`gemma-4-31b-fp8` is
+[Red Hat's FP8 checkpoint](https://huggingface.co/RedHatAI/gemma-4-31B-it-FP8-dynamic)
+of Google's Gemma 4 31B. Quail reads text with Gemma 4. Gemma 4 cannot run
+`AI.EXTRACT` or `AI.EXTRACT_SPAN`: both copy the document's text by token,
+and Gemma 4's tokens do not keep the document's bytes.
 
 Decision 2.0 Kai and the Qwen3 rerankers score supplied answers instead of
 writing text. Check their scores against labeled examples before choosing a
@@ -136,15 +139,11 @@ OneJev 1.7g 31B is OmniJev's fine-tune of Gemma 4 31B. OmniJev publishes
 BF16 weights; Quail converts the linear weights to FP8 while loading them,
 and reads the option letters' logits under Gemma 4's cap.
 
-OneJev 1.7g reads the questions before the document. Each prompt starts
-with one header line for every question the query asks, as a request to
-OmniJev's own engine does:
+OmniJev's own engine starts each OneJev 1.7g prompt with one header line
+for every question of a request. Quail leaves the header lines out and
+puts the document first:
 
 ```text
-Question: What is the sentiment of the review?
-
-Question: Does the review praise the acting?
-
 <the document>
 
 Question: Does the review praise the acting?
@@ -154,9 +153,16 @@ B. no: the statement is false / the answer is no
 Answer with one letter.
 ```
 
-Every AI function in a query shares the header lines, so Quail computes each
-document once and every question reads the document's saved KV. Two queries
-with different questions share no KV, because the header lines differ.
+Quail computes each document once, every question reads the document's
+saved KV, and documents with a shared beginning share KV. On 300 rows each
+of three labeled sets, accuracy without the header lines was within
+sampling noise of accuracy with them:
+
+| Labeled set | No header lines | The question's header line |
+| --- | --- | --- |
+| IMDB sentiment, 2 labels | 96.3% | 96.3% |
+| AG News topic, 4 labels | 91.7% | 92.3% |
+| Emotion, 6 labels | 56.3% | 58.0% |
 
 ```python
 config = quail.EngineConfig(model="onejev-1.7g-31b-fp8", device="h100-sxm")

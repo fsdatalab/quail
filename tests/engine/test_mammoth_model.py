@@ -425,12 +425,11 @@ def test_stock_vllm_refuses_mammoth_which_it_would_run_causal():
     assert "document_isolated" in support.reason
 
 
-def test_onejev_gemma_lists_every_question_before_the_document():
-    # decision_config.json of OneJev1.7g-31B at aa3531c, through the
-    # checkpoint's chat template with thinking off
+def test_onejev_gemma_asks_each_question_after_the_document():
+    # decision_config.json of OneJev1.7g-31B at aa3531c without its
+    # header lines, through the checkpoint's chat template with thinking off
     turn_open = "<bos><|turn>user\n"
     turn_close = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
-    heads = "Question: Which team?\n\nQuestion: Asks for a refund?\n\n"
     with quail.Session(
             EngineConfig(model="onejev-1.7g-31b-fp8", device="h100-sxm"),
             tokenizer=TOKENIZER) as other:
@@ -444,8 +443,8 @@ def test_onejev_gemma_lists_every_question_before_the_document():
         (asked,) = [n for n in plan.nodes if isinstance(n, AiFilter)]
         (labeled,) = [n for n in plan.nodes if isinstance(n, AiClassify)]
         head, tail = labeled.spec.prompt_token_parts
-        assert _text(other, asked.document_head) == turn_open + heads
-        assert _text(other, head) == turn_open + heads
+        assert _text(other, asked.document_head) == turn_open
+        assert _text(other, head) == turn_open
         assert _text(other, asked.question_token_ids) == (
             "\n\nQuestion: Asks for a refund?\nOptions:"
             "\nA. yes: the statement is true / the answer is yes"

@@ -5,10 +5,15 @@ base = "gemma-4-31b-fp8"
 name = "onejev-1.7g-31b-fp8"
 hf_name = "OmniJev/OneJev1.7g-31B"
 revision = "aa3531c92dd536b34eebadffd9c562f668148dea"
-# The checkpoint's decision_config.json, read by OmniJev's Flide: every
-# question's header line, the document, then one question with its
-# options. Quail lists the header of every question a model region
-# asks, as Flide lists every question of a request.
+w_mem_bytes = 32_654_731_776  # measured on a B200 after loading and
+                              # quantizing, without the vision tower;
+                              # /results/benchmarks/quailb/
+                              # 20261212T065400Z-435442e9/quail/imdb/
+                              # run.json
+# The checkpoint's decision_config.json, read by OmniJev's Flide, lists
+# a header line for each question of a request, then the document, then
+# one question with its options. Quail leaves the header lines out, so
+# the document comes first and its KV serves every question.
 prompt_layout = "onejev-gemma"
 # the chat template's user turn with thinking off, and no system turn
 turn_prefix = "<bos><|turn>user\n"

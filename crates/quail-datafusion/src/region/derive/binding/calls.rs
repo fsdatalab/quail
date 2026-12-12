@@ -163,11 +163,6 @@ impl Binder {
         for reference in &references {
             self.note_document_column(reference)?;
         }
-        if let Some(question) = prompts::leading_question(&prompt, &self.turn, &self.layout)?
-            && !self.questions.contains(&question)
-        {
-            self.questions.push(question);
-        }
         Ok((prompt, aliases))
     }
 

@@ -358,7 +358,8 @@ def test_a_dense_sliding_window_model_filters_classifies_and_maps():
         query = session.sql("""
             SELECT c.id,
                    AI.CLASSIFY(PROMPT('Tone of {0}?', c.body),
-                               ARRAY['formal', 'casual']) AS tone,
+                               ARRAY['formal', 'formal letter', 'casual'])
+                       AS tone,
                    AI.MAP(c.body, 'Name the month.', 8) AS month
             FROM contracts c
             WHERE AI_FILTER(PROMPT('Is {0} signed?', c.body))
@@ -381,7 +382,7 @@ def test_a_dense_sliding_window_model_filters_classifies_and_maps():
     ]
 
 
-def test_a_question_first_decision_model_shares_one_preamble_across_operators():
+def test_a_capped_decision_model_filters_classifies_and_scores():
     tables = _shared_corpus(6)
     with _session("onejev-1.7g-31b-fp8", tables) as session:
         query = session.sql("""
@@ -408,3 +409,13 @@ def test_a_question_first_decision_model_shares_one_preamble_across_operators():
         ("c0", "low"), ("c2", "low"), ("c3", "high"), ("c5", "high")]
     assert [row["score"] for row in rows] == pytest.approx(
         [0.8, 0.2, 0.2, 0.2], abs=1e-3)
+
+
+def test_gemma4_refuses_to_copy_text_from_a_document():
+    tables = _shared_corpus(2)
+    with _session("gemma-4-31b-fp8", tables) as session:
+        query = session.sql(
+            "SELECT c.id, AI.EXTRACT(c.body, {'end_date': 'End date?'}) AS info "
+            "FROM contracts c")
+        with pytest.raises(Exception, match="do not keep the document's bytes"):
+            finish(query, Oracle())

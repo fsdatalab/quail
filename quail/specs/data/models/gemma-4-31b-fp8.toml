@@ -43,11 +43,10 @@ w_bytes = 1.0  # fp8 weights, per-channel scales
 hf_name = "RedHatAI/gemma-4-31B-it-FP8-dynamic"
 revision = "260f2143947c491ee6c2885706df5564d80473b7"
 kv_bytes = 2.0
-w_mem_bytes = 33_780_000_000  # estimated, not measured: the
-                              # 32,116,421,240 bytes of the text tensors
-                              # and the 1,151,487,072 bytes of the vision
-                              # tower, times the 1.016 that
-                              # qwen3.5-4b-bf16 measured
+w_mem_bytes = 33_823_145_984  # measured on a B200 after loading, with
+                              # the vision tower; /results/benchmarks/
+                              # quailb/20261212T065400Z-ea40f8be/quail/
+                              # imdb/run.json
 vocab = 262_144
 tied_head = true
 weight_precision = "fp8"
