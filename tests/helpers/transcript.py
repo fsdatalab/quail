@@ -38,7 +38,8 @@ from quail.api.context import SessionContext
 from quail.builtins import LOGICAL_RULES, PHYSICAL_RULES, built_in_registry
 
 # Quail's logical rewrites, and the executor's ways to ask fewer rows
-QUAIL_RULES = ("merge_repeated_ai_calls", "derive", "place_ai_nodes")
+QUAIL_RULES = ("merge_repeated_ai_calls", "derive", "place_ai_nodes",
+               "semi_join_reduction")
 EARLY_STOPS = ("should_stop_answers_early", "should_deduplicate",
                "should_push_down_limit")
 UPDATE = "QUAIL_UPDATE_TRANSCRIPTS"
