@@ -3,6 +3,7 @@ use std::sync::Arc;
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::HashJoinExec;
@@ -40,7 +41,12 @@ fn probe_region(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn Exec
         return Ok(Transformed::no(plan));
     };
     let (_, filters_probe) = join.join_type().swap().on_lr_is_preserved();
-    if join.null_aware || !filters_probe || !reads_region(join.left()) || reads_region(join.right())
+    if join.null_aware || !filters_probe || !reads_region(join.left()) {
+        return Ok(Transformed::no(plan));
+    }
+    let (build_keys, probe_keys): (Vec<_>, Vec<_>) = join.on().iter().cloned().unzip();
+    if reads_region(join.right())
+        && (has_unique_key(join.left(), &build_keys) || !has_unique_key(join.right(), &probe_keys))
     {
         return Ok(Transformed::no(plan));
     }
@@ -50,4 +56,9 @@ fn probe_region(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn Exec
 fn reads_region(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.exists(|node| Ok(node.downcast_ref::<ModelRegionExec>().is_some()))
         .unwrap_or(false)
+}
+
+fn has_unique_key(plan: &Arc<dyn ExecutionPlan>, keys: &[PhysicalExprRef]) -> bool {
+    plan.downcast_ref::<ModelRegionExec>()
+        .is_some_and(|region| region.has_unique_key(keys))
 }
