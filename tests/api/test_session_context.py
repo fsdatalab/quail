@@ -7,6 +7,7 @@ questions the model answered, and the rows (helpers/transcript.py).
 import threading
 
 import pyarrow as pa
+import pyarrow.dataset as dataset
 import pytest
 from helpers.oracle import Oracle, finish, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER, check_table
@@ -376,6 +377,27 @@ def test_a_join_with_a_small_build_side_skips_probe_rows_whose_key_is_absent():
     # the join's keys are complete before the region starts
     assert sorted(every.asked) == [("r", 3), ("r", 7)]
     context.session.close()
+
+
+def test_a_region_written_first_probes_a_join_with_a_table_without_statistics():
+    question = "AI_FILTER(PROMPT('q1: {0}', r.body))"
+    picked = pa.table({"id": ["p0", "p1"], "review": ["r03", "r07"]})
+    for text, rows in (
+        (f"SELECT r.id, p.id FROM reviews r JOIN picked p ON r.id = p.review "
+         f"WHERE {question}", [("r03", "p0"), ("r07", "p1")]),
+        (f"SELECT r.id FROM reviews r WHERE r.id IN (SELECT review FROM picked) "
+         f"AND {question}", [("r03",), ("r07",)]),
+    ):
+        every = Oracle(filters=lambda alias, document, position: True)
+        context = _reviews_context(every, 12)
+        # an Arrow dataset reports no row count, so DataFusion keeps the
+        # written join order and would build the hash table from the region
+        context.register("picked", quail.DocumentProvider.from_dataset(
+            dataset.dataset(picked), id_col="id"))
+        assert "ModelRegionExec: hint=[DynamicFilter" in context._native.explain(text)
+        assert sorted(_rows(context.sql(text))) == rows, text
+        assert sorted(every.asked) == [("r", 3), ("r", 7)], text
+        context.session.close()
 
 
 def test_a_join_hint_that_skips_a_shared_prefix_still_asks_its_borrowers():
