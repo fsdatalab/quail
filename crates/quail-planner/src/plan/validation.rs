@@ -1,6 +1,6 @@
 use crate::budgets::{
-    POOL_FRACTION, arena_bytes, chunk_budget, chunk_memory_bytes, minimum_weight_gpus,
-    sliding_kv_fits, transient_sliding_pages,
+    POOL_FRACTION, arena_bytes, chunk_budget, chunk_memory_bytes, graph_memory_bytes,
+    minimum_weight_gpus, sliding_kv_fits, transient_sliding_pages,
 };
 use crate::physical::{Asked, Prompt, ValueExpression};
 use crate::specs::{DeviceSpec, ModelSpec};
@@ -410,7 +410,8 @@ pub fn validate_query(
             "cards",
         )));
     }
-    let needed = chunk_memory_bytes(model, 1, device.page_tokens);
+    let needed =
+        chunk_memory_bytes(model, 1, device.page_tokens) + graph_memory_bytes(model) as f64;
     let available = device.mem_bytes * POOL_FRACTION;
     if needed > available {
         return Ok(Some(Refusal::new(

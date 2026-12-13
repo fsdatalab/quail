@@ -406,6 +406,9 @@ def speed_of_light_estimate(
             f"so no prefix is shared across documents")
     chunk = (budgets.chunk_budget(model, device) if chunk_tokens is None
              else chunk_tokens)
+    if chunk < 1:
+        raise ValueError(
+            f"{model.name} does not fit {device.name}: chunk budget is {chunk}")
     stores = query.token_inputs()
     try:
         inputs = _estimate_inputs(query, stores, chunk, credit_shared_prefixes)
