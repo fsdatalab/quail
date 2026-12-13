@@ -37,20 +37,16 @@ Quail downloads missing model files when a session first runs a query.
 Every model in the table supports `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`,
 `AI.EXTRACT`, `AI.EXTRACT_SPAN`, and `AI.MAP`.
 
-| Model | `model` value | Precision |
+| Model family | `model` value | Precision |
 | --- | --- | --- |
-| Qwen3 4B | `qwen3-4b-fp8` | FP8 |
-| Qwen3 32B | `qwen3-32b-fp8` | FP8 |
-| Qwen3.5 4B | `qwen3.5-4b-bf16` | BF16 |
-| Qwen3.5 4B | `qwen3.5-4b-fp8` | FP8 and BF16 |
-| Qwen3.5 9B | `qwen3.5-9b-bf16` | BF16 |
-| Qwen3.5 27B | `qwen3.5-27b-fp8` | FP8 |
-| Qwen3.5 27B | `qwen3.5-27b-bf16` | BF16 |
-| Qwen3.6 35B-A3B | `qwen3.6-35b-a3b-fp8` | FP8 |
-| Qwen3.8 27B | `qwen3.8-27b-fp8` | FP8 |
-| Qwen3.8 27B | `qwen3.8-27b-nvfp4` | NVFP4 and FP8; B200 only |
-| Qwen4 35B-A3B | `qwen4-35b-a3b-fp8` | FP8 and BF16 |
-| LFM2 2.6B | `lfm2-2.6b-bf16` | BF16 |
+| Qwen3 | `qwen3-4b-fp8`<br />`qwen3-32b-fp8` | FP8<br />FP8 |
+| Qwen3.5 | `qwen3.5-4b-bf16`<br />`qwen3.5-4b-fp8`<br />`qwen3.5-9b-bf16`<br />`qwen3.5-27b-fp8`<br />`qwen3.5-27b-bf16` | BF16<br />FP8 and BF16<br />BF16<br />FP8<br />BF16 |
+| Qwen3.6 | `qwen3.6-35b-a3b-fp8` | FP8 |
+| Qwen3.8 | `qwen3.8-27b-fp8`<br />`qwen3.8-27b-nvfp4` | FP8<br />NVFP4 and FP8; B200 only |
+| Qwen4 | `qwen4-35b-a3b-fp8` | FP8 and BF16 |
+| LFM2 | `lfm2-2.6b-bf16` | BF16 |
+
+Each `model` value names the model's size: `qwen3.5-27b-fp8` is Qwen3.5 27B.
 
 FP8 stores each model weight as an 8-bit floating-point number. BF16 stores
 each model weight as a 16-bit floating-point number. NVFP4 stores each
@@ -63,19 +59,21 @@ tensor cores of a B200.
 ## Models with limited functions
 
 Find the functions your query calls, then choose a model with "yes" in
-each of their columns. The `AI.EXTRACT` column also covers `AI.EXTRACT_SPAN`.
+each of their columns. Each column names one function without `AI.`, and the
+EXTRACT column also covers `AI.EXTRACT_SPAN`. Each row gives the model, then
+the `model` values. "filters" means `AI.IF` in a filter and not in a join.
 
-| Model | `model` value | `AI.IF` | `AI.SCORE` | `AI.CLASSIFY` | `AI.EXTRACT` | `AI.MAP` |
-| --- | --- | --- | --- | --- | --- | --- |
-| Gemma 4 31B | `gemma-4-31b-fp8` | yes | yes | yes | no | yes |
-| d1-2B | `d1-2b-bf16`<br />`d1-2b-fp8` | yes | yes | yes | yes | no |
-| DiffusionGemma 26B-A4B | `diffusion-gemma-26b-a4b-fp8` | yes | yes | yes | no | no |
-| Decision 2.0 Kai 0.6B | `decision-2.0-kai-0.6b-bf16` | yes | yes | yes | no | no |
-| OneJev 1.6 | `onejev-1.6-0.8b-bf16`<br />`onejev-1.6-4b-bf16`<br />`onejev-1.6-9b-bf16`<br />`onejev-1.6-27b-bf16` | yes | yes | yes | no | no |
-| OneJev 1.7g 31B | `onejev-1.7g-31b-fp8` | yes | yes | yes | no | no |
-| Base Labs mammoth-1 | `mammoth-1-bf16` | filters only | yes | yes | no | no |
-| Base Labs elephant-1 | `elephant-1-bf16` | filters only | yes | yes | no | no |
-| Qwen3 Reranker | `qwen3-reranker-0.6b-bf16`<br />`qwen3-reranker-4b-bf16` | no | yes | no | no | no |
+| Model and `model` value | IF | SCORE | CLASSIFY | EXTRACT | MAP |
+| --- | --- | --- | --- | --- | --- |
+| Gemma 4 31B<br />`gemma-4-31b-fp8` | yes | yes | yes | no | yes |
+| d1-2B<br />`d1-2b-bf16`<br />`d1-2b-fp8` | yes | yes | yes | yes | no |
+| DiffusionGemma 26B-A4B<br />`diffusion-gemma-26b-a4b-fp8` | yes | yes | yes | no | no |
+| Decision 2.0 Kai 0.6B<br />`decision-2.0-kai-0.6b-bf16` | yes | yes | yes | no | no |
+| OneJev 1.6<br />`onejev-1.6-0.8b-bf16`<br />`onejev-1.6-4b-bf16`<br />`onejev-1.6-9b-bf16`<br />`onejev-1.6-27b-bf16` | yes | yes | yes | no | no |
+| OneJev 1.7g 31B<br />`onejev-1.7g-31b-fp8` | yes | yes | yes | no | no |
+| Base Labs mammoth-1<br />`mammoth-1-bf16` | filters | yes | yes | no | no |
+| Base Labs elephant-1<br />`elephant-1-bf16` | filters | yes | yes | no | no |
+| Qwen3 Reranker<br />`qwen3-reranker-0.6b-bf16`<br />`qwen3-reranker-4b-bf16` | no | yes | no | no | no |
 
 `qwen3.5-2b-sae-bf16`, Qwen3.5 2B Base with the Qwen-Scope SAE, runs
 `AI.SAE_FEATURES` only.
