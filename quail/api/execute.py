@@ -257,7 +257,8 @@ def _start_workers(session, source):
                 f"cannot run the model on this machine: {problem}. "
                 "Run your Session on a machine with a CUDA GPU "
                 "and the backend installed.")
-        workers = session.registry.backend(config.backend).workers(config)
+        workers = session.registry.backend(config.backend).workers(
+            config, session.registry.extension_modules)
     else:
         workers = source.start_workers(config.gpus)["workers"]
     _ = session.planner

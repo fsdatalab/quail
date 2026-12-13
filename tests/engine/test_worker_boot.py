@@ -238,3 +238,40 @@ def test_a_failed_boot_releases_the_gpu_and_a_cold_boot_stays_out_of_collections
         assert not any(found is gpu for found in gc.get_objects())
     finally:
         gc.unfreeze()
+
+
+def test_quail_workers_replaces_workers_when_extensions_change(monkeypatch):
+    created = []
+
+    class FakeWorkers:
+        def __init__(self, gpus):
+            self.gpus = gpus
+            self.closed = False
+            created.append(self)
+
+        def spawn(self, command):
+            self.command = command
+
+        def connect(self):
+            pass
+
+        def alive(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(worker._quail_native, "Workers", FakeWorkers)
+    worker._close_workers()
+    try:
+        first = worker.quail_workers("qwen3-4b-fp8", "h100-sxm", "quail", 1)
+        assert worker.quail_workers("qwen3-4b-fp8", "h100-sxm", "quail", 1) is first
+        second = worker.quail_workers(
+            "qwen3-4b-fp8", "h100-sxm", "quail", 1, ("my_models",))
+        assert second is not first
+        assert first.closed
+        assert worker.quail_workers(
+            "qwen3-4b-fp8", "h100-sxm", "quail", 1, ("my_models",)) is second
+        assert len(created) == 2
+    finally:
+        worker._close_workers()

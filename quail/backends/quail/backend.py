@@ -57,10 +57,10 @@ class QuailBackend:
     def start(self, context: GpuContext) -> QuailModelExecution:
         return QuailModelExecution(context)
 
-    def workers(self, config):
+    def workers(self, config, extensions: tuple[str, ...] = ()):
         """Return the GPUs' workers for a session's configuration."""
         return quail_workers(config.model, config.device, config.backend,
-                             config.gpus)
+                             config.gpus, extensions)
 
     def report_region(self, plan, ran: list, boots: list, seconds: float,
                       device) -> dict:

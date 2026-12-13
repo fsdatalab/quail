@@ -23,7 +23,8 @@ def engine_description(engine) -> dict:
 
     Returns:
         The model's chat turn and prompt layout, the logical rules, the
-        tokenizer file, and the planning settings.
+        tokenizer file, the planning settings, and the loaded extension
+        module names.
 
     Raises:
         RefusalError: The backend refuses the engine's configuration.
@@ -38,6 +39,7 @@ def engine_description(engine) -> dict:
         "turn": list(engine.turn), "layout": engine.layout,
         "rules": engine.rules, "tokenizer_file": engine.tokenizer_file,
         "settings": json.loads(engine.settings),
+        "extensions": engine.extensions,
     }
 
 
@@ -90,6 +92,11 @@ class Engine:
     def rules(self) -> list[str]:
         """The logical optimizer rules DataFusion runs, in order."""
         return [rule.name for rule in self.session.registry.logical_rules.values()]
+
+    @property
+    def extensions(self) -> list[str]:
+        """The extension module names loaded into the session's registry."""
+        return list(self.session.registry.extension_modules)
 
     @property
     def tokenizer_file(self) -> str:

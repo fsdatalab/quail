@@ -58,6 +58,7 @@ pub struct Executor {
     runs: Runs,
     pub(crate) rules: Vec<String>,
     pub(crate) prompting: (Turn, String),
+    extensions: Vec<String>,
     caller: Mutex<Option<(ThreadId, UnboundedSender<RegionCall>)>>,
     execution: Mutex<()>,
     pub(crate) planning: Option<(Arc<Planner>, Settings)>,
@@ -132,6 +133,13 @@ impl Executor {
         let rules: Vec<String> = serde_json::from_value(field("rules")).map_err(read)?;
         let tokenizer: String = serde_json::from_value(field("tokenizer_file")).map_err(read)?;
         let settings: Settings = serde_json::from_value(field("settings")).map_err(read)?;
+        let extensions: Vec<String> = described
+            .get("extensions")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(read)?
+            .unwrap_or_default();
         let planner = match planner {
             Some(planner) => planner,
             None => Arc::new(
@@ -147,6 +155,7 @@ impl Executor {
             runs: Runs::Workers(workers),
             rules,
             prompting: (turn, layout),
+            extensions,
             caller: Mutex::new(None),
             execution: Mutex::new(()),
             planning: Some((planner, settings)),
@@ -168,6 +177,7 @@ impl Executor {
             runs: Runs::Engine(engine),
             rules: rules.unwrap_or_else(quail_datafusion::default_rule_names),
             prompting,
+            extensions: Vec::new(),
             caller: Mutex::new(None),
             execution: Mutex::new(()),
             planning,
@@ -709,6 +719,7 @@ impl Executor {
                     observer,
                     progress: Arc::clone(&self.progress),
                     ordered,
+                    extensions: &self.extensions,
                 })?;
                 self.regions.lock().expect("the regions lock").push(ran);
                 return Ok(());
@@ -733,7 +744,7 @@ impl Executor {
     }
 }
 
-fn boot_setup(envelope: &serde_json::Value) -> Result<serde_json::Value> {
+fn boot_setup(envelope: &serde_json::Value, extensions: &[String]) -> Result<serde_json::Value> {
     let settings = &envelope["settings"];
     let Some(writes_answers) = settings["writes_answers"].as_bool() else {
         return Err(DataFusionError::Execution(
@@ -746,7 +757,7 @@ fn boot_setup(envelope: &serde_json::Value) -> Result<serde_json::Value> {
         "chunk_tokens": settings["chunk_tokens"], "true_ids": settings["true_ids"],
         "false_ids": settings["false_ids"], "arena_pages": settings["arena_pages"],
         "writes_answers": writes_answers,
-        "model_path": null, "extensions": [],
+        "model_path": null, "extensions": extensions,
     }))
 }
 
@@ -762,6 +773,7 @@ struct WorkerRun<'a, F> {
     observer: Option<(Observer, bool)>,
     progress: Arc<Mutex<Option<serde_json::Value>>>,
     ordered: bool,
+    extensions: &'a [String],
 }
 
 fn run_on_workers<F>(run: WorkerRun<'_, F>) -> Result<RegionRan>
@@ -780,6 +792,7 @@ where
         observer,
         progress,
         ordered,
+        extensions,
     } = run;
     let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
     let plan: serde_json::Value = serde_json::from_str(&found).map_err(read)?;
@@ -811,7 +824,7 @@ where
         scans: &scanned,
         source_rows: &by_alias,
     };
-    let setup = boot_setup(envelope)?;
+    let setup = boot_setup(envelope, extensions)?;
     let finished = Arc::new(Mutex::new(planned.finished_rows()?));
     let hinted = hint.as_ref().map(|hint| {
         (operators.scans.iter())

@@ -129,3 +129,44 @@ def test_extension_registration_rollback_and_custom_backend(monkeypatch):
         alias="d", input_id="d")
     graph = PhysicalGraph((node,), PortRef("custom", "rows:d"))
     assert PhysicalGraph.from_json(graph.to_json()) == graph
+
+
+def test_worker_loads_extension_modules_for_a_custom_model(monkeypatch):
+    import sys
+    import types
+    from pathlib import Path
+
+    from helpers.oracle import Oracle, finish
+
+    from quail.extensions import ExtensionRegistry
+    from quail.specs import qwen3_spec
+
+    config = Path(__file__).parents[1] / "fixtures/qwen3_configs/qwen3-4b-fp8.json"
+    spec = qwen3_spec("custom-qwen3-4b", "Example/Custom-Qwen3-4B", config=config)
+    module = types.ModuleType("test_custom_qwen3_extension")
+    module.register_quail_extension = lambda registry: registry.register_model(spec)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    registry = ExtensionRegistry.with_built_ins().load_extension(module.__name__)
+    oracle = Oracle(filters={"d": {"keep": [True, False]}})
+    with quail.Session(
+        quail.EngineConfig(model=spec.name, device="h100-sxm"),
+        tokenizer=TOKENIZER,
+        registry=registry,
+    ) as session:
+        session.register(
+            "documents",
+            pa.table({
+                "id": ["a", "b"],
+                "body": ["first document", "second document"],
+            }),
+            id_col="id",
+        )
+        result = finish(
+            session.sql(
+                "SELECT d.id FROM documents d "
+                "WHERE AI_FILTER(PROMPT('keep {0}', d.body))"
+            ),
+            oracle,
+        )
+    assert result.collect().to_pydict() == {"d.id": ["a"]}

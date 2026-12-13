@@ -453,8 +453,8 @@ def _ensure_workers(gpus, engine_key):
 
     Args:
         gpus: How many GPUs, one worker process each.
-        engine_key: The model, device, backend, and GPU count the
-            workers load.
+        engine_key: The model, device, backend, GPU count, and extension
+            modules the workers load.
     """
     global _WORKERS
     if (_WORKERS is None or _WORKERS[0] != engine_key
@@ -471,9 +471,11 @@ def _ensure_workers(gpus, engine_key):
     return _WORKERS[1]
 
 
-def quail_workers(model: str, device: str, backend: str, gpus: int):
+def quail_workers(model: str, device: str, backend: str, gpus: int,
+                  extensions: tuple[str, ...] = ()):
     """Return the GPUs' workers for a configuration, starting them if needed."""
-    return _ensure_workers(gpus, (model, device, backend, gpus))
+    return _ensure_workers(
+        gpus, (model, device, backend, gpus, tuple(extensions)))
 
 
 def boot_record(boots: list) -> dict:

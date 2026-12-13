@@ -33,7 +33,8 @@ def describe(config: dict) -> dict:
 
     Returns:
         The model's chat turn and prompt layout, the logical rules, the
-        tokenizer file, and the planning settings.
+        tokenizer file, the planning settings, and the loaded extension
+        module names.
 
     Raises:
         RefusalError: The backend refuses the configuration.

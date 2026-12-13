@@ -347,9 +347,9 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
         AsyncDecisionScores,
     )
     from quail.backends.quail.graph import payload_tables, serve_region
-    from quail.builtins import built_in_registry
+    from quail.worker import worker_registry
 
-    registry = built_in_registry()
+    registry = None
     end = OracleEnd(_quail_native.WorkerEnd(path), oracle)
     gpu = None
     while (message := end.next()) is not None:
@@ -358,8 +358,12 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
                 end.described(json.dumps(description))
                 continue
             if message[0] == "boot":
+                if registry is None:
+                    registry = worker_registry(json.loads(message[1])["extensions"])
                 end.booted(json.dumps({"boot_s": 0.5, "kind": "warm"}))
                 continue
+            if registry is None:
+                registry = worker_registry(())
             region = json.loads(message[1])
             payload = {**region["query"], **payload_tables(message[2])}
             plan = payload["physical_plan"]
