@@ -322,7 +322,7 @@ class VLLMEngine:
         diffusion model runs more sequences per step than vLLM's
         default for its 256-row canvas. Gemma 4 on a B200 attends
         through vLLM's Triton backend, because FlashInfer ships no
-        kernel for its heads there, and Gemma 4 keeps vLLM's own
+        kernel for its heads there, and Gemma 4 keeps vLLM's default
         tokenizer, because its processor cannot copy Gigatoken's.
         Utilization is 0.91 unless
         the model spec sets a reserve. ``max_model_len`` is -1, so

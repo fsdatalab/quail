@@ -1,5 +1,5 @@
 # OmniJev's OneJev 1.6 27B: a full fine-tune of Qwen3.8 27B, which has
-# the shapes of Qwen3.5 27B, in bf16 with its own output head. It
+# the shapes of Qwen3.5 27B, in bf16 with an untied output head. It
 # shares mammoth-1's prompt and readout.
 base = "qwen3.5-27b-bf16"
 name = "onejev-1.6-27b-bf16"

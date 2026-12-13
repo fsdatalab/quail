@@ -60,7 +60,6 @@ weight as a 4-bit floating-point number, with one FP8 scale for each group of
 Qwen3.8 27B: NVFP4 MLP weights and FP8 attention weights. It needs the FP4
 tensor cores of a B200.
 
-
 ## Models with limited functions
 
 | Model | `model` value | Supported AI functions |
@@ -90,9 +89,10 @@ weights. Set the token in `HF_TOKEN` before Quail loads the model.
 
 `gemma-4-31b-fp8` is
 [Red Hat's FP8 checkpoint](https://huggingface.co/RedHatAI/gemma-4-31B-it-FP8-dynamic)
-of Google's Gemma 4 31B. Quail reads text with Gemma 4. Gemma 4 cannot run
-`AI.EXTRACT` or `AI.EXTRACT_SPAN`: both copy the document's text by token,
-and Gemma 4's tokens do not keep the document's bytes.
+of Google's Gemma 4 31B. Quail reads only text with Gemma 4, and Gemma 4
+cannot run `AI.EXTRACT` or `AI.EXTRACT_SPAN`: both functions copy the
+document's text by token, and Gemma 4's tokens do not keep the document's
+bytes.
 
 Decision 2.0 Kai and the Qwen3 rerankers score supplied answers instead of
 writing text. Check their scores against labeled examples before choosing a
@@ -122,26 +122,31 @@ config = quail.EngineConfig(model="mammoth-1-bf16", device="h100-sxm")
 
 ### OneJev
 
-[OneJev 1.6](https://github.com/OmniJev/OneJev) is OmniJev's family of
-decision models: fine-tunes of Qwen3.5 0.8B, 4B, and 9B and of Qwen3.8 27B.
-OneJev 1.6 reads the prompt mammoth-1 reads and answers the same way, from the
-output head's logits of the option letters.
+OneJev 1.6 and OneJev 1.7g are OmniJev's decision models. Quail reads only
+text with OneJev; an image or a video needs a general-purpose model.
 
-OneJev 1.6 runs the causal mask, so documents with a shared beginning share
-KV, and every question about a document reads the document's saved KV. Quail
-reads text with OneJev; an image or a video needs a general-purpose model.
+[OneJev 1.6](https://github.com/OmniJev/OneJev) models are fine-tunes of
+Qwen3.5 0.8B, 4B, and 9B and of Qwen3.8 27B. OneJev 1.6 reads the same
+prompt as mammoth-1 and answers the same way, from the output head's logits
+of the option letters. OneJev 1.6 runs the causal mask instead of the
+two-block mask: each token reads only the tokens before it. Documents with a
+shared beginning therefore share KV, and every question about a document
+reads the document's saved KV.
 
 ```python
 config = quail.EngineConfig(model="onejev-1.6-4b-bf16", device="h100-sxm")
 ```
 
 OneJev 1.7g 31B is OmniJev's fine-tune of Gemma 4 31B. OmniJev publishes
-BF16 weights; Quail converts the linear weights to FP8 while loading them,
-and reads the option letters' logits under Gemma 4's cap.
+BF16 weights, and Quail converts the linear weights to FP8 while loading
+them. Gemma 4 caps each logit at 30 * tanh(logit / 30), and Quail reads the
+option letters' logits after the cap.
 
-OmniJev's own engine starts each OneJev 1.7g prompt with one header line
-for every question of a request. Quail leaves the header lines out and
-puts the document first:
+OmniJev's engine, Flide, starts each OneJev 1.7g prompt with header
+lines, one line for every question of a request. Quail leaves the header
+lines out and puts the document first, so Quail computes each document once,
+every question reads the document's saved KV, and documents with a shared
+beginning share KV. Quail sends the prompt:
 
 ```text
 <the document>
@@ -153,12 +158,11 @@ B. no: the statement is false / the answer is no
 Answer with one letter.
 ```
 
-Quail computes each document once, every question reads the document's
-saved KV, and documents with a shared beginning share KV. On 300 rows each
-of three labeled sets, accuracy without the header lines was within
-sampling noise of accuracy with them:
+Accuracy without the header lines stays within sampling noise of accuracy
+with the question's header line, on 300 rows of each of three labeled
+sets:
 
-| Labeled set | No header lines | The question's header line |
+| Labeled set | Without header lines | With the question's header line |
 | --- | --- | --- |
 | IMDB sentiment, 2 labels | 96.3% | 96.3% |
 | AG News topic, 4 labels | 91.7% | 92.3% |
@@ -179,9 +183,14 @@ Set `device` to the value for your GPU:
 | NVIDIA RTX PRO 6000 Blackwell Server Edition | `rtx-pro-6000-blackwell-server` | All supported models except `qwen3.8-27b-nvfp4`, mammoth-1, and elephant-1 |
 | NVIDIA L40S | `l40s` | Qwen3, Qwen3 rerankers, Decision 2.0 Kai, LFM2, and d1-2B |
 
-The L40S cannot run DiffusionGemma, Gemma 4, or the Qwen3.5, Qwen3.6, Qwen3.8, and Qwen4
-models because their attention kernel does not support the L40S. Quail also
-checks whether the selected model fits in GPU memory when it plans a query.
+The L40S cannot run DiffusionGemma, Gemma 4, OneJev, or the Qwen3.5, Qwen3.6,
+Qwen3.8, and Qwen4 models because their attention kernel does not support
+the L40S. Quail also checks whether the selected model fits in GPU memory
+when it plans a query.
+
+Choose a B200 for long documents with either 31B model, Gemma 4 or OneJev
+1.7g. An H100 holds about 40,000 tokens of KV beside the weights, and a B200
+holds about 158,000.
 
 ## Use more than one GPU
 

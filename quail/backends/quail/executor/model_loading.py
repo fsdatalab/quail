@@ -324,7 +324,8 @@ def load_model(model_name: str, revision: str | None = None, *,
     num_layers keeps only the first decoder layers after the load, for a
     spec that reads an intermediate layer's residual stream.
     quantize_fp8 quantizes a bf16 checkpoint's linear weights to fp8 as
-    they load; a checkpoint with a quantization config keeps its own.
+    they load; a checkpoint with a quantization config keeps the weights
+    it stores.
     """
     import os
     import tempfile
