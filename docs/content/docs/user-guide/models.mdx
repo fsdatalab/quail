@@ -62,23 +62,23 @@ tensor cores of a B200.
 
 ## Models with limited functions
 
-| Model | `model` value | Supported AI functions |
-| --- | --- | --- |
-| DiffusionGemma 26B-A4B | `diffusion-gemma-26b-a4b-fp8` | `AI.IF`, `AI.SCORE`, `AI.CLASSIFY` |
-| Gemma 4 31B | `gemma-4-31b-fp8` | `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, `AI.MAP` |
-| Decision 2.0 Kai 0.6B | `decision-2.0-kai-0.6b-bf16` | `AI.IF`, `AI.SCORE`, `AI.CLASSIFY` |
-| Base Labs mammoth-1 | `mammoth-1-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY`; H100 SXM and B200 only |
-| Base Labs elephant-1 | `elephant-1-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY`; H100 SXM and B200 only |
-| OneJev 1.6 0.8B | `onejev-1.6-0.8b-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY` |
-| OneJev 1.6 4B | `onejev-1.6-4b-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY` |
-| OneJev 1.6 9B | `onejev-1.6-9b-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY` |
-| OneJev 1.6 27B | `onejev-1.6-27b-bf16` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY` |
-| OneJev 1.7g 31B | `onejev-1.7g-31b-fp8` | `AI.IF` filters, `AI.SCORE`, `AI.CLASSIFY` |
-| Qwen3 Reranker 0.6B | `qwen3-reranker-0.6b-bf16` | `AI.SCORE` |
-| Qwen3 Reranker 4B | `qwen3-reranker-4b-bf16` | `AI.SCORE` |
-| d1-2B | `d1-2b-bf16` | `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, `AI.EXTRACT`, `AI.EXTRACT_SPAN` |
-| d1-2B | `d1-2b-fp8` | `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, `AI.EXTRACT`, `AI.EXTRACT_SPAN` |
-| Qwen3.5 2B Base with Qwen-Scope SAE | `qwen3.5-2b-sae-bf16` | `AI.SAE_FEATURES` |
+Find the functions your query calls, then choose a model with "yes" in
+each of their columns. The `AI.EXTRACT` column also covers `AI.EXTRACT_SPAN`.
+
+| Model | `model` value | `AI.IF` | `AI.SCORE` | `AI.CLASSIFY` | `AI.EXTRACT` | `AI.MAP` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Gemma 4 31B | `gemma-4-31b-fp8` | yes | yes | yes | no | yes |
+| d1-2B | `d1-2b-bf16`<br />`d1-2b-fp8` | yes | yes | yes | yes | no |
+| DiffusionGemma 26B-A4B | `diffusion-gemma-26b-a4b-fp8` | yes | yes | yes | no | no |
+| Decision 2.0 Kai 0.6B | `decision-2.0-kai-0.6b-bf16` | yes | yes | yes | no | no |
+| OneJev 1.6 | `onejev-1.6-0.8b-bf16`<br />`onejev-1.6-4b-bf16`<br />`onejev-1.6-9b-bf16`<br />`onejev-1.6-27b-bf16` | yes | yes | yes | no | no |
+| OneJev 1.7g 31B | `onejev-1.7g-31b-fp8` | yes | yes | yes | no | no |
+| Base Labs mammoth-1 | `mammoth-1-bf16` | filters only | yes | yes | no | no |
+| Base Labs elephant-1 | `elephant-1-bf16` | filters only | yes | yes | no | no |
+| Qwen3 Reranker | `qwen3-reranker-0.6b-bf16`<br />`qwen3-reranker-4b-bf16` | no | yes | no | no | no |
+
+`qwen3.5-2b-sae-bf16`, Qwen3.5 2B Base with the Qwen-Scope SAE, runs
+`AI.SAE_FEATURES` only.
 
 The d1-2B models run `AI.SCORE` over one table only. The FP8 d1-2B model
 converts the published BF16 weights to FP8 while loading them.
