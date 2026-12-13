@@ -87,10 +87,11 @@ The [SQL reference](https://fsdatalab.github.io/quail/docs/user-guide/sql)
 describes each function. The model decides which functions you can use;
 [Supported models and GPUs](https://fsdatalab.github.io/quail/docs/user-guide/models)
 lists the models and the GPU each one needs. They include Qwen3, Qwen3.5
-(4B, 9B, and 27B), Qwen3.6, Qwen3.8, and LFM2, and Base Labs' decision
-models mammoth-1 and elephant-1. mammoth-1 and elephant-1 are fine-tunes
-of Qwen3.5 27B and 9B, and run `AI.IF` filters, `AI.SCORE`, and
-`AI.CLASSIFY` on H100 and B200.
+(4B, 9B, and 27B), Qwen3.6, Qwen3.8, Gemma 4 31B, and LFM2. They also
+include decision models, which run only `AI.IF`, `AI.SCORE`, and
+`AI.CLASSIFY`: Base Labs' mammoth-1 and elephant-1, fine-tunes of Qwen3.5
+27B and 9B for H100 and B200, and OmniJev's OneJev 1.6 (0.8B, 4B, 9B, and
+27B) and OneJev 1.7g (31B).
 
 ## Quail Server
 

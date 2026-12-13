@@ -80,7 +80,7 @@ class LoadedGpu:
                                         and not spec.checkpoint_layers),
                                 num_layers=(spec.layers if spec.checkpoint_layers
                                             else None),
-                                quantize_fp8=(spec.arch == "lfm3"
+                                quantize_fp8=(spec.arch in ("lfm3", "gemma4")
                                               and spec.weight_precision == "fp8"))
         self.load_model_s = time.perf_counter() - t0
         self.weights_bytes = int(torch.cuda.memory_allocated())

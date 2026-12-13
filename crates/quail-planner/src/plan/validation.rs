@@ -199,33 +199,42 @@ fn score_refusal(found: &Operators, model: &ModelSpec) -> Option<Refusal> {
     None
 }
 
+pub(crate) fn extraction_refusal_reason(
+    model: &ModelSpec,
+    function: &str,
+) -> Result<Option<String>, CompileError> {
+    let named = repr_str(&model.name);
+    Ok(Some(
+        if model.role == "reranker" || model.role == "decision" || model.canvas_tokens != 0 {
+            format!("{function} decodes the model's next tokens, which {named} does not give")
+        } else if prompt_layout(&model.prompt_layout)?.read_end.is_some() {
+            if function == "AI.EXTRACT" {
+                return Ok(None);
+            }
+            format!("{function} writes text, and {named} answers only by scoring options")
+        } else if model.arch == "gemma4" && function != "AI.MAP" {
+            format!(
+                "{function} copies the document's text by token, and the tokens of {named} do \
+                 not keep the document's bytes"
+            )
+        } else {
+            return Ok(None);
+        },
+    ))
+}
+
 fn extraction_refusal(model: &ModelSpec, function: &str) -> Result<Option<Refusal>, CompileError> {
     let constraint = format!(
         "unsupported_{}_query",
         function.trim_start_matches("AI.").to_lowercase()
     );
-    let reason = if model.role == "reranker" || model.role == "decision" || model.canvas_tokens != 0
-    {
-        format!(
-            "{function} decodes the model's next tokens, which {} does not give",
-            repr_str(&model.name)
-        )
-    } else if prompt_layout(&model.prompt_layout)?.read_end.is_some() {
-        if function == "AI.EXTRACT" {
-            return Ok(None);
-        }
-        format!(
-            "{function} writes text, and {} answers only by scoring options",
-            repr_str(&model.name)
-        )
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(refusal(reason, &constraint)))
+    Ok(extraction_refusal_reason(model, function)?.map(|reason| refusal(reason, &constraint)))
 }
 
 fn attention_device_refusal(model: &ModelSpec, device: &DeviceSpec) -> Option<Refusal> {
-    if device.name != "l40s" || !["diffusion_gemma", "qwen3_5"].contains(&model.arch.as_str()) {
+    if device.name != "l40s"
+        || !["diffusion_gemma", "gemma4", "qwen3_5"].contains(&model.arch.as_str())
+    {
         return None;
     }
     Some(Refusal::new(

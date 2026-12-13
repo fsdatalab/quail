@@ -174,30 +174,11 @@ fn extraction_refusal(
     context: &PlanningContext,
     function: &str,
 ) -> Result<Option<Refusal>, CompileError> {
-    let model = &context.model;
-    let reason =
-        if matches!(model.role.as_str(), "reranker" | "decision") || model.canvas_tokens != 0 {
-            format!(
-                "{function} decodes the model's next tokens, which {} does not give",
-                py_repr(&model.name)
-            )
-        } else if prompt_layout(&model.prompt_layout)?.read_end.is_some() {
-            if function == "AI.EXTRACT" {
-                return Ok(None);
-            }
-            format!(
-                "{function} writes text, and {} answers only by scoring options",
-                py_repr(&model.name)
-            )
-        } else {
-            return Ok(None);
-        };
     let kind = function.trim_start_matches("AI.").to_lowercase();
-    Ok(refuse(
-        reason,
-        format!("unsupported_{kind}_query"),
-        "queries",
-    ))
+    Ok(
+        super::validation::extraction_refusal_reason(&context.model, function)?
+            .and_then(|reason| refuse(reason, format!("unsupported_{kind}_query"), "queries")),
+    )
 }
 
 fn refusal(

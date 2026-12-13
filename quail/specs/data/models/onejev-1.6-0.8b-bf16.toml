@@ -1,0 +1,42 @@
+# OmniJev's OneJev 1.6 0.8B: a full fine-tune of Qwen3.5 0.8B, bf16
+# weights under a float32 config, output head tied to the embedding.
+# Every fourth layer is attention (layers 3, 7, ..., 23); the other 18
+# are Gated DeltaNet. It shares mammoth-1's prompt and readout.
+base = "qwen3.5-4b-bf16"
+name = "onejev-1.6-0.8b-bf16"
+params = 498_057_216  # attention, Gated DeltaNet, and MLP
+                      # projections plus the convolution weights, from
+                      # the checkpoint's tensors; norms and the
+                      # embedding excluded
+layers = 24
+hidden = 1024
+num_q_heads = 8
+num_kv_heads = 2
+ffn_width = 7168  # gate_up output: 2 x 3584 intermediate
+hf_name = "OmniJev/OneJev1.6-0.8B"
+revision = "8125a8bede3b1ef65e179a14cf0d44c2bc5d2df4"
+w_mem_bytes = 1_528_862_000  # estimated, not measured: the
+                             # 1,504,786,048 bytes of the text tensors,
+                             # times the 1.016 that qwen3.5-4b-bf16
+                             # measured
+layer_kinds = [
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+]
+gdn_value_heads = 16
+# OneJev's qev/engine.py runs the causal mask, so documents share
+# prefix KV and each question reads its document's saved KV
+prompt_layout = "mammoth"
+# the system turn of qev/prompt.py in OneJev at 2fdf115
+turn_prefix = "<|im_start|>system\nApply the question to the state. Choose exactly one of the listed options. Respond with only its uppercase letter, with no explanation or reasoning.<|im_end|>\n<|im_start|>user\n"
+prompt_format = "qev-labels-v2"  # OneJev's PROMPT_VERSION
+role = "decision"
+# the output head's logits of the option letters at the prompt's last
+# row
+readout = "slot_lm"
+# reads text only: the worker loads no vision tower
+vision_mem_bytes = 0
