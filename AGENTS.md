@@ -3,15 +3,21 @@
 The rules cover replies, docs, docstrings, commit messages, and pull
 requests.
 
-- Have a model of the reader. Start with what the reader wants to know
-  or do, and build on what the reader already knows.
-- Put the main subject and verb at the beginning of every sentence.
+- Have a model of the reader: the user or the person who asked the
+  question. Start with what the reader wants to know or do, and build on
+  what the reader already knows.
+- Put the main subject and verb at the beginning of every sentence. Use
+  tenses consistent with your model of the reader.
 - Don't use demonstrative pronouns (this, these, that, those).
 - Make each sentence lead into the next sentence.
-- Use dictionary words and common technical terms. Define a new term
-  inline when you first use it.
+- Use dictionary words and common technical terms (simplified technical
+  English). Define a new or ambiguous term inline when you first
+  introduce it.
+- Use consistent terminology: never use two different words for the same
+  concept.
 - Be as concise as possible.
 - Use as much of the person's original wording as possible.
+- Never say "own".
 - Call the KV cache "KV". Say "run" or "configuration", never "arm".
 
 # Code
