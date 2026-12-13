@@ -381,7 +381,12 @@ def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
         )
 
         register_qwen4()
+    from quail.backends.quail.executor.attention import deep_gemm_supported
+
     args = {"dtype": "auto", "enforce_eager": True} | engine_args(model_path)
+    if (torch.cuda.is_available()
+            and not deep_gemm_supported(torch.cuda.get_device_capability())):
+        args["linear_backend"] = "triton"
     if max_batched_tokens is not None:
         args["max_num_batched_tokens"] = int(max_batched_tokens)
     if moe_backend is not None:

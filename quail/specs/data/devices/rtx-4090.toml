@@ -1,0 +1,11 @@
+name = "rtx-4090"
+mem_bytes = 24e9  # 24,564 MiB physical (23.52 GiB CUDA total); leaves ~1.9 GiB headroom at 0.95 pool
+hbm_bw = 1.008e12  # 384-bit GDDR6X at 21 Gbps
+fp8_flops = 0.3303e15  # dense FP8 with FP32 accumulate at 2520 MHz reference boost (Ada whitepaper)
+bf16_flops = 0.1652e15  # dense BF16 with FP32 accumulate at 2520 MHz reference boost (Ada whitepaper)
+fp32_flops = 82.6e12  # FP32 on the CUDA cores
+cuda_name = "GeForce RTX 4090"
+# Measured locally with mamf-finder on an RTX 4090 (480W limit, 2835 MHz boost):
+# FP8: 360 TFLOPS at 8192x8192x14336; BF16: 182 TFLOPS at 18944x13824x2048.
+mamf_fp8_flops = 360e12
+mamf_bf16_flops = 182e12

@@ -13,6 +13,7 @@ from quail.specs import (
     QWEN3_4B_FP8,
     QWEN3_5_4B_BF16,
     QWEN3_32B_FP8,
+    RTX_4090,
     RTX_PRO_6000_BLACKWELL_SERVER,
 )
 
@@ -65,6 +66,10 @@ def test_device_memory_budgets():
         assert budgets.arena_tokens(model, B200) > budgets.arena_tokens(model, H100_SXM)
         assert budgets.arena_tokens(model, L40S) < budgets.arena_tokens(model, H100_SXM)
     assert budgets.minimum_weight_gpus(QWEN3_32B_FP8, L40S) == 1
+    assert budgets.minimum_weight_gpus(QWEN3_32B_FP8, RTX_4090) > 1
+    assert budgets.arena_tokens(QWEN3_4B_FP8, RTX_4090) < budgets.arena_tokens(
+        QWEN3_4B_FP8, L40S)
+    assert budgets.chunk_budget(QWEN3_4B_FP8, RTX_4090) > 0
     # The int32 kernel index still caps 32B on H100 and B200. On L40S
     # the memory bound would spend the leftover on two activation
     # chunks, so the chunk shrinks until the arena holds that chunk.
