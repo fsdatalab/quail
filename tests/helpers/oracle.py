@@ -350,6 +350,7 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
     from quail.worker import worker_registry
 
     registry = None
+    extensions = None
     end = OracleEnd(_quail_native.WorkerEnd(path), oracle)
     gpu = None
     while (message := end.next()) is not None:
@@ -358,8 +359,14 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
                 end.described(json.dumps(description))
                 continue
             if message[0] == "boot":
+                boot_extensions = tuple(json.loads(message[1])["extensions"])
                 if registry is None:
-                    registry = worker_registry(json.loads(message[1])["extensions"])
+                    registry = worker_registry(boot_extensions)
+                    extensions = boot_extensions
+                elif boot_extensions != extensions:
+                    raise ValueError(
+                        f"worker booted with extensions {extensions!r}, "
+                        f"cannot switch to {boot_extensions!r}")
                 end.booted(json.dumps({"boot_s": 0.5, "kind": "warm"}))
                 continue
             if registry is None:

@@ -21,7 +21,8 @@ def worker_registry(extensions):
     """
     registry = built_in_registry()
     for module in extensions:
-        registry.load_extension(module)
+        if module not in registry.extension_modules:
+            registry.load_extension(module)
     return registry
 
 
@@ -33,8 +34,7 @@ def describe(config: dict) -> dict:
 
     Returns:
         The model's chat turn and prompt layout, the logical rules, the
-        tokenizer file, the planning settings, and the loaded extension
-        module names.
+        tokenizer file, and the planning settings.
 
     Raises:
         RefusalError: The backend refuses the configuration.

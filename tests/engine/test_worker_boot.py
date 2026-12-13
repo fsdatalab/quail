@@ -275,3 +275,11 @@ def test_quail_workers_replaces_workers_when_extensions_change(monkeypatch):
         assert len(created) == 2
     finally:
         worker._close_workers()
+
+
+def test_boot_worker_rejects_switching_extensions_on_a_live_worker():
+    state = worker.WorkerState(0, registry_of=lambda _extensions: object())
+    state.registry = object()
+    state.extensions = ("ext_a",)
+    with pytest.raises(ValueError, match="cannot switch"):
+        worker._boot_worker(state, {"extensions": ["ext_b"]})

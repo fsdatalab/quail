@@ -133,13 +133,7 @@ impl Executor {
         let rules: Vec<String> = serde_json::from_value(field("rules")).map_err(read)?;
         let tokenizer: String = serde_json::from_value(field("tokenizer_file")).map_err(read)?;
         let settings: Settings = serde_json::from_value(field("settings")).map_err(read)?;
-        let extensions: Vec<String> = described
-            .get("extensions")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(read)?
-            .unwrap_or_default();
+        let extensions: Vec<String> = serde_json::from_value(field("extensions")).map_err(read)?;
         let planner = match planner {
             Some(planner) => planner,
             None => Arc::new(

@@ -375,6 +375,7 @@ class WorkerState:
     registry_of: Any = None
     gpu: LoadedGpu | None = None
     registry: Any = None
+    extensions: tuple[str, ...] | None = None
 
 
 def main(path: str, gpu_index: int, registry_of, describe) -> None:
@@ -405,8 +406,14 @@ def main(path: str, gpu_index: int, registry_of, describe) -> None:
 
 def _boot_worker(state, setup) -> dict:
     """Prepare this worker's GPU for a plan; returns the boot record."""
+    extensions = tuple(setup["extensions"])
     if state.registry is None:
-        state.registry = state.registry_of(setup["extensions"])
+        state.registry = state.registry_of(extensions)
+        state.extensions = extensions
+    elif state.extensions is not None and extensions != state.extensions:
+        raise ValueError(
+            f"worker booted with extensions {state.extensions!r}, "
+            f"cannot switch to {extensions!r}")
     registry = state.registry
     spec = registry.model(setup["model"])
     gpu, state.gpu = state.gpu, None

@@ -143,11 +143,16 @@ def test_worker_loads_extension_modules_for_a_custom_model(monkeypatch):
 
     config = Path(__file__).parents[1] / "fixtures/qwen3_configs/qwen3-4b-fp8.json"
     spec = qwen3_spec("custom-qwen3-4b", "Example/Custom-Qwen3-4B", config=config)
-    module = types.ModuleType("test_custom_qwen3_extension")
-    module.register_quail_extension = lambda registry: registry.register_model(spec)
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    child = types.ModuleType("test_custom_qwen3_child_extension")
+    child.register_quail_extension = lambda registry: registry.register_model(spec)
+    parent = types.ModuleType("test_custom_qwen3_extension")
+    parent.register_quail_extension = (
+        lambda registry: registry.load_extension(child.__name__)
+    )
+    monkeypatch.setitem(sys.modules, child.__name__, child)
+    monkeypatch.setitem(sys.modules, parent.__name__, parent)
 
-    registry = ExtensionRegistry.with_built_ins().load_extension(module.__name__)
+    registry = ExtensionRegistry.with_built_ins().load_extension(parent.__name__)
     oracle = Oracle(filters={"d": {"keep": [True, False]}})
     with quail.Session(
         quail.EngineConfig(model=spec.name, device="h100-sxm"),
