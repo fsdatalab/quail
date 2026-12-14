@@ -1,6 +1,7 @@
 #!/bin/bash
 # Reproduce every number: fetch, build assets from train, then run each benchmark on test.
-# Per-trace methods use three worker processes; the fourth core runs the corpus and table jobs.
+# Per-trace methods use three worker processes; the fourth core runs the corpus jobs.
+# Needs: pip install zstandard pyppmd brotli pyarrow "pyiceberg[sql-sqlite]" huggingface_hub
 set -euo pipefail
 export TRACE_DATA=${TRACE_DATA:-data}
 mkdir -p "$TRACE_DATA/results" "$TRACE_DATA/logs"
@@ -20,9 +21,9 @@ for method in tracecodec-ppmd zstd-19 zstd-3 zstd-19-long ppmd-raw tracecodec-zs
   python bench.py "$method" >> "$TRACE_DATA/logs/bench.log" 2>&1
 done
 wait
+python history.py 20 >> "$TRACE_DATA/logs/history.log" 2>&1
+python fields.py >> "$TRACE_DATA/logs/fields.log" 2>&1
 for method in parquet-unsorted-3 parquet-unsorted-19 iceberg-sorted-19; do
   python bench_tables.py "$method" >> "$TRACE_DATA/logs/tables.log" 2>&1
 done
-python history.py 20 >> "$TRACE_DATA/logs/history.log" 2>&1
-python fields.py >> "$TRACE_DATA/logs/fields.log" 2>&1
 python report.py
