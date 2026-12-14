@@ -20,7 +20,6 @@ import pyarrow as pa
 from quail.backends.quail.executor import chunk as chunk_mod
 from quail.backends.quail.executor.arena import KVArena
 from quail.backends.quail.executor.models.base import ModelPipeline
-from quail.backends.quail.executor.pages import PageArena
 from quail.backends.quail.graph import (
     answer_region,
     payload_tables,
@@ -51,28 +50,6 @@ def named(case, check, *args, **options):
         raise AssertionError(f"{case}: {error}") from error
 
 
-def bare_arena(arena, pages):
-    """Give a tensor-free KVArena the accounting of a single-pool arena."""
-    arena.accounting = PageArena(pages, 16)
-    arena.sliding = None
-    arena.window = 0
-    arena.sliding_layers = frozenset()
-    arena.pinned = False
-    arena._rows = {}
-    arena._capacity_rows = {}
-    arena._stale_rows = set()
-    arena._sliding_rows = {}
-    arena._base = {}
-    arena._sliding_start = {}
-    arena._sequences = {}
-    arena._window_floor = {}
-    arena._trimmed = set()
-    arena._refresh_rows = lambda *args: None
-    arena.reset_stats()
-    arena.trace_files = []
-    return arena
-
-
 def cpu_staging(monkeypatch):
     """Stage packed chunks as plain CPU tensors; returns torch."""
     import torch
@@ -99,27 +76,6 @@ def fake_pipeline(**attributes):
     for name, value in attributes.items():
         setattr(pipeline, name, value)
     return pipeline
-
-
-def cpu_arena(pages):
-    arena = bare_arena(KVArena.__new__(KVArena), pages)
-
-    def allocate(key, tokens, capacity_tokens=None, base_tokens=None,
-                 sliding_tokens=None, borrow=None):
-        borrowed = (arena.accounting.shared_pages(*borrow) if borrow else ())
-        got = arena.accounting.alloc(key, tokens, capacity_tokens,
-                                     borrowed=borrowed)
-        if got is not None:
-            arena._rows[key] = None
-            arena._capacity_rows[key] = None
-            arena._base[key] = tokens if base_tokens is None else base_tokens
-            arena._sliding_start[key] = 0
-        return got
-
-    arena._alloc = allocate
-    return arena
-
-
 
 
 def fake_torch():
@@ -179,7 +135,7 @@ def fake_pack(torch, arena, specs, **kw):
             offset = int(ends[-1])
         meta["gdn"] = plan_phases(
             arena, groups, lambda name, values, dtype: np.asarray(values))
-    return SimpleNamespace(specs=specs, tokens=tokens, layout=[], temporary_handles=(),
+    return SimpleNamespace(specs=specs, tokens=tokens, layout=[],
                            fresh_keys=(), rows_per_answer=rows_per_answer,
                            meta=meta)
 

@@ -2,6 +2,7 @@
 
 import os
 import time
+from contextlib import ExitStack
 from functools import partial
 from itertools import groupby
 
@@ -62,28 +63,19 @@ def attention_path(pipeline, requested, default_attention="unified") -> str:
 
 
 def forward_chunk(pipeline, arena, chunk):
-    """Run the forward pass, then release the chunk's temporary pages.
-
-    The loop owns every page it hands the forward pass, so it frees the
-    temporaries whether the pass returns or raises.
-    """
-    try:
-        images = getattr(pipeline, "images", None)
-        if images:
-            chunk.rotary = images.rotary_positions(
-                chunk, getattr(arena, "answer_keys", ()))
-        rotary = getattr(chunk, "rotary", None)
-        if (pipeline.piecewise_graphs is not None
-                and (rotary is None or rotary.dim() == 1)):
-            out = pipeline.piecewise_graphs.forward(chunk)
-        else:
-            out = pipeline.forward_chunk(chunk)
-        arena.sample_memory(chunk.tokens, len(chunk.layout))
-        return out
-    finally:
-        handles, chunk.temporary_handles = chunk.temporary_handles, ()
-        for handle in handles:
-            arena.release(handle)
+    """Run the forward pass and sample KV use."""
+    images = getattr(pipeline, "images", None)
+    if images:
+        chunk.rotary = images.rotary_positions(
+            chunk, getattr(arena, "answer_keys", ()))
+    rotary = getattr(chunk, "rotary", None)
+    if (pipeline.piecewise_graphs is not None
+            and (rotary is None or rotary.dim() == 1)):
+        out = pipeline.piecewise_graphs.forward(chunk)
+    else:
+        out = pipeline.forward_chunk(chunk)
+    arena.sample_memory(chunk.tokens, len(chunk.layout))
+    return out
 
 
 class StageExecutor:
@@ -657,7 +649,7 @@ class StageExecutor:
                 max(self.prefix_lengths[a] + self.capacity_extra, length))
         return pages
 
-    def _build(self, chunk_groups, decode=None, replays=(), prefills=()):
+    def _build(self, chunk_groups, resources, decode=None, replays=(), prefills=()):
         """Pack a chunk and identify each entry's stage and answer row count.
 
         A chunked prefill piece writes prefix tokens start to end after
@@ -826,8 +818,8 @@ class StageExecutor:
                               write_suffix_tokens=len(ids), read_rows=[0], single=True))
         chunk = pack_chunk(
             self.torch, self.arena, specs, attention_mode=self.mode,
-            staging=self.staging, canvas=self.canvas, answer_row=self.answer_row,
-            decode=decode, mask=self.mask)
+            resources=resources, staging=self.staging, canvas=self.canvas,
+            answer_row=self.answer_row, decode=decode, mask=self.mask)
         for a, tokens in appended.items():
             self.appended[a] = tokens
         for a, start, end in replays:
@@ -1047,24 +1039,26 @@ class StageExecutor:
         started = time.perf_counter()
         reads = (None if self.decoder is None
                  else sum(self._decode_reads(self.decoder.read_tokens)))
-        chunk, entries, firsts = self._build(part, decode, replays, prefills)
-        self.pack_s += time.perf_counter() - started
-        if reads is not None:
-            reads = sum(self._decode_reads(self.decoder.read_tokens)) - reads
-        self._count_pass(part, chunk.tokens, decode, replays, reads, prefills)
-        self.tokens += chunk.tokens
-        self.pass_rows.append(chunk.tokens)
-        self.pass_started.append(started)
-        self.pass_decode_alone.append(
-            decode is not None and len(decode.positions) == chunk.tokens)
-        if decode is not None:
-            self.pass_decode_rows.append(len(decode.positions))
-        self.pass_queued.append(bool(self.sched.pending or self.sched.waiting))
-        if self.gpu_timing:
-            e0 = self.torch.cuda.Event(enable_timing=True)
-            e1 = self.torch.cuda.Event(enable_timing=True)
-            e0.record()
-        normed = forward_chunk(self.pipeline, self.arena, chunk)
+        with ExitStack() as resources:
+            chunk, entries, firsts = self._build(
+                part, resources, decode, replays, prefills)
+            self.pack_s += time.perf_counter() - started
+            if reads is not None:
+                reads = sum(self._decode_reads(self.decoder.read_tokens)) - reads
+            self._count_pass(part, chunk.tokens, decode, replays, reads, prefills)
+            self.tokens += chunk.tokens
+            self.pass_rows.append(chunk.tokens)
+            self.pass_started.append(started)
+            self.pass_decode_alone.append(
+                decode is not None and len(decode.positions) == chunk.tokens)
+            if decode is not None:
+                self.pass_decode_rows.append(len(decode.positions))
+            self.pass_queued.append(bool(self.sched.pending or self.sched.waiting))
+            if self.gpu_timing:
+                e0 = self.torch.cuda.Event(enable_timing=True)
+                e1 = self.torch.cuda.Event(enable_timing=True)
+                e0.record()
+            normed = forward_chunk(self.pipeline, self.arena, chunk)
         if self.gpu_timing:
             e1.record()
             by_stage = {}

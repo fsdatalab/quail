@@ -234,13 +234,14 @@ def _warm_row_classes(torch, arena, pipeline, attention_mode):
     prefix = list(range(10, 10 + cached))
     with ExitStack() as resources:
         for key in keys:
-            got = arena.acquire(key, cached + 1, tokens=cached)
+            got = arena.acquire(key, cached + 1, tokens=cached, extension=True)
             if got is None:
                 return
             resources.callback(arena.release, got[0])
         forward_chunk(pipeline, arena, pack_chunk(
             torch, arena, [dict(key=key, prefix=prefix, f=cached, suffixes=[[11]])
-                           for key in keys], attention_mode=attention_mode))
+                           for key in keys],
+            attention_mode=attention_mode, resources=resources))
         for n, m in ROW_CLASSES:
             groups = [dict(key=key, prefix=None, f=cached, suffixes=[[11]],
                            write_suffix_tokens=1, single=True)
@@ -255,7 +256,8 @@ def _warm_row_classes(torch, arena, pipeline, attention_mode):
                     groups.append(dict(key=filler, prefix=prefix[:n - m],
                                        f=n - m, suffixes=[]))
                 forward_chunk(pipeline, arena, pack_chunk(
-                    torch, arena, groups, attention_mode=attention_mode))
+                    torch, arena, groups, attention_mode=attention_mode,
+                    resources=batch))
 
 
 def warm_label_readout(torch, head):

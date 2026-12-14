@@ -122,7 +122,6 @@ class KVArena:
             self.conv_state = torch.zeros(
                 (num_state_slots, *self.conv_state_shape),
                 dtype=self.dtype, device=self.device)
-        self._rows = {}
         self._capacity_rows = {}
         self._stale_rows = set()
         self._sliding_rows = {}
@@ -156,41 +155,6 @@ class KVArena:
     def num_state_slots(self) -> int:
         return self.accounting.num_slots
 
-    def checkpoint_slot(self, key):
-        """The key's checkpoint slot, evicting retained keys to free one.
-
-        Returns None when live handles protect every remaining slot.
-        Evicting a retained key frees its KV pages and its slot
-        together.
-        """
-        slot = self.accounting.alloc_slot(key)
-        if slot is None:
-            self._evict_until(lambda: bool(self.accounting.free_slots))
-            slot = self.accounting.alloc_slot(key)
-        return slot
-
-    def has_checkpoint(self, key) -> bool:
-        return key in self.accounting.slots
-
-    def extension_slot(self, key):
-        """The key's second checkpoint slot, evicting retained keys to free one."""
-        slot = self.accounting.alloc_extension(key)
-        if slot is None:
-            self._evict_until(lambda: bool(self.accounting.free_slots))
-            slot = self.accounting.alloc_extension(key)
-        return slot
-
-    def share_slot(self, key, tokens: int):
-        """The slot for the key's state after `tokens` tokens, evicting if short.
-
-        Returns None when live handles protect every remaining slot.
-        """
-        slot = self.accounting.alloc_share(key, tokens)
-        if slot is None:
-            self._evict_until(lambda: bool(self.accounting.free_slots))
-            slot = self.accounting.alloc_share(key, tokens)
-        return slot
-
     def shared_state(self, key, tokens: int):
         """The slot holding the key's state after `tokens` tokens, or None.
 
@@ -200,10 +164,6 @@ class KVArena:
         if slot is None and self.accounting.slot_tokens.get(key) == tokens:
             slot = self.accounting.slots.get(key)
         return slot
-
-    def record_extension(self, key, tokens: int) -> None:
-        """Note that the key's second checkpoint covers `tokens` tokens."""
-        self.accounting.ext_tokens[key] = tokens
 
     def extension(self, key):
         """The key's second checkpoint as (slot, tokens), or None."""
@@ -348,7 +308,7 @@ class KVArena:
                 return None
         self._base[key] = tokens if base_tokens is None else base_tokens
         self._sliding_start[key] = start_s
-        self._refresh_rows(key, tokens)
+        self._refresh_rows(key)
         return pages
 
     def can_borrow(self, parent, shared: int) -> bool:
@@ -395,16 +355,13 @@ class KVArena:
                 + np.arange(self.page_tokens, dtype=np.int64))
         return self.torch.from_numpy(rows.reshape(-1)[:tokens])
 
-    def _refresh_rows(self, key, logical_tokens=None):
+    def _refresh_rows(self, key):
         self._stale_rows.discard(key)
-        logical = (self.accounting.tokens[key]
-                   if logical_tokens is None else logical_tokens)
         capacity = len(self.accounting.table_pages(key)) * self.page_tokens
         cap = self._capacity_rows.get(key)
         if cap is None or cap.numel() != capacity:
             cap = self._page_rows(self.accounting, key, capacity)
         self._capacity_rows[key] = cap
-        self._rows[key] = cap[:logical]
         if self.sliding is not None:
             capacity_s = len(self.sliding.table_pages(key)) * self.page_tokens
             self._sliding_rows[key] = self._page_rows(self.sliding, key, capacity_s)
@@ -419,7 +376,7 @@ class KVArena:
         self.accounting.rewind(key, tokens)
         if self.sliding is not None:
             self.sliding.rewind(key, tokens - self._sliding_start[key])
-        self._refresh_rows(key, tokens)
+        self._refresh_rows(key)
         self.accounting.drop_extension(key)
         self.accounting.retain(key, priority)
         cap = self.accounting.retention_cap_pages
@@ -588,17 +545,12 @@ class KVArena:
             need = self.pages_needed(capacity) - len(borrowed)
             need_s = (self.pages_needed(capacity - start_s) - len(borrowed_s)
                       if self.has_sliding else 0)
-        slots = 0
-        if self.num_state_slots:
-            share_points = tuple(dict.fromkeys(share_points))
-            slots = (int(key not in accounting.slots)
-                     + int(extension and key not in accounting.ext_slots)
-                     + sum((key, point) not in accounting.share_slots
-                           for point in share_points))
+        slots = (accounting.missing_slots(key, extension, share_points)
+                 if self.num_state_slots else ())
 
         def available():
             return (accounting.free_pages >= need
-                    and len(accounting.free_slots) >= slots
+                    and len(accounting.free_slots) >= len(slots)
                     and (self.sliding is None
                          or self.sliding.free_pages >= need_s))
 
@@ -614,12 +566,8 @@ class KVArena:
             self._grow(key, capacity)
         elif self._alloc(key, tokens, capacity, borrow=borrow) is None:
             return None
-        if self.num_state_slots:
-            accounting.alloc_slot(key)
-            if extension:
-                accounting.alloc_extension(key)
-            for point in share_points:
-                accounting.alloc_share(key, point)
+        for pool, point in slots:
+            pool[point] = accounting.free_slots.pop()
         writer = self._handle(key)
         if parent is not None and handle.writer:
             reader, _ = self.acquire(handle.key, shared=shared)
@@ -673,7 +621,6 @@ class KVArena:
     def _free_key(self, key):
         self._window_floor.pop(key, None)
         self._trimmed.discard(key)
-        self._rows.pop(key)
         self._capacity_rows.pop(key)
         self._stale_rows.discard(key)
         self._sliding_rows.pop(key, None)

@@ -114,7 +114,7 @@ def quail(prompts, stock_rows, request):
     Built after the stock rows so the two model copies never share
     the GPU.
     """
-    from functools import partial
+    from contextlib import ExitStack
 
     from quail.backends.quail.executor.arena import KVArena
     from quail.backends.quail.executor.chunk import pack_chunk
@@ -140,6 +140,8 @@ def quail(prompts, stock_rows, request):
                     sliding_window=spec.sliding_window,
                     num_sliding_pages=num_pages)
     pipeline = build_pipeline(spec, model, arena)
+    resources = ExitStack()
+    request.addfinalizer(resources.close)
     groups = []
     for index, ids in enumerate(prompts):
         key = ("review", index)
@@ -147,12 +149,11 @@ def quail(prompts, stock_rows, request):
         # kept document prefix
         split = len(ids) - 8
         handle, _ = arena.acquire(key, len(ids), tokens=split)
-        request.addfinalizer(partial(arena.release, handle))
+        resources.callback(arena.release, handle)
         groups.append(dict(key=key, prefix=ids[:split], f=split,
                            suffixes=[ids[split:]]))
-    chunk = pack_chunk(torch, arena, groups, attention_mode="unified")
-    for handle in chunk.temporary_handles:
-        request.addfinalizer(partial(arena.release, handle))
+    chunk = pack_chunk(torch, arena, groups, resources=resources,
+                       attention_mode="unified")
     with torch.inference_mode():
         hidden = pipeline.backbone_rows(chunk).float().cpu()
     rows, offset = [], 0

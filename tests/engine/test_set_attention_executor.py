@@ -268,11 +268,11 @@ def test_a_pass_group_asks_only_the_rows_a_precondition_of_its_members_accepts()
 
 def test_a_later_step_asks_only_the_documents_the_step_before_kept(monkeypatch):
     from helpers.fakes import (
-        cpu_arena,
         fake_pack,
         fake_pipeline,
         fake_readout,
         fake_torch,
+        plain_arena,
     )
 
     from quail.backends.quail.executor import chunk
@@ -294,7 +294,7 @@ def test_a_later_step_asks_only_the_documents_the_step_before_kept(monkeypatch):
     state = SimpleNamespace(
         torch=fake_torch(), chunk_tokens=8, gpu_timing=False,
         loaded_model=SimpleNamespace(
-            arena=cpu_arena(64), input_staging=None,
+            arena=plain_arena(64), input_staging=None,
             pipeline=fake_pipeline(whole_sequences=True,
                                    forward_chunk=forward_chunk)))
     readout = fake_readout()

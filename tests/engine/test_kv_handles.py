@@ -1,7 +1,40 @@
 """Sequence lifetimes at the GPU page and recurrent checkpoint boundary."""
 
 import pytest
-from helpers.kv_checker import Setup, make_arena
+from helpers.fakes import cpu_staging, fake_readout
+from helpers.kv_checker import Run, Setup, chain, make_arena
+
+from quail.backends.quail.executor import chunk
+from quail.backends.quail.executor.stage_executor import StageExecutor
+from quail.backends.quail.executor.stages import Stage
+
+
+def test_prefill_resumes_from_a_shared_checkpoint_at_a_chunk_boundary(monkeypatch):
+    cpu_staging(monkeypatch)
+    documents = [[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 7, 8]]
+    run = Run(Setup("unified", budget=4, page_tokens=4, state_slots=5),
+              {chain(document + [9]): i for i, document in enumerate(documents)})
+    stage = Stage(suffixes=[[9]], readout=fake_readout())
+    every, _, fresh = StageExecutor(
+        run.torch, run.arena, run.pipeline, [stage], documents, run.setup.budget,
+        prefix_tree=run.tree(documents), attention_mode="unified").run()
+    assert every == [{0: [0], 1: [1]}]
+    assert fresh == 10
+
+
+def test_a_failed_upload_releases_temporary_suffix_pages(monkeypatch):
+    cpu_staging(monkeypatch)
+
+    def fail(*args, **kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(chunk, "_staged_token_parts", fail)
+    run = Run(Setup("unified", pages=5, page_tokens=4), {})
+    stage = Stage(suffixes=[[1], [2]], readout=fake_readout())
+    with pytest.raises(MemoryError):
+        StageExecutor(run.torch, run.arena, run.pipeline, [stage], [[3, 4]], 8,
+                      attention_mode="unified").run()
+    assert run.arena.free_pages == run.arena.num_pages
 
 
 def test_dropping_a_queued_reader_makes_a_retained_prefix_evictable():
