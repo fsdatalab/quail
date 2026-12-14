@@ -10,10 +10,8 @@ Adapted from vllm-project/vllm@937ab3837e (PR #71659):
 - vllm/models/qwen4_exp/nvidia/qsa.py
 - vllm/models/qwen4_exp/nvidia/hyperconnection.py
 
-Loads Qwen/Qwen4-35B-A3B and Qwen/Qwen4-35B-A3B-FP8 through vLLM 0.29's
-weight loader, keeping the 20B PLE N-gram embedding table in pinned CPU
-memory (mapped for CUDA UVA reads) so GPU-resident weights stay ~39.7 GB
-in FP8 and fit comfortably on a single 80 GB H100.
+Quail keeps the n-gram embedding table in pinned CPU memory for CUDA
+reads with BF16, FP8, and mixed NVFP4 checkpoints.
 
 Delete this package once Quail bumps vLLM to a release containing PR #71659.
 """
@@ -37,6 +35,9 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
@@ -91,6 +92,8 @@ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
 
 
 def _is_ple_fp8(quant_config, prefix: str) -> bool:
+    if isinstance(quant_config, ModelOptMixedPrecisionConfig):
+        return quant_config._resolve_quant_algo(prefix) == "FP8"
     if not isinstance(quant_config, Fp8Config):
         return False
     if not quant_config.is_checkpoint_fp8_serialized:
@@ -459,7 +462,7 @@ class Qwen4MoeQSAAttention(nn.Module):
 
 
 class Qwen4MoeSparseMoeBlock(nn.Module):
-    """Routed FP8 MoE experts plus a BF16 gated shared expert."""
+    """Routed MoE experts plus a BF16 gated shared expert."""
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()

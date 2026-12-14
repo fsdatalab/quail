@@ -110,6 +110,16 @@ def test_padding_never_reaches_attention_and_buckets_share_the_largest_buckets_r
         PiecewiseBuffers(model, 9, device="cpu", storage=largest)
 
 
+def test_a_smaller_replay_clears_writes_beyond_its_bucket():
+    model = pipeline()
+    large = PiecewiseBuffers(model, 8, device="cpu")
+    small = PiecewiseBuffers(model, 2, device="cpu", storage=large)
+    large.copy(chunk(8))
+    small.copy(chunk(2))
+    large.copy(chunk(5))
+    assert large.writes.meta["dst"].tolist() == [0, 1, 2, 3, 4, -1, -1, -1]
+
+
 def test_captured_kv_mappings_mask_padding_and_keep_partial_page_order():
     from quail.backends.quail.executor.attention import Engine
 

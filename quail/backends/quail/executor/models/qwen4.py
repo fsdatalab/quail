@@ -335,7 +335,7 @@ class Qwen4Pipeline(ModelPipeline):
         if self._is_blackwell:
             self._fuse_gdn_in_weights()
         if spec.experts:
-            init_moe_workspace()
+            self._reserve_expert_workspace()
             self.warm_tokens += (4096, 8192, 16384)
             self.warm_row_classes = True
         self.max_chunk_tokens = kernel_index_cap(spec)
@@ -351,6 +351,19 @@ class Qwen4Pipeline(ModelPipeline):
         self.qsa_compressed_k = []
         self._qsa_primts_workspace = {}
         self._qsa_select_workspace = {}
+
+    def _reserve_expert_workspace(self):
+        """Size the shared expert workspace before CUDA graphs capture its address."""
+        import torch
+        from vllm.v1.worker.workspace import current_workspace_manager
+
+        init_moe_workspace()
+        tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+        with torch.inference_mode(), self.forward_context(tokens):
+            x = torch.zeros((tokens, self.spec.hidden),
+                            dtype=torch.bfloat16, device="cuda")
+            self.layers[0].mlp.experts(hidden_states=x, router_logits=x)
+        current_workspace_manager().lock()
 
     def _detect_device_arch(self) -> None:
         import torch
