@@ -45,7 +45,7 @@ def lines_of_code(name):
 
 
 def code_size(method):
-    for prefix, files in CODE.items():
+    for prefix, files in sorted(CODE.items(), key=lambda item: -len(item[0])):
         if method.startswith(prefix):
             return sum(lines_of_code(name) for name in files) or 1
     return 1
@@ -165,6 +165,30 @@ def main():
         print(
             f"\n{row['method']}: Parquet data {row['data_bytes']:,} bytes, metadata {row['metadata_bytes']:,} bytes"
         )
+
+    files = glob.glob(
+        f"{corpus.RESULTS}/tables/iceberg-sorted-19/**/data/**/*.parquet",
+        recursive=True,
+    )
+    if files:
+        import pyarrow.parquet as pq
+
+        columns, num_rows = collections.Counter(), 0
+        for name in files:
+            meta = pq.ParquetFile(name).metadata
+            num_rows += meta.num_rows
+            for group in range(meta.num_row_groups):
+                for index in range(meta.num_columns):
+                    chunk = meta.row_group(group).column(index)
+                    columns[chunk.path_in_schema] += chunk.total_compressed_size
+        total = sum(columns.values())
+        print(f"\nIceberg data files: {len(files)} files, {num_rows:,} rows")
+        print("\n| column | compressed bytes | share | bits per row |")
+        print("|---|---|---|---|")
+        for column, size in columns.most_common():
+            print(
+                f"| {column} | {size:,} | {size / total:.2%} | {size * 8 / num_rows:.1f} |"
+            )
 
     path = f"{corpus.RESULTS}/fields.json"
     if os.path.exists(path):

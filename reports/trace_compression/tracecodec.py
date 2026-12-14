@@ -215,7 +215,7 @@ def decompress(blob):
 
 
 def build_cluster(traces):
-    """Return (shared lines, signature lines) of one cluster.
+    """Return (zstd-compressed shared lines, signature lines) of one cluster.
 
     Args:
         traces: a function that returns an iterator over the raw traces; it runs twice.
@@ -246,7 +246,10 @@ def build_cluster(traces):
                 size += len(line) + 1
         if size > CLUSTER_BYTES:
             break
-    return lines, signature
+    packed = zstandard.ZstdCompressor(compression_params=ZSTD).compress(
+        b"\n".join(lines)
+    )
+    return packed, signature
 
 
 def save_assets(directory, clusters):
@@ -256,10 +259,9 @@ def save_assets(directory, clusters):
         line for _, signature in clusters for line in set(signature)
     )
     router = bytearray()
-    compressor = zstandard.ZstdCompressor(compression_params=ZSTD)
-    for number, (lines, signature) in enumerate(clusters, start=1):
+    for number, (packed, signature) in enumerate(clusters, start=1):
         with open(os.path.join(directory, f"{number}.lines.zst"), "wb") as out:
-            out.write(compressor.compress(b"\n".join(lines)))
+            out.write(packed)
         for line in signature:
             if owners[line] == 1:
                 router += zlib.crc32(line).to_bytes(4, "little") + number.to_bytes(
