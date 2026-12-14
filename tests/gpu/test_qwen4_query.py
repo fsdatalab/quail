@@ -8,11 +8,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(),
                                 reason="needs a CUDA device")
 
 
-def test_qwen4_classifies_a_document_across_a_full_chunk_and_a_replay():
+@pytest.mark.parametrize("model", ["qwen4-35b-a3b-fp8", "qwen4-35b-a3b-nvfp4"])
+def test_qwen4_classifies_a_document_across_a_full_chunk_and_a_replay(model):
     import quail
 
     device = "b200" if torch.cuda.get_device_capability()[0] == 10 else "h100-sxm"
-    config = quail.EngineConfig(model="qwen4-35b-a3b-fp8", device=device)
+    if model.endswith("-nvfp4") and device != "b200":
+        pytest.skip("NVFP4 needs a B200")
+    config = quail.EngineConfig(model=model, device=device)
     body = " paper" * 33150 + "\nThe final color is blue."
     table = pa.table({"id": [1], "body": [body]})
     with quail.Session(config) as session:
