@@ -25,12 +25,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PER_TRACE = (
     "tracecodec-ppmd,tracecodec-zstd,tracecodec-ppmd-no-assets,ppmd-raw,shred-ppmd,"
     "shred-zstd,zstd-3,zstd-19,zstd-19-long,zstd-19-dict-112k,zstd-19-dict-1m,"
-    "zstd-19-dict-4m,xz-9e,brotli-11"
+    "zstd-19-dict-4m,xz-9e,brotli-11,tracecodec-ppmd-small-assets"
 )
 LONG = (
     "corpus:concat-zstd-3,corpus:concat-zstd-19-long,corpus:concat-xz-9e,"
-    "corpus:sorted-zstd-19-long,corpus:tracecodec-corpus,"
-    "corpus:tracecodec-corpus-assets,table:parquet-unsorted-3,"
+    "corpus:sorted-zstd-19-long,corpus:sorted-zstd-3-long,corpus:sorted-zstd-19-w31,"
+    "corpus:frames-zstd-19-long,corpus:tracecodec-corpus,corpus:tracecodec-corpus-zstd,"
+    "corpus:tracecodec-corpus-assets,corpus:shred-corpus-zstd,table:parquet-unsorted-3,"
     "table:parquet-unsorted-19,table:iceberg-sorted-19,table:vortex-unsorted-default,"
     "table:vortex-unsorted-compact,table:vortex-sorted-compact,history,fields"
 )
