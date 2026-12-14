@@ -78,11 +78,9 @@ FROM conversations c
 JOIN tool_questions q
   ON c.id = q.conversation_id
  AND AI.IF(
-     PROMPT(
-         'Using the compaction state in DOCUMENT {0}, evaluate whether
-          the retention statement in DOCUMENT {1} is true.',
-         c.state, q.statement
-     )
+     c.state, q.statement,
+     'Using the compaction state in DOCUMENT {0}, evaluate whether
+      the retention statement in DOCUMENT {1} is true.'
  )
 """
 

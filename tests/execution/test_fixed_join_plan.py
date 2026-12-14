@@ -129,10 +129,10 @@ def test_fev9_executes_bound_join_nodes_without_the_optimizer(
         assert result.to_pylist() == ([] if empty else FEV9_ROWS), case
 
 
-TOPIC_CALL = ("AI.CLASSIFY(PROMPT('What is {0} about?', c.claim), "
-              "['science', 'sport'])")
+TOPIC_CALL = ("AI.CLASSIFY(c.claim, ['science', 'sport'], "
+              "{'task_description': 'What is it about?'})")
 TOPIC_SQL = f"{TOPIC_CALL} AS topic"
-PLAUSIBLE_SQL = ("AI_FILTER(PROMPT('Is {0} plausible?', c.claim), "
+PLAUSIBLE_SQL = ("AI_FILTER(c.claim, 'Is it plausible?', "
                  "{'selectivity': 0.9})")
 
 
@@ -157,7 +157,7 @@ def test_classification_runs_beside_filters_and_joins(monkeypatch):
         query = session.sql(f"""
             SELECT c.id, e.id, {TOPIC_SQL} FROM claims c
             JOIN evidence e
-              ON AI_FILTER(PROMPT('Does {{1}} support {{0}}?', c.claim, e.text),
+              ON AI_FILTER(c.claim, e.text, 'Does {{1}} support {{0}}?',
                            {{'selectivity': 0.5}})
             WHERE {PLAUSIBLE_SQL}
               AND HINT({TOPIC_CALL} IN ('science'), {{'selectivity': 0.5}})

@@ -71,9 +71,7 @@ impl Binder {
 
     pub(crate) fn bind_condition(&mut self, term: &Expr) -> Result<ValueExpression, CompileError> {
         let read = self.answer_refs(term)?;
-        if contains(&read, |inner| {
-            crate::is_ai_call(inner) || is_call(inner, "prompt")
-        }) {
+        if contains(&read, crate::is_ai_call) {
             return unsupported("DataFusion must evaluate this expression of a model result.");
         }
         self.computed(&read)

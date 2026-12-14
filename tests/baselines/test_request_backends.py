@@ -33,13 +33,13 @@ DOCS = {"id": ["a", "b"], "body": ["one", "two"]}
 MATCHED_NOTES_SQL = """
     FROM documents d
     JOIN notes n
-      ON d.key = n.key AND AI_FILTER(PROMPT('{0} matches {1}', d.body, n.text))
+      ON d.key = n.key AND AI_FILTER(d.body, n.text, '{0} matches {1}')
 """
 
 
 def _filter_query(session):
     return session.sql(
-        "SELECT d.id FROM documents d WHERE AI_FILTER(PROMPT('useful {0}', d.body))")
+        "SELECT d.id FROM documents d WHERE AI_FILTER(d.body, 'useful')")
 
 
 def test_request_backends_plan_validate_and_execute(monkeypatch):
@@ -99,8 +99,8 @@ def test_request_backends_plan_validate_and_execute(monkeypatch):
     # aliases before the label column; the join kept no pair here
     boot["client"] = _JoinedClient()
     query = session.sql(
-        "SELECT d.id, n.id, AI.CLASSIFY(PROMPT('{0} about {1}', d.body, n.text), "
-        f"['a', 'b']) AS kind {MATCHED_NOTES_SQL}")
+        "SELECT d.id, n.id, AI.CLASSIFY(d.body, n.text, ['a', 'b'], "
+        f"{{'task_description': '{{0}} about {{1}}'}}) AS kind {MATCHED_NOTES_SQL}")
     result = _run_stock_vllm(session, query)
     labels = result.answer_tables["classifies"]["kind"]
     assert labels.column_names == ["d", "n", "kind"]

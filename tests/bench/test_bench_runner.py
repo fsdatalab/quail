@@ -15,7 +15,7 @@ from bench.quailb import (
     register_tables,
     run_output,
 )
-from bench.substrait import sql_string
+from bench.substrait import instruction, sql_string
 from quail.api.config import EngineConfig
 from quail.api.execute import execute_query
 from quail.catalog import DocumentProvider
@@ -87,9 +87,9 @@ def _query(sess):
     return sess.sql(f"""
         SELECT r.id, a.id FROM reviews r
         JOIN aspects a
-          ON AI_FILTER(PROMPT({sql_string(DISCUSS_ASPECT)}, r.body, a.aspect),
+          ON AI_FILTER(r.body, a.aspect, {sql_string(DISCUSS_ASPECT)},
                        {{'anchor': 'r'}})
-        WHERE AI_FILTER(PROMPT({sql_string(F1)}, r.body))
+        WHERE AI_FILTER(r.body, {sql_string(instruction(F1))})
     """)
 
 
@@ -383,7 +383,7 @@ def test_sec_queries_read_their_own_directory_as_engines_see_the_filings(tmp_pat
     with quail.Session(_config("quail"), tokenizer=TOKENIZER) as sess:
         register_tables(sess, tmp_path)
         query = sess.sql("SELECT f.id FROM sec_filings f WHERE f.text_chars = 14 "
-                         "AND AI_FILTER(PROMPT('Is {0} a contract?', f.text))")
+                         "AND AI_FILTER(f.text, 'Is it a contract?')")
         assert not isinstance(query.plan(), Refusal)
 
 

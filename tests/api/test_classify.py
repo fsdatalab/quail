@@ -24,18 +24,19 @@ DOCUMENTS = pa.table({"id": ["d0", "d1", "d2"],
                       "body": ["where is my refund", "love it", "hmm"]})
 ASPECTS = pa.table({"id": ["a0", "a1"], "aspect": ["price", "size"]})
 
-TOPIC = ("AI.CLASSIFY(PROMPT('Which topic? {0}', d.body), "
-         "ARRAY['refund', 'shipping', 'praise']")
-KIND = ("AI.CLASSIFY(PROMPT('Which kind? {0}', d.body), "
-        "ARRAY['complaint', 'question']")
+# each call is open inside its options, for a test to add an option
+TOPIC = ("AI.CLASSIFY(d.body, ARRAY['refund', 'shipping', 'praise'], "
+         "{'task_description': 'Which topic?'")
+KIND = ("AI.CLASSIFY(d.body, ARRAY['complaint', 'question'], "
+        "{'task_description': 'Which kind?'")
 CALLS = {"topic": TOPIC, "kind": KIND}
-STANCE = ("AI.CLASSIFY(PROMPT('What does DOCUMENT {0} say about "
-          "DOCUMENT {1}?', d.body, a.aspect), ARRAY['praise', 'complaint'])")
-MENTIONS = "AI_FILTER(PROMPT('Does {0} mention {1}?', d.body, a.aspect))"
+STANCE = ("AI.CLASSIFY(d.body, a.aspect, ARRAY['praise', 'complaint'], "
+          "{'task_description': 'What does DOCUMENT {0} say about DOCUMENT {1}?'})")
+MENTIONS = "AI_FILTER(d.body, a.aspect, 'Does {0} mention {1}?')"
 # the transcripts name a prompt by text its question holds whole
-PAIR_STANCE = ("AI.CLASSIFY(PROMPT('Stance? {0} {1}', d.body, a.aspect), "
-               "ARRAY['praise', 'complaint'])")
-PAIR_MENTIONS = "AI_FILTER(PROMPT('Mentions? {0} {1}', d.body, a.aspect))"
+PAIR_STANCE = ("AI.CLASSIFY(d.body, a.aspect, ARRAY['praise', 'complaint'], "
+               "{'task_description': 'Stance? {0} {1}'})")
+PAIR_MENTIONS = "AI_FILTER(d.body, a.aspect, 'Mentions? {0} {1}')"
 
 
 @pytest.fixture()
@@ -53,12 +54,12 @@ def session():
 def _label_test(name, accepted):
     """A WHERE test that the label `name` is in `accepted`, at selectivity 0.5."""
     labels = ", ".join(f"'{label}'" for label in accepted)
-    return f"{CALLS[name]}, {{'selectivity': 0.5}}) IN ({labels})"
+    return f"{CALLS[name]}, 'selectivity': 0.5}}) IN ({labels})"
 
 
 def _classify_then_filter(*tests):
     where = " AND ".join(_label_test(name, accepted) for name, accepted in tests)
-    return (f"SELECT d.id, {TOPIC}) AS topic, {KIND}) AS kind "
+    return (f"SELECT d.id, {TOPIC}}}) AS topic, {KIND}}}) AS kind "
             f"FROM documents d WHERE {where}")
 
 
@@ -96,7 +97,7 @@ def _transcript(*queries, columns=(), answers=None) -> str:
 
 
 def test_a_classification_returns_and_tests_its_labels():
-    call = TOPIC + ")"
+    call = TOPIC + "})"
     unnamed = f"SELECT d.id, {call} FROM documents d"
     assert_transcript(_transcript(
         f"SELECT d.id, {call} AS topic FROM documents d "
@@ -109,96 +110,104 @@ def test_a_classification_returns_and_tests_its_labels():
         f"SELECT d.id FROM documents d WHERE 'refund' = {call}",
         # DataFusion owns SQL coercion: numeric labels compare to numbers
         "SELECT d.id FROM documents d WHERE "
-        "AI.CLASSIFY(PROMPT('Number {0}', d.body), ['1', '2']) IN (1)",
+        "AI.CLASSIFY(d.body, ['1', '2'], {'task_description': 'Number'}) IN (1)",
         # plain tests of a label read the one classification its
         # membership test uses
         "SELECT d.id FROM documents d WHERE "
-        "AI.CLASSIFY(PROMPT('Topic? {0}', d.body), ARRAY['a', 'b']) IN ('a', 'b') "
-        "AND AI.CLASSIFY(PROMPT('Topic? {0}', d.body), ARRAY['a', 'b']) < 'b' "
-        "AND AI.CLASSIFY(PROMPT('Topic? {0}', d.body), ARRAY['a', 'b']) "
+        "AI.CLASSIFY(d.body, ARRAY['a', 'b'], {'task_description': 'Topic?'}) IN "
+        "('a', 'b') "
+        "AND AI.CLASSIFY(d.body, ARRAY['a', 'b'], {'task_description': 'Topic?'}) < "
+        "'b' "
+        "AND AI.CLASSIFY(d.body, ARRAY['a', 'b'], {'task_description': 'Topic?'}) "
         "IS NOT NULL",
         columns=(unnamed,)), """\
---- SELECT d.id, AI.CLASSIFY(PROMPT('Which topic? {0}', d.body), ARRAY['refund',
-    'shipping', 'praise']) AS topic FROM documents d WHERE AI.CLASSIFY(PROMPT('Which
-    topic? {0}', d.body), ARRAY['refund', 'shipping', 'praise'], {'selectivity': 0.5})
-    IN ('refund', 'shipping') ---
+--- SELECT d.id, AI.CLASSIFY(d.body, ARRAY['refund', 'shipping', 'praise'],
+    {'task_description': 'Which topic?'}) AS topic FROM documents d WHERE
+    AI.CLASSIFY(d.body, ARRAY['refund', 'shipping', 'praise'], {'task_description':
+    'Which topic?', 'selectivity': 0.5}) IN ('refund', 'shipping') ---
 plan
-  topic = ai_classify('Which topic? {0}', d.body, make_array('refund', 'shipping',
-      'praise')), inline_predicate: topic = 'refund' OR topic = 'shipping'
+  topic = ai_classify(d.body, make_array('refund', 'shipping', 'praise'),
+      named_struct('task_description', 'Which topic?')), inline_predicate: topic =
+      'refund' OR topic = 'shipping'
 asked 3 of 3
-  'Which topic? {0}': d0 'refund', d1 'praise', d2 'praise'
+  'Which topic?': d0 'refund', d1 'praise', d2 'praise'
 rows 1
   d0, 'refund'
 
---- SELECT d.id, AI.CLASSIFY(PROMPT('Which topic? {0}', d.body), ARRAY['refund',
-    'shipping', 'praise']) AS topic FROM documents d ---
+--- SELECT d.id, AI.CLASSIFY(d.body, ARRAY['refund', 'shipping', 'praise'],
+    {'task_description': 'Which topic?'}) AS topic FROM documents d ---
 plan
-  topic = ai_classify('Which topic? {0}', d.body, make_array('refund', 'shipping',
-      'praise'))
+  topic = ai_classify(d.body, make_array('refund', 'shipping', 'praise'),
+      named_struct('task_description', 'Which topic?'))
 asked 3 of 3
-  'Which topic? {0}': d0 'refund', d1 'praise', d2 'praise'
+  'Which topic?': d0 'refund', d1 'praise', d2 'praise'
 rows 3
   d0, 'refund'
   d1, 'praise'
   d2, 'praise'
 
---- SELECT d.id, AI.CLASSIFY(PROMPT('Which topic? {0}', d.body), ARRAY['refund',
-    'shipping', 'praise']) FROM documents d ---
+--- SELECT d.id, AI.CLASSIFY(d.body, ARRAY['refund', 'shipping', 'praise'],
+    {'task_description': 'Which topic?'}) FROM documents d ---
 plan
-  AI.CLASSIFY('Which topic? {0}', d.body,make_array('refund', 'shipping', 'praise')) =
-      ai_classify('Which topic? {0}', d.body, make_array('refund', 'shipping',
-      'praise'))
+  AI.CLASSIFY(d.body,make_array('refund', 'shipping',
+      'praise'),named_struct('task_description', 'Which topic?')) = ai_classify(d.body,
+      make_array('refund', 'shipping', 'praise'), named_struct('task_description',
+      'Which topic?'))
 asked 3 of 3
-  'Which topic? {0}': d0 'refund', d1 'praise', d2 'praise'
-columns d.id string, AI.CLASSIFY(prompt(Utf8("Which topic? {0}"),
-    d.body),make_array(Utf8("refund"), Utf8("shipping"), Utf8("praise"))) string
+  'Which topic?': d0 'refund', d1 'praise', d2 'praise'
+columns d.id string, AI.CLASSIFY(d.body,make_array(Utf8("refund"), Utf8("shipping"),
+    Utf8("praise")),named_struct(Utf8("task_description"), Utf8("Which topic?"))) string
 rows 3
   d0, 'refund'
   d1, 'praise'
   d2, 'praise'
 
---- SELECT d.id FROM documents d WHERE AI.CLASSIFY(PROMPT('Which topic? {0}', d.body),
-    ARRAY['refund', 'shipping', 'praise']) = 'refund' ---
+--- SELECT d.id FROM documents d WHERE AI.CLASSIFY(d.body, ARRAY['refund', 'shipping',
+    'praise'], {'task_description': 'Which topic?'}) = 'refund' ---
 plan
-  __quail_column_1 = ai_classify('Which topic? {0}', d.body, make_array('refund',
-      'shipping', 'praise')), inline_predicate: __quail_column_1 = 'refund'
+  __quail_column_1 = ai_classify(d.body, make_array('refund', 'shipping', 'praise'),
+      named_struct('task_description', 'Which topic?')), inline_predicate:
+      __quail_column_1 = 'refund'
 asked 3 of 3
-  'Which topic? {0}': d0 'refund', d1 'praise', d2 'praise'
+  'Which topic?': d0 'refund', d1 'praise', d2 'praise'
 rows 1
   d0
 
---- SELECT d.id FROM documents d WHERE 'refund' = AI.CLASSIFY(PROMPT('Which topic? {0}',
-    d.body), ARRAY['refund', 'shipping', 'praise']) ---
+--- SELECT d.id FROM documents d WHERE 'refund' = AI.CLASSIFY(d.body, ARRAY['refund',
+    'shipping', 'praise'], {'task_description': 'Which topic?'}) ---
 plan
-  __quail_column_1 = ai_classify('Which topic? {0}', d.body, make_array('refund',
-      'shipping', 'praise')), inline_predicate: __quail_column_1 = 'refund'
+  __quail_column_1 = ai_classify(d.body, make_array('refund', 'shipping', 'praise'),
+      named_struct('task_description', 'Which topic?')), inline_predicate:
+      __quail_column_1 = 'refund'
 asked 3 of 3
-  'Which topic? {0}': d0 'refund', d1 'praise', d2 'praise'
+  'Which topic?': d0 'refund', d1 'praise', d2 'praise'
 rows 1
   d0
 
---- SELECT d.id FROM documents d WHERE AI.CLASSIFY(PROMPT('Number {0}', d.body), ['1',
-    '2']) IN (1) ---
+--- SELECT d.id FROM documents d WHERE AI.CLASSIFY(d.body, ['1', '2'],
+    {'task_description': 'Number'}) IN (1) ---
 plan
-  __quail_column_1 = ai_classify('Number {0}', d.body, make_array('1', '2')),
-      inline_predicate: CAST(__quail_column_1 AS Int64) = Int64(1)
+  __quail_column_1 = ai_classify(d.body, make_array('1', '2'),
+      named_struct('task_description', 'Number')), inline_predicate:
+      CAST(__quail_column_1 AS Int64) = Int64(1)
 asked 3 of 3
-  'Number {0}': d0 '1', d1 '1', d2 '1'
+  'Number': d0 '1', d1 '1', d2 '1'
 rows 3
   d0
   d1
   d2
 
---- SELECT d.id FROM documents d WHERE AI.CLASSIFY(PROMPT('Topic? {0}', d.body),
-    ARRAY['a', 'b']) IN ('a', 'b') AND AI.CLASSIFY(PROMPT('Topic? {0}', d.body),
-    ARRAY['a', 'b']) < 'b' AND AI.CLASSIFY(PROMPT('Topic? {0}', d.body), ARRAY['a',
-    'b']) IS NOT NULL ---
+--- SELECT d.id FROM documents d WHERE AI.CLASSIFY(d.body, ARRAY['a', 'b'],
+    {'task_description': 'Topic?'}) IN ('a', 'b') AND AI.CLASSIFY(d.body, ARRAY['a',
+    'b'], {'task_description': 'Topic?'}) < 'b' AND AI.CLASSIFY(d.body, ARRAY['a', 'b'],
+    {'task_description': 'Topic?'}) IS NOT NULL ---
 plan
-  __quail_column_1 = ai_classify('Topic? {0}', d.body, make_array('a', 'b')),
-      inline_predicate: (__quail_column_1 = 'a' OR __quail_column_1 = 'b') AND
-      __quail_column_1 < 'b' AND __quail_column_1 IS NOT NULL
+  __quail_column_1 = ai_classify(d.body, make_array('a', 'b'),
+      named_struct('task_description', 'Topic?')), inline_predicate: (__quail_column_1 =
+      'a' OR __quail_column_1 = 'b') AND __quail_column_1 < 'b' AND __quail_column_1 IS
+      NOT NULL
 asked 3 of 3
-  'Topic? {0}': d0 'a', d1 'b', d2 'b'
+  'Topic?': d0 'a', d1 'b', d2 'b'
 rows 1
   d0
 """)
@@ -207,12 +216,12 @@ rows 1
 def test_a_test_of_a_label_and_a_column_over_no_rows_returns_no_rows(session):
     query = session.sql(
         "SELECT d.id FROM documents d WHERE d.id = 'none' "
-        f"AND (d.body = 'x' OR {TOPIC}) = 'refund')")
+        f"AND (d.body = 'x' OR {TOPIC}}}) = 'refund')")
     assert finish(query, Oracle()).collect().num_rows == 0
 
 
 def test_a_classification_whose_probabilities_are_not_read_asks_for_none():
-    asked = f"{TOPIC}, {{'probabilities': true}})"
+    asked = f"{TOPIC}, 'probabilities': true}})"
     assert_transcript(_transcript(
         # DataFusion groups the labels above the region, which then
         # returns no probabilities; a test alone does not return them
@@ -220,26 +229,27 @@ def test_a_classification_whose_probabilities_are_not_read_asks_for_none():
         "FROM documents d) x GROUP BY x.topic",
         f"SELECT d.id FROM documents d WHERE {asked} IN ('praise')",
         answers=_answers(topics=("praise", "shipping", "praise"))), """\
---- SELECT x.topic, COUNT(*) AS n FROM (SELECT d.id, AI.CLASSIFY(PROMPT('Which topic?
-    {0}', d.body), ARRAY['refund', 'shipping', 'praise'], {'probabilities': true}) AS
-    topic FROM documents d) x GROUP BY x.topic ---
+--- SELECT x.topic, COUNT(*) AS n FROM (SELECT d.id, AI.CLASSIFY(d.body, ARRAY['refund',
+    'shipping', 'praise'], {'task_description': 'Which topic?', 'probabilities': true})
+    AS topic FROM documents d) x GROUP BY x.topic ---
 plan
-  topic = ai_classify('Which topic? {0}', d.body, make_array('refund', 'shipping',
-      'praise'), named_struct('probabilities', Boolean(false)))
+  topic = ai_classify(d.body, make_array('refund', 'shipping', 'praise'),
+      named_struct('task_description', 'Which topic?', 'probabilities', Boolean(false)))
 asked 3 of 3
-  'Which topic? {0}': d0 'praise', d1 'shipping', d2 'praise'
+  'Which topic?': d0 'praise', d1 'shipping', d2 'praise'
 rows 2
   'praise', 2
   'shipping', 1
 
---- SELECT d.id FROM documents d WHERE AI.CLASSIFY(PROMPT('Which topic? {0}', d.body),
-    ARRAY['refund', 'shipping', 'praise'], {'probabilities': true}) IN ('praise') ---
+--- SELECT d.id FROM documents d WHERE AI.CLASSIFY(d.body, ARRAY['refund', 'shipping',
+    'praise'], {'task_description': 'Which topic?', 'probabilities': true}) IN
+    ('praise') ---
 plan
-  __quail_column_1 = ai_classify('Which topic? {0}', d.body, make_array('refund',
-      'shipping', 'praise'), named_struct('probabilities', Boolean(false))),
-      inline_predicate: __quail_column_1 = 'praise'
+  __quail_column_1 = ai_classify(d.body, make_array('refund', 'shipping', 'praise'),
+      named_struct('task_description', 'Which topic?', 'probabilities',
+      Boolean(false))), inline_predicate: __quail_column_1 = 'praise'
 asked 3 of 3
-  'Which topic? {0}': d0 'praise', d1 'shipping', d2 'praise'
+  'Which topic?': d0 'praise', d1 'shipping', d2 'praise'
 rows 2
   d0
   d2
@@ -250,7 +260,7 @@ def test_label_probabilities_come_back_beside_the_label_and_an_extraction(
         session):
     # the region's own rows carry the probabilities, which DataFusion's
     # rows, and so the transcripts, leave out
-    asked = f"{TOPIC}, {{'probabilities': true}}) AS topic"
+    asked = f"{TOPIC}, 'probabilities': true}}) AS topic"
     alone = session.sql(f"SELECT d.id, {asked} FROM documents d")
     beside = session.sql(
         f"SELECT d.id, {asked}, "
@@ -283,7 +293,7 @@ def test_label_probabilities_come_back_beside_the_label_and_an_extraction(
 def test_a_classification_scores_each_label_and_decodes_greedily_unless_read(
         session):
     query = session.sql(
-        f"SELECT d.id, {TOPIC}) AS topic FROM documents d "
+        f"SELECT d.id, {TOPIC}}}) AS topic FROM documents d "
         f"WHERE {_label_test('topic', ('refund', 'shipping'))}")
     (classify,) = [n for n in query.plan().nodes if isinstance(n, AiClassify)]
     (test,) = [n for n in query.plan().nodes if isinstance(n, Filter)]
@@ -294,7 +304,7 @@ def test_a_classification_scores_each_label_and_decodes_greedily_unless_read(
     assert predicate.selectivity == 0.5
     assert operators_of(query).filters == ()
 
-    asked = f"{TOPIC}, {{'probabilities': true}})"
+    asked = f"{TOPIC}, 'probabilities': true}})"
     specs = {}
     for name, sql in (
             ("read", f"SELECT d.id, {asked} AS topic FROM documents d"),
@@ -322,13 +332,13 @@ def test_a_classification_labels_only_the_pairs_a_join_keeps():
         # DataFusion tests a joined row's label on the region's rows
         f"SELECT d.id, a.id FROM documents d JOIN aspects a ON {PAIR_MENTIONS} "
         f"WHERE {PAIR_STANCE} = 'praise'"), """\
---- SELECT d.id, a.id, AI.CLASSIFY(PROMPT('Stance? {0} {1}', d.body, a.aspect),
-    ARRAY['praise', 'complaint']) AS stance FROM documents d JOIN aspects a ON
-    AI_FILTER(PROMPT('Mentions? {0} {1}', d.body, a.aspect)) ---
+--- SELECT d.id, a.id, AI.CLASSIFY(d.body, a.aspect, ARRAY['praise', 'complaint'],
+    {'task_description': 'Stance? {0} {1}'}) AS stance FROM documents d JOIN aspects a
+    ON AI_FILTER(d.body, a.aspect, 'Mentions? {0} {1}') ---
 plan
-  stance = ai_classify('Stance? {0} {1}', d.body, a.aspect, make_array('praise',
-      'complaint'))
-  __quail_answer_1 = ai_filter('Mentions? {0} {1}', d.body, a.aspect), inline_predicate:
+  stance = ai_classify(d.body, a.aspect, make_array('praise', 'complaint'),
+      named_struct('task_description', 'Stance? {0} {1}'))
+  __quail_answer_1 = ai_filter(d.body, a.aspect, 'Mentions? {0} {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 10 of 10
   'Mentions? {0} {1}': a0+d0 TRUE, a0+d1 TRUE, a0+d2 FALSE, a1+d0 TRUE, a1+d1 TRUE,
@@ -341,13 +351,13 @@ rows 4
   d1, a0, 'complaint'
   d1, a1, 'complaint'
 
---- SELECT d.id, a.id FROM documents d JOIN aspects a ON AI_FILTER(PROMPT('Mentions? {0}
-    {1}', d.body, a.aspect)) WHERE AI.CLASSIFY(PROMPT('Stance? {0} {1}', d.body,
-    a.aspect), ARRAY['praise', 'complaint']) = 'praise' ---
+--- SELECT d.id, a.id FROM documents d JOIN aspects a ON AI_FILTER(d.body, a.aspect,
+    'Mentions? {0} {1}') WHERE AI.CLASSIFY(d.body, a.aspect, ARRAY['praise',
+    'complaint'], {'task_description': 'Stance? {0} {1}'}) = 'praise' ---
 plan
-  __quail_column_1 = ai_classify('Stance? {0} {1}', d.body, a.aspect,
-      make_array('praise', 'complaint'))
-  __quail_answer_1 = ai_filter('Mentions? {0} {1}', d.body, a.aspect), inline_predicate:
+  __quail_column_1 = ai_classify(d.body, a.aspect, make_array('praise', 'complaint'),
+      named_struct('task_description', 'Stance? {0} {1}'))
+  __quail_answer_1 = ai_filter(d.body, a.aspect, 'Mentions? {0} {1}'), inline_predicate:
       __quail_answer_1, returns: []
 asked 10 of 10
   'Mentions? {0} {1}': a0+d0 TRUE, a0+d1 TRUE, a0+d2 FALSE, a1+d0 TRUE, a1+d1 TRUE,
@@ -415,38 +425,42 @@ def test_a_label_test_drops_documents_before_the_next_classification_asks():
         _classify_then_filter(("topic", ("refund", "shipping")),
                               ("kind", ("complaint",)), ("topic", ("refund",))),
         answers=_answers(topics=("shipping", "praise", "praise"))), """\
---- SELECT d.id, AI.CLASSIFY(PROMPT('Which topic? {0}', d.body), ARRAY['refund',
-    'shipping', 'praise']) AS topic, AI.CLASSIFY(PROMPT('Which kind? {0}', d.body),
-    ARRAY['complaint', 'question']) AS kind FROM documents d WHERE
-    AI.CLASSIFY(PROMPT('Which topic? {0}', d.body), ARRAY['refund', 'shipping',
-    'praise'], {'selectivity': 0.5}) IN ('refund', 'shipping') ---
+--- SELECT d.id, AI.CLASSIFY(d.body, ARRAY['refund', 'shipping', 'praise'],
+    {'task_description': 'Which topic?'}) AS topic, AI.CLASSIFY(d.body,
+    ARRAY['complaint', 'question'], {'task_description': 'Which kind?'}) AS kind FROM
+    documents d WHERE AI.CLASSIFY(d.body, ARRAY['refund', 'shipping', 'praise'],
+    {'task_description': 'Which topic?', 'selectivity': 0.5}) IN ('refund', 'shipping')
+    ---
 plan
-  kind = ai_classify('Which kind? {0}', d.body, make_array('complaint', 'question'))
-  topic = ai_classify('Which topic? {0}', d.body, make_array('refund', 'shipping',
-      'praise')), inline_predicate: topic = 'refund' OR topic = 'shipping'
+  kind = ai_classify(d.body, make_array('complaint', 'question'),
+      named_struct('task_description', 'Which kind?'))
+  topic = ai_classify(d.body, make_array('refund', 'shipping', 'praise'),
+      named_struct('task_description', 'Which topic?')), inline_predicate: topic =
+      'refund' OR topic = 'shipping'
 asked 4 of 4
-  'Which topic? {0}': d0 'shipping', d1 'praise', d2 'praise'
-  'Which kind? {0}': d0 'complaint'
+  'Which topic?': d0 'shipping', d1 'praise', d2 'praise'
+  'Which kind?': d0 'complaint'
 rows 1
   d0, 'shipping', 'complaint'
 
---- SELECT d.id, AI.CLASSIFY(PROMPT('Which topic? {0}', d.body), ARRAY['refund',
-    'shipping', 'praise']) AS topic, AI.CLASSIFY(PROMPT('Which kind? {0}', d.body),
-    ARRAY['complaint', 'question']) AS kind FROM documents d WHERE
-    AI.CLASSIFY(PROMPT('Which topic? {0}', d.body), ARRAY['refund', 'shipping',
-    'praise'], {'selectivity': 0.5}) IN ('refund', 'shipping') AND
-    AI.CLASSIFY(PROMPT('Which kind? {0}', d.body), ARRAY['complaint', 'question'],
-    {'selectivity': 0.5}) IN ('complaint') AND AI.CLASSIFY(PROMPT('Which topic? {0}',
-    d.body), ARRAY['refund', 'shipping', 'praise'], {'selectivity': 0.5}) IN ('refund')
-    ---
+--- SELECT d.id, AI.CLASSIFY(d.body, ARRAY['refund', 'shipping', 'praise'],
+    {'task_description': 'Which topic?'}) AS topic, AI.CLASSIFY(d.body,
+    ARRAY['complaint', 'question'], {'task_description': 'Which kind?'}) AS kind FROM
+    documents d WHERE AI.CLASSIFY(d.body, ARRAY['refund', 'shipping', 'praise'],
+    {'task_description': 'Which topic?', 'selectivity': 0.5}) IN ('refund', 'shipping')
+    AND AI.CLASSIFY(d.body, ARRAY['complaint', 'question'], {'task_description': 'Which
+    kind?', 'selectivity': 0.5}) IN ('complaint') AND AI.CLASSIFY(d.body,
+    ARRAY['refund', 'shipping', 'praise'], {'task_description': 'Which topic?',
+    'selectivity': 0.5}) IN ('refund') ---
 plan
-  kind = ai_classify('Which kind? {0}', d.body, make_array('complaint', 'question')),
-      inline_predicate: kind = 'complaint'
-  topic = ai_classify('Which topic? {0}', d.body, make_array('refund', 'shipping',
-      'praise')), inline_predicate: (topic = 'refund' OR topic = 'shipping') AND topic =
-      'refund'
+  kind = ai_classify(d.body, make_array('complaint', 'question'),
+      named_struct('task_description', 'Which kind?')), inline_predicate: kind =
+      'complaint'
+  topic = ai_classify(d.body, make_array('refund', 'shipping', 'praise'),
+      named_struct('task_description', 'Which topic?')), inline_predicate: (topic =
+      'refund' OR topic = 'shipping') AND topic = 'refund'
 asked 3 of 3
-  'Which topic? {0}': d0 'shipping', d1 'praise', d2 'praise'
+  'Which topic?': d0 'shipping', d1 'praise', d2 'praise'
 rows 0
 """)
 
@@ -485,9 +499,9 @@ def test_a_pair_classification_without_an_ai_join_reads_the_kv_of_a_filter():
         "k": [index % 2 for index in range(count)],
         "body": [f"{alias} animal {index}" for index in range(count)]})
         for alias, count in (("l", 3), ("r", 4))}
-    label = ("AI.CLASSIFY(PROMPT('Kinship of {0} and {1}', l.body, r.body), "
-             "['close', 'far'])")
-    furry = "AI.IF(PROMPT('Furry? {0}', l.body))"
+    label = ("AI.CLASSIFY(l.body, r.body, ['close', 'far'], "
+             "STRUCT('Kinship of {0} and {1}' AS task_description))")
+    furry = "AI.IF(l.body, 'Furry?')"
     queries = (
         f"SELECT l.id AS left_id, r.id AS right_id, {label} AS kin "
         f"FROM l CROSS JOIN r WHERE {furry}",
@@ -497,16 +511,16 @@ def test_a_pair_classification_without_an_ai_join_reads_the_kv_of_a_filter():
     with Transcripts(tables, _kinship) as runs:
         assert_transcript("\n".join(
             runs.query(sql, dialect="bq") for sql in queries), """\
---- SELECT l.id AS left_id, r.id AS right_id, AI.CLASSIFY(PROMPT('Kinship of {0} and
-    {1}', l.body, r.body), ['close', 'far']) AS kin FROM l CROSS JOIN r WHERE
-    AI.IF(PROMPT('Furry? {0}', l.body)) ---
+--- SELECT l.id AS left_id, r.id AS right_id, AI.CLASSIFY(l.body, r.body, ['close',
+    'far'], STRUCT('Kinship of {0} and {1}' AS task_description)) AS kin FROM l CROSS
+    JOIN r WHERE AI.IF(l.body, 'Furry?') ---
 plan
-  kin = ai_classify('Kinship of {0} and {1}', l.body, r.body, make_array('close',
-      'far'))
-  __quail_answer_1 = ai_filter('Furry? {0}', l.body), inline_predicate:
-      __quail_answer_1, returns: []
+  kin = ai_classify(l.body, r.body, make_array('close', 'far'),
+      named_struct('task_description', 'Kinship of {0} and {1}'))
+  __quail_answer_1 = ai_filter(l.body, 'Furry?'), inline_predicate: __quail_answer_1,
+      returns: []
 asked 11 of 20
-  'Furry? {0}': l0 TRUE, l1 FALSE, l2 TRUE
+  'Furry?': l0 TRUE, l1 FALSE, l2 TRUE
   'Kinship of {0} and {1}': l0+r0 'close', l0+r1 'far', l0+r2 'close', l0+r3 'far',
       l2+r0 'close', l2+r1 'far', l2+r2 'close', l2+r3 'far'
 rows 8
@@ -519,16 +533,16 @@ rows 8
   l2, r2, 'close'
   l2, r3, 'far'
 
---- SELECT l.id AS left_id, r.id AS right_id, AI.CLASSIFY(PROMPT('Kinship of {0} and
-    {1}', l.body, r.body), ['close', 'far']) AS kin FROM l JOIN r ON l.k = r.k WHERE
-    AI.IF(PROMPT('Furry? {0}', l.body)) ---
+--- SELECT l.id AS left_id, r.id AS right_id, AI.CLASSIFY(l.body, r.body, ['close',
+    'far'], STRUCT('Kinship of {0} and {1}' AS task_description)) AS kin FROM l JOIN r
+    ON l.k = r.k WHERE AI.IF(l.body, 'Furry?') ---
 plan
-  kin = ai_classify('Kinship of {0} and {1}', l.body, r.body, make_array('close',
-      'far'))
-  __quail_answer_1 = ai_filter('Furry? {0}', l.body), inline_predicate:
-      __quail_answer_1, returns: []
+  kin = ai_classify(l.body, r.body, make_array('close', 'far'),
+      named_struct('task_description', 'Kinship of {0} and {1}'))
+  __quail_answer_1 = ai_filter(l.body, 'Furry?'), inline_predicate: __quail_answer_1,
+      returns: []
 asked 7 of 10
-  'Furry? {0}': l0 TRUE, l1 FALSE, l2 TRUE
+  'Furry?': l0 TRUE, l1 FALSE, l2 TRUE
   'Kinship of {0} and {1}': l0+r0 'close', l0+r2 'close', l2+r0 'close', l2+r2 'close'
 rows 4
   l0, r0, 'close'

@@ -14,7 +14,7 @@ from quail.catalog import DocumentProvider
 from quail.physical import decode_plan_value
 from quail.specs import DIFFUSION_GEMMA_26B_FP8, H100_USD_PER_HOUR, MODELS
 
-FILTER = "Judge the review.\n\n{0}\nAnswer TRUE or FALSE."
+FILTER = "Judge the review.\nAnswer TRUE or FALSE."
 JOIN = "Judge the pair.\n\n{0}\nAspect: {1}\nAnswer TRUE or FALSE."
 
 
@@ -69,7 +69,7 @@ def test_a_bidirectional_model_reads_each_document_block_whole(tmp_path):
     with _session(tmp_path) as sess:
         query = sess.sql(
             f"SELECT r.id FROM reviews r "
-            f"WHERE AI_FILTER(PROMPT({_quoted(FILTER)}, r.body))")
+            f"WHERE AI_FILTER(r.body, {_quoted(FILTER)})")
         lowered = quail.lower_prompt(_filter_prompt(query, "r"), sess.tokenizer)
         unshared = quail.speed_of_light_estimate(
             query, _answer, model=causal, credit_shared_prefixes=False)
@@ -97,7 +97,7 @@ def test_distinct_prefix_estimates_for_filters_and_joins(tmp_path):
     with _session(tmp_path) as sess:
         query = sess.sql(
             f"SELECT r.id FROM reviews r "
-            f"WHERE AI_FILTER(PROMPT({_quoted(FILTER)}, r.body))")
+            f"WHERE AI_FILTER(r.body, {_quoted(FILTER)})")
         lowered = quail.lower_prompt(_filter_prompt(query, "r"), sess.tokenizer)
         question, preamble = lowered.tail_tokens, lowered.preamble_tokens
         distinct = quail.speed_of_light_estimate(query, _answer)
@@ -105,8 +105,8 @@ def test_distinct_prefix_estimates_for_filters_and_joins(tmp_path):
             query, _answer, credit_shared_prefixes=False)
         query = sess.sql(
             f"SELECT r.id, a.id FROM reviews r JOIN aspects a "
-            f"ON AI_FILTER(PROMPT({_quoted(JOIN)}, r.body, a.aspect)) "
-            f"WHERE AI_FILTER(PROMPT({_quoted(FILTER)}, r.body))")
+            f"ON AI_FILTER(r.body, a.aspect, {_quoted(JOIN)}) "
+            f"WHERE AI_FILTER(r.body, {_quoted(FILTER)})")
         estimate = quail.speed_of_light_estimate(query, _answer)
         canvas, one_row = (quail.speed_of_light_estimate(
             query, _answer,
@@ -162,10 +162,10 @@ def test_planner_and_estimate_price_hybrid_queries_and_prefix_reuse(tmp_path):
         query = session.sql("""
             SELECT r.id, q.id FROM reviews r
             JOIN questions q
-              ON AI_FILTER(PROMPT('Compare {0} and {1}', r.body, q.body),
+              ON AI_FILTER(r.body, q.body, 'Compare {0} and {1}',
                            {'selectivity': 1.0})
-            WHERE AI_FILTER(PROMPT('First: {0}', r.body), {'selectivity': 1.0})
-              AND AI_FILTER(PROMPT('Second: {0}', r.body), {'selectivity': 1.0})
+            WHERE AI_FILTER(r.body, 'First:', {'selectivity': 1.0})
+              AND AI_FILTER(r.body, 'Second:', {'selectivity': 1.0})
         """)
         exact = quail.speed_of_light_estimate(
             query, lambda *_: True, credit_shared_prefixes=False)
@@ -189,7 +189,7 @@ def test_planner_and_estimate_price_hybrid_queries_and_prefix_reuse(tmp_path):
     assert shared.as_dict()["sliding_pairs"] == shared.work.sliding_pairs
 
 
-CLASSIFY = "Judge the review's tone.\n\n{0}"
+CLASSIFY = "Judge the review's tone."
 
 
 def _label(prompt, assignment):
@@ -209,8 +209,8 @@ def _classification_prompt(query):
 
 def test_classifications_and_label_filters_price_like_filters(tmp_path):
     with _session(tmp_path) as sess:
-        tone_call = (f"AI.CLASSIFY(PROMPT({_quoted(CLASSIFY)}, r.body), "
-                     "['good', 'bad'])")
+        tone_call = ("AI.CLASSIFY(r.body, ['good', 'bad'], "
+                     f"{{'task_description': {_quoted(CLASSIFY)}}})")
         tone = f"{tone_call} AS tone"
         query = sess.sql(f"SELECT r.id, {tone} FROM reviews r")
         lowered = quail.lower_prompt(_classification_prompt(query), sess.tokenizer)
@@ -226,8 +226,8 @@ def test_classifications_and_label_filters_price_like_filters(tmp_path):
         # label's survivors
         query = sess.sql(
             f"SELECT r.id, a.id, {tone} FROM reviews r JOIN aspects a "
-            f"ON AI_FILTER(PROMPT({_quoted(JOIN)}, r.body, a.aspect)) "
-            f"WHERE AI_FILTER(PROMPT({_quoted(FILTER)}, r.body)) "
+            f"ON AI_FILTER(r.body, a.aspect, {_quoted(JOIN)}) "
+            f"WHERE AI_FILTER(r.body, {_quoted(FILTER)}) "
             f"AND {tone_call} IN ('good')")
         question = quail.lower_prompt(_filter_prompt(query, "r"),
                                       sess.tokenizer).tail_tokens

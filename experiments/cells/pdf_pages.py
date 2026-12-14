@@ -7,7 +7,7 @@ each page, read one of two ways:
 - text: the page's stored text, AI.PARSE_DOCUMENT split at its page breaks.
 
     SELECT p.id AS page_id FROM pages p
-    WHERE AI.IF(PROMPT('Does this page state which law governs ...? {0}', p.image))
+    WHERE AI.IF(p.image, 'Does this page state which law governs ...?')
 
 The page labels say which pages hold each CUAD clause (the dataset's
 build_cuad_pdf.py on the quail-results volume). Each mode runs in its own
@@ -55,7 +55,7 @@ QUESTIONS = {
     "Expiration Date": "Does this page state when the agreement's term expires "
                        "or how long it lasts?",
 }
-PROMPT_TEMPLATE = "{question} Answer yes or no.\n\n{{0}}"
+INSTRUCTION_TEMPLATE = "{question} Answer yes or no."
 TEXTS_SQL = "SELECT c.contract_id, AI.PARSE_DOCUMENT(c.pdf) AS text FROM contracts c"
 PAGES_SQL = (
     "SELECT c.contract_id || '/' || CAST(u['page'] AS VARCHAR) AS id, "
@@ -64,8 +64,8 @@ PAGES_SQL = (
     "FROM contracts c) c")
 
 
-def _prompt(category: str) -> str:
-    return PROMPT_TEMPLATE.format(question=QUESTIONS[category]).replace("'", "''")
+def _instruction(category: str) -> str:
+    return INSTRUCTION_TEMPLATE.format(question=QUESTIONS[category]).replace("'", "''")
 
 
 # the classification's label for each clause, and for a page of none
@@ -85,7 +85,7 @@ def queries(column: str = "image") -> dict[str, str]:
         column: The pages' document column, image or text.
     """
     def asks(category):
-        return f"AI.IF(PROMPT('{_prompt(category)}', p.{column}))"
+        return f"AI.IF(p.{column}, '{_instruction(category)}')"
 
     found = {f"filter: {category}": (
         f"SELECT p.id AS page_id FROM pages p WHERE {asks(category)}")
@@ -95,8 +95,9 @@ def queries(column: str = "image") -> dict[str, str]:
     found["tag: every clause"] = f"SELECT p.id AS page_id, {tags} FROM pages p"
     labels = ", ".join(f"'{label}'" for label in [*CLAUSE_LABELS.values(), OTHER])
     found["classify: clause"] = (
-        "SELECT p.id AS page_id, AI.CLASSIFY(PROMPT('Which clause does this page "
-        f"state? {{0}}', p.{column}), [{labels}]) AS clause FROM pages p")
+        f"SELECT p.id AS page_id, AI.CLASSIFY(p.{column}, [{labels}], "
+        "{'task_description': 'Which clause does this page state?'}) AS clause "
+        "FROM pages p")
     return found
 
 
@@ -235,7 +236,8 @@ def run_mode(mode: str, model: str, subset: str, edge: int, run_id: str) -> dict
         session.register("pages", quail.DocumentProvider.from_table(
             pages.select(["id", "contract_id", "page", mode]), id_col="id"))
         for name, sql in queries(mode).items():
-            prompts = re.findall(r"PROMPT\('((?:[^']|'')*)'", sql)
+            prompts = re.findall(
+                r"(?:p\.\w+, |'task_description': )'((?:[^']|'')*)'", sql)
             input_tokens = sum(
                 sum(document_tokens) + len(pages) * _prompt_tokens(session, prompt)
                 for prompt in prompts)

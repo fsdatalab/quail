@@ -28,7 +28,7 @@ def test_reentrant_query_is_rejected_and_outer_route_survives():
     tables.register_batches("reviews", pa.table({"id": [0], "body": ["review"]}))
     session = _quail_native.NativeSession(engine, base=tables)
     caller = threading.get_ident()
-    query = "SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q: {0}', r.body))"
+    query = "SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'q:')"
     session.sql(query)
     session.sql(query)
     assert engine.calls == 2

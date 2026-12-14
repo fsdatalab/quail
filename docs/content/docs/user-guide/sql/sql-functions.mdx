@@ -55,7 +55,7 @@ model:
 SELECT r.id
 FROM reviews r
 WHERE r.stars >= 4
-  AND AI.IF(PROMPT('Does the reviewer request a refund? {0}', r.body));
+  AND AI.IF(r.body, 'Does the reviewer request a refund?');
 ```
 
 A stored-value join condition also reduces the pairs sent to the model. Add
@@ -72,11 +72,11 @@ identical calls once.
 
 ```sql
 SELECT r.id,
-       AI.SCORE(PROMPT('Does the reviewer request a refund? {0}', r.body))
+       AI.SCORE(r.body, 'Does the reviewer request a refund?')
            AS refund_score
 FROM reviews r
 WHERE AI.SCORE(
-    PROMPT('Does the reviewer request a refund? {0}', r.body)
+    r.body, 'Does the reviewer request a refund?'
 ) > 0.8;
 ```
 
@@ -119,7 +119,7 @@ FROM (SELECT d.id, AI.MAP(d.image, 'Reply with JSON like {"title": "", "years": 
 
 You get `NULL` when the path does not exist or the JSON does not parse.
 
-Use a DataFusion scalar function inside an AI prompt when the model should
-read the transformed value. For example,
-`PROMPT('Review: {0}', LOWER(TRIM(r.body)))` removes surrounding spaces and
+Use a DataFusion scalar function as an AI function's input when the model
+should read the transformed value. For example,
+`AI.IF(LOWER(TRIM(r.body)), 'Is the review positive?')` removes surrounding spaces and
 converts the review to lowercase before the model reads it.

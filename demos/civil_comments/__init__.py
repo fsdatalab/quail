@@ -220,11 +220,11 @@ JOIN_PROMPT_INSTRUCTIONS = (
     "Answer FALSE if it is loosely related or stronger than the comment."
 )
 
-FILTER_PROMPT = (
-    "{0}\n\n"
+FILTER_INSTRUCTION = (
     f"{TOXICITY_PROMPT_INSTRUCTIONS}\n\n"
     "Instruction: answer TRUE or FALSE."
 )
+FILTER_PROMPT = "{0}\n\n" + FILTER_INSTRUCTION
 JOIN_PROMPT = JOIN_PROMPT_INSTRUCTIONS
 
 

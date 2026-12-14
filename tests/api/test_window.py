@@ -17,13 +17,13 @@ STEPS = pa.table({
     "text": ["one", "two", "three", "four", "five"],
 })
 OVER = "OVER (PARTITION BY s.run_id ORDER BY s.step_index)"
-TONE_CALL = "AI.CLASSIFY(PROMPT('tone: {0}', s.text), ['good', 'bad'])"
+TONE_CALL = "AI.CLASSIFY(s.text, ['good', 'bad'], {'task_description': 'tone:'})"
 TONE = f"{TONE_CALL} AS tone"
 WINDOWS = (f"SELECT s.id, {TONE}, LAG({TONE_CALL}) {OVER} AS previous, "
            f"ROW_NUMBER() {OVER} AS n, SUM(s.cost) {OVER} AS spent FROM steps s ")
 SQL = WINDOWS + "ORDER BY s.run_id, s.step_index"
 NUMBERED = (f"SELECT s.id, ROW_NUMBER() {OVER} AS n FROM steps s "
-            "WHERE AI_FILTER(PROMPT('q: {0}', s.text))")
+            "WHERE AI_FILTER(s.text, 'q:')")
 
 
 @pytest.fixture
@@ -79,8 +79,8 @@ def test_a_window_a_later_model_call_reads_runs_in_datafusion_between_regions(se
     query = session.sql(
         "WITH w AS (SELECT s.id, s.text, "
         "ROW_NUMBER() OVER (ORDER BY s.step_index, s.id) AS n FROM steps s "
-        "WHERE AI_FILTER(PROMPT('q: {0}', s.text))) "
-        "SELECT w.id, w.n FROM w WHERE AI_FILTER(PROMPT('later: {0}', w.text)) "
+        "WHERE AI_FILTER(s.text, 'q:')) "
+        "SELECT w.id, w.n FROM w WHERE AI_FILTER(w.text, 'later:') "
         "AND w.n <= 2 ORDER BY w.n")
     # the inner filter's region feeds DataFusion's window, whose rows the
     # outer region reads as the table w

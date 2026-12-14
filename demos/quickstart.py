@@ -11,16 +11,16 @@ from huggingface_hub import hf_hub_download
 import quail
 
 IMDB_REVISION = "e6281661ce1c48d982bc483cf8a173c1bbeb5d31"
-FILTER_PROMPT = (
+FILTER_INSTRUCTION = (
     "Judge strictly from the review above whether it mentions at least one "
-    "positive aspect of the movie.\n\n{0}\n\nInstruction: answer TRUE if the "
+    "positive aspect of the movie.\n\nInstruction: answer TRUE if the "
     "review mentions at least one positive aspect of the movie, FALSE "
     "otherwise."
 )
 FILTER_SQL = f"""
     SELECT r.id
     FROM reviews r
-    WHERE AI.IF(PROMPT('{FILTER_PROMPT}', r.body))
+    WHERE AI.IF(r.body, '{FILTER_INSTRUCTION}')
 """
 
 

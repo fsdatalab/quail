@@ -117,9 +117,8 @@ fn queries_own_their_caller_route_until_success_or_failure() -> Result<()> {
                 std::thread::spawn(move || {
                     Python::attach(|py| engine.call_method1(py, "mark_caller", (index,)).unwrap());
                     started.send(index).unwrap();
-                    let query = format!(
-                        "SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q{index}: {{0}}', r.body))"
-                    );
+                    let query =
+                        format!("SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'q{index}:')");
                     let result = session.sql(&query);
                     done.send((index, result)).unwrap();
                 })
@@ -169,7 +168,7 @@ fn queries_own_their_caller_route_until_success_or_failure() -> Result<()> {
             two.join().unwrap();
             assert!(second.sql("SELECT * FROM missing_table").is_err());
             Python::attach(|py| engine.call_method1(py, "mark_caller", (2,)).unwrap());
-            second.sql("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q2: {0}', r.body))")?;
+            second.sql("SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'q2:')")?;
             Python::attach(|py| {
                 assert_eq!(
                     engine
@@ -195,8 +194,8 @@ fn a_failed_region_fails_the_query_without_running_the_regions_queued_behind_it(
     let session = session(executor)?;
     let error = session
         .sql(
-            "SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('first: {0}', r.body)) UNION ALL \
-             SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('second: {0}', r.body))",
+            "SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'first:') UNION ALL \
+             SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'second:')",
         )
         .unwrap_err();
     assert!(error.to_string().contains("region sentinel"));

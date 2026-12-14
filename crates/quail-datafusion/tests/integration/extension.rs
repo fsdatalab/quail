@@ -55,7 +55,7 @@ fn reviews() -> Result<MemTable> {
 }
 
 const QUERY: &str = "SELECT COUNT(*) AS n FROM reviews r \
-    WHERE ai_filter(prompt('Is this review negative? {0}', r.body))";
+    WHERE ai_filter(r.body, 'Is this review negative?')";
 
 async fn count(context: &SessionContext) -> Result<i64> {
     context.register_table("reviews", Arc::new(reviews()?))?;
@@ -233,7 +233,7 @@ async fn a_host_writes_ai_functions_by_their_dotted_names() -> Result<()> {
     let context = SessionContext::new_with_state(state);
     context.register_table("reviews", Arc::new(reviews()?))?;
     let batches = context
-        .sql("SELECT COUNT(*) AS n FROM reviews r WHERE AI.IF(PROMPT('Negative? {0}', r.body))")
+        .sql("SELECT COUNT(*) AS n FROM reviews r WHERE AI.IF(r.body, 'Negative?')")
         .await?
         .collect()
         .await?;
@@ -315,7 +315,7 @@ fn a_query_with_two_hundred_ai_calls_plans_on_a_planning_thread() -> Result<()> 
     let columns = (0..100)
         .map(|i| {
             format!(
-                "CASE WHEN AI.IF(PROMPT('Does the review mention point {i}? {{0}}', r.body)) \
+                "CASE WHEN AI.IF(r.body, 'Does the review mention point {i}?') \
                  THEN AI.MAP(r.body, 'Quote point {i}.', 16) END AS c{i}"
             )
         })

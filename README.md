@@ -62,7 +62,7 @@ with quail.Session(config=config) as session:
     result = session.sql("""
         SELECT r.id, AI.CLASSIFY(r.body, ['praise', 'complaint']) AS kind
         FROM reviews r
-        WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
+        WHERE AI.IF(r.body, 'Does the review discuss the ending?')
     """).collect()
     print(result)
 ```

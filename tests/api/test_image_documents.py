@@ -44,14 +44,13 @@ def _transcript(*queries, tables=None) -> str:
 def test_a_filter_asks_about_each_distinct_page_image_once():
     assert_transcript(_transcript(
         "SELECT p.id FROM pages p "
-        "WHERE AI.IF(PROMPT('Is this page a lease? {0}', p.image))"), """\
---- SELECT p.id FROM pages p WHERE AI.IF(PROMPT('Is this page a lease? {0}', p.image))
-    ---
+        "WHERE AI.IF(p.image, 'Is this page a lease?')"), """\
+--- SELECT p.id FROM pages p WHERE AI.IF(p.image, 'Is this page a lease?') ---
 plan
-  __quail_answer_1 = ai_filter('Is this page a lease? {0}', p.image), inline_predicate:
+  __quail_answer_1 = ai_filter(p.image, 'Is this page a lease?'), inline_predicate:
       __quail_answer_1, returns: []
 asked 2 of 3
-  'Is this page a lease? {0}': p1/p3 TRUE, p2 FALSE
+  'Is this page a lease?': p1/p3 TRUE, p2 FALSE
 rows 2
   p1
   p3
@@ -92,14 +91,14 @@ def test_an_image_quail_cannot_read_is_refused(image, message):
     session, context = _context(VISION, table)
     with session, pytest.raises(RuntimeError, match=message):
         context.sql("SELECT p.id FROM pages p "
-                    "WHERE AI.IF(PROMPT('Is this page a lease? {0}', p.image))")
+                    "WHERE AI.IF(p.image, 'Is this page a lease?')")
 
 
 def test_a_model_without_a_vision_tower_refuses_an_image():
     session, context = _context(CONFIG, PAGES)
     with session, pytest.raises(RuntimeError, match="reads no images"):
         context.sql("SELECT p.id FROM pages p "
-                    "WHERE AI.IF(PROMPT('Is this page a lease? {0}', p.image))")
+                    "WHERE AI.IF(p.image, 'Is this page a lease?')")
 
 
 def test_a_model_that_loads_part_of_its_checkpoint_refuses_an_image():
@@ -110,7 +109,7 @@ def test_a_model_that_loads_part_of_its_checkpoint_refuses_an_image():
         with session, pytest.raises(RuntimeError, match="reads no images"):
             context.sql(
                 "SELECT p.id FROM pages p "
-                "WHERE AI.IF(PROMPT('Is this page a lease? {0}', p.image))")
+                "WHERE AI.IF(p.image, 'Is this page a lease?')")
 
 
 def test_an_extraction_from_an_image_is_refused():
@@ -124,8 +123,8 @@ def test_projected_questions_about_a_page_share_one_pipeline():
     session, _ = _context(VISION, PAGES)
     with session:
         query = session.sql(
-            "SELECT p.id, AI.IF(PROMPT('Is this page a lease? {0}', p.image)) "
-            "AS lease, AI.IF(PROMPT('Is this page signed? {0}', p.image)) AS signed "
+            "SELECT p.id, AI.IF(p.image, 'Is this page a lease?') "
+            "AS lease, AI.IF(p.image, 'Is this page signed?') AS signed "
             "FROM pages p")
         pipelines = query.regions()[0].plan().graph.pipelines()
     assert len({tuple(node.node_id for node in members)
@@ -134,17 +133,17 @@ def test_projected_questions_about_a_page_share_one_pipeline():
 
 def test_projected_questions_answer_every_page():
     assert_transcript(_transcript(
-        "SELECT p.id, AI.IF(PROMPT('Is this page a lease? {0}', p.image)) AS lease, "
-        "AI.IF(PROMPT('Is this page signed? {0}', p.image)) AS signed FROM pages p"),
-        """\
---- SELECT p.id, AI.IF(PROMPT('Is this page a lease? {0}', p.image)) AS lease,
-    AI.IF(PROMPT('Is this page signed? {0}', p.image)) AS signed FROM pages p ---
+        "SELECT p.id, AI.IF(p.image, 'Is this page a lease?') AS lease, "
+        "AI.IF(p.image, 'Is this page signed?') AS signed FROM pages p"),
+"""\
+--- SELECT p.id, AI.IF(p.image, 'Is this page a lease?') AS lease, AI.IF(p.image, 'Is
+    this page signed?') AS signed FROM pages p ---
 plan
-  signed = ai_filter('Is this page signed? {0}', p.image)
-  lease = ai_filter('Is this page a lease? {0}', p.image)
+  signed = ai_filter(p.image, 'Is this page signed?')
+  lease = ai_filter(p.image, 'Is this page a lease?')
 asked 4 of 6
-  'Is this page a lease? {0}': p1/p3 TRUE, p2 FALSE
-  'Is this page signed? {0}': p1/p3 TRUE, p2 FALSE
+  'Is this page a lease?': p1/p3 TRUE, p2 FALSE
+  'Is this page signed?': p1/p3 TRUE, p2 FALSE
 rows 3
   p1, TRUE, TRUE
   p2, FALSE, FALSE
@@ -204,17 +203,16 @@ def test_a_question_reads_each_page_of_an_unnest():
     assert_transcript(_transcript(
         "SELECT p.id, p.u['page'] AS page FROM (SELECT f.id, "
         "UNNEST(AI.PDF_PAGES(f.pdf, 64)) AS u FROM files f) p "
-        "WHERE AI.IF(PROMPT('Is this page a lease? {0}', p.u['image']))",
+        "WHERE AI.IF(p.u['image'], 'Is this page a lease?')",
         tables={"files": files}), """\
 --- SELECT p.id, p.u['page'] AS page FROM (SELECT f.id, UNNEST(AI.PDF_PAGES(f.pdf, 64))
-    AS u FROM files f) p WHERE AI.IF(PROMPT('Is this page a lease? {0}', p.u['image']))
-    ---
+    AS u FROM files f) p WHERE AI.IF(p.u['image'], 'Is this page a lease?') ---
 plan
-  __quail_answer_1 = ai_filter('Is this page a lease? {0}', get_field(p.u, 'image')),
+  __quail_answer_1 = ai_filter(get_field(p.u, 'image'), 'Is this page a lease?'),
       inline_predicate: __quail_answer_1, returns: []
 asked 3 of 3
-  'Is this page a lease? {0}': <1 images 107f1fde> TRUE, <1 images d1934d8c> TRUE, <1
-      images fc0237ea> TRUE
+  'Is this page a lease?': <1 images 107f1fde> TRUE, <1 images d1934d8c> TRUE, <1 images
+      fc0237ea> TRUE
 rows 3
   f1, 1
   f1, 2
@@ -227,14 +225,14 @@ def test_a_jpeg_and_a_png_of_any_size_are_image_documents():
         [jpeg(100, 75), png(60, 96, 10)], pa.binary())})
     assert_transcript(_transcript(
         "SELECT p.id FROM photos p "
-        "WHERE AI.IF(PROMPT('Is this a lease? {0}', p.image))",
+        "WHERE AI.IF(p.image, 'Is this a lease?')",
         tables={"photos": photos}), """\
---- SELECT p.id FROM photos p WHERE AI.IF(PROMPT('Is this a lease? {0}', p.image)) ---
+--- SELECT p.id FROM photos p WHERE AI.IF(p.image, 'Is this a lease?') ---
 plan
-  __quail_answer_1 = ai_filter('Is this a lease? {0}', p.image), inline_predicate:
+  __quail_answer_1 = ai_filter(p.image, 'Is this a lease?'), inline_predicate:
       __quail_answer_1, returns: []
 asked 2 of 2
-  'Is this a lease? {0}': p1 TRUE, p2 FALSE
+  'Is this a lease?': p1 TRUE, p2 FALSE
 rows 1
   p1
 """)
@@ -257,15 +255,15 @@ def test_a_question_reads_a_shrunk_photo():
     photos = pa.table({"id": ["p1"], "image": pa.array([jpeg(1000, 750)], pa.binary())})
     assert_transcript(_transcript(
         "SELECT p.id FROM photos p "
-        "WHERE AI.IF(PROMPT('Is this a lease? {0}', AI.IMAGE(p.image, 512)))",
+        "WHERE AI.IF(AI.IMAGE(p.image, 512), 'Is this a lease?')",
         tables={"photos": photos}), """\
---- SELECT p.id FROM photos p WHERE AI.IF(PROMPT('Is this a lease? {0}',
-    AI.IMAGE(p.image, 512))) ---
+--- SELECT p.id FROM photos p WHERE AI.IF(AI.IMAGE(p.image, 512), 'Is this a lease?')
+    ---
 plan
-  __quail_answer_1 = ai_filter('Is this a lease? {0}', p.__quail_expr_0),
-      inline_predicate: __quail_answer_1, returns: []
+  __quail_answer_1 = ai_filter(p.__quail_expr_0, 'Is this a lease?'), inline_predicate:
+      __quail_answer_1, returns: []
 asked 1 of 1
-  'Is this a lease? {0}': <1 images bb6fdb89> TRUE
+  'Is this a lease?': <1 images bb6fdb89> TRUE
 rows 1
   p1
 """)

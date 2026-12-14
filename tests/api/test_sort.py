@@ -33,7 +33,7 @@ def _scores():
     return Oracle(scores=lambda spec, ids: SCORES[ids[0]])
 
 
-SCORE = "AI.SCORE(PROMPT('Asks for a refund: {0}', r.body))"
+SCORE = "AI.SCORE(r.body, 'Asks for a refund:')"
 
 
 def test_order_by_limit_and_offset_over_an_ai_score_return_the_sorted_rows(session):
@@ -56,14 +56,14 @@ def test_order_by_limit_and_offset_over_an_ai_score_return_the_sorted_rows(sessi
 
 def test_a_limit_stops_an_ai_filter_and_a_distinct_returns_each_value_once(session):
     query = session.sql("SELECT r.id FROM reviews r "
-                        "WHERE AI.IF(PROMPT('Asks for a refund: {0}', r.body)) LIMIT 2")
+                        "WHERE AI.IF(r.body, 'Asks for a refund:') LIMIT 2")
     assert query.plan().settings["filter_limit"] == 2
     rows = finish(query, Oracle(filters=lambda alias, document, position:
                                 "refund" in (BODIES[document] or ""))).collect()
     assert rows.column("r.id").to_pylist() == [10, 12]
     # DISTINCT returns each value of the kept rows once
     query = session.sql("SELECT DISTINCT r.stars FROM reviews r "
-                        "WHERE AI.IF(PROMPT('Asks for a refund: {0}', r.body)) "
+                        "WHERE AI.IF(r.body, 'Asks for a refund:') "
                         "ORDER BY r.stars")
     rows = finish(query, Oracle(filters=lambda alias, document, position:
                                 "refund" in (BODIES[document] or "") or document == 5))

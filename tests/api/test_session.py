@@ -59,8 +59,8 @@ def test_session_requires_model_and_device_and_loads_the_models_tokenizer(
 
 FILTER_SQL = """
     SELECT r.id FROM reviews r
-    WHERE AI_FILTER(PROMPT('q1: {0}', r.review), {'selectivity': 0.5})
-      AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity': 0.5})
+    WHERE AI_FILTER(r.review, 'q1:', {'selectivity': 0.5})
+      AND AI_FILTER(r.review, 'q2:', {'selectivity': 0.5})
 """
 
 
@@ -93,11 +93,11 @@ def test_explain_analyze_shows_measured_rows_beside_estimates(
     # before the first reads its sixth row; four of its five pass. The
     # second reads three of them in the pass that reaches the limit, and
     # two pass.
-    first = re.search(r"(?:1st: )?predicate ([12])  PROMPT\('DOCUMENT:\\n"
-                      r"\{0\}\\n\\nq\1:'\)\s+6\s+5\s+50%\s+80%$",
+    first = re.search(r"(?:1st: )?predicate ([12])  'DOCUMENT:\\n"
+                      r"\{0\}\\n\\nq\1:'\s+6\s+5\s+50%\s+80%$",
                       text, re.M)
-    second = re.search(r"(?:2nd: )?predicate ([12])  PROMPT\('DOCUMENT:\\n"
-                       r"\{0\}\\n\\nq\1:'\)\s+3\s+3\s+50%\s+66\.7%$",
+    second = re.search(r"(?:2nd: )?predicate ([12])  'DOCUMENT:\\n"
+                       r"\{0\}\\n\\nq\1:'\s+3\s+3\s+50%\s+66\.7%$",
                        text, re.M)
     assert first and second and first[1] != second[1]
     assert re.search(r"Scan reviews as r\s+6\s+6\s+\S+ ms$", text, re.M)
@@ -149,7 +149,7 @@ def test_query_rows_observers_saved_reports_and_streamed_results(sess):
         pa.table({"id": ["r0", "r1"], "review": ["first", "second"]}), id_col="id"))
     result = _run(session.sql(
         "SELECT r.id FROM reviews r WHERE "
-        "AI_FILTER(PROMPT('q: {0}', r.review)) LIMIT 1"
+        "AI_FILTER(r.review, 'q:') LIMIT 1"
     ), make_executor({"r": {"q:": [1, 0]}}))
     assert result.observer(NodeTypes)["types"] == [
         "quail.scan", "quail.ai_filter"]
@@ -226,20 +226,20 @@ def test_order_by_offset_and_distinct_run_in_datafusion_on_the_regions_rows():
     assert "SortExec: TopK(fetch=1), expr=[stars@1 DESC]" in result.explain()
 
     result = _run(session.sql(
-        "SELECT r.id, r.stars FROM reviews r WHERE AI_FILTER(PROMPT("
-        "'q1: {0}', r.review)) ORDER BY r.stars NULLS FIRST OFFSET 1"
+        "SELECT r.id, r.stars FROM reviews r WHERE AI_FILTER(r.review, 'q1:') ORDER "
+        "BY r.stars NULLS FIRST OFFSET 1"
     ), make_executor(TRUTH))
     assert result.to_rows() == [("r1", 1), ("r0", 3), ("r3", 5)]
 
     result = _run(session.sql(
-        "SELECT DISTINCT r.stars FROM reviews r WHERE AI_FILTER(PROMPT("
-        "'q2: {0}', r.review)) ORDER BY r.stars LIMIT 2"
+        "SELECT DISTINCT r.stars FROM reviews r WHERE AI_FILTER(r.review, 'q2:') "
+        "ORDER BY r.stars LIMIT 2"
     ), make_executor({"r": {"q2:": [1, 1, 1, 1, 1, 1]}}))
     assert result.to_rows() == [(1,), (2,)]
 
     result = _run(session.sql(
-        "SELECT DISTINCT r.stars FROM reviews r WHERE AI_FILTER(PROMPT("
-        "'q2: {0}', r.review)) ORDER BY r.stars DESC NULLS LAST LIMIT 2 OFFSET 1"
+        "SELECT DISTINCT r.stars FROM reviews r WHERE AI_FILTER(r.review, 'q2:') "
+        "ORDER BY r.stars DESC NULLS LAST LIMIT 2 OFFSET 1"
     ), make_executor({"r": {"q2:": [1, 1, 1, 1, 1, 1]}}))
     assert result.to_rows() == [(4,), (3,)]
     session.close()
@@ -262,17 +262,19 @@ class NodeTypes:
 
 INVALID_SQL_CASES = [
     ("SELECT r.id FROM reviews r WHERE AI.IF(r.body)",
-     "AI.IF needs a PROMPT as its first argument."),
+     "AI.IF takes document columns, then an instruction string, then optional "
+     "options."),
     ("SELECT r.id FROM reviews r WHERE AI.SCORE(r.body) > 0.5",
-     "AI.SCORE needs a PROMPT as its first argument."),
-    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT(1, r.body))",
-     "PROMPT needs a string template as its first argument."),
-    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q: {0}', r.body), "
+     "AI.SCORE takes document columns, then an instruction string, then optional "
+     "options."),
+    ("SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'q: {0}')",
+     "An instruction over one document must not contain a {N} placeholder."),
+    ("SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'q:', "
      "{'selectivity': 'bad'})",
      "The selectivity option must be a number."),
-    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q: {0}', r.body), 3)",
+    ("SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'q:', 3)",
      "AI options must be an object such as {'selectivity': 0.3}."),
-    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q: {0}', r.body), {'typo': 1})",
+    ("SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'q:', {'typo': 1})",
      "Unknown option 'typo' must be replaced with one of ['anchor', 'selectivity']."),
     ("SELECT r.id FROM reviews r WHERE AI.CLASSIFY(r.body, ['a', 'b'], "
      "{'probabilities': 'yes'}) = 'a'",

@@ -25,9 +25,9 @@ REVIEWS = pa.table({
     "body": ["b0", "b1", "b2", "b3", "b4", "b5"],
     "long": [True, False, None, True, False, True],
 })
-TONE = "AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b'])"
-KIND = "AI_FILTER(PROMPT('kind: {0}', r.body))"
-LONG = "AI_FILTER(PROMPT('long: {0}', r.body))"
+TONE = "AI_CLASSIFY(r.body, ['a', 'b'], {'task_description': 'tone:'})"
+KIND = "AI_FILTER(r.body, 'kind:')"
+LONG = "AI_FILTER(r.body, 'long:')"
 EXTRACT = "AI.EXTRACT(r.body, {'w': 'Which word?'})"
 MAP = "AI_MAP(r.body, 'Summarize.')"
 
@@ -72,13 +72,13 @@ def test_a_case_over_a_classification_labels_only_the_rows_it_reads():
         f"SELECT r.id, CASE WHEN r.long THEN {TONE} END AS t FROM reviews r",
         f"WITH t AS (SELECT r.id, r.long, {TONE} AS tone FROM reviews r) "
         "SELECT t.id, CASE WHEN t.long THEN t.tone END AS tone FROM t"), """\
---- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a',
-    'b']) END AS t FROM reviews r ---
+--- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(r.body, ['a', 'b'],
+    {'task_description': 'tone:'}) END AS t FROM reviews r ---
 plan
-  __quail_call_1 = ai_classify('tone: {0}', r.body, make_array('a', 'b')), precondition:
-      r.long IS TRUE
+  __quail_call_1 = ai_classify(r.body, make_array('a', 'b'),
+      named_struct('task_description', 'tone:')), precondition: r.long IS TRUE
 asked 3 of 6
-  'tone: {0}': r0 'a', r3 'b', r5 'b'
+  'tone:': r0 'a', r3 'b', r5 'b'
 rows 6
   r0, 'a'
   r1, NULL
@@ -87,14 +87,14 @@ rows 6
   r4, NULL
   r5, 'b'
 
---- WITH t AS (SELECT r.id, r.long, AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b'])
-    AS tone FROM reviews r) SELECT t.id, CASE WHEN t.long THEN t.tone END AS tone FROM t
-    ---
+--- WITH t AS (SELECT r.id, r.long, AI_CLASSIFY(r.body, ['a', 'b'], {'task_description':
+    'tone:'}) AS tone FROM reviews r) SELECT t.id, CASE WHEN t.long THEN t.tone END AS
+    tone FROM t ---
 plan
-  tone = ai_classify('tone: {0}', r.body, make_array('a', 'b')), precondition: r.long IS
-      TRUE
+  tone = ai_classify(r.body, make_array('a', 'b'), named_struct('task_description',
+      'tone:')), precondition: r.long IS TRUE
 asked 3 of 6
-  'tone: {0}': r0 'a', r3 'b', r5 'b'
+  'tone:': r0 'a', r3 'b', r5 'b'
 rows 6
   r0, 'a'
   r1, NULL
@@ -151,15 +151,15 @@ def test_an_extraction_guarded_by_an_ai_filter_runs_beside_an_unguarded_extracti
         f"SELECT r.id, {EXTRACT} AS e, CASE WHEN {KIND} "
         "THEN AI.EXTRACT(r.body, {'v': 'Which verb?'}) END AS g FROM reviews r"), """\
 --- SELECT r.id, AI.EXTRACT(r.body, {'w': 'Which word?'}) AS e, CASE WHEN
-    AI_FILTER(PROMPT('kind: {0}', r.body)) THEN AI.EXTRACT(r.body, {'v': 'Which verb?'})
-    END AS g FROM reviews r ---
+    AI_FILTER(r.body, 'kind:') THEN AI.EXTRACT(r.body, {'v': 'Which verb?'}) END AS g
+    FROM reviews r ---
 plan
   __quail_call_2 = ai_extract(r.body, named_struct('v', 'Which verb?')), precondition:
       __quail_call_1 IS TRUE, returns: [__quail_call_2]
   e = ai_extract(r.body, named_struct('w', 'Which word?')), returns: [e]
-  __quail_call_1 = ai_filter('kind: {0}', r.body)
+  __quail_call_1 = ai_filter(r.body, 'kind:')
 asked 15 of 18
-  'kind: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
+  'kind:': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
   'Which word?': r0 'b0', r1 'b1', r2 'b2', r3 'b3', r4 'b4', r5 'b5'
   'Which verb?': r0 'b0', r2 'b2', r4 'b4'
 rows 6
@@ -176,13 +176,13 @@ def test_a_case_with_an_else_guards_its_call_by_the_condition():
     assert_transcript(_transcript(
         f"SELECT r.id, CASE WHEN r.long THEN {TONE} ELSE 'none' END AS t "
         "FROM reviews r"), """\
---- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a',
-    'b']) ELSE 'none' END AS t FROM reviews r ---
+--- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(r.body, ['a', 'b'],
+    {'task_description': 'tone:'}) ELSE 'none' END AS t FROM reviews r ---
 plan
-  __quail_call_1 = ai_classify('tone: {0}', r.body, make_array('a', 'b')), precondition:
-      r.long IS TRUE
+  __quail_call_1 = ai_classify(r.body, make_array('a', 'b'),
+      named_struct('task_description', 'tone:')), precondition: r.long IS TRUE
 asked 3 of 6
-  'tone: {0}': r0 'a', r3 'b', r5 'b'
+  'tone:': r0 'a', r3 'b', r5 'b'
 rows 6
   r0, 'a'
   r1, 'none'
@@ -197,13 +197,14 @@ def test_a_case_and_its_answer_read_together_ask_every_row():
     assert_transcript(_transcript(
         f"SELECT r.id, CASE WHEN r.long THEN {TONE} END AS t, "
         f"{TONE} AS u FROM reviews r"), """\
---- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a',
-    'b']) END AS t, AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) AS u FROM
-    reviews r ---
+--- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(r.body, ['a', 'b'],
+    {'task_description': 'tone:'}) END AS t, AI_CLASSIFY(r.body, ['a', 'b'],
+    {'task_description': 'tone:'}) AS u FROM reviews r ---
 plan
-  u = ai_classify('tone: {0}', r.body, make_array('a', 'b'))
+  u = ai_classify(r.body, make_array('a', 'b'), named_struct('task_description',
+      'tone:'))
 asked 6 of 6
-  'tone: {0}': r0 'a', r1 'b', r2 'a', r3 'b', r4 'a', r5 'b'
+  'tone:': r0 'a', r1 'b', r2 'a', r3 'b', r4 'a', r5 'b'
 rows 6
   r0, 'a', 'a'
   r1, NULL, 'b'
@@ -218,13 +219,12 @@ def test_an_or_of_a_column_and_an_ai_filter_asks_only_where_the_column_is_not_tr
     assert_transcript(_transcript(
         f"SELECT r.id FROM reviews r WHERE r.long OR {KIND}",
         f"SELECT r.id FROM reviews r WHERE {KIND} OR (r.long AND r.id <> 'r0')"), """\
---- SELECT r.id FROM reviews r WHERE r.long OR AI_FILTER(PROMPT('kind: {0}', r.body))
-    ---
+--- SELECT r.id FROM reviews r WHERE r.long OR AI_FILTER(r.body, 'kind:') ---
 plan
-  __quail_answer_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS NOT TRUE,
+  __quail_answer_1 = ai_filter(r.body, 'kind:'), precondition: r.long IS NOT TRUE,
       inline_predicate: r.long OR __quail_answer_1, returns: []
 asked 3 of 6
-  'kind: {0}': r1 FALSE, r2 TRUE, r4 TRUE
+  'kind:': r1 FALSE, r2 TRUE, r4 TRUE
 rows 5
   r0
   r2
@@ -232,14 +232,14 @@ rows 5
   r4
   r5
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('kind: {0}', r.body)) OR (r.long
-    AND r.id <> 'r0') ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'kind:') OR (r.long AND r.id <>
+    'r0') ---
 plan
-  __quail_answer_1 = ai_filter('kind: {0}', r.body), precondition: r.long AND r.id !=
-      'r0' IS NOT TRUE, inline_predicate: __quail_answer_1 OR r.long AND r.id != 'r0',
+  __quail_answer_1 = ai_filter(r.body, 'kind:'), precondition: r.long AND r.id != 'r0'
+      IS NOT TRUE, inline_predicate: __quail_answer_1 OR r.long AND r.id != 'r0',
       returns: []
 asked 4 of 6
-  'kind: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r4 TRUE
+  'kind:': r0 TRUE, r1 FALSE, r2 TRUE, r4 TRUE
 rows 5
   r0
   r2
@@ -255,13 +255,13 @@ def test_an_ai_filter_in_an_or_is_asked_everywhere_when_its_answer_is_read():
         f"SELECT r.id, {KIND} AS k FROM reviews r WHERE r.long OR {KIND}",
         # another term of the WHERE reads it
         f"SELECT r.id FROM reviews r WHERE (r.long OR {KIND}) AND {KIND} IS NOT NULL"),
-        """\
---- SELECT r.id, AI_FILTER(PROMPT('kind: {0}', r.body)) AS k FROM reviews r WHERE r.long
-    OR AI_FILTER(PROMPT('kind: {0}', r.body)) ---
+"""\
+--- SELECT r.id, AI_FILTER(r.body, 'kind:') AS k FROM reviews r WHERE r.long OR
+    AI_FILTER(r.body, 'kind:') ---
 plan
-  k = ai_filter('kind: {0}', r.body)
+  k = ai_filter(r.body, 'kind:')
 asked 6 of 6
-  'kind: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
+  'kind:': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
 rows 5
   r0, TRUE
   r2, TRUE
@@ -269,12 +269,12 @@ rows 5
   r4, TRUE
   r5, FALSE
 
---- SELECT r.id FROM reviews r WHERE (r.long OR AI_FILTER(PROMPT('kind: {0}', r.body)))
-    AND AI_FILTER(PROMPT('kind: {0}', r.body)) IS NOT NULL ---
+--- SELECT r.id FROM reviews r WHERE (r.long OR AI_FILTER(r.body, 'kind:')) AND
+    AI_FILTER(r.body, 'kind:') IS NOT NULL ---
 plan
-  __quail_answer_1 = ai_filter('kind: {0}', r.body)
+  __quail_answer_1 = ai_filter(r.body, 'kind:')
 asked 6 of 11
-  'kind: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
+  'kind:': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
 rows 5
   r0
   r2
@@ -285,37 +285,37 @@ rows 5
 
 
 def test_an_or_of_two_ai_filters_asks_the_second_only_where_the_first_is_not_true():
-    often = "AI_FILTER(PROMPT('long: {0}', r.body), {'selectivity': 0.9})"
+    often = "AI_FILTER(r.body, 'long:', {'selectivity': 0.9})"
     assert_transcript(_transcript(
         f"SELECT r.id FROM reviews r WHERE {KIND} OR {LONG}",
         # the planner runs the term that passes more rows first
         f"SELECT r.id FROM reviews r WHERE {KIND} OR {often}",
         kind=("r0", "r3"), long=("r2", "r3", "r4")), """\
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('kind: {0}', r.body)) OR
-    AI_FILTER(PROMPT('long: {0}', r.body)) ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'kind:') OR AI_FILTER(r.body,
+    'long:') ---
 plan
-  __quail_answer_2 = ai_filter('long: {0}', r.body), precondition: __quail_answer_1 IS
-      NOT TRUE, inline_predicate: __quail_answer_1 OR __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('kind: {0}', r.body)
+  __quail_answer_2 = ai_filter(r.body, 'long:'), precondition: __quail_answer_1 IS NOT
+      TRUE, inline_predicate: __quail_answer_1 OR __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter(r.body, 'kind:')
 asked 10 of 12
-  'kind: {0}': r0 TRUE, r1 FALSE, r2 FALSE, r3 TRUE, r4 FALSE, r5 FALSE
-  'long: {0}': r1 FALSE, r2 TRUE, r4 TRUE, r5 FALSE
+  'kind:': r0 TRUE, r1 FALSE, r2 FALSE, r3 TRUE, r4 FALSE, r5 FALSE
+  'long:': r1 FALSE, r2 TRUE, r4 TRUE, r5 FALSE
 rows 4
   r0
   r2
   r3
   r4
 
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('kind: {0}', r.body)) OR
-    AI_FILTER(PROMPT('long: {0}', r.body), {'selectivity': 0.9}) ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'kind:') OR AI_FILTER(r.body,
+    'long:', {'selectivity': 0.9}) ---
 plan
-  __quail_answer_2 = ai_filter('long: {0}', r.body, named_struct('selectivity',
+  __quail_answer_2 = ai_filter(r.body, 'long:', named_struct('selectivity',
       Float64(0.9))), precondition: __quail_answer_1 IS NOT TRUE, inline_predicate:
       __quail_answer_1 OR __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('kind: {0}', r.body)
+  __quail_answer_1 = ai_filter(r.body, 'kind:')
 asked 9 of 12
-  'long: {0}': r0 FALSE, r1 FALSE, r2 TRUE, r3 TRUE, r4 TRUE, r5 FALSE
-  'kind: {0}': r0 TRUE, r1 FALSE, r5 FALSE
+  'long:': r0 FALSE, r1 FALSE, r2 TRUE, r3 TRUE, r4 TRUE, r5 FALSE
+  'kind:': r0 TRUE, r1 FALSE, r5 FALSE
 rows 4
   r0
   r2
@@ -328,16 +328,16 @@ def test_an_or_of_a_column_and_two_ai_filters_asks_each_where_no_earlier_term_is
     assert_transcript(_transcript(
         f"SELECT r.id FROM reviews r WHERE r.long OR {KIND} OR {LONG}",
         kind=("r4",), long=("r1",)), """\
---- SELECT r.id FROM reviews r WHERE r.long OR AI_FILTER(PROMPT('kind: {0}', r.body)) OR
-    AI_FILTER(PROMPT('long: {0}', r.body)) ---
+--- SELECT r.id FROM reviews r WHERE r.long OR AI_FILTER(r.body, 'kind:') OR
+    AI_FILTER(r.body, 'long:') ---
 plan
-  __quail_answer_2 = ai_filter('long: {0}', r.body), precondition: r.long IS NOT TRUE
-      AND __quail_answer_1 IS NOT TRUE, inline_predicate: r.long OR __quail_answer_1 OR
+  __quail_answer_2 = ai_filter(r.body, 'long:'), precondition: r.long IS NOT TRUE AND
+      __quail_answer_1 IS NOT TRUE, inline_predicate: r.long OR __quail_answer_1 OR
       __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('kind: {0}', r.body)
+  __quail_answer_1 = ai_filter(r.body, 'kind:')
 asked 5 of 12
-  'long: {0}': r1 TRUE, r2 FALSE, r4 FALSE
-  'kind: {0}': r2 FALSE, r4 TRUE
+  'long:': r1 TRUE, r2 FALSE, r4 FALSE
+  'kind:': r2 FALSE, r4 TRUE
 rows 5
   r0
   r1
@@ -381,8 +381,8 @@ def test_stock_vllm_refuses_a_guarded_classification_and_a_guarded_ai_filter():
 
 
 def test_an_or_ranks_as_one_filter_among_the_filters_beside_it(session):
-    kind = "AI_FILTER(PROMPT('kind: {0}', r.body), {'selectivity': 0.2})"
-    long = "AI_FILTER(PROMPT('long: {0}', r.body), {'selectivity': 0.6})"
+    kind = "AI_FILTER(r.body, 'kind:', {'selectivity': 0.2})"
+    long = "AI_FILTER(r.body, 'long:', {'selectivity': 0.6})"
     for third_passes, printed in (
             # the third filter drops half the rows, more than the OR's 32%: it
             # runs first, then the OR's term that passes more rows
@@ -390,7 +390,7 @@ def test_an_or_ranks_as_one_filter_among_the_filters_beside_it(session):
             # it drops a tenth of the rows, so the OR runs first, its terms
             # together
             (0.9, ["third:", "kind:", "long:"])):
-        third = (f"AI_FILTER(PROMPT('third: {{0}}', r.body), "
+        third = (f"AI_FILTER(r.body, 'third:', "
                  f"{{'selectivity': {third_passes}}})")
         query = session.sql(
             f"SELECT r.id FROM reviews r WHERE ({kind} OR {long}) AND {third}")
@@ -439,15 +439,16 @@ def test_a_classification_guarded_by_an_extraction_runs_after_the_extraction():
     assert_transcript(_transcript(
         f"SELECT r.id FROM reviews r WHERE {EXTRACT}['w'] = 'b1' OR {TONE} = 'a'"), """\
 --- SELECT r.id FROM reviews r WHERE AI.EXTRACT(r.body, {'w': 'Which word?'})['w'] =
-    'b1' OR AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) = 'a' ---
+    'b1' OR AI_CLASSIFY(r.body, ['a', 'b'], {'task_description': 'tone:'}) = 'a' ---
 plan
-  __quail_column_2 = ai_classify('tone: {0}', r.body, make_array('a', 'b')),
-      precondition: NOT get_field(__quail_column_1, 'w') = 'b1' IS TRUE
+  __quail_column_2 = ai_classify(r.body, make_array('a', 'b'),
+      named_struct('task_description', 'tone:')), precondition: NOT
+      get_field(__quail_column_1, 'w') = 'b1' IS TRUE
   __quail_column_1 = ai_extract(r.body, named_struct('w', 'Which word?')), returns:
       [__quail_column_1]
 asked 11 of 12
   'Which word?': r0 'b0', r1 'b1', r2 'b2', r3 'b3', r4 'b4', r5 'b5'
-  'tone: {0}': r0 'a', r2 'a', r3 'b', r4 'a', r5 'b'
+  'tone:': r0 'a', r2 'a', r3 'b', r4 'a', r5 'b'
 rows 4
   r0
   r1
@@ -467,19 +468,18 @@ def test_an_extraction_guarded_by_a_returned_ai_filter_runs_after_the_filter():
             f"SELECT r.id, CASE WHEN {LONG} = FALSE THEN {EXTRACT}['w'] ELSE 'none'"
             f" END AS c0 FROM reviews r WHERE NOT {KIND}")
     assert_transcript(transcript, """\
---- SELECT r.id, CASE WHEN AI_FILTER(PROMPT('long: {0}', r.body)) = FALSE THEN
-    AI.EXTRACT(r.body, {'w': 'Which word?'})['w'] ELSE 'none' END AS c0 FROM reviews r
-    WHERE NOT AI_FILTER(PROMPT('kind: {0}', r.body)) ---
+--- SELECT r.id, CASE WHEN AI_FILTER(r.body, 'long:') = FALSE THEN AI.EXTRACT(r.body,
+    {'w': 'Which word?'})['w'] ELSE 'none' END AS c0 FROM reviews r WHERE NOT
+    AI_FILTER(r.body, 'kind:') ---
 plan
   __quail_call_2 = ai_extract(r.body, named_struct('w', 'Which word?')), precondition:
       __quail_call_1 IS FALSE, returns: [__quail_call_2]
-  __quail_call_1 = ai_filter('long: {0}', r.body)
-  __quail_answer_1 = ai_filter('kind: {0}', r.body), inline_predicate: NOT
-      __quail_answer_1, returns: []
+  __quail_call_1 = ai_filter(r.body, 'long:')
+  __quail_answer_1 = ai_filter(r.body, 'kind:'), inline_predicate: NOT __quail_answer_1,
+      returns: []
 asked 17 of 18
-  'kind: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE, r6 FALSE, r7
-      FALSE
-  'long: {0}': r1 FALSE, r3 TRUE, r5 FALSE, r6 FALSE, r7 FALSE
+  'kind:': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE, r6 FALSE, r7 FALSE
+  'long:': r1 FALSE, r3 TRUE, r5 FALSE, r6 FALSE, r7 FALSE
   'Which word?': r1 'b1', r5 'b5', r6 'b6', r7 'b7'
 rows 5
   r1, 'b1'
@@ -501,19 +501,18 @@ def test_ai_filters_guarded_by_columns_share_one_pass(caplog):
     assert_transcript(_transcript(
         f"SELECT r.id, CASE WHEN r.long THEN {KIND} END AS k, "
         f"CASE WHEN NOT r.long THEN {LONG} END AS l FROM reviews r"), """\
---- SELECT r.id, CASE WHEN r.long THEN AI_FILTER(PROMPT('kind: {0}', r.body)) END AS k,
-    CASE WHEN NOT r.long THEN AI_FILTER(PROMPT('long: {0}', r.body)) END AS l FROM
-    reviews r ---
+--- SELECT r.id, CASE WHEN r.long THEN AI_FILTER(r.body, 'kind:') END AS k, CASE WHEN
+    NOT r.long THEN AI_FILTER(r.body, 'long:') END AS l FROM reviews r ---
 plan
-  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: NOT r.long IS DISTINCT
-      FROM Boolean(true) AND Boolean(NULL) IS NOT TRUE AND NOT r.long IS NOT DISTINCT
-      FROM Boolean(true) IS NOT FALSE
-  __quail_call_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS DISTINCT FROM
+  __quail_call_2 = ai_filter(r.body, 'long:'), precondition: NOT r.long IS DISTINCT FROM
+      Boolean(true) AND Boolean(NULL) IS NOT TRUE AND NOT r.long IS NOT DISTINCT FROM
+      Boolean(true) IS NOT FALSE
+  __quail_call_1 = ai_filter(r.body, 'kind:'), precondition: r.long IS DISTINCT FROM
       Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
       Boolean(true) IS NOT FALSE
 asked 5 of 12
-  'kind: {0}': r0 TRUE, r3 FALSE, r5 FALSE
-  'long: {0}': r1 FALSE, r4 TRUE
+  'kind:': r0 TRUE, r3 FALSE, r5 FALSE
+  'long:': r1 FALSE, r4 TRUE
 rows 6
   r0, TRUE, NULL
   r1, NULL, FALSE
@@ -531,18 +530,17 @@ def test_a_classification_and_a_map_guarded_by_an_ai_filter_share_its_pass(caplo
         f"SELECT r.id, CASE WHEN {KIND} THEN {TONE} END AS t, "
         f"CASE WHEN NOT {KIND} THEN AI_MAP(r.body, 'Summarize.') END AS s "
         "FROM reviews r"), """\
---- SELECT r.id, CASE WHEN AI_FILTER(PROMPT('kind: {0}', r.body)) THEN
-    AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) END AS t, CASE WHEN NOT
-    AI_FILTER(PROMPT('kind: {0}', r.body)) THEN AI_MAP(r.body, 'Summarize.') END AS s
-    FROM reviews r ---
+--- SELECT r.id, CASE WHEN AI_FILTER(r.body, 'kind:') THEN AI_CLASSIFY(r.body, ['a',
+    'b'], {'task_description': 'tone:'}) END AS t, CASE WHEN NOT AI_FILTER(r.body,
+    'kind:') THEN AI_MAP(r.body, 'Summarize.') END AS s FROM reviews r ---
 plan
   __quail_call_3 = ai_map(r.body, 'Summarize.'), precondition: __quail_call_1 IS FALSE
-  __quail_call_2 = ai_classify('tone: {0}', r.body, make_array('a', 'b')), precondition:
-      __quail_call_1 IS TRUE
-  __quail_call_1 = ai_filter('kind: {0}', r.body)
+  __quail_call_2 = ai_classify(r.body, make_array('a', 'b'),
+      named_struct('task_description', 'tone:')), precondition: __quail_call_1 IS TRUE
+  __quail_call_1 = ai_filter(r.body, 'kind:')
 asked 12 of 18
-  'kind: {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
-  'tone: {0}': r0 'a', r2 'a', r4 'a'
+  'kind:': r0 TRUE, r1 FALSE, r2 TRUE, r3 FALSE, r4 TRUE, r5 FALSE
+  'tone:': r0 'a', r2 'a', r4 'a'
   'Summarize.': r1 'summary r1', r3 'summary r3', r5 'summary r5'
 rows 6
   r0, 'a', NULL
@@ -560,16 +558,16 @@ def test_an_or_of_a_column_and_two_ai_filters_shares_one_pass(caplog):
     assert_transcript(_transcript(
         f"SELECT r.id FROM reviews r WHERE r.long OR {KIND} OR {LONG}",
         kind=("r4",), long=("r1",)), """\
---- SELECT r.id FROM reviews r WHERE r.long OR AI_FILTER(PROMPT('kind: {0}', r.body)) OR
-    AI_FILTER(PROMPT('long: {0}', r.body)) ---
+--- SELECT r.id FROM reviews r WHERE r.long OR AI_FILTER(r.body, 'kind:') OR
+    AI_FILTER(r.body, 'long:') ---
 plan
-  __quail_answer_2 = ai_filter('long: {0}', r.body), precondition: r.long IS NOT TRUE
-      AND __quail_answer_1 IS NOT TRUE, inline_predicate: r.long OR __quail_answer_1 OR
+  __quail_answer_2 = ai_filter(r.body, 'long:'), precondition: r.long IS NOT TRUE AND
+      __quail_answer_1 IS NOT TRUE, inline_predicate: r.long OR __quail_answer_1 OR
       __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('kind: {0}', r.body)
+  __quail_answer_1 = ai_filter(r.body, 'kind:')
 asked 5 of 12
-  'long: {0}': r1 TRUE, r2 FALSE, r4 FALSE
-  'kind: {0}': r2 FALSE, r4 TRUE
+  'long:': r1 TRUE, r2 FALSE, r4 FALSE
+  'kind:': r2 FALSE, r4 TRUE
 rows 5
   r0
   r1
@@ -585,18 +583,18 @@ def test_a_classification_after_an_or_of_two_ai_filters_shares_its_pass(caplog):
     assert_transcript(_transcript(
         f"SELECT r.id, {TONE} AS t FROM reviews r WHERE {KIND} OR {LONG}",
         kind=("r0", "r3"), long=("r2", "r3", "r4")), """\
---- SELECT r.id, AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) AS t FROM reviews
-    r WHERE AI_FILTER(PROMPT('kind: {0}', r.body)) OR AI_FILTER(PROMPT('long: {0}',
-    r.body)) ---
+--- SELECT r.id, AI_CLASSIFY(r.body, ['a', 'b'], {'task_description': 'tone:'}) AS t
+    FROM reviews r WHERE AI_FILTER(r.body, 'kind:') OR AI_FILTER(r.body, 'long:') ---
 plan
-  t = ai_classify('tone: {0}', r.body, make_array('a', 'b'))
-  __quail_answer_2 = ai_filter('long: {0}', r.body), precondition: __quail_answer_1 IS
-      NOT TRUE, inline_predicate: __quail_answer_1 OR __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('kind: {0}', r.body)
+  t = ai_classify(r.body, make_array('a', 'b'), named_struct('task_description',
+      'tone:'))
+  __quail_answer_2 = ai_filter(r.body, 'long:'), precondition: __quail_answer_1 IS NOT
+      TRUE, inline_predicate: __quail_answer_1 OR __quail_answer_2, returns: []
+  __quail_answer_1 = ai_filter(r.body, 'kind:')
 asked 14 of 16
-  'kind: {0}': r0 TRUE, r1 FALSE, r2 FALSE, r3 TRUE, r4 FALSE, r5 FALSE
-  'tone: {0}': r0 'a', r2 'a', r3 'b', r4 'a'
-  'long: {0}': r1 FALSE, r2 TRUE, r4 TRUE, r5 FALSE
+  'kind:': r0 TRUE, r1 FALSE, r2 FALSE, r3 TRUE, r4 FALSE, r5 FALSE
+  'tone:': r0 'a', r2 'a', r3 'b', r4 'a'
+  'long:': r1 FALSE, r2 TRUE, r4 TRUE, r5 FALSE
 rows 4
   r0, 'a'
   r2, 'a'
@@ -611,15 +609,16 @@ def test_a_classification_after_an_or_of_a_column_and_an_ai_filter_shares_its_pa
     caplog.set_level("INFO", logger="quail")
     assert_transcript(_transcript(
         f"SELECT r.id, {TONE} AS t FROM reviews r WHERE r.long OR {KIND}"), """\
---- SELECT r.id, AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b']) AS t FROM reviews
-    r WHERE r.long OR AI_FILTER(PROMPT('kind: {0}', r.body)) ---
+--- SELECT r.id, AI_CLASSIFY(r.body, ['a', 'b'], {'task_description': 'tone:'}) AS t
+    FROM reviews r WHERE r.long OR AI_FILTER(r.body, 'kind:') ---
 plan
-  t = ai_classify('tone: {0}', r.body, make_array('a', 'b'))
-  __quail_answer_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS NOT TRUE,
+  t = ai_classify(r.body, make_array('a', 'b'), named_struct('task_description',
+      'tone:'))
+  __quail_answer_1 = ai_filter(r.body, 'kind:'), precondition: r.long IS NOT TRUE,
       inline_predicate: r.long OR __quail_answer_1, returns: []
 asked 8 of 11
-  'tone: {0}': r0 'a', r2 'a', r3 'b', r4 'a', r5 'b'
-  'kind: {0}': r1 FALSE, r2 TRUE, r4 TRUE
+  'tone:': r0 'a', r2 'a', r3 'b', r4 'a', r5 'b'
+  'kind:': r1 FALSE, r2 TRUE, r4 TRUE
 rows 5
   r0, 'a'
   r2, 'a'
@@ -636,19 +635,19 @@ def test_a_guarded_classification_shares_a_pass_with_a_map_and_the_filter_after_
     assert_transcript(_transcript(
         f"SELECT r.id, CASE WHEN r.long THEN {TONE} END AS t, {MAP} AS s "
         f"FROM reviews r WHERE {EXTRACT}['w'] <> 'b1'"), """\
---- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a',
-    'b']) END AS t, AI_MAP(r.body, 'Summarize.') AS s FROM reviews r WHERE
-    AI.EXTRACT(r.body, {'w': 'Which word?'})['w'] <> 'b1' ---
+--- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(r.body, ['a', 'b'],
+    {'task_description': 'tone:'}) END AS t, AI_MAP(r.body, 'Summarize.') AS s FROM
+    reviews r WHERE AI.EXTRACT(r.body, {'w': 'Which word?'})['w'] <> 'b1' ---
 plan
-  __quail_call_1 = ai_classify('tone: {0}', r.body, make_array('a', 'b')), precondition:
-      r.long IS TRUE
+  __quail_call_1 = ai_classify(r.body, make_array('a', 'b'),
+      named_struct('task_description', 'tone:')), precondition: r.long IS TRUE
   s = ai_map(r.body, 'Summarize.')
   __quail_column_1 = ai_extract(r.body, named_struct('w', 'Which word?')),
       inline_predicate: get_field(__quail_column_1, 'w') != 'b1', returns:
       [__quail_column_1]
 asked 14 of 16
   'Which word?': r0 'b0', r1 'b1', r2 'b2', r3 'b3', r4 'b4', r5 'b5'
-  'tone: {0}': r0 'a', r3 'b', r5 'b'
+  'tone:': r0 'a', r3 'b', r5 'b'
   'Summarize.': r0 'summary r0', r2 'summary r2', r3 'summary r3', r4 'summary r4', r5
       'summary r5'
 rows 5
@@ -667,14 +666,15 @@ def test_a_guarded_pipeline_reads_no_row_whose_document_is_null(caplog):
     assert_transcript(_transcript(
         f"SELECT r.id, CASE WHEN r.long THEN {TONE} END AS t, {MAP} AS s "
         "FROM reviews r", reviews=REVIEWS.set_column(1, "body", bodies)), """\
---- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a',
-    'b']) END AS t, AI_MAP(r.body, 'Summarize.') AS s FROM reviews r ---
+--- SELECT r.id, CASE WHEN r.long THEN AI_CLASSIFY(r.body, ['a', 'b'],
+    {'task_description': 'tone:'}) END AS t, AI_MAP(r.body, 'Summarize.') AS s FROM
+    reviews r ---
 plan
   s = ai_map(r.body, 'Summarize.')
-  __quail_call_1 = ai_classify('tone: {0}', r.body, make_array('a', 'b')), precondition:
-      r.long IS TRUE
+  __quail_call_1 = ai_classify(r.body, make_array('a', 'b'),
+      named_struct('task_description', 'tone:')), precondition: r.long IS TRUE
 asked 6 of 8
-  'tone: {0}': r0 'a', r5 'b'
+  'tone:': r0 'a', r5 'b'
   'Summarize.': r0 'summary r0', r2 'summary r2', r4 'summary r4', r5 'summary r5'
 rows 6
   r0, 'a', 'summary r0'
@@ -695,19 +695,18 @@ def test_set_attention_asks_guarded_ai_filters_in_one_pipeline(caplog):
             f"SELECT r.id, CASE WHEN r.long THEN {KIND} END AS k, "
             f"CASE WHEN NOT r.long THEN {LONG} END AS l FROM reviews r")
     assert_transcript(transcript, """\
---- SELECT r.id, CASE WHEN r.long THEN AI_FILTER(PROMPT('kind: {0}', r.body)) END AS k,
-    CASE WHEN NOT r.long THEN AI_FILTER(PROMPT('long: {0}', r.body)) END AS l FROM
-    reviews r ---
+--- SELECT r.id, CASE WHEN r.long THEN AI_FILTER(r.body, 'kind:') END AS k, CASE WHEN
+    NOT r.long THEN AI_FILTER(r.body, 'long:') END AS l FROM reviews r ---
 plan
-  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: NOT r.long IS DISTINCT
-      FROM Boolean(true) AND Boolean(NULL) IS NOT TRUE AND NOT r.long IS NOT DISTINCT
-      FROM Boolean(true) IS NOT FALSE
-  __quail_call_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS DISTINCT FROM
+  __quail_call_2 = ai_filter(r.body, 'long:'), precondition: NOT r.long IS DISTINCT FROM
+      Boolean(true) AND Boolean(NULL) IS NOT TRUE AND NOT r.long IS NOT DISTINCT FROM
+      Boolean(true) IS NOT FALSE
+  __quail_call_1 = ai_filter(r.body, 'kind:'), precondition: r.long IS DISTINCT FROM
       Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
       Boolean(true) IS NOT FALSE
 asked 10 of 12
-  'kind: {0}': r0 TRUE, r1 FALSE, r3 FALSE, r4 TRUE, r5 FALSE
-  'long: {0}': r0 FALSE, r1 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
+  'kind:': r0 TRUE, r1 FALSE, r3 FALSE, r4 TRUE, r5 FALSE
+  'long:': r0 FALSE, r1 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
 rows 6
   r0, TRUE, NULL
   r1, NULL, FALSE

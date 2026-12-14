@@ -71,10 +71,10 @@ def test_a_model_reads_a_parsed_pdf():
         "SELECT f.id, AI.CLASSIFY(AI.PARSE_DOCUMENT(f.pdf), ['lease', 'invoice']) "
         "AS kind FROM files f",
         "SELECT f.id FROM files f "
-        "WHERE AI.IF(PROMPT('Is the file a lease? {0}', AI.PARSE_DOCUMENT(f.pdf)))",
+        "WHERE AI.IF(AI.PARSE_DOCUMENT(f.pdf), 'Is the file a lease?')",
         # the region evaluates the parse in its precondition
         "SELECT f.id FROM files f "
-        "WHERE AI.IF(PROMPT('Is the file a lease? {0}', AI.PARSE_DOCUMENT(f.pdf))) "
+        "WHERE AI.IF(AI.PARSE_DOCUMENT(f.pdf), 'Is the file a lease?') "
         "OR AI.PARSE_DOCUMENT(f.pdf) LIKE '%desk%'"),
 """\
 --- SELECT f.id, AI.CLASSIFY(AI.PARSE_DOCUMENT(f.pdf), ['lease', 'invoice']) AS kind
@@ -90,25 +90,25 @@ rows 3
   f2, 'invoice'
   f3, 'invoice'
 
---- SELECT f.id FROM files f WHERE AI.IF(PROMPT('Is the file a lease? {0}',
-    AI.PARSE_DOCUMENT(f.pdf))) ---
+--- SELECT f.id FROM files f WHERE AI.IF(AI.PARSE_DOCUMENT(f.pdf), 'Is the file a
+    lease?') ---
 plan
-  __quail_answer_1 = ai_filter('Is the file a lease? {0}', f.__quail_expr_0),
+  __quail_answer_1 = ai_filter(f.__quail_expr_0, 'Is the file a lease?'),
       inline_predicate: __quail_answer_1, returns: []
 asked 3 of 3
-  'Is the file a lease? {0}': 'Invoice for one desk.' FALSE, 'Invoice for two chairs.'
+  'Is the file a lease?': 'Invoice for one desk.' FALSE, 'Invoice for two chairs.'
       FALSE, 'Lease from March 2025.\\x0cRent is $2,400 a month.' TRUE
 rows 1
   f1
 
---- SELECT f.id FROM files f WHERE AI.IF(PROMPT('Is the file a lease? {0}',
-    AI.PARSE_DOCUMENT(f.pdf))) OR AI.PARSE_DOCUMENT(f.pdf) LIKE '%desk%' ---
+--- SELECT f.id FROM files f WHERE AI.IF(AI.PARSE_DOCUMENT(f.pdf), 'Is the file a
+    lease?') OR AI.PARSE_DOCUMENT(f.pdf) LIKE '%desk%' ---
 plan
-  __quail_answer_1 = ai_filter('Is the file a lease? {0}', f.__quail_expr_0),
-      precondition: f.__quail_expr_1, inline_predicate: __quail_answer_1 OR
-      ai_parse_document(f.pdf) LIKE '%desk%', returns: []
+  __quail_answer_1 = ai_filter(f.__quail_expr_0, 'Is the file a lease?'), precondition:
+      f.__quail_expr_1, inline_predicate: __quail_answer_1 OR ai_parse_document(f.pdf)
+      LIKE '%desk%', returns: []
 asked 2 of 3
-  'Is the file a lease? {0}': 'Invoice for two chairs.' FALSE, 'Lease from March
+  'Is the file a lease?': 'Invoice for two chairs.' FALSE, 'Lease from March
       2025.\\x0cRent is $2,400 a month.' TRUE
 rows 2
   f1

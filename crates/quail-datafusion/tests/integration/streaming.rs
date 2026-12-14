@@ -77,7 +77,7 @@ async fn the_first_batch_reaches_datafusion_before_the_region_finishes() -> Resu
         Arc::new(IdentifiedTable::new(Arc::new(reviews), "reviews")),
     )?;
     let frame = context
-        .sql("SELECT r.id FROM reviews r WHERE ai_filter(prompt('Negative? {0}', r.body))")
+        .sql("SELECT r.id FROM reviews r WHERE ai_filter(r.body, 'Negative?')")
         .await?;
     let mut stream = frame.execute_stream().await?;
     let first = stream.next().await.expect("a first batch")?;
@@ -137,7 +137,7 @@ async fn a_runner_that_panics_fails_the_query() -> Result<()> {
         Arc::new(IdentifiedTable::new(Arc::new(reviews), "reviews")),
     )?;
     let frame = context
-        .sql("SELECT r.id FROM reviews r WHERE ai_filter(prompt('Negative? {0}', r.body))")
+        .sql("SELECT r.id FROM reviews r WHERE ai_filter(r.body, 'Negative?')")
         .await?;
     let collected = tokio::spawn(frame.collect()).await;
     assert!(collected.is_err_and(|error| error.is_panic()));

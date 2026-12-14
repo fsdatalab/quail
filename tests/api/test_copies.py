@@ -32,21 +32,21 @@ def _answer(kind, prompt, rows):
 
 def test_a_filter_asks_once_per_text_and_a_join_once_per_pair_of_texts():
     short = ("SELECT r.id FROM reviews r "
-             "WHERE AI_FILTER(PROMPT('Is {0} short?', r.body))")
+             "WHERE AI_FILTER(r.body, 'Is it short?')")
     self_join = ("SELECT a.id, b.id FROM reviews a JOIN reviews b "
                  "ON a.hotel = b.hotel "
-                 "AND AI_FILTER(PROMPT('Do {0} and {1} agree?', a.body, b.body))")
+                 "AND AI_FILTER(a.body, b.body, 'Do {0} and {1} agree?')")
     with Transcripts({"reviews": REVIEWS}, _answer) as runs:
         filtered = runs.query(short)
     with Transcripts({"reviews": REVIEWS}, _answer) as runs:
         joined = runs.query(self_join)
     assert_transcript(filtered + "\n" + joined, """\
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('Is {0} short?', r.body)) ---
+--- SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'Is it short?') ---
 plan
-  __quail_answer_1 = ai_filter('Is {0} short?', r.body), inline_predicate:
+  __quail_answer_1 = ai_filter(r.body, 'Is it short?'), inline_predicate:
       __quail_answer_1, returns: []
 asked 3 of 6
-  'Is {0} short?': r0/r2/r4 TRUE, r1/r5 TRUE, r3 FALSE
+  'Is it short?': r0/r2/r4 TRUE, r1/r5 TRUE, r3 FALSE
 rows 5
   r0
   r1
@@ -55,9 +55,9 @@ rows 5
   r5
 
 --- SELECT a.id, b.id FROM reviews a JOIN reviews b ON a.hotel = b.hotel AND
-    AI_FILTER(PROMPT('Do {0} and {1} agree?', a.body, b.body)) ---
+    AI_FILTER(a.body, b.body, 'Do {0} and {1} agree?') ---
 plan
-  __quail_answer_1 = ai_filter('Do {0} and {1} agree?', a.body, b.body),
+  __quail_answer_1 = ai_filter(a.body, b.body, 'Do {0} and {1} agree?'),
       inline_predicate: __quail_answer_1, returns: []
 asked 9 of 14
   'Do {0} and {1} agree?': r0/r2/r4+r0/r2/r4 TRUE, r0/r2/r4+r1/r5 TRUE, r0/r2/r4+r3
@@ -77,20 +77,21 @@ rows 9
 
 
 def test_a_guarded_pipeline_asks_once_per_text_and_verdict_of_its_preconditions():
-    place = "AI_CLASSIFY(PROMPT('place: {0}', r.body), ['room', 'lift'])"
+    place = "AI_CLASSIFY(r.body, ['room', 'lift'], {'task_description': 'place:'})"
     with Transcripts({"reviews": REVIEWS}, _answer) as runs:
         transcript = runs.query(
             f"SELECT r.id, CASE WHEN r.hotel = 'h1' THEN {place} END AS p, "
             "AI_MAP(r.body, 'Summarize.') AS s FROM reviews r")
     assert_transcript(transcript, """\
---- SELECT r.id, CASE WHEN r.hotel = 'h1' THEN AI_CLASSIFY(PROMPT('place: {0}', r.body),
-    ['room', 'lift']) END AS p, AI_MAP(r.body, 'Summarize.') AS s FROM reviews r ---
+--- SELECT r.id, CASE WHEN r.hotel = 'h1' THEN AI_CLASSIFY(r.body, ['room', 'lift'],
+    {'task_description': 'place:'}) END AS p, AI_MAP(r.body, 'Summarize.') AS s FROM
+    reviews r ---
 plan
   s = ai_map(r.body, 'Summarize.')
-  __quail_call_1 = ai_classify('place: {0}', r.body, make_array('room', 'lift')),
-      precondition: r.hotel = 'h1' IS TRUE
+  __quail_call_1 = ai_classify(r.body, make_array('room', 'lift'),
+      named_struct('task_description', 'place:')), precondition: r.hotel = 'h1' IS TRUE
 asked 8 of 12
-  'place: {0}': r0/r2/r4 'room', r1/r5 'room', r3 'lift'
+  'place:': r0/r2/r4 'room', r1/r5 'room', r3 'lift'
   'Summarize.': r0/r2/r4 'noisy', r0/r2/r4 'noisy', r1/r5 'cold', r1/r5 'cold', r3
       'slow'
 rows 6

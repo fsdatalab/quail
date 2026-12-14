@@ -18,8 +18,7 @@ a ``reviews`` table with review text in ``body``:
         reviews, id_col="id"))
     table = SessionContext(session).sql(
         "SELECT r.id FROM reviews r "
-        "WHERE AI_FILTER(PROMPT('Does the review discuss the ending? {0}', "
-        "r.body))")
+        "WHERE AI_FILTER(r.body, 'Does the review discuss the ending?')")
 
 The session is the ``quail`` crate's ``Session``, the one a Rust
 program runs queries with; ``_quail_native`` binds it for Python. Its

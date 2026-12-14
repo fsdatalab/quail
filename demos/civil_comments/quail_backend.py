@@ -26,7 +26,7 @@ import pyarrow.parquet as pq
 from demos.civil_comments import (
     DATASET,
     DATASET_REVISION,
-    FILTER_PROMPT,
+    FILTER_INSTRUCTION,
     JOIN_PROMPT,
     accuracy_summary,
     fields_table,
@@ -45,8 +45,8 @@ def build_sql() -> str:
     SELECT c.comment_id, f.field
     FROM comments c
     JOIN fields f
-      ON AI.IF(PROMPT('{JOIN_PROMPT}', c.text, f.statement))
-    WHERE AI.IF(PROMPT('{FILTER_PROMPT}', c.text))
+      ON AI.IF(c.text, f.statement, '{JOIN_PROMPT}')
+    WHERE AI.IF(c.text, '{FILTER_INSTRUCTION}')
 """
 
 

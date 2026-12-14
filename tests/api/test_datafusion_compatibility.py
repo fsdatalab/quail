@@ -25,11 +25,10 @@ R = pa.table({
 })
 U = pa.table({"id": ["r1", "r2", "u9"], "name": ["x", "y", "z"]})
 
-PROMPT = "PROMPT('q1: {0}', r.body)"
-PREDICATE = f"AI.IF({PROMPT})"
-CLASSIFY = f"AI.CLASSIFY({PROMPT}, ['a', 'b'])"
-SCORE = f"AI.SCORE({PROMPT})"
-PAIR = "AI.IF(PROMPT('q1: {0} {1}', r.body, u.name))"
+PREDICATE = "AI.IF(r.body, 'q1:')"
+CLASSIFY = "AI.CLASSIFY(r.body, ['a', 'b'], {'task_description': 'q1:'})"
+SCORE = "AI.SCORE(r.body, 'q1:')"
+PAIR = "AI.IF(r.body, u.name, 'q1: {0} {1}')"
 
 # Keep the same 32 shapes as the compatibility investigation. The score ORDER
 # BY has a secondary key because the oracle assigns every row the same score.
@@ -70,7 +69,7 @@ QUERIES = {
     ),
     "left join + AI on right in WHERE": (
         "SELECT r.id, u.name FROM r LEFT JOIN u ON r.id = u.id "
-        "WHERE AI.IF(PROMPT('q1: {0}', u.name))"
+        "WHERE AI.IF(u.name, 'q1:')"
     ),
     "full join + AI filter": (
         f"SELECT r.id, u.name FROM r FULL JOIN u ON r.id = u.id WHERE {PREDICATE}"
@@ -89,7 +88,8 @@ QUERIES = {
     ),
     "AI answer IN a correlated subquery of AI answers": (
         f"SELECT r.id FROM r WHERE {CLASSIFY} IN (SELECT "
-        "AI.CLASSIFY(PROMPT('q1: {0}', u.name), ['a', 'b']) FROM u WHERE u.id = r.id)"
+        "AI.CLASSIFY(u.name, ['a', 'b'], {'task_description': 'q1:'}) FROM u WHERE "
+        "u.id = r.id)"
     ),
     "EXISTS of an AI pair under OR": (
         f"SELECT r.id FROM r WHERE EXISTS (SELECT 1 FROM u WHERE {PAIR}) "
@@ -112,13 +112,13 @@ QUERIES = {
     ),
     "AI over subquery expression": (
         "SELECT s.id FROM (SELECT r.id, CONCAT(r.body, '!') AS b FROM r) s "
-        "WHERE AI.IF(PROMPT('q1: {0}', s.b))"
+        "WHERE AI.IF(s.b, 'q1:')"
     ),
     "AI over aggregated text": (
         "SELECT g.s FROM (SELECT r.stars AS s, STRING_AGG(r.body, ' ') AS t "
-        "FROM r GROUP BY r.stars) g WHERE AI.IF(PROMPT('q1: {0}', g.t))"
+        "FROM r GROUP BY r.stars) g WHERE AI.IF(g.t, 'q1:')"
     ),
-    "AI over literal": "SELECT AI.IF(PROMPT('q1: {0}', 'hello')) AS k",
+    "AI over literal": "SELECT AI.IF('hello', 'q1:') AS k",
     "DISTINCT classify": f"SELECT DISTINCT {CLASSIFY} AS c FROM r ORDER BY 1",
     "LIMIT/OFFSET": (
         f"SELECT r.id FROM r WHERE {PREDICATE} ORDER BY r.id LIMIT 1 OFFSET 1"
@@ -258,11 +258,11 @@ NEGATED = {
         f"SELECT r.id FROM r WHERE {PREDICATE} = FALSE", ["r1", "r3"]),
     "beside a second AI.IF in an OR": (
         f"SELECT r.id FROM r WHERE NOT {PREDICATE} "
-        "OR AI.IF(PROMPT('q2: {0}', r.body))",
+        "OR AI.IF(r.body, 'q2:')",
         ["r0", "r1", "r3"],
     ),
     "after another AI filter": (
-        "SELECT r.id FROM r WHERE AI.IF(PROMPT('q2: {0}', r.body)) "
+        "SELECT r.id FROM r WHERE AI.IF(r.body, 'q2:') "
         f"AND NOT {PREDICATE}",
         ["r3"],
     ),
@@ -374,7 +374,7 @@ REGION_BOUNDARY_QUERIES = {
     ),
     "predicates read different document columns": (
         f"SELECT r.id FROM r WHERE {PREDICATE} "
-        "AND AI.IF(PROMPT('q2: {0}', CAST(r.stars AS VARCHAR)))"
+        "AND AI.IF(CAST(r.stars AS VARCHAR), 'q2:')"
     ),
     "OR reads a classification result": (
         f"SELECT r.id FROM r WHERE {CLASSIFY} = 'b' OR r.stars > 3"
@@ -422,11 +422,11 @@ FALLBACK_COLUMNS = [
      "['answer']['start'] AS start", (None,)),
     (f"{CLASSIFY} AS c, {CLASSIFY} AS d", ("a", "a")),
     (f"{SCORE} AS score, {CLASSIFY} AS c", (0.5, "a")),
-    ("AI.CLASSIFY(PROMPT('Rank {0}', CAST(ROW_NUMBER() OVER (ORDER BY r.id) "
-     "AS VARCHAR)), ['a', 'b']) AS c", ("a",)),
-    ("AI.CLASSIFY(PROMPT('Compare {0} and {1}', r.body, "
-     "CAST(r.stars AS VARCHAR)), ['a', 'b']) AS c", ("a",)),
-    (f"AI.CLASSIFY(PROMPT('Read {{0}}', UPPER({CLASSIFY})), ['a', 'b']) AS c",
+    ("AI.CLASSIFY(CAST(ROW_NUMBER() OVER (ORDER BY r.id) AS VARCHAR), ['a', 'b'], "
+     "{'task_description': 'Rank'}) AS c", ("a",)),
+    ("AI.CLASSIFY(r.body, CAST(r.stars AS VARCHAR), ['a', 'b'], {'task_description': "
+     "'Compare {0} and {1}'}) AS c", ("a",)),
+    (f"AI.CLASSIFY(UPPER({CLASSIFY}), ['a', 'b'], {{'task_description': 'Read'}}) AS c",
      ("a",)),
 ]
 
@@ -473,8 +473,8 @@ def test_a_selected_ai_alias_can_match_an_input_column():
 def test_fallback_classification_omits_unrequested_probabilities():
     for context, truth in constant_models():
         table = context.sql(
-            "SELECT UPPER(AI.CLASSIFY(PROMPT('Tone {0}', r.body), ['a', 'b'], "
-            "{'probabilities': true})) AS label FROM r"
+            "SELECT UPPER(AI.CLASSIFY(r.body, ['a', 'b'], "
+            "{'task_description': 'Tone', 'probabilities': true})) AS label FROM r"
         )
         assert table.to_pylist() == [{"label": "A"}] * 4, truth
 
@@ -492,7 +492,7 @@ def test_uncorrelated_exists_keeps_sql_boolean_semantics():
 
 
 def test_values_uses_the_same_model_column_fallback():
-    row = "(AI.IF(PROMPT('Check {0}', 'hello')))"
+    row = "(AI.IF('hello', 'Check'))"
     for context, truth in constant_models():
         for num_rows in (1, 2):
             table = context.sql("VALUES " + ", ".join([row] * num_rows))
@@ -507,13 +507,13 @@ def test_user_row_column_is_not_a_generated_identity():
                          quail.DocumentProvider.from_table(source, id_col="id"))
         table = context.sql(
             "SELECT n.id, n.__quail_row FROM named_rows n "
-            "WHERE AI.IF(PROMPT('Keep {0}', n.body)) ORDER BY n.id"
+            "WHERE AI.IF(n.body, 'Keep') ORDER BY n.id"
         )
         assert _rows(table) == ([("a", 1), ("b", 1)] if truth else []), truth
         table = context.sql(
             "SELECT g.__quail_row FROM (SELECT r.stars AS __quail_row, "
             "STRING_AGG(r.body, ' ') AS body FROM r GROUP BY r.stars) g "
-            "WHERE AI.IF(PROMPT('Keep {0}', g.body)) ORDER BY g.__quail_row"
+            "WHERE AI.IF(g.body, 'Keep') ORDER BY g.__quail_row"
         )
         assert table.column(0).to_pylist() == ([1, 2, 3, 4] if truth else []), truth
 
@@ -524,7 +524,7 @@ def test_generated_names_do_not_shadow_user_columns():
             "SELECT s.__quail_call_1 AS call_value, "
             "s.__quail_argument_0 AS argument_value, "
             "s.__quail_row AS row_value, "
-            "CASE WHEN AI.IF(PROMPT('Keep {0}', CONCAT(s.__quail_expr_0, '!'))) "
+            "CASE WHEN AI.IF(CONCAT(s.__quail_expr_0, '!'), 'Keep') "
             "THEN 1 ELSE 0 END AS answer FROM "
             "(SELECT id AS __quail_call_1, body AS __quail_argument_0, "
             "stars AS __quail_row, body AS __quail_expr_0 FROM r) s "
@@ -560,8 +560,8 @@ def test_datafusion_computes_the_length_of_a_model_feature_list():
     context.register("r", quail.DocumentProvider.from_table(R, id_col="id"))
     try:
         table = context.sql(
-            "SELECT r.id AS document_id, array_length(AI.SAE_FEATURES("
-            "PROMPT('Topic? {0}', r.body), {'pooling': 'last'})) AS n "
+            "SELECT r.id AS document_id, array_length(AI.SAE_FEATURES(r.body, "
+            "'Topic?', {'pooling': 'last'})) AS n "
             "FROM r ORDER BY r.id"
         )
         assert table.to_pylist() == [

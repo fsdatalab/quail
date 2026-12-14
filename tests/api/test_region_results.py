@@ -11,10 +11,10 @@ import quail
 from quail.api.query import RegionQuery
 
 SINGLE = ("SELECT r.id FROM reviews r "
-          "WHERE AI_FILTER(PROMPT('q1: {0}', r.body))")
+          "WHERE AI_FILTER(r.body, 'q1:')")
 CHAIN = ("WITH kept AS (SELECT r.id, r.body FROM reviews r "
-         "WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) ORDER BY r.id LIMIT 2) "
-         "SELECT r.id FROM kept r WHERE AI_FILTER(PROMPT('q2: {0}', r.body)) "
+         "WHERE AI_FILTER(r.body, 'q1:') ORDER BY r.id LIMIT 2) "
+         "SELECT r.id FROM kept r WHERE AI_FILTER(r.body, 'q2:') "
          "ORDER BY r.id")
 
 

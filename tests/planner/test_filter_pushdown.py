@@ -17,8 +17,8 @@ REVIEWS = pa.table({
     "stars": [5, 2, 4, 1, 5, 3],
     "body": ["b0", "b1", "b2", "b3", "b4", "b5"],
 })
-KIND = "AI_FILTER(PROMPT('kind: {0}', r.body))"
-TONE = "AI_CLASSIFY(PROMPT('tone: {0}', r.body), ['a', 'b'])"
+KIND = "AI_FILTER(r.body, 'kind:')"
+TONE = "AI_CLASSIFY(r.body, ['a', 'b'], {'task_description': 'tone:'})"
 LEASES = pa.table({
     "id": ["c0", "c1", "c2", "c3", "c4"],
     "text": ["Ends in 2027.", "Ends in 2026.", "2027 start", "No date.",
@@ -39,24 +39,24 @@ def test_a_filter_above_an_ai_filter_or_classification_runs_before_the_model():
             "WHERE d.stars > 3",
             f"SELECT d.id, d.t FROM (SELECT r.id, r.stars, {TONE} AS t "
             "FROM reviews r) d WHERE d.stars > 3")), """\
---- SELECT d.id FROM (SELECT r.id, r.stars FROM reviews r WHERE AI_FILTER(PROMPT('kind:
-    {0}', r.body))) d WHERE d.stars > 3 ---
+--- SELECT d.id FROM (SELECT r.id, r.stars FROM reviews r WHERE AI_FILTER(r.body,
+    'kind:')) d WHERE d.stars > 3 ---
 plan
-  __quail_answer_1 = ai_filter('kind: {0}', r.body), inline_predicate: __quail_answer_1,
+  __quail_answer_1 = ai_filter(r.body, 'kind:'), inline_predicate: __quail_answer_1,
       returns: []
 asked 3 of 3
-  'kind: {0}': r0 FALSE, r2 TRUE, r4 TRUE
+  'kind:': r0 FALSE, r2 TRUE, r4 TRUE
 rows 2
   r2
   r4
 
---- SELECT d.id, d.t FROM (SELECT r.id, r.stars, AI_CLASSIFY(PROMPT('tone: {0}',
-    r.body), ['a', 'b']) AS t FROM reviews r) d WHERE d.stars > 3 ---
+--- SELECT d.id, d.t FROM (SELECT r.id, r.stars, AI_CLASSIFY(r.body, ['a', 'b'],
+    {'task_description': 'tone:'}) AS t FROM reviews r) d WHERE d.stars > 3 ---
 plan
-  t = ai_classify('tone: {0}', r.body, make_array('a', 'b')), precondition: r.stars >
-      Int64(3) IS TRUE
+  t = ai_classify(r.body, make_array('a', 'b'), named_struct('task_description',
+      'tone:')), precondition: r.stars > Int64(3) IS TRUE
 asked 3 of 3
-  'tone: {0}': r0 'a', r2 'a', r4 'a'
+  'tone:': r0 'a', r2 'a', r4 'a'
 rows 3
   r0, 'a'
   r2, 'a'

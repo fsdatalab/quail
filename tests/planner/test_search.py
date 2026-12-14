@@ -25,7 +25,7 @@ def query(tmp_path):
     value = session.sql(
         "SELECT d.id, q.id, AI.EXTRACT(d.text, {'end': 'When does it end?'}) AS x "
         "FROM documents d JOIN questions q "
-        "ON AI_FILTER(PROMPT('Does {0} answer {1}?', d.text, q.text))")
+        "ON AI_FILTER(d.text, q.text, 'Does {0} answer {1}?')")
     yield value
     session.close()
 
@@ -75,7 +75,7 @@ def test_map_answer_tests_follow_maps_on_both_sides_of_join_placement(query,
     mapped = query.session.sql(
         "SELECT d.id, q.id, AI.MAP(d.text, 'Name the topic.', 16) AS topic "
         "FROM leases d JOIN questions q "
-        "ON AI_FILTER(PROMPT('Does {0} answer {1}?', d.text, q.text)) "
+        "ON AI_FILTER(d.text, q.text, 'Does {0} answer {1}?') "
         "WHERE HINT(AI.MAP(d.text, 'Name the topic.', 16) = 'leases', "
         "{'selectivity': 0.25})")
     candidates = alternative_plans(mapped)

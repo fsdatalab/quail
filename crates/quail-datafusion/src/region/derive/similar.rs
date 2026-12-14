@@ -137,14 +137,13 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        let prompt = find("prompt").call(vec![lit(template), col("r.body")]);
-        find("ai_filter").call(vec![prompt])
+        find("ai_filter").call(vec![col("r.body"), lit(template)])
     }
 
     #[test]
     fn calls_that_differ_in_spelling_are_alike() {
         assert_eq!(
-            likeness(&call("Is {0} rude?"), &call("is {0}  rude")).map(|found| found.0),
+            likeness(&call("Is it rude?"), &call("is it  rude")).map(|found| found.0),
             Some(Likeness::Spelling)
         );
     }
@@ -153,8 +152,8 @@ mod tests {
     fn calls_a_typo_apart_are_alike() {
         assert_eq!(
             likeness(
-                &call("Is the review about the ending? {0}"),
-                &call("Is the reveiw about the ending? {0}")
+                &call("Is the review about the ending?"),
+                &call("Is the reveiw about the ending?")
             )
             .map(|found| found.0),
             Some(Likeness::Typo)
@@ -164,19 +163,16 @@ mod tests {
     #[test]
     fn calls_that_differ_in_a_digit_or_a_word_are_not() {
         assert_eq!(
-            likeness(&call("Is it from 2027? {0}"), &call("Is it from 2028? {0}")),
+            likeness(&call("Is it from 2027?"), &call("Is it from 2028?")),
             None
         );
         assert_eq!(
             likeness(
-                &call("Is the review positive? {0}"),
-                &call("Is the review negative? {0}")
+                &call("Is the review positive?"),
+                &call("Is the review negative?")
             ),
             None
         );
-        assert_eq!(
-            likeness(&call("Is {0} rude?"), &call("Is {0} crude?")),
-            None
-        );
+        assert_eq!(likeness(&call("Is it rude?"), &call("Is it crude?")), None);
     }
 }

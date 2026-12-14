@@ -67,9 +67,9 @@ export function HomeHero() {
         </figcaption>
         <pre>
           <span className="k">SELECT</span> r.id <span className="k">FROM</span> reviews r{'\n'}
-          <span className="k">WHERE</span> <span className="f">AI.IF</span>(<span className="f">PROMPT</span>({'\n'}
-          {'  '}<span className="s">&apos;Does the review discuss the ending? {'{0}'}&apos;</span>,{'\n'}
-          {'  '}r.body))
+          <span className="k">WHERE</span> <span className="f">AI.IF</span>({'\n'}
+          {'  '}r.body,{'\n'}
+          {'  '}<span className="s">&apos;Does the review discuss the ending?&apos;</span>)
         </pre>
         <table>
           <thead>

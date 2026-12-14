@@ -13,7 +13,7 @@ REVIEWS = pa.table({
     "id": ["r0", "r1", "r2", "r3"],
     "body": ["good ending", "slow pacing", "great cast", "weak ending"],
 })
-QUERY = ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q1: {0}', r.body)) "
+QUERY = ("SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'q1:') "
          "ORDER BY r.id")
 
 

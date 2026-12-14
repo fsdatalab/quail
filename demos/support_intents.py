@@ -36,7 +36,7 @@ FEATURES_SQL = r"""
 SELECT x.id, x.intent['feature'] AS feature, x.intent['strength'] AS strength
 FROM (SELECT t.id,
              UNNEST(AI.SAE_FEATURES(
-                 PROMPT('{0}\n\nWhat is the customer asking for?', t.request),
+                 t.request, 'What is the customer asking for?',
                  {'pooling': 'last'})) AS intent
       FROM conversations t) x
 """

@@ -199,7 +199,7 @@ pub(super) fn short_prompt(prompt: &crate::physical::Prompt) -> String {
     if width(&template) > PROMPT_CHARS {
         template = prefix(&template, PROMPT_CHARS) + "…";
     }
-    format!("PROMPT({})", repr_str(&template))
+    repr_str(&template)
 }
 
 #[derive(Debug, Clone, PartialEq)]

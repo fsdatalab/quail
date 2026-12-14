@@ -16,9 +16,9 @@ TEXTS = ["No date", "June", "No date", "August"]
 
 ANTI_JOIN = """
     SELECT r.id FROM reviews r
-    WHERE AI_FILTER(PROMPT('good: {0}', r.body))
+    WHERE AI_FILTER(r.body, 'good:')
       AND NOT EXISTS (SELECT 1 FROM aspects a
-                      WHERE AI_FILTER(PROMPT('match {0} {1}', r.body, a.aspect)))
+                      WHERE AI_FILTER(r.body, a.aspect, 'match {0} {1}'))
 """
 
 
@@ -103,7 +103,7 @@ def test_a_classification_of_joined_rows_on_two_gpus_returns_the_rows_of_one(
 
 def test_a_limit_on_two_gpus_returns_as_many_rows_each_a_row_without_it(tmp_path):
     standin_sets(tmp_path)
-    sql = "SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body))"
+    sql = "SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'q1:')"
     every = _run(tmp_path, 1, lambda session: session.sql(sql))[0]
     for gpus in (1, 2):
         rows = _run(tmp_path, gpus, lambda session: session.sql(f"{sql} LIMIT 3"))[0]
@@ -154,7 +154,7 @@ def test_several_gpus_ask_copies_of_a_text_once_and_extract_from_the_survivors(
         contracts):
     query = contracts.sql(
         "SELECT c.id FROM contracts c "
-        "WHERE AI_FILTER(PROMPT('Is {0} relevant?', c.text))")
+        "WHERE AI_FILTER(c.text, 'Is it relevant?')")
     oracle = Oracle(filters=lambda alias, document, position: True)
     result = execute_query(query, physical_executor=oracle_executor(oracle))
     # the two "No date" contracts are one text, asked on one GPU

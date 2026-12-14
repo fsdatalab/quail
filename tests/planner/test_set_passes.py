@@ -23,8 +23,8 @@ def test_two_ai_filters_on_d1_2b_share_one_pass(tmp_path):
         str(tmp_path / "reviews.parquet"), id_col="id"))
 
     plan = session.sql(
-        "SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('Is it kind? {0}', r.body)) "
-        "AND AI_FILTER(PROMPT('Is it short? {0}', r.body))").plan()
+        "SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'Is it kind?') "
+        "AND AI_FILTER(r.body, 'Is it short?')").plan()
 
     filters = [node for node in plan.nodes if isinstance(node, AiFilter)]
     assert [node.pass_group for node in filters] == [0, 0]
@@ -59,9 +59,9 @@ def test_two_d1_classifications_share_a_pass_the_plan_prices_and_explains(tmp_pa
 
     session = _forty_reviews_session(tmp_path)
     query = session.sql(
-        "SELECT r.id, AI.CLASSIFY(PROMPT('Which mood? {0}', r.body), "
-        "ARRAY['happy', 'sad']) AS mood, AI.CLASSIFY(PROMPT('Which size? {0}', "
-        "r.body), ARRAY['short', 'long']) AS size FROM reviews r")
+        "SELECT r.id, AI.CLASSIFY(r.body, ARRAY['happy', 'sad'], {'task_description': "
+        "'Which mood?'}) AS mood, AI.CLASSIFY(r.body, ARRAY['short', 'long'], "
+        "{'task_description': 'Which size?'}) AS size FROM reviews r")
 
     plan = query.plan()
     first, second = [node.node_id for node in plan.nodes
@@ -75,10 +75,10 @@ def test_two_d1_classifications_share_a_pass_the_plan_prices_and_explains(tmp_pa
     assert "paged KV" not in text and "admission budget" not in text
 
     plan = session.sql(
-        "SELECT r.id, AI.CLASSIFY(PROMPT('Which size? {0}', r.body), "
-        "ARRAY['short', 'long']) AS size FROM reviews r WHERE "
-        "AI.CLASSIFY(PROMPT('Which mood? {0}', r.body), "
-        "ARRAY['happy', 'sad']) = 'happy'").plan()
+        "SELECT r.id, AI.CLASSIFY(r.body, ARRAY['short', 'long'], "
+        "{'task_description': 'Which size?'}) AS size FROM reviews r WHERE "
+        "AI.CLASSIFY(r.body, ARRAY['happy', 'sad'], {'task_description': 'Which "
+        "mood?'}) = 'happy'").plan()
 
     labels = [node for node in plan.nodes if isinstance(node, AiClassify)]
     groups = {node.pass_group for node in labels}
@@ -97,9 +97,9 @@ def test_a_d1_classification_shares_a_pass_with_a_filter_or_score_of_its_table(
 
     session = _forty_reviews_session(tmp_path)
     query = session.sql(
-        "SELECT r.id, AI.CLASSIFY(PROMPT('Which mood? {0}', r.body), "
-        "ARRAY['happy', 'sad']) AS mood FROM reviews r "
-        "WHERE AI_FILTER(PROMPT('Is it kind? {0}', r.body))")
+        "SELECT r.id, AI.CLASSIFY(r.body, ARRAY['happy', 'sad'], {'task_description': "
+        "'Which mood?'}) AS mood FROM reviews r "
+        "WHERE AI_FILTER(r.body, 'Is it kind?')")
 
     plan = query.plan()
     (kind,) = [node for node in plan.nodes if isinstance(node, AiFilter)]
@@ -114,8 +114,9 @@ def test_a_d1_classification_shares_a_pass_with_a_filter_or_score_of_its_table(
     assert f"Passes on r: [{kind.node_id}, {label.node_id}]" in query.explain()
 
     query = session.sql(
-        "SELECT r.id, AI.SCORE(PROMPT('Is it funny? {0}', r.body)) AS fun, "
-        "AI.CLASSIFY(PROMPT('Which mood? {0}', r.body), ARRAY['happy', 'sad']) "
+        "SELECT r.id, AI.SCORE(r.body, 'Is it funny?') AS fun, "
+        "AI.CLASSIFY(r.body, ARRAY['happy', 'sad'], {'task_description': 'Which "
+        "mood?'}) "
         "AS mood FROM reviews r ORDER BY fun DESC LIMIT 5")
 
     plan = query.plan()
@@ -147,7 +148,7 @@ def test_a_d1_filter_ends_each_document_joined_with_its_question(tmp_path):
         str(tmp_path / "reviews.parquet"), id_col="id"))
 
     query = session.sql(
-        "SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('Is it kind? {0}', r.body))")
+        "SELECT r.id FROM reviews r WHERE AI_FILTER(r.body, 'Is it kind?')")
     # the first plan estimates lengths; the plan over exact tokens ends documents
     query.plan()
     plan = query.plan()

@@ -89,7 +89,7 @@ fn regions(plan: &LogicalPlan) -> Vec<ModelRegion> {
 use datafusion::common::tree_node::TreeNode;
 
 const FILTER_QUERY: &str = "SELECT r.id FROM reviews r \
-    WHERE AI.IF(PROMPT('Does this review discuss the ending?\n\n{0}', r.body))";
+    WHERE AI.IF(r.body, 'Does this review discuss the ending?')";
 
 #[tokio::test]
 async fn outer_ai_on_predicates_plan_without_leaving_calls_in_datafusion() -> Result<()> {
@@ -97,7 +97,7 @@ async fn outer_ai_on_predicates_plan_without_leaving_calls_in_datafusion() -> Re
     for join_type in ["LEFT", "RIGHT", "FULL"] {
         let query = format!(
             "SELECT r.body, a.aspect FROM reviews r {join_type} JOIN aspects a \
-             ON AI.IF(PROMPT('Does {{0}} discuss {{1}}?', r.body, a.aspect))"
+             ON AI.IF(r.body, a.aspect, 'Does {{0}} discuss {{1}}?')"
         );
         let plan = optimized(&context, &query).await?;
         assert_eq!(regions(&plan).len(), 1, "{}", plan.display_indent());
@@ -114,7 +114,7 @@ async fn outer_ai_joins_precompute_nullable_scalar_on_keys() -> Result<()> {
         let query = format!(
             "SELECT r.body, a.aspect FROM reviews r {join_type} JOIN aspects a \
              ON NULLIF(r.body, 'Too long.') = a.aspect \
-             AND AI.IF(PROMPT('Does {{0}} discuss {{1}}?', r.body, a.aspect))"
+             AND AI.IF(r.body, a.aspect, 'Does {{0}} discuss {{1}}?')"
         );
         let plan = optimized(&context, &query).await?;
         assert_eq!(regions(&plan).len(), 1, "{}", plan.display_indent());
@@ -129,8 +129,8 @@ async fn conjunctive_ai_on_predicates_plan_without_scalar_model_udfs() -> Result
     for join_type in ["INNER", "LEFT", "RIGHT", "FULL"] {
         let query = format!(
             "SELECT r.body, a.aspect FROM reviews r {join_type} JOIN aspects a \
-             ON AI.IF(PROMPT('first {{0}} {{1}}', r.body, a.aspect)) \
-             AND AI.IF(PROMPT('second {{0}} {{1}}', r.body, a.aspect))"
+             ON AI.IF(r.body, a.aspect, 'first {{0}} {{1}}') \
+             AND AI.IF(r.body, a.aspect, 'second {{0}} {{1}}')"
         );
         let plan = optimized(&context, &query).await?;
         assert!(!regions(&plan).is_empty(), "{}", plan.display_indent());
@@ -183,8 +183,8 @@ async fn a_filter_query_becomes_one_model_region() -> Result<()> {
 async fn datafusion_tests_score_values_with_other_expressions() -> Result<()> {
     let context = context()?;
     for predicate in [
-        "AI.SCORE(PROMPT('Rate {0}', r.body)) > length(r.body) / 100.0",
-        "AI.SCORE(PROMPT('Rate {0}', r.body)) > 0.5 OR r.id = 'r0'",
+        "AI.SCORE(r.body, 'Rate') > length(r.body) / 100.0",
+        "AI.SCORE(r.body, 'Rate') > 0.5 OR r.id = 'r0'",
     ] {
         let frame = context
             .sql(&format!(
@@ -202,9 +202,7 @@ async fn datafusion_tests_score_values_with_other_expressions() -> Result<()> {
 async fn a_scalar_subquery_claims_its_model_work() -> Result<()> {
     let context = context()?;
     let frame = context
-        .sql(
-            "SELECT (SELECT COUNT(*) FROM reviews r WHERE AI.IF(PROMPT('Keep {0}?', r.body))) AS n",
-        )
+        .sql("SELECT (SELECT COUNT(*) FROM reviews r WHERE AI.IF(r.body, 'Keep it?')) AS n")
         .await?;
     frame.create_physical_plan().await?;
     Ok(())
@@ -221,7 +219,7 @@ async fn a_query_without_ai_calls_has_no_model_region() -> Result<()> {
 #[tokio::test]
 async fn datafusion_groups_the_answers_a_region_returns() -> Result<()> {
     let context = context()?;
-    let query = "SELECT AI.CLASSIFY(PROMPT('Tone of {0}?', r.body), ['good', 'bad']) AS label, \
+    let query = "SELECT AI.CLASSIFY(r.body, ['good', 'bad'], {'task_description': 'Tone of it?'}) AS label, \
         COUNT(*) AS n FROM reviews r GROUP BY label ORDER BY n DESC, label";
     let plan = optimized(&context, query).await?;
     let shape = lines(&plan);
@@ -250,7 +248,7 @@ async fn an_unnamed_classification_keeps_its_sql_output_name() -> Result<()> {
     let context = context()?;
     for function in ["AI.CLASSIFY", "ai_classify"] {
         let query = format!(
-            "SELECT {function}(PROMPT('Tone of {{0}}?', r.body), ['good', 'bad']) \
+            "SELECT {function}(r.body, ['good', 'bad'], {{'task_description': 'Tone?'}}) \
              FROM reviews r"
         );
         let frame = context.sql(&query).await?;
@@ -275,9 +273,9 @@ async fn an_unnamed_classification_keeps_its_sql_output_name() -> Result<()> {
 async fn a_projected_ai_if_returns_a_boolean_without_filtering_rows() -> Result<()> {
     let context = context()?;
     for expression in [
-        "AI.IF(PROMPT('Does this discuss the ending? {0}', r.body)) AS has_ending",
-        "AI.IF(PROMPT('Does this discuss the ending? {0}', r.body))",
-        "ai_filter(PROMPT('Does this discuss the ending? {0}', r.body))",
+        "AI.IF(r.body, 'Does this discuss the ending?') AS has_ending",
+        "AI.IF(r.body, 'Does this discuss the ending?')",
+        "ai_filter(r.body, 'Does this discuss the ending?')",
     ] {
         let query = format!("SELECT r.id, {expression} FROM reviews r");
         let frame = context.sql(&query).await?;
@@ -326,7 +324,7 @@ async fn a_projected_ai_if_returns_a_boolean_without_filtering_rows() -> Result<
 async fn a_negated_ai_filter_is_one_filter_that_keeps_the_no_answers() -> Result<()> {
     let context = context()?;
     let query = "SELECT r.id FROM reviews r \
-        WHERE NOT AI.IF(PROMPT('Does this discuss the ending? {0}', r.body))";
+        WHERE NOT AI.IF(r.body, 'Does this discuss the ending?')";
     let plan = optimized(&context, query).await?;
     let found = regions(&plan);
     assert_eq!(found.len(), 1);
@@ -350,7 +348,7 @@ async fn a_negated_ai_filter_is_one_filter_that_keeps_the_no_answers() -> Result
 #[tokio::test]
 async fn ai_if_can_read_a_literal_without_a_from_clause() -> Result<()> {
     let context = context()?;
-    let query = "SELECT AI.IF(PROMPT('Does this discuss the ending? {0}', 'hello')) AS answer";
+    let query = "SELECT AI.IF('hello', 'Does this discuss the ending?') AS answer";
     let plan = optimized(&context, query).await?;
     assert_eq!(plan.schema().field(0).name(), "answer");
     assert_eq!(plan.schema().field(0).data_type(), &DataType::Boolean);
@@ -363,7 +361,7 @@ async fn ai_if_can_read_a_literal_without_a_from_clause() -> Result<()> {
 async fn an_ai_join_stays_in_one_region_under_its_distinct() -> Result<()> {
     let context = context()?;
     let query = "SELECT DISTINCT r.id FROM reviews r JOIN aspects a \
-        ON AI.IF(PROMPT('Does the review discuss {1}?\n\n{0}', r.body, a.aspect))";
+        ON AI.IF(r.body, a.aspect, 'Does the review discuss {1}?\n\n{0}')";
     let plan = optimized(&context, query).await?;
     let found = regions(&plan);
     assert_eq!(found.len(), 1, "{}", plan.display_indent());
@@ -396,7 +394,7 @@ async fn a_union_keeps_one_region_per_branch() -> Result<()> {
 async fn an_exists_gate_becomes_a_semi_join_inside_the_region() -> Result<()> {
     let context = context()?;
     let query = "SELECT r.id FROM reviews r WHERE EXISTS (SELECT 1 FROM aspects a \
-        WHERE AI.IF(PROMPT('Does the review discuss {1}?\n\n{0}', r.body, a.aspect)))";
+        WHERE AI.IF(r.body, a.aspect, 'Does the review discuss {1}?\n\n{0}'))";
     let plan = optimized(&context, query).await?;
     let found = regions(&plan);
     assert_eq!(found.len(), 1, "{}", plan.display_indent());
@@ -420,8 +418,8 @@ fn lines(plan: &LogicalPlan) -> Vec<String> {
 #[tokio::test]
 async fn a_where_clause_asks_the_model_above_its_plain_terms() -> Result<()> {
     let context = context()?;
-    let query = "SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('Kind? {0}', r.body)) \
-        AND r.id <> 'r9' AND AI.IF(PROMPT('Long? {0}', r.body))";
+    let query = "SELECT r.id FROM reviews r WHERE AI.IF(r.body, 'Kind?') \
+        AND r.id <> 'r9' AND AI.IF(r.body, 'Long?')";
     let [region] =
         <[ModelRegion; 1]>::try_from(regions(&optimized(&context, query).await?)).unwrap();
     let plan = lines(&region.plan);
@@ -443,7 +441,7 @@ async fn a_where_clause_asks_the_model_above_its_plain_terms() -> Result<()> {
 async fn an_ai_join_asks_the_model_above_datafusions_join() -> Result<()> {
     let context = context()?;
     let query = "SELECT r.id, a.aspect FROM reviews r JOIN aspects a \
-        ON AI.IF(PROMPT('Does {0} discuss {1}?', r.body, a.aspect))";
+        ON AI.IF(r.body, a.aspect, 'Does {0} discuss {1}?')";
     let [region] =
         <[ModelRegion; 1]>::try_from(regions(&optimized(&context, query).await?)).unwrap();
     let plan = lines(&region.plan);
@@ -458,7 +456,7 @@ async fn an_ai_join_asks_the_model_above_datafusions_join() -> Result<()> {
 #[tokio::test]
 async fn a_classification_is_a_column_the_projection_reads() -> Result<()> {
     let context = context()?;
-    let query = "SELECT r.id, AI.CLASSIFY(PROMPT('Tone of {0}?', r.body), ['good', 'bad']) \
+    let query = "SELECT r.id, AI.CLASSIFY(r.body, ['good', 'bad'], {'task_description': 'Tone of it?'}) \
         AS tone FROM reviews r";
     let [region] =
         <[ModelRegion; 1]>::try_from(regions(&optimized(&context, query).await?)).unwrap();
@@ -474,9 +472,9 @@ async fn a_classification_is_a_column_the_projection_reads() -> Result<()> {
 #[tokio::test]
 async fn a_test_of_a_label_is_absorbed_into_its_classifications_filter() -> Result<()> {
     let context = context()?;
-    let query = "SELECT r.id, AI.CLASSIFY(PROMPT('Tone of {0}?', r.body), ['good', 'bad']) \
+    let query = "SELECT r.id, AI.CLASSIFY(r.body, ['good', 'bad'], {'task_description': 'Tone of it?'}) \
         AS tone FROM reviews r \
-        WHERE AI.CLASSIFY(PROMPT('Tone of {0}?', r.body), ['good', 'bad']) = 'good'";
+        WHERE AI.CLASSIFY(r.body, ['good', 'bad'], {'task_description': 'Tone of it?'}) = 'good'";
     let [region] =
         <[ModelRegion; 1]>::try_from(regions(&optimized(&context, query).await?)).unwrap();
     let plan = lines(&region.plan);
@@ -503,7 +501,7 @@ async fn a_test_of_a_label_is_absorbed_into_its_classifications_filter() -> Resu
 async fn a_plain_filter_runs_in_datafusion_as_the_regions_input() -> Result<()> {
     let context = context()?;
     let query = "SELECT r.id FROM reviews r WHERE r.id <> 'r9' \
-        AND AI.IF(PROMPT('Is {0} kind?', r.body))";
+        AND AI.IF(r.body, 'Is it kind?')";
     let [region] =
         <[ModelRegion; 1]>::try_from(regions(&optimized(&context, query).await?)).unwrap();
     assert!(
@@ -524,7 +522,7 @@ async fn a_plain_filter_runs_in_datafusion_as_the_regions_input() -> Result<()> 
 async fn a_plain_expression_in_select_runs_in_datafusion_above_the_region() -> Result<()> {
     let context = context()?;
     let query = "SELECT r.id, UPPER(r.body) AS loud FROM reviews r \
-        WHERE AI.IF(PROMPT('Is {0} kind?', r.body))";
+        WHERE AI.IF(r.body, 'Is it kind?')";
     let plan = optimized(&context, query).await?;
     let [region] = <[ModelRegion; 1]>::try_from(regions(&plan)).unwrap();
     assert!(
@@ -546,7 +544,7 @@ async fn a_plain_expression_in_select_runs_in_datafusion_above_the_region() -> R
 async fn a_table_without_a_key_is_numbered_and_its_columns_come_from_the_region() -> Result<()> {
     let context = context()?;
     let query = "SELECT r.id, a.aspect FROM reviews r \
-        JOIN aspects a ON AI.IF(PROMPT('Does {0} discuss {1}?', r.body, a.aspect))";
+        JOIN aspects a ON AI.IF(r.body, a.aspect, 'Does {0} discuss {1}?')";
     let plan = optimized(&context, query).await?;
     let [region] = <[ModelRegion; 1]>::try_from(regions(&plan)).unwrap();
     let text = plan.display_indent().to_string();
@@ -565,7 +563,7 @@ async fn an_ai_filter_joins_the_region_of_an_extraction_a_join_key_reads() -> Re
     let context = context()?;
     let query = "SELECT r.id, a.aspect FROM aspects a JOIN reviews r \
         ON a.aspect = AI.EXTRACT(r.body, {'t': 'Which topic?'})['t'] \
-        WHERE AI.IF(PROMPT('Is {0} long?', r.body))";
+        WHERE AI.IF(r.body, 'Is it long?')";
     let plan = optimized(&context, query).await?;
     let text = plan.display_indent().to_string();
     let [region] = <[ModelRegion; 1]>::try_from(regions(&plan)).unwrap();
@@ -589,7 +587,7 @@ async fn an_ai_filter_joins_the_region_of_an_extraction_a_join_key_reads() -> Re
 async fn a_join_above_reordered_ai_nodes_reads_their_columns_by_their_new_order() -> Result<()> {
     let context = context()?;
     let query = "SELECT r.id, a.aspect, \
-        AI.CLASSIFY(PROMPT('q: {0}', r.body), ['x', 'y']) AS c0 \
+        AI.CLASSIFY(r.body, ['x', 'y'], {'task_description': 'q:'}) AS c0 \
         FROM reviews r LEFT JOIN aspects a ON r.id = a.aspect \
         WHERE AI.MAP(r.body, 'Name it.', 8) NOT ILIKE '%o%'";
     let plan = optimized(&context, query).await?;
@@ -601,7 +599,7 @@ async fn a_join_above_reordered_ai_nodes_reads_their_columns_by_their_new_order(
 async fn a_test_of_two_answers_below_a_join_stays_below_it() -> Result<()> {
     let context = context()?;
     let query = "SELECT r.id, a.aspect FROM reviews r JOIN aspects a \
-        ON AI.IF(PROMPT('q {0} {1}', r.body, a.aspect)) AND r.id = a.aspect \
+        ON AI.IF(r.body, a.aspect, 'q {0} {1}') AND r.id = a.aspect \
         WHERE (length(AI.MAP(r.body, 'q3', 16)) > 4 \
         OR lower(AI.MAP(r.body, 'q1', 16)) <> 'acme')";
     let plan = optimized(&context, query).await?;

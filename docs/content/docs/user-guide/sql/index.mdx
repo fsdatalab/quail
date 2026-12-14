@@ -34,7 +34,7 @@ LIMIT 10;
 ```sql
 SELECT r.id
 FROM reviews r
-WHERE AI.IF(PROMPT('Is the review positive? {0}', r.body));
+WHERE AI.IF(r.body, 'Is the review positive?');
 ```
 
 ### Return an AI answer
@@ -57,7 +57,7 @@ the highest refund scores:
 
 ```sql
 SELECT r.id,
-       AI.SCORE(PROMPT('Does the reviewer request a refund? {0}', r.body))
+       AI.SCORE(r.body, 'Does the reviewer request a refund?')
            AS refund_score
 FROM reviews r
 WHERE r.stars >= 4
@@ -75,8 +75,7 @@ SELECT r.id, a.name
 FROM reviews r
 JOIN aspects a
   ON r.category = a.category
- AND AI.IF(PROMPT('Does the review discuss the aspect? {0} {1}',
-                  r.body, a.name));
+ AND AI.IF(r.body, a.name, 'Does the review discuss the aspect?');
 ```
 
 ### Aggregate answers

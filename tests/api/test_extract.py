@@ -274,7 +274,7 @@ def test_an_extraction_returns_each_fields_answer_and_span():
     both = (f"SELECT c.id, AI.EXTRACT({fields}) AS lease, "
             f"AI.EXTRACT_SPAN({fields}) AS lease_span FROM contracts c")
     top = f"{both} ORDER BY c.id DESC LIMIT 1"
-    score = "AI.SCORE(PROMPT('Is this a lease? {0}', c.text))"
+    score = "AI.SCORE(c.text, 'Is this a lease?')"
     # a score beside the extraction, and a test on it, keep both columns
     scored = (f"SELECT c.id, {score} AS score, {LEASE_ENDS} AS lease, "
               f"AI.EXTRACT_SPAN(c.text, {{'ends': '{QUESTION}'}}) AS lease_span "
@@ -319,16 +319,15 @@ columns c.id string, lease struct<ends: string, rent: string>, lease_span struct
 rows 1, in order
   c4, {'ends': None, 'rent': None}, {'ends': None, 'rent': None}
 
---- SELECT c.id, AI.SCORE(PROMPT('Is this a lease? {0}', c.text)) AS score,
-    AI.EXTRACT(c.text, {'ends': 'When does the lease end?'}) AS lease,
-    AI.EXTRACT_SPAN(c.text, {'ends': 'When does the lease end?'}) AS lease_span FROM
-    contracts c WHERE AI.SCORE(PROMPT('Is this a lease? {0}', c.text)) > 0.25 ---
+--- SELECT c.id, AI.SCORE(c.text, 'Is this a lease?') AS score, AI.EXTRACT(c.text,
+    {'ends': 'When does the lease end?'}) AS lease, AI.EXTRACT_SPAN(c.text, {'ends':
+    'When does the lease end?'}) AS lease_span FROM contracts c WHERE AI.SCORE(c.text,
+    'Is this a lease?') > 0.25 ---
 plan
   lease = ai_extract(c.text, named_struct('ends', 'When does the lease end?'))
-  score = ai_score('Is this a lease? {0}', c.text), inline_predicate: score >
-      Float64(0.25)
+  score = ai_score(c.text, 'Is this a lease?'), inline_predicate: score > Float64(0.25)
 asked 6 of 6
-  'Is this a lease? {0}': c1 0.125, c2 0.25, c3 0.375, c4 0.5
+  'Is this a lease?': c1 0.125, c2 0.25, c3 0.375, c4 0.5
   'When does the lease end?': c3 'March 3, 2027', c4 NULL
 columns c.id string, score double, lease struct<ends: string>, lease_span struct<ends:
     struct<start: int32, end: int32>>
@@ -345,6 +344,26 @@ asked 1 of 4
   'When does the lease end?': c1 'March 3, 2027'
 rows 1, in order
   c1, {'ends': 'March 3, 2027'}
+""")
+
+
+def test_a_question_named_selectivity_is_asked():
+    assert_transcript(_transcript(
+        "SELECT c.id, AI.EXTRACT(c.text, {'ends': 'When?', "
+        "'selectivity': 'Why?'}) AS lease FROM contracts c"), """\
+--- SELECT c.id, AI.EXTRACT(c.text, {'ends': 'When?', 'selectivity': 'Why?'}) AS lease
+    FROM contracts c ---
+plan
+  lease = ai_extract(c.text, named_struct('ends', 'When?', 'selectivity', 'Why?')),
+      returns: [lease]
+asked 8 of 8
+  'When?': c1 'March 3, 2027', c2 NULL, c3 'March 3, 2027', c4 NULL
+  'Why?': c1 'Rent', c2 NULL, c3 NULL, c4 NULL
+rows 4
+  c1, {'ends': 'March 3, 2027', 'selectivity': 'Rent'}
+  c2, {'ends': None, 'selectivity': None}
+  c3, {'ends': 'March 3, 2027', 'selectivity': None}
+  c4, {'ends': None, 'selectivity': None}
 """)
 
 

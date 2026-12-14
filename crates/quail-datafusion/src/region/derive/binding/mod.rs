@@ -166,7 +166,7 @@ impl Binder {
             _ => {}
         }
         if contains(expr, |inner| {
-            function_name(inner).is_some_and(|name| name.starts_with("ai_") || name == "prompt")
+            function_name(inner).is_some_and(|name| name.starts_with("ai_"))
         }) {
             return unsupported(
                 "DataFusion must evaluate this expression outside the model region.",

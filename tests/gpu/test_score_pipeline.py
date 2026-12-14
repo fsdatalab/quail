@@ -36,7 +36,7 @@ TOLERANCE = 0.05
 
 
 def _sql(names) -> str:
-    scores = ", ".join(f"AI.SCORE(PROMPT('{QUESTIONS[name]}\n{{0}}', r.body)) AS {name}"
+    scores = ", ".join(f"AI.SCORE(r.body, '{QUESTIONS[name]}') AS {name}"
                        for name in names)
     return f"SELECT r.id, {scores} FROM reviews r"
 

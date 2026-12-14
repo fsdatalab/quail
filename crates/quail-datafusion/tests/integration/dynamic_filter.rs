@@ -186,7 +186,7 @@ async fn an_ai_join_returns_its_tables_other_columns_without_a_join_above() -> R
     let (plan, rows) = run(
         &context,
         "SELECT r.id, r.stars, p.id, p.text FROM reviews r JOIN products p \
-            ON AI_FILTER(PROMPT('m {0} {1}', r.body, p.text)) ORDER BY r.id, p.id",
+            ON AI_FILTER(r.body, p.text, 'm {0} {1}') ORDER BY r.id, p.id",
     )
     .await?;
     let text = displayable(plan.as_ref()).indent(true).to_string();
@@ -212,7 +212,7 @@ async fn a_join_with_a_plain_table_filters_the_regions_rows_by_the_tables_keys()
     let (plan, rows) = run(
         &context,
         "SELECT r.id, p.id FROM reviews r JOIN products p \
-            ON AI_FILTER(PROMPT('m {0} {1}', r.body, p.text)) \
+            ON AI_FILTER(r.body, p.text, 'm {0} {1}') \
             JOIN tags t ON t.pid = p.id ORDER BY r.id, p.id",
     )
     .await?;

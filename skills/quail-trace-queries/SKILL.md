@@ -145,9 +145,9 @@ cached tokens, and `usd_per_query`.
 ## 7. Judge one message, with short prompts
 
 - Give the model one turn with its neighbor, not a whole session transcript.
-- Quail places `{0}` at the start of every prompt so multiple AI calls on one
-  column share KV, and moves any template text before `{0}` to after `{0}`. Keep
-  instructions short and skip long few-shot examples, because template tokens
+- Quail places the document at the start of every prompt so multiple AI calls
+  on one column share KV, and the instruction after the document. Keep
+  instructions short and skip long few-shot examples, because instruction tokens
   run after every row's document instead of sharing a prefix across rows.
 - Prefer `AI.CLASSIFY` with contrasting labels, including `'no issue'` or
   `'other'`, over a vague yes-or-no question.
@@ -175,7 +175,7 @@ judge rejects:
 ```sql
 WITH judged AS (
   SELECT h.label AS human,
-         AI.IF(PROMPT('Does the agent claim completion without testing? {0}', h.turn_text)) AS judge
+         AI.IF(h.turn_text, 'Does the agent claim completion without testing?') AS judge
   FROM human_labels h)
 SELECT AVG(CASE WHEN j.judge THEN 1.0 ELSE 0.0 END) FILTER (WHERE j.human)     AS tpr,
        AVG(CASE WHEN j.judge THEN 0.0 ELSE 1.0 END) FILTER (WHERE NOT j.human) AS tnr
