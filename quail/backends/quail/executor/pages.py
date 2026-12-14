@@ -28,7 +28,6 @@ class PageArena:
         self.borrowed = {}
         self.holds = np.zeros(num_pages, dtype=np.int32)
         self.tokens = {}
-        self.pinned = set()
         self.retained = {}
         self._retained_heap = []
         self._retained_versions = {}
@@ -170,18 +169,10 @@ class PageArena:
         pages = self.owned.pop(key)
         borrowed = self.borrowed.pop(key)
         self.tokens.pop(key)
-        self.pinned.discard(key)
-        self._forget_retained(key)
+        self.forget_retained(key)
         return self.release_pages(borrowed + pages)
 
-    def pin(self, key) -> None:
-        """Protect a resident key while an operator uses it."""
-        if key not in self.owned:
-            raise KeyError(key)
-        self._forget_retained(key)
-        self.pinned.add(key)
-
-    def _forget_retained(self, key):
+    def forget_retained(self, key):
         self.retained.pop(key, None)
         self._retained_versions.pop(key, None)
 
@@ -189,9 +180,8 @@ class PageArena:
         """Make a resident key evictable after its current use."""
         if key not in self.owned:
             raise KeyError(key)
-        self.pinned.discard(key)
         prefix_tokens = self.tokens[key]
-        self._forget_retained(key)
+        self.forget_retained(key)
         pages = self._pages_alone(key)
         self.retained[key] = prefix_tokens
         self._retention_version += 1
@@ -234,7 +224,7 @@ class PageArena:
                 passed.append(entry)
                 continue
             victim = key, self._pages_alone(key), prefix_tokens
-            self._forget_retained(key)
+            self.forget_retained(key)
             break
         for entry in passed:
             heapq.heappush(self._retained_heap, entry)

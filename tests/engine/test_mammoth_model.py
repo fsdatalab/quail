@@ -308,12 +308,18 @@ def test_a_mammoth_score_packs_each_document_before_its_question(
         "Question: Asks for a refund?" + NOUL_OPTIONS + TURN_CLOSE_TEXT)
     prefix = list(prefixes[0])
     key = ("d", 0)
-    arena.activate(key, len(prefix), capacity_tokens=len(prefix) + len(question),
-                   base_tokens=len(prefix))
-    unified = chunk_mod.pack_chunk(
-        state.torch, arena,
-        [dict(key=key, prefix=prefix, f=len(prefix), suffixes=[question])],
-        attention_mode="unified", mask="document_isolated").meta["unified"]
+    from contextlib import ExitStack
+
+    with ExitStack() as resources:
+        handle, _ = arena.acquire(key, len(prefix) + len(question), tokens=len(prefix))
+        resources.callback(arena.release, handle)
+        chunk = chunk_mod.pack_chunk(
+            state.torch, arena,
+            [dict(key=key, prefix=prefix, f=len(prefix), suffixes=[question])],
+            attention_mode="unified", mask="document_isolated")
+        for handle in chunk.temporary_handles:
+            resources.callback(arena.release, handle)
+        unified = chunk.meta["unified"]
     assert unified["cu_q_host"] == [0, len(prefix), len(prefix) + len(question)]
     assert unified["used_host"] == [len(prefix), len(prefix) + len(question)]
     assert not unified["causal"]

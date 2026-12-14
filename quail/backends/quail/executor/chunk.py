@@ -43,7 +43,7 @@ class Chunk:
         layout: (arena key, suffix count) per group in chunk order.
         row_spans: (arena key, first row, first suffix row, end row) per
             group in chunk order; a pipeline's forward hook reads them.
-        temporary_keys: Arena keys the loop frees after the forward pass.
+        temporary_handles: Handles the loop releases after the forward pass.
         fresh_keys: Keys whose prefix this chunk computes; the loop
             trims their sliding pages after the pass.
         rows_per_answer: Rows of final_indices each answer takes, one
@@ -67,7 +67,7 @@ class Chunk:
     tokens: int
     layout: list
     row_spans: tuple = ()
-    temporary_keys: tuple = ()
+    temporary_handles: tuple = ()
     fresh_keys: tuple = ()
     rows_per_answer: np.ndarray | None = None
     decode_rows: Any = None
@@ -863,7 +863,7 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
     t = _tick(timing, "pack_reads", t)
 
     unified = None
-    temporary_keys = []
+    temporary_handles = []
     if attention_mode == "unified" and (
             unified_groups or decode is not None
             or (mask != "causal" and layout)):
@@ -952,8 +952,8 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
                             f" rows; free pages {arena.accounting.free_pages}"
                             f" every-token, {sliding_free} sliding; retained"
                             f" {arena.retained_pages}; groups {len(groups)})")
-                    temp_key, _ = got
-                    temporary_keys.append(temp_key)
+                    temp_key = got.key
+                    temporary_handles.append(got)
                     temp_views = [_PoolView(
                         arena.capacity_rows(temp_key),
                         arena.owned_pages(temp_key), 0)]
@@ -1004,8 +1004,8 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
             if sliding:
                 unified["sliding"] = built[1]
         except Exception:
-            for key in temporary_keys:
-                arena.free_key(key)
+            for handle in temporary_handles:
+                arena.release(handle)
             raise
 
     kv_src = kv_dst = None
@@ -1066,8 +1066,8 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
                             if decode is not None else [])
             gdn = plan_phases(arena, unified_groups + state_groups, stage)
         except Exception:
-            for key in temporary_keys:
-                arena.free_key(key)
+            for handle in temporary_handles:
+                arena.release(handle)
             raise
     shared = None
     if (unified is not None and decode is not None
@@ -1099,7 +1099,7 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
         final_indices=stage("finals", finals.joined(), torch.int64),
         meta=meta, attention_mode=attention_mode, tokens=num_tokens,
         layout=layout, row_spans=tuple(row_spans),
-        temporary_keys=tuple(temporary_keys),
+        temporary_handles=tuple(temporary_handles),
         fresh_keys=tuple(fresh_keys),
         rows_per_answer=(np.concatenate(rows_per_answer) if multi_row else None),
         decode_rows=decode)

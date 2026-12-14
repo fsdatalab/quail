@@ -271,7 +271,6 @@ def check_conditions_gate_all_branches_and_limits_wait_for_every_answer(
     def settled(anchor, survived, row):
         if anchor < len(documents) and survived:
             survivors.append(anchor)
-        arena.free_key(keys[anchor])
 
     stats = {}
     StageExecutor(torch_, arena, pipeline, stages, prefixes, setup.budget,
@@ -931,9 +930,13 @@ def test_a_replay_that_cannot_reserve_lets_resident_replays_go_on():
     executor = SimpleNamespace(
         decoder=decoder, arena=arena, keys=[("m", 0), ("m", 1)],
         prefix_lengths=[4, 4], capacity_extra=2, _extends=False,
-        recomputing={0: 0, 1: 0})
+        recomputing={0: 0, 1: 0}, writers={})
     replays = StageExecutor._replays.__get__(executor)
-    for a, _, end in replays(3)[0]:
-        executor.recomputing[a] = end
-    decoder.copy_pending[:] = False
-    assert replays(3)[0] == [(1, 3, 6)]
+    try:
+        for a, _, end in replays(3)[0]:
+            executor.recomputing[a] = end
+        decoder.copy_pending[:] = False
+        assert replays(3)[0] == [(1, 3, 6)]
+    finally:
+        for handle in executor.writers.values():
+            arena.release(handle)

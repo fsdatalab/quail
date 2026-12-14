@@ -64,9 +64,7 @@ def bare_arena(arena, pages):
     arena._sliding_rows = {}
     arena._base = {}
     arena._sliding_start = {}
-    arena._holds = {}
-    arena._reading = {}
-    arena._deferred = set()
+    arena._sequences = {}
     arena._window_floor = {}
     arena._trimmed = set()
     arena._refresh_rows = lambda *args: None
@@ -118,7 +116,7 @@ def cpu_arena(pages):
             arena._sliding_start[key] = 0
         return got
 
-    arena.alloc = allocate
+    arena._alloc = allocate
     return arena
 
 
@@ -181,7 +179,7 @@ def fake_pack(torch, arena, specs, **kw):
             offset = int(ends[-1])
         meta["gdn"] = plan_phases(
             arena, groups, lambda name, values, dtype: np.asarray(values))
-    return SimpleNamespace(specs=specs, tokens=tokens, layout=[], temporary_keys=(),
+    return SimpleNamespace(specs=specs, tokens=tokens, layout=[], temporary_handles=(),
                            fresh_keys=(), rows_per_answer=rows_per_answer,
                            meta=meta)
 

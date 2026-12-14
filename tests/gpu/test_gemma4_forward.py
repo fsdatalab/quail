@@ -13,6 +13,7 @@ Skipped without a CUDA device; runs through
 `uv run modal run experiments/run_gpu_tests.py --keyword gemma4`.
 """
 
+import math
 import subprocess
 import sys
 
@@ -107,12 +108,14 @@ def stock_rows(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def quail(prompts, stock_rows):
+def quail(prompts, stock_rows, request):
     """Quail's rows after the last layer for the same prompts, plus the model.
 
     Built after the stock rows so the two model copies never share
     the GPU.
     """
+    from functools import partial
+
     from quail.backends.quail.executor.arena import KVArena
     from quail.backends.quail.executor.chunk import pack_chunk
     from quail.backends.quail.executor.model_loading import load_model
@@ -128,13 +131,14 @@ def quail(prompts, stock_rows):
         spec, Tokenizer(resolve_model_path(spec.hf_name, spec.revision)))
     model = load_model(spec.hf_name, spec.revision, max_batched_tokens=8192,
                        answer_token_ids=sorted(true_ids) + sorted(false_ids))
-    arena = KVArena(num_layers=spec.layers, num_pages=2048,
+    num_pages = sum(math.ceil(len(ids) / device.page_tokens) for ids in prompts)
+    arena = KVArena(num_layers=spec.layers, num_pages=num_pages,
                     page_tokens=device.page_tokens, num_kv_heads=spec.num_kv_heads,
                     d_head=spec.d_head, dtype=torch.bfloat16,
                     layer_kv=spec.kv_shapes,
                     sliding_layers=spec.sliding_layer_set,
                     sliding_window=spec.sliding_window,
-                    num_sliding_pages=2048)
+                    num_sliding_pages=num_pages)
     pipeline = build_pipeline(spec, model, arena)
     groups = []
     for index, ids in enumerate(prompts):
@@ -142,11 +146,13 @@ def quail(prompts, stock_rows):
         # the last eight tokens go in as the suffix, the rest as the
         # kept document prefix
         split = len(ids) - 8
-        arena.activate(key, len(ids), capacity_tokens=len(ids) + 64,
-                       base_tokens=split)
+        handle, _ = arena.acquire(key, len(ids), tokens=split)
+        request.addfinalizer(partial(arena.release, handle))
         groups.append(dict(key=key, prefix=ids[:split], f=split,
                            suffixes=[ids[split:]]))
     chunk = pack_chunk(torch, arena, groups, attention_mode="unified")
+    for handle in chunk.temporary_handles:
+        request.addfinalizer(partial(arena.release, handle))
     with torch.inference_mode():
         hidden = pipeline.backbone_rows(chunk).float().cpu()
     rows, offset = [], 0

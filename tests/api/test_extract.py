@@ -94,6 +94,35 @@ TEXTS = [LEASE, "No dates here.", "Term: five years\nmore text",
          "the absent one"]
 
 
+def test_extraction_reads_the_document_after_a_filter_passes():
+    leases = pa.table({"id": ["a", "b", "c"], "body": TEXTS[:3]})
+
+    def answer(kind, prompt, rows):
+        (row,) = rows
+        if kind == "filter":
+            return row != "b"
+        return "March 3, 2027" if row == "a" else "five years"
+
+    with Transcripts({"leases": leases}, answer) as runs:
+        assert_transcript(runs.query(
+            "SELECT l.id, AI.EXTRACT(l.body, {'term': 'What is the term?'}) AS term "
+            "FROM leases l WHERE AI.IF(PROMPT('Has a term? {0}', l.body)) "
+            "ORDER BY l.id"), """\
+--- SELECT l.id, AI.EXTRACT(l.body, {'term': 'What is the term?'}) AS term FROM leases l
+    WHERE AI.IF(PROMPT('Has a term? {0}', l.body)) ORDER BY l.id ---
+plan
+  term = ai_extract(l.body, named_struct('term', 'What is the term?')), returns: [term]
+  __quail_answer_1 = ai_filter('Has a term? {0}', l.body), inline_predicate:
+      __quail_answer_1, returns: []
+asked 5 of 5
+  'Has a term? {0}': a TRUE, b FALSE, c TRUE
+  'What is the term?': a 'March 3, 2027', c 'five years'
+rows 2
+  a, {'term': 'March 3, 2027'}
+  c, {'term': 'five years'}
+""")
+
+
 def test_a_request_backend_decodes_and_locates_each_fields_answer_per_document():
     limit = 7
     documents = {"c": [request_tests._tokens(text) for text in TEXTS]}

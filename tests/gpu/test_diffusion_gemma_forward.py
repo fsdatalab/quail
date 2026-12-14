@@ -129,12 +129,14 @@ def stock_layers(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def quail(prompts, stock_layers):
+def quail(prompts, stock_layers, request):
     """Quail's rows after each layer for the same prompts, plus the model.
 
     Built after the stock rows so the two model copies never share
     the GPU.
     """
+    from functools import partial
+
     from quail.backends.quail.executor.arena import KVArena
     from quail.backends.quail.executor.chunk import pack_chunk
     from quail.backends.quail.executor.model_loading import load_model
@@ -165,13 +167,15 @@ def quail(prompts, stock_layers):
         # the last eight tokens go in as the suffix, the rest as the
         # kept document prefix
         split = len(ids) - 8
-        arena.activate(key, len(ids), capacity_tokens=len(ids) + 64,
-                       base_tokens=split)
+        handle, _ = arena.acquire(key, len(ids) + 64, tokens=split)
+        request.addfinalizer(partial(arena.release, handle))
         groups.append(dict(key=key, prefix=ids[:split], f=split,
                            suffixes=[ids[split:]]))
     chunk = pack_chunk(torch, arena, groups, attention_mode="unified",
                        canvas=pipeline.canvas_ids,
                        answer_row=pipeline.canvas_answer_row)
+    for handle in chunk.temporary_handles:
+        request.addfinalizer(partial(arena.release, handle))
     layers = list(pipeline.layers)
     per_prompt = [[] for _ in prompts]
     for depth in range(1, len(layers) + 1):
