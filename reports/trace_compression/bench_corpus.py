@@ -7,6 +7,11 @@ Methods:
         one stream over the traces in sample order (SHA-1 of the trace ID).
     sorted-zstd-19-long
         one stream over the traces sorted by benchmark, task, harness, and ID.
+    sorted-zstd-3-long, sorted-zstd-19-w31
+        the sorted stream at level 3 with the long window, and at level 19
+        with a 2 GB window.
+    frames-zstd-19-long
+        one zstd 19 (long window) frame per task, with no line dedupe.
     tracecodec-corpus
         one tracecodec frame per task: line dedupe across the traces of the
         task, then PPMd. Reading one trace decodes the frame of its task.
@@ -73,7 +78,7 @@ def stream(rows, path, compressor, opener):
 
 
 def zstd_opener(path):
-    return zstandard.ZstdDecompressor(max_window_size=1 << 27).stream_reader(
+    return zstandard.ZstdDecompressor(max_window_size=1 << 31).stream_reader(
         open(path, "rb"), closefd=True
     )
 
@@ -173,7 +178,26 @@ def decompress_group(blob, zstd=False):
     return raws
 
 
-def groups(rows, path, assets, zstd=False, shred=False):
+def plain_group(raws):
+    """Compress the traces of one task as one zstd frame."""
+    return backend(
+        tracecodec._varints([len(raws)] + list(map(len, raws))) + b"".join(raws), True
+    )
+
+
+def unplain_group(blob):
+    """Return the traces of one plain_group() frame."""
+    body = unbackend(blob, True)
+    (num_traces,), position = tracecodec._read_varints(body, 0, 1)
+    sizes, position = tracecodec._read_varints(body, position, num_traces)
+    raws = []
+    for size in sizes:
+        raws.append(body[position : position + size])
+        position += size
+    return raws
+
+
+def groups(rows, path, assets, zstd=False, shred=False, plain=False):
     """Write one frame per task; return the same tuple as stream()."""
     raw_bytes, compress_seconds, decompress_seconds, exact = 0, 0.0, 0.0, True
     with open(path, "wb") as out:
@@ -181,9 +205,19 @@ def groups(rows, path, assets, zstd=False, shred=False):
             raws = [raw for _, raw in corpus.read(list(group))]
             raw_bytes += sum(map(len, raws))
             start = time.perf_counter()
-            blob = shred_group(raws) if shred else compress_group(raws, assets, zstd)
+            if plain:
+                blob = plain_group(raws)
+            elif shred:
+                blob = shred_group(raws)
+            else:
+                blob = compress_group(raws, assets, zstd)
             middle = time.perf_counter()
-            back = unshred_group(blob) if shred else decompress_group(blob, zstd)
+            if plain:
+                back = unplain_group(blob)
+            elif shred:
+                back = unshred_group(blob)
+            else:
+                back = decompress_group(blob, zstd)
             exact &= back == raws
             decompress_seconds += time.perf_counter() - middle
             compress_seconds += middle - start
@@ -221,6 +255,15 @@ def measure(method, limit=None):
         result = stream(
             rows, path, lzma.LZMACompressor(preset=9 | lzma.PRESET_EXTREME), lzma.open
         )
+    elif method in ("sorted-zstd-3-long", "sorted-zstd-19-w31"):
+        level, window = (3, 27) if method.endswith("3-long") else (19, 31)
+        params = zstandard.ZstdCompressionParameters.from_level(
+            level, window_log=window, enable_ldm=True
+        )
+        compressor = zstandard.ZstdCompressor(compression_params=params)
+        result = stream(by_task, path, compressor.compressobj(), zstd_opener)
+    elif method == "frames-zstd-19-long":
+        result = groups(by_task, path, assets=False, plain=True)
     elif method == "tracecodec-corpus":
         result = groups(by_task, path, assets=False)
     elif method == "tracecodec-corpus-zstd":

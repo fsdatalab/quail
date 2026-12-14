@@ -15,40 +15,66 @@ import os
 import corpus
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+CORPUS_FRAME = ["backend", "unbackend", "compress_group", "decompress_group", "groups"]
+TABLE = ["_utf8", "_json", "to_rows", "rebuild", "to_table", "write_file", "read_file"]
 CODE = {
-    "tracecodec": ["tracecodec.py"],
-    "shred": ["shredcodec.py"],
-    "ppmd-raw": [],
-    "parquet": ["bench_tables.py"],
-    "vortex": ["bench_tables.py"],
-    "iceberg": ["bench_tables.py"],
-    "tracecodec-corpus": ["tracecodec.py", "bench_corpus.py"],
+    "tracecodec": [("tracecodec.py", None)],
+    "shred": [("shredcodec.py", None)],
+    "tracecodec-corpus": [("tracecodec.py", None), ("bench_corpus.py", CORPUS_FRAME)],
+    "shred-corpus": [
+        ("shredcodec.py", None),
+        ("tracecodec.py", ["_dedupe", "_undedupe", "_varints", "_read_varints"]),
+        (
+            "bench_corpus.py",
+            ["backend", "unbackend", "shred_group", "unshred_group", "groups"],
+        ),
+    ],
+    "frames": [
+        (
+            "bench_corpus.py",
+            ["backend", "unbackend", "plain_group", "unplain_group", "groups"],
+        )
+    ],
+    "parquet": [("bench_tables.py", TABLE), ("shredcodec.py", ["dump", "parse"])],
+    "vortex": [("bench_tables.py", TABLE), ("shredcodec.py", ["dump", "parse"])],
+    "iceberg": [
+        ("bench_tables.py", TABLE + ["iceberg"]),
+        ("shredcodec.py", ["dump", "parse"]),
+    ],
 }
 BREAKDOWN = ["zstd-19", "ppmd-raw", "shred-ppmd", "tracecodec-zstd", "tracecodec-ppmd"]
 
 
-def lines_of_code(name):
-    """Count the lines of a file that are not blank, comments, or docstrings."""
+def lines_of_code(name, functions=None):
+    """Count the lines of a file, or of some of its functions, that are code.
+
+    Blank lines, comments, and docstrings do not count.
+    """
     with open(os.path.join(HERE, name)) as handle:
         source = handle.read()
-    skip = set()
-    for node in ast.walk(ast.parse(source)):
-        if (
-            isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef))
-            and ast.get_docstring(node) is not None
-        ):
-            skip.update(range(node.body[0].lineno, node.body[0].end_lineno + 1))
+    tree = ast.parse(source)
+    skip, keep = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)):
+            if ast.get_docstring(node) is not None:
+                skip.update(range(node.body[0].lineno, node.body[0].end_lineno + 1))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and functions and node.name in functions:
+            keep.update(range(node.lineno, node.end_lineno + 1))
     return sum(
         1
         for number, line in enumerate(source.split("\n"), 1)
-        if line.strip() and not line.strip().startswith("#") and number not in skip
+        if line.strip()
+        and not line.strip().startswith("#")
+        and number not in skip
+        and (functions is None or number in keep)
     )
 
 
 def code_size(method):
     for prefix, files in sorted(CODE.items(), key=lambda item: -len(item[0])):
         if method.startswith(prefix):
-            return sum(lines_of_code(name) for name in files) or 1
+            return sum(lines_of_code(name, functions) for name, functions in files)
     return 1
 
 
@@ -112,6 +138,11 @@ def main():
                 ),
             )
         )
+    assets = (
+        traces["tracecodec-ppmd"][0]["asset_bytes"]
+        if "tracecodec-ppmd" in traces
+        else 0
+    )
     for mode, name in (("corpus", "corpus.jsonl"), ("table", "tables.jsonl")):
         for row in jsonl(name):
             exact = (
@@ -127,7 +158,7 @@ def main():
                         mode,
                         row["raw"],
                         row["packed"],
-                        0,
+                        assets if row["method"].endswith("-assets") else 0,
                         row["compress_seconds"],
                         row["decompress_seconds"],
                         exact,
@@ -164,7 +195,7 @@ def main():
 
     for row in jsonl("tables.jsonl"):
         print(
-            f"\n{row['method']}: Parquet data {row['data_bytes']:,} bytes, metadata {row['metadata_bytes']:,} bytes"
+            f"\n{row['method']}: data files {row['data_bytes']:,} bytes, metadata {row['metadata_bytes']:,} bytes"
         )
 
     for row in jsonl("tables.jsonl"):
