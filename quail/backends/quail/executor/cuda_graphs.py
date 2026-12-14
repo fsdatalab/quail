@@ -31,8 +31,7 @@ class KVWriteBuffers:
     def __init__(self, torch, num_tokens, page_tokens, *, device, storage=None):
         self.meta = {}
         self.has_tails = False
-        self._state = (storage._state if storage is not None
-                       else {"src": 0, "dst": 0, "tail_src": 0, "tail_dst": 0})
+        self._active = storage._active if storage is not None else {}
         for name in ("src", "dst", "tail_src", "tail_dst"):
             count = num_tokens * (page_tokens if name.startswith("tail_") else 1)
             if storage is not None:
@@ -53,17 +52,16 @@ class KVWriteBuffers:
         self.has_tails = (writes is not None and writes["tail_src"] is not None
                           and writes["tail_src"].numel() > 0)
         for name, target in self.meta.items():
-            if (name.startswith("tail_") and not self.has_tails
-                    and not self._state[name]):
-                continue
             source = writes[name] if writes is not None else None
             count = 0 if source is None else source.numel()
-            previous = min(self._state[name], target.numel())
+            previous = self._active.get(name)
+            if previous is not None and previous.numel() > count:
+                previous[count:].fill_(-1 if name.endswith("dst") else 0)
             if count:
                 target[:count].copy_(source)
-            if previous > count:
-                target[count:previous].fill_(-1 if name.endswith("dst") else 0)
-            self._state[name] = count
+                self._active[name] = target[:count]
+            else:
+                self._active.pop(name, None)
 
 
 class PiecewiseBuffers:
