@@ -595,7 +595,7 @@ def load(spec, device, gpu_index, gpus, *, arena_pages=None,
     from helpers.fakes import fake_pipeline
     from helpers.sessions import encoder
 
-    key = (spec.name, device.name, gpu_index, gpus,
+    key = (spec, device, gpu_index, gpus,
            arena_pages, sliding_pages, state_slots)
     idle = _IDLE.setdefault(key, [])
     try:

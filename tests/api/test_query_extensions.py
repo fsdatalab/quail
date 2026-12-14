@@ -131,47 +131,26 @@ def test_extension_registration_rollback_and_custom_backend(monkeypatch):
     assert PhysicalGraph.from_json(graph.to_json()) == graph
 
 
-def test_worker_loads_extension_modules_for_a_custom_model(monkeypatch):
-    import sys
-    import types
-    from pathlib import Path
+def test_workers_boot_a_model_registered_directly_on_the_session():
+    from helpers.transcript import Transcripts, assert_transcript
 
-    from helpers.oracle import Oracle, finish
-
-    from quail.extensions import ExtensionRegistry
     from quail.specs import qwen3_spec
 
-    config = Path(__file__).parents[1] / "fixtures/qwen3_configs/qwen3-4b-fp8.json"
+    config = TOKENIZER.parent / "qwen3_configs/qwen3-4b-fp8.json"
     spec = qwen3_spec("custom-qwen3-4b", "Example/Custom-Qwen3-4B", config=config)
-    child = types.ModuleType("test_custom_qwen3_child_extension")
-    child.register_quail_extension = lambda registry: registry.register_model(spec)
-    parent = types.ModuleType("test_custom_qwen3_extension")
-    parent.register_quail_extension = (
-        lambda registry: registry.load_extension(child.__name__)
-    )
-    monkeypatch.setitem(sys.modules, child.__name__, child)
-    monkeypatch.setitem(sys.modules, parent.__name__, parent)
-
-    registry = ExtensionRegistry.with_built_ins().load_extension(parent.__name__)
-    oracle = Oracle(filters={"d": {"keep": [True, False]}})
-    with quail.Session(
-        quail.EngineConfig(model=spec.name, device="h100-sxm"),
-        tokenizer=TOKENIZER,
-        registry=registry,
-    ) as session:
-        session.register(
-            "documents",
-            pa.table({
-                "id": ["a", "b"],
-                "body": ["first document", "second document"],
-            }),
-            id_col="id",
-        )
-        result = finish(
-            session.sql(
-                "SELECT d.id FROM documents d "
-                "WHERE AI_FILTER(PROMPT('keep {0}', d.body))"
-            ),
-            oracle,
-        )
-    assert result.collect().to_pydict() == {"d.id": ["a"]}
+    documents = pa.table({"id": ["a", "b"], "body": ["first", "second"]})
+    with Transcripts(
+        {"documents": documents}, lambda kind, prompt, rows: rows == ("a",), model=spec
+    ) as transcripts:
+        assert_transcript(transcripts.query(
+            "SELECT d.id FROM documents d WHERE AI_FILTER(PROMPT('keep {0}', d.body))"
+        ), """\
+--- SELECT d.id FROM documents d WHERE AI_FILTER(PROMPT('keep {0}', d.body)) ---
+plan
+  __quail_answer_1 = ai_filter('keep {0}', d.body), inline_predicate: __quail_answer_1,
+      returns: []
+asked 2 of 2
+  'keep {0}': a TRUE, b FALSE
+rows 1
+  a
+""")

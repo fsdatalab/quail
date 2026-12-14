@@ -347,10 +347,11 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
         AsyncDecisionScores,
     )
     from quail.backends.quail.graph import payload_tables, serve_region
-    from quail.worker import worker_registry
+    from quail.builtins import built_in_registry
+    from quail.specs.loading import read_specs
 
-    registry = None
-    extensions = None
+    registry = built_in_registry()
+    specs = None
     end = OracleEnd(_quail_native.WorkerEnd(path), oracle)
     gpu = None
     while (message := end.next()) is not None:
@@ -359,18 +360,9 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
                 end.described(json.dumps(description))
                 continue
             if message[0] == "boot":
-                boot_extensions = tuple(json.loads(message[1])["extensions"])
-                if registry is None:
-                    registry = worker_registry(boot_extensions)
-                    extensions = boot_extensions
-                elif boot_extensions != extensions:
-                    raise ValueError(
-                        f"worker booted with extensions {extensions!r}, "
-                        f"cannot switch to {boot_extensions!r}")
+                specs = read_specs(json.loads(message[1]))
                 end.booted(json.dumps({"boot_s": 0.5, "kind": "warm"}))
                 continue
-            if registry is None:
-                registry = worker_registry(())
             region = json.loads(message[1])
             payload = {**region["query"], **payload_tables(message[2])}
             plan = payload["physical_plan"]
@@ -381,9 +373,11 @@ def _serve(oracle, path, description=None, gpu_index=0, gpus=1):
             oracle.source_rows = {alias: rows.to_pylist() for alias, rows
                                   in payload["source_rows"].items()}
             graph = graph_from_envelope(plan)
-            device = registry.device(plan["device"])
+            if specs is None:
+                specs = registry.model(plan["model"]), registry.device(plan["device"])
+            spec, device = specs
             if gpu is None:
-                gpu = load(registry.model(plan["model"]), device, gpu_index, gpus,
+                gpu = load(spec, device, gpu_index, gpus,
                            arena_pages=oracle.arena_pages,
                            sliding_pages=oracle.sliding_pages,
                            state_slots=oracle.state_slots)

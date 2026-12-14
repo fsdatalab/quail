@@ -47,12 +47,15 @@ def _convert(annotation, value):
     return value
 
 
+def read_specs(settings: dict) -> tuple[ModelSpec, DeviceSpec]:
+    """Read the model and device specs the planner sent to a worker."""
+    return (_convert(ModelSpec, settings["model"]),
+            _convert(DeviceSpec, settings["device"]))
+
+
 def _read(kind: type, name: str, directory: Path) -> dict:
-    hints = get_type_hints(kind)
     found = json.loads(_quail_native.read_specs(name, str(directory)))
-    return {spec: kind(**{key: _convert(hints[key], value)
-                          for key, value in values.items()})
-            for spec, values in found.items()}
+    return {spec: _convert(kind, values) for spec, values in found.items()}
 
 
 @cache
