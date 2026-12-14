@@ -19,6 +19,7 @@ instead of starting NCCL or gloo.
 import json
 from pathlib import Path
 
+from quail.backends.quail.executor.attention import deep_gemm_supported
 from quail.backends.quail.executor.models.lfm3 import is_lfm3, load_lfm3
 from quail.backends.quail.executor.moe_configs import write_configs
 from quail.specs.files import resolve_model_path
@@ -382,6 +383,8 @@ def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
 
         register_qwen4()
     args = {"dtype": "auto", "enforce_eager": True} | engine_args(model_path)
+    if not deep_gemm_supported(torch.cuda.get_device_capability()):
+        args.setdefault("linear_backend", "triton")
     if max_batched_tokens is not None:
         args["max_num_batched_tokens"] = int(max_batched_tokens)
     if moe_backend is not None:

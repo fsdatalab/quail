@@ -11,11 +11,13 @@ from helpers.sessions import TOKENIZER
 import quail
 from quail.api.config import EngineConfig
 from quail.catalog import DocumentProvider
+from quail.physical.plan import Refusal
 
 
-def _session(model: str, tables: dict[str, pa.Table]):
+def _session(model: str, tables: dict[str, pa.Table],
+             device: str = "h100-sxm"):
     session = quail.Session(
-        EngineConfig(model=model, device="h100-sxm"), tokenizer=TOKENIZER)
+        EngineConfig(model=model, device=device), tokenizer=TOKENIZER)
     for name, table in tables.items():
         session.register(name, DocumentProvider.from_table(table, id_col="id"))
     return session
@@ -419,3 +421,31 @@ def test_gemma4_refuses_to_copy_text_from_a_document():
             "FROM contracts c")
         with pytest.raises(Exception, match="do not keep the document's bytes"):
             finish(query, Oracle())
+
+
+def test_rtx_4090_runs_fitting_models_and_refuses_unsupported_ones():
+    tables = _shared_corpus(3)
+    for model in ("qwen3-4b-fp8", "qwen3.5-4b-fp8"):
+        with _session(model, tables, device="rtx-4090") as session:
+            query = session.sql(
+                "SELECT c.id FROM contracts c "
+                "WHERE AI_FILTER(PROMPT('Is {0} active?', c.body)) ORDER BY c.id")
+            oracle = Oracle(
+                filters={"c": {"active": [True, False, True]}},
+                chunk_tokens=256,
+                check_kv=True,
+            )
+            rows = finish(query, oracle).collect().to_pylist()
+            assert rows == [{"c.id": "c0"}, {"c.id": "c2"}]
+
+    for model, constraint in (
+        ("gemma-4-31b-fp8", "flash_attention_4_unsupported"),
+        ("qwen3-32b-fp8", "weights_need_more_cards"),
+        ("onejev-1.6-9b-bf16", "execution_needs_more_memory"),
+    ):
+        with _session(model, tables, device="rtx-4090") as session:
+            plan = session.sql(
+                "SELECT c.id FROM contracts c "
+                "WHERE AI_FILTER(PROMPT('Is {0} active?', c.body))").plan()
+            assert isinstance(plan, Refusal)
+            assert plan.constraint == constraint

@@ -180,11 +180,13 @@ Set `device` to the value for your GPU:
 | NVIDIA B200 | `b200` | All supported models |
 | NVIDIA RTX PRO 6000 Blackwell Server Edition | `rtx-pro-6000-blackwell-server` | All supported models except `qwen3.8-27b-nvfp4`, mammoth-1, and elephant-1 |
 | NVIDIA L40S | `l40s` | Qwen3, Qwen3 rerankers, Decision 2.0 Kai, LFM2, and d1-2B |
+| NVIDIA GeForce RTX 4090 | `rtx-4090` | Qwen3 4B, Qwen3 rerankers, Decision 2.0 Kai, LFM2, d1-2B, Qwen3.5 (up to 4B), and OneJev 1.6 (up to 4B) |
 
-The L40S cannot run DiffusionGemma, Gemma 4, OneJev, or the Qwen3.5, Qwen3.6,
-Qwen3.8, and Qwen4 models because their attention kernel does not support
-the L40S. Quail also checks whether the selected model fits in GPU memory
-when it plans a query.
+The L40S does not yet enable DiffusionGemma, Gemma 4, OneJev, or the Qwen3.5,
+Qwen3.6, Qwen3.8, and Qwen4 models. The RTX 4090 refuses DiffusionGemma and
+Gemma 4 (including OneJev 1.7g) because their 512-wide attention heads require
+FlashAttention 4, which does not run on Ada Lovelace (`sm_89`). Quail also
+checks whether the selected model fits in GPU memory when it plans a query.
 
 Choose a B200 for long documents with either 31B model, Gemma 4 or OneJev
 1.7g. An H100 holds about 40,000 tokens of KV beside the weights, and a B200

@@ -44,6 +44,7 @@ D1_2B_FP8 = MODELS["d1-2b-fp8"]
 
 H100_SXM = DEVICES["h100-sxm"]
 L40S = DEVICES["l40s"]
+RTX_4090 = DEVICES["rtx-4090"]
 B200 = DEVICES["b200"]
 RTX_PRO_6000_BLACKWELL_SERVER = DEVICES["rtx-pro-6000-blackwell-server"]
 H100_USD_PER_HOUR = H100_SXM.usd_per_hour
@@ -82,6 +83,6 @@ __all__ = ["ACT_BYTES_PER_HIDDEN", "AnswerCanvas", "DeviceSpec", "LayerKind",
            "QWEN3_RERANKER_4B_BF16", "DIFFUSION_GEMMA_26B_FP8",
            "DECISION_2_KAI_0_6B_BF16", "D1_2B_BF16", "D1_2B_FP8",
            "H100_SXM", "H100_USD_PER_HOUR", "H100_PRICE_SOURCE",
-           "L40S", "B200", "RTX_PRO_6000_BLACKWELL_SERVER",
+           "L40S", "RTX_4090", "B200", "RTX_PRO_6000_BLACKWELL_SERVER",
            "MODAL_GPU_USD_PER_HOUR", "modal_gpu_type",
            "qwen3_spec"]
