@@ -222,6 +222,17 @@ MAP_QUERIES = [
     "IMDB-22", "IMDB-20", "IMDB-21", "IMDB-24", "IMDB-25", "CUAD-19", "CUAD-20"]
 
 
+def test_scoring_reads_the_qwen4_tokenizer_from_tokenizer_compat(tmp_path):
+    (tmp_path / "tokenizer-compat").symlink_to(TOKENIZER, target_is_directory=True)
+    config = EngineConfig(model="qwen4-35b-a3b-fp8", device="h100-sxm")
+    spec = get_query("IMDB-1")
+    with quail.Session(config, tokenizer=tmp_path) as session:
+        session.register("reviews", DocumentProvider.from_table(
+            CORPUS["reviews"], id_col="id"))
+        pieces = prompt_pieces(build_query(session, spec), spec.info, {})
+    assert pieces["tokenizer"] == str(tmp_path / "tokenizer-compat" / "tokenizer.json")
+
+
 def test_a_map_query_reports_every_answer_and_its_pieces(tmp_path):
     corpus = {"reviews": CORPUS["reviews"], "contracts": CONTRACTS}
     oracle = Oracle(filters=lambda alias, document, position: document != 1,
