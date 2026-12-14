@@ -4,7 +4,8 @@
     python make_assets.py zstd                zstd dictionaries of 112 KB, 1 MB, and 4 MB
 
 Only train traces are read. The zstd dictionaries train on one random 128 KB
-chunk from each of 6,000 train traces.
+chunk from each of 6,000 train traces. The parameter search returned a 50 KB
+dictionary for the 4 MB target, so the 4 MB dictionary uses fixed parameters.
 """
 
 import collections
@@ -51,9 +52,8 @@ def zstd():
         start = random.randrange(max(1, len(raw) - (128 << 10)))
         samples.append(raw[start : start + (128 << 10)])
     for name, size in (("112k", 112 << 10), ("1m", 1 << 20), ("4m", 4 << 20)):
-        dictionary = zstandard.train_dictionary(
-            size, samples, d=8, steps=4, level=19, threads=4
-        )
+        search = {"k": 1024, "f": 26} if name == "4m" else {"steps": 4, "threads": 4}
+        dictionary = zstandard.train_dictionary(size, samples, d=8, level=19, **search)
         with open(f"{corpus.DATA}/assets/zstd-{name}.dict", "wb") as out:
             out.write(dictionary.as_bytes())
         print(name, len(dictionary.as_bytes()), "bytes")

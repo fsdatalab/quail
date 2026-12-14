@@ -62,8 +62,9 @@ common = {"image": image, "volumes": {"/data": data}, "timeout": 4 * 3600}
 @app.function(cpu=1, memory=6144, max_containers=300, **common)
 def per_trace(method, start):
     """Run one per-trace method on one slice of the test split, sorted by task."""
-    import bench
     import corpus
+
+    import bench
 
     rows = sorted(corpus.index("test"), key=lambda row: (row["bench"], row["task"]))
     return bench.run((method, rows[start : start + SLICE]))

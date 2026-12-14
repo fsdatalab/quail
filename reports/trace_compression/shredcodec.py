@@ -144,11 +144,15 @@ def _shred(obj):
     meta = json.dumps(
         [header, [list(shape) for shape in shapes], floats], separators=(",", ":")
     ).encode()
-    parts = [meta, _varints(tags), _varints(ints), _varints(lengths), b"".join(text)]
+    return [meta, _varints(tags), _varints(ints), _varints(lengths)], text
+
+
+def _pack(side, text):
+    parts = side + [text]
     return _varints([len(part) for part in parts]) + b"".join(parts)
 
 
-def _unshred(body):
+def _unshred(body, gap=0):
     sizes, position = _read_varints(body, 0, 5)
     parts = []
     for size in sizes:
@@ -179,7 +183,7 @@ def _unshred(body):
         for _ in range(num_strs):
             size = next(lengths)
             strs.append(text[offset : offset + size].decode("utf-8", "surrogatepass"))
-            offset += size
+            offset += size + gap
         column.strs = iter(strs)
         column.floats = iter([float(next(floats)) for _ in range(num_floats)])
         kids = [load() for _ in range(num_kids)]
@@ -216,7 +220,11 @@ def _unshred(body):
 def compress(raw, backend="ppmd"):
     """Compress one trace; the result decodes without any other trace."""
     obj, style = parse(raw)
-    body = raw if style == RAW else _shred(obj)
+    if style == RAW:
+        body = raw
+    else:
+        side, strings = _shred(obj)
+        body = _pack(side, b"".join(strings))
     if backend == "zstd":
         return bytes([style | 8]) + zstandard.ZstdCompressor(
             compression_params=ZSTD

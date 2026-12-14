@@ -12,6 +12,11 @@ Methods:
         task, then PPMd. Reading one trace decodes the frame of its task.
     tracecodec-corpus-assets
         the same frames, deduped against the train line assets too.
+    tracecodec-corpus-zstd
+        the tracecodec-corpus frames with zstd 19 (long window) in place of PPMd.
+    shred-corpus-zstd
+        typed columns per trace (shredcodec), line dedupe of the string values
+        across the traces of the task, then zstd 19 (long window).
 
 Each run is single-thread, writes the artifact to disk, decodes it, and
 compares the SHA-256 of the decoded traces with the input.
@@ -27,6 +32,7 @@ from itertools import groupby
 
 import corpus
 import pyppmd
+import shredcodec
 import tracecodec
 import zstandard
 
@@ -72,7 +78,71 @@ def zstd_opener(path):
     )
 
 
-def compress_group(raws, assets):
+def backend(body, zstd):
+    if zstd:
+        return zstandard.ZstdCompressor(compression_params=LONG).compress(body)
+    return pyppmd.compress(body, **GROUP_PPMD)
+
+
+def unbackend(blob, zstd):
+    if zstd:
+        return zstandard.ZstdDecompressor(max_window_size=1 << 27).decompress(blob)
+    return pyppmd.decompress(blob, **GROUP_PPMD)
+
+
+def shred_group(raws):
+    """Compress the traces of one task as typed columns plus deduped string lines."""
+    sides, counts, lines = [], [], []
+    for raw in raws:
+        obj, style = shredcodec.parse(raw)
+        if style == shredcodec.RAW:
+            side, text = [], raw
+        else:
+            side, strings = shredcodec._shred(obj)
+            text = b"\n".join(strings)
+        trace_lines = text.split(b"\n")
+        lines += trace_lines
+        counts += [style, len(trace_lines)] + [len(part) for part in side]
+        sides += side
+    ops, literals = tracecodec._dedupe(lines, [], {})
+    head = tracecodec._varints([len(raws)] + counts + [len(ops)] + ops)
+    return backend(head + b"".join(sides) + b"\n".join(literals), True)
+
+
+def unshred_group(blob):
+    """Return the traces of one shred_group() frame."""
+    body = unbackend(blob, True)
+    (num_traces,), position = tracecodec._read_varints(body, 0, 1)
+    traces = []
+    for _ in range(num_traces):
+        (style, num_lines), position = tracecodec._read_varints(body, position, 2)
+        sizes = []
+        if style != shredcodec.RAW:
+            sizes, position = tracecodec._read_varints(body, position, 4)
+        traces.append((style, num_lines, sizes))
+    (num_ops,), position = tracecodec._read_varints(body, position, 1)
+    ops, position = tracecodec._read_varints(body, position, num_ops)
+    sides = []
+    for _, _, sizes in traces:
+        side = []
+        for size in sizes:
+            side.append(body[position : position + size])
+            position += size
+        sides.append(side)
+    lines = tracecodec._undedupe(ops, body[position:].split(b"\n"), [])
+    raws, start = [], 0
+    for (style, num_lines, _), side in zip(traces, sides):
+        text = b"\n".join(lines[start : start + num_lines])
+        start += num_lines
+        if style == shredcodec.RAW:
+            raws.append(text)
+        else:
+            obj = shredcodec._unshred(shredcodec._pack(side, text), gap=1)
+            raws.append(shredcodec.dump(obj, style))
+    return raws
+
+
+def compress_group(raws, assets, zstd=False):
     """Compress the traces of one task as one frame."""
     escaped = all(b"\\n\n" not in raw for raw in raws)
     per_trace = [tracecodec._split(raw, escaped) for raw in raws]
@@ -83,12 +153,12 @@ def compress_group(raws, assets):
     head = tracecodec._varints(
         [int(escaped), number, len(per_trace)] + counts + [len(ops)] + ops
     )
-    return pyppmd.compress(head + b"\n".join(literals), **GROUP_PPMD)
+    return backend(head + b"\n".join(literals), zstd)
 
 
-def decompress_group(blob):
+def decompress_group(blob, zstd=False):
     """Return the traces of one frame."""
-    body = pyppmd.decompress(blob, **GROUP_PPMD)
+    body = unbackend(blob, zstd)
     (escaped, number, num_traces), position = tracecodec._read_varints(body, 0, 3)
     counts, position = tracecodec._read_varints(body, position, num_traces)
     (num_ops,), position = tracecodec._read_varints(body, position, 1)
@@ -103,7 +173,7 @@ def decompress_group(blob):
     return raws
 
 
-def groups(rows, path, assets):
+def groups(rows, path, assets, zstd=False, shred=False):
     """Write one frame per task; return the same tuple as stream()."""
     raw_bytes, compress_seconds, decompress_seconds, exact = 0, 0.0, 0.0, True
     with open(path, "wb") as out:
@@ -111,9 +181,10 @@ def groups(rows, path, assets):
             raws = [raw for _, raw in corpus.read(list(group))]
             raw_bytes += sum(map(len, raws))
             start = time.perf_counter()
-            blob = compress_group(raws, assets)
+            blob = shred_group(raws) if shred else compress_group(raws, assets, zstd)
             middle = time.perf_counter()
-            exact &= decompress_group(blob) == raws
+            back = unshred_group(blob) if shred else decompress_group(blob, zstd)
+            exact &= back == raws
             decompress_seconds += time.perf_counter() - middle
             compress_seconds += middle - start
             out.write(len(blob).to_bytes(8, "little") + blob)
@@ -152,6 +223,10 @@ def measure(method, limit=None):
         )
     elif method == "tracecodec-corpus":
         result = groups(by_task, path, assets=False)
+    elif method == "tracecodec-corpus-zstd":
+        result = groups(by_task, path, assets=False, zstd=True)
+    elif method == "shred-corpus-zstd":
+        result = groups(by_task, path, assets=False, shred=True)
     else:
         tracecodec.load_assets(f"{corpus.DATA}/assets/lines")
         result = groups(by_task, path, assets=True)
