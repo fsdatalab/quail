@@ -133,7 +133,8 @@ def _execute_in_datafusion(query, physical_executor, on_backend_ready,
     is the whole query, the region's own rows, which keep Quail's added
     columns such as a label's probabilities. A query of several model
     regions retains each executed result in ``region_results``, keyed by its
-    query-local logical ID, and reports each report under ``regions``.
+    query-local logical ID, reports each region under ``regions``, and
+    aggregates top-level timing, token, and cost metrics.
     """
     from quail.api.context import SessionContext
 
@@ -328,13 +329,81 @@ def stream_query(query, physical_executor=None, batch_rows: int = 65_536,
     return pa.RecordBatchReader.from_batches(schema, batches())
 
 
+_SUMMED_COUNTS = (
+    "fresh_tokens",
+    "cached_tokens",
+    "evaluated_documents",
+    "evaluated_document_pairs",
+    "chunks",
+)
+_SUMMED_SECONDS = (
+    "planning_s",
+    "input_ready_s",
+    "physical_prepare_s",
+    "finish_s",
+    "model_wall_s",
+    "worker_total_s",
+    "coordinator_wall_s",
+    "gpu_s",
+)
+_SUMMED_FLOATS = (
+    "usd_per_query",
+    "estimated_seconds",
+)
+
+
+def _numeric_values(reports: list[dict], key: str) -> list[int | float]:
+    """Return non-boolean numeric values present under key across reports."""
+    return [
+        value for report in reports
+        if isinstance((value := report.get(key)), (int, float))
+        and not isinstance(value, bool)
+    ]
+
+
+def _aggregate_region_reports(reports: list[dict], started: float,
+                              region_s: list[float]) -> dict:
+    """Aggregate timing, token, and cost metrics across executed model regions."""
+    elapsed_s = max(0.0, time.perf_counter() - started)
+    report: dict = {
+        "regions": reports,
+        "wall_s": round(elapsed_s, 4),
+        "datafusion_s": round(max(0.0, elapsed_s - sum(region_s)), 4),
+    }
+    backends = {
+        found for region in reports
+        if (found := region.get("backend")) is not None
+    }
+    if len(backends) == 1:
+        report["backend"] = next(iter(backends))
+    for key in _SUMMED_COUNTS:
+        values = _numeric_values(reports, key)
+        if values:
+            report[key] = sum(values)
+    for key in _SUMMED_SECONDS:
+        values = _numeric_values(reports, key)
+        if values:
+            report[key] = round(sum(values), 4)
+    for key in _SUMMED_FLOATS:
+        values = _numeric_values(reports, key)
+        if values:
+            report[key] = sum(values)
+    peaks = _numeric_values(reports, "peak_gib")
+    if peaks:
+        report["peak_gib"] = max(peaks)
+    return report
+
+
 def _query_result(query, context, table, whole, started, results, region_tables,
                   region_s, region_results):
     """Return a query's result from its rows and its regions' results."""
     if len(results) != 1:
-        result = QueryResult.from_table(table, report={
-            "regions": [region_results[key].report for key in sorted(region_results)]
-        } if results else None)
+        reports = [region_results[key].report for key in sorted(region_results)]
+        report = (
+            _aggregate_region_reports(reports, started, region_s)
+            if results else None
+        )
+        result = QueryResult.from_table(table, report=report)
         result.region_results = region_results
         return result
     (region,) = results
