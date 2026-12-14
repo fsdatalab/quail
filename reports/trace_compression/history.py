@@ -97,8 +97,8 @@ def spans(raw):
     return "".join(lines).encode("utf-8", "surrogatepass")
 
 
-def main():
-    every = int(sys.argv[1]) if len(sys.argv) > 1 else 50
+def measure(every=50):
+    """Rebuild and compress every `every`-th trace; return the totals."""
     rows = sorted(
         corpus.index(corpus.SPLIT), key=lambda row: (row["harness"], row["id"])
     )[::every]
@@ -136,13 +136,15 @@ def main():
             if name == "tracecodec-ppmd" and tracecodec.decompress(packed) != blob:
                 raise ValueError("round trip failed")
     total["seconds"] = seconds
+    return total
+
+
+def main():
+    total = measure(int(sys.argv[1]) if len(sys.argv) > 1 else 50)
     os.makedirs(corpus.RESULTS, exist_ok=True)
     with open(f"{corpus.RESULTS}/history.json", "w") as out:
         json.dump(total, out, indent=1)
     print(json.dumps(total, indent=1))
-    print("expansion", round(total["spans"] / total["atif"], 1))
-    for name in methods:
-        print(f"{name:18} on spans: x{total['spans'] / total['spans ' + name]:8.1f}")
 
 
 if __name__ == "__main__":

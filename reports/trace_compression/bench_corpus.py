@@ -120,11 +120,9 @@ def groups(rows, path, assets):
     return raw_bytes, exact, compress_seconds, decompress_seconds
 
 
-def main():
-    method = sys.argv[1]
-    rows = corpus.index(corpus.SPLIT)
-    if len(sys.argv) > 2:
-        rows = rows[: int(sys.argv[2])]
+def measure(method, limit=None):
+    """Run one corpus method and return its result row."""
+    rows = corpus.index(corpus.SPLIT)[:limit]
     by_task = sorted(
         rows, key=lambda row: (row["bench"], row["task"], row["harness"], row["id"])
     )
@@ -167,9 +165,15 @@ def main():
         "compress_seconds": compress_seconds,
         "decompress_seconds": decompress_seconds,
     }
+    os.remove(path)
+    return row
+
+
+def main():
+    row = measure(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else None)
     with open(f"{corpus.RESULTS}/corpus.jsonl", "a") as out:
         out.write(json.dumps(row) + "\n")
-    print(row, "ratio", round(raw_bytes / row["packed"], 2))
+    print(row, "ratio", round(row["raw"] / row["packed"], 2))
 
 
 if __name__ == "__main__":

@@ -282,11 +282,28 @@ def iceberg(directory, rows):
     return raw_bytes, exact, write_seconds, read_seconds
 
 
-def main():
-    method = sys.argv[1]
-    rows = corpus.index(corpus.SPLIT)
-    if len(sys.argv) > 2:
-        rows = rows[: int(sys.argv[2])]
+def column_sizes(directory):
+    """Return (rows, {column: compressed bytes}) over the Parquet data files."""
+    columns, num_rows = {}, 0
+    for folder, _, names in os.walk(directory):
+        for name in names:
+            if not name.endswith(".parquet") or "/metadata" in folder:
+                continue
+            meta = pq.ParquetFile(os.path.join(folder, name)).metadata
+            num_rows += meta.num_rows
+            for group in range(meta.num_row_groups):
+                for index in range(meta.num_columns):
+                    chunk = meta.row_group(group).column(index)
+                    columns[chunk.path_in_schema] = (
+                        columns.get(chunk.path_in_schema, 0)
+                        + chunk.total_compressed_size
+                    )
+    return num_rows, columns
+
+
+def measure(method, limit=None):
+    """Run one table method and return its result row."""
+    rows = corpus.index(corpus.SPLIT)[:limit]
     directory = f"{corpus.RESULTS}/tables/{method}"
     shutil.rmtree(directory, ignore_errors=True)
     os.makedirs(directory)
@@ -316,9 +333,16 @@ def main():
         "compress_seconds": write_seconds,
         "decompress_seconds": read_seconds,
     }
+    row["rows"], row["columns"] = column_sizes(directory)
+    shutil.rmtree(directory)
+    return row
+
+
+def main():
+    row = measure(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else None)
     with open(f"{corpus.RESULTS}/tables.jsonl", "a") as out:
         out.write(json.dumps(row) + "\n")
-    print(row, "ratio", round(raw_bytes / row["packed"], 2))
+    print(row, "ratio", round(row["raw"] / row["packed"], 2))
 
 
 if __name__ == "__main__":

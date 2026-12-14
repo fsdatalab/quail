@@ -22,7 +22,8 @@ import tracecodec
 KEY = re.compile(rb'^\s*"([^"]+)": "')
 
 
-def main():
+def measure():
+    """Return the per-field byte counts."""
     tracecodec.load_assets(f"{corpus.DATA}/assets/lines")
     rows = sorted(
         corpus.index(corpus.SPLIT), key=lambda row: (row["bench"], row["task"])
@@ -62,14 +63,14 @@ def main():
             for key, size in sorted(packed.items(), key=lambda item: -item[1])
         ],
     }
+    return result
+
+
+def main():
+    result = measure()
     with open(f"{corpus.RESULTS}/fields.json", "w") as out:
         json.dump(result, out, indent=1)
-    total_raw, total_packed = sum(raw_bytes.values()), sum(packed.values())
-    for field in result["fields"][:15]:
-        print(
-            f"{field['field']:32} raw {field['raw'] / total_raw:6.1%} unmatched {field['unmatched'] / field['raw']:6.1%} "
-            f"output {field['packed'] / total_packed:6.1%}"
-        )
+    print(json.dumps(result["fields"][:12], indent=1))
 
 
 if __name__ == "__main__":

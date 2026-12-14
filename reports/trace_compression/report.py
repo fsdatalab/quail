@@ -166,26 +166,14 @@ def main():
             f"\n{row['method']}: Parquet data {row['data_bytes']:,} bytes, metadata {row['metadata_bytes']:,} bytes"
         )
 
-    files = glob.glob(
-        f"{corpus.RESULTS}/tables/iceberg-sorted-19/**/data/**/*.parquet",
-        recursive=True,
-    )
-    if files:
-        import pyarrow.parquet as pq
-
-        columns, num_rows = collections.Counter(), 0
-        for name in files:
-            meta = pq.ParquetFile(name).metadata
-            num_rows += meta.num_rows
-            for group in range(meta.num_row_groups):
-                for index in range(meta.num_columns):
-                    chunk = meta.row_group(group).column(index)
-                    columns[chunk.path_in_schema] += chunk.total_compressed_size
-        total = sum(columns.values())
-        print(f"\nIceberg data files: {len(files)} files, {num_rows:,} rows")
+    for row in jsonl("tables.jsonl"):
+        if not row["method"].startswith("iceberg"):
+            continue
+        total, num_rows = sum(row["columns"].values()), row["rows"]
+        print(f"\nIceberg data files: {num_rows:,} rows")
         print("\n| column | compressed bytes | share | bits per row |")
         print("|---|---|---|---|")
-        for column, size in columns.most_common():
+        for column, size in sorted(row["columns"].items(), key=lambda item: -item[1]):
             print(
                 f"| {column} | {size:,} | {size / total:.2%} | {size * 8 / num_rows:.1f} |"
             )
