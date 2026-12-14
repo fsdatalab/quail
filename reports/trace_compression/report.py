@@ -20,6 +20,7 @@ CODE = {
     "shred": ["shredcodec.py"],
     "ppmd-raw": [],
     "parquet": ["bench_tables.py"],
+    "vortex": ["bench_tables.py"],
     "iceberg": ["bench_tables.py"],
     "tracecodec-corpus": ["tracecodec.py", "bench_corpus.py"],
 }

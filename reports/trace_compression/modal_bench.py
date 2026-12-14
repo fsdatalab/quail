@@ -31,7 +31,8 @@ LONG = (
     "corpus:concat-zstd-3,corpus:concat-zstd-19-long,corpus:concat-xz-9e,"
     "corpus:sorted-zstd-19-long,corpus:tracecodec-corpus,"
     "corpus:tracecodec-corpus-assets,table:parquet-unsorted-3,"
-    "table:parquet-unsorted-19,table:iceberg-sorted-19,history,fields"
+    "table:parquet-unsorted-19,table:iceberg-sorted-19,table:vortex-unsorted-default,"
+    "table:vortex-unsorted-compact,table:vortex-sorted-compact,history,fields"
 )
 SLICE = 100
 
@@ -46,6 +47,7 @@ image = (
         "brotli==1.2.1",
         "pyarrow==26.0.1",
         "pyiceberg[sql-sqlite]==0.12.0",
+        "vortex-data==0.97.0",
     )
     .env(
         {

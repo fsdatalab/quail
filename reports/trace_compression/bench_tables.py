@@ -2,6 +2,9 @@
 
     python bench_tables.py parquet-unsorted-3     25 Parquet files in sample order, zstd level 3
     python bench_tables.py parquet-unsorted-19    the same files at zstd level 19
+    python bench_tables.py vortex-unsorted-default   25 Vortex files, default encodings
+    python bench_tables.py vortex-unsorted-compact   25 Vortex files, compact encodings
+    python bench_tables.py vortex-sorted-compact     one sorted Vortex file per harness
     python bench_tables.py iceberg-sorted-19      Iceberg table (pyiceberg, SQLite catalog), zstd level 19
 
 Each trace becomes one header row (step_idx -1) and one row per step. The
@@ -9,6 +12,9 @@ frequent step fields get typed columns; nested objects are compact JSON
 strings in separate columns. `keys` holds the key order of the step, `style`
 the JSON style, and `raw` the whole trace when no style reproduces the bytes,
 so every trace rebuilds byte-exactly.
+
+Vortex is a columnar file format with BtrBlocks-style cascading encodings
+(FSST, FastLanes, ALP, dictionary, run-end); its compact mode favors size.
 
 The Iceberg table is partitioned by harness and sorted by model, task,
 trace_id, and step_idx. An Iceberg table stores its rows in Parquet files, so
@@ -40,6 +46,7 @@ TYPED = {
     "reasoning_content": str,
 }
 NESTED = ("tool_calls", "observation", "metrics", "extra")
+SORT = ("harness", "model", "task", "trace_id", "step_idx")
 SCHEMA = pa.schema(
     [(name, pa.string()) for name in ("trace_id", "harness", "model", "task")]
     + [
@@ -180,24 +187,58 @@ def verify(table, digests):
     return exact
 
 
-def parquet_part(job):
-    """Write and verify one Parquet file; return (raw, exact, write CPU seconds, read CPU seconds)."""
-    path, rows, level = job
+def write_file(table, path, method):
+    """Write an Arrow table as one Parquet or Vortex file."""
+    if method.startswith("vortex"):
+        import vortex
+
+        options = vortex.io.VortexWriteOptions
+        (options.compact() if method.endswith("compact") else options.default()).write(
+            table, path
+        )
+    else:
+        level = int(method.rsplit("-", 1)[1])
+        pq.write_table(table, path, compression="zstd", compression_level=level)
+
+
+def read_file(path, method):
+    """Read one Parquet or Vortex file as an Arrow table."""
+    if method.startswith("vortex"):
+        import vortex
+
+        return vortex.open(path).scan().read_all().to_arrow_table()
+    return pq.read_table(path)
+
+
+def file_part(job):
+    """Write and verify one file; return (raw, exact, write CPU seconds, read CPU seconds)."""
+    path, rows, method = job
     table, digests, raw_bytes = to_table(rows)
+    if "-sorted" in method:
+        table = table.sort_by([(name, "ascending") for name in SORT])
     start = time.process_time()
-    pq.write_table(table, path, compression="zstd", compression_level=level)
+    write_file(table, path, method)
     middle = time.process_time()
-    exact = verify(pq.read_table(path), digests)
+    exact = verify(read_file(path, method), digests)
     return raw_bytes, exact, middle - start, time.process_time() - middle
 
 
-def parquet(directory, rows, level):
+def files(directory, rows, method):
+    """Write the split as files: 400 traces each in sample order, or one sorted file per harness."""
+    suffix = "vortex" if method.startswith("vortex") else "parquet"
+    if "-sorted" in method:
+        rows = sorted(rows, key=lambda row: row["harness"])
+        parts = [
+            list(group) for _, group in groupby(rows, key=lambda row: row["harness"])
+        ]
+    else:
+        parts = [rows[i : i + 400] for i in range(0, len(rows), 400)]
     jobs = [
-        (f"{directory}/part-{n:04d}.parquet", rows[i : i + 400], level)
-        for n, i in enumerate(range(0, len(rows), 400))
+        (f"{directory}/part-{n:04d}.{suffix}", part, method)
+        for n, part in enumerate(parts)
     ]
     with ProcessPoolExecutor(4) as pool:
-        results = list(pool.map(parquet_part, jobs))
+        results = list(pool.map(file_part, jobs))
     return [sum(column) for column in zip(*results)]
 
 
@@ -262,12 +303,7 @@ def iceberg(directory, rows):
         batch = [row for group in by_harness[start : start + 4] for row in group]
         arrow, digests, size = to_table(batch)
         raw_bytes += size
-        arrow = arrow.sort_by(
-            [
-                (name, "ascending")
-                for name in ("harness", "model", "task", "trace_id", "step_idx")
-            ]
-        )
+        arrow = arrow.sort_by([(name, "ascending") for name in SORT])
         begin = time.process_time()
         table.append(arrow.cast(table.schema().as_arrow()))
         write_seconds += time.process_time() - begin
@@ -307,10 +343,8 @@ def measure(method, limit=None):
     directory = f"{corpus.RESULTS}/tables/{method}"
     shutil.rmtree(directory, ignore_errors=True)
     os.makedirs(directory)
-    if method.startswith("parquet-unsorted"):
-        raw_bytes, exact, write_seconds, read_seconds = parquet(
-            directory, rows, int(method.rsplit("-", 1)[1])
-        )
+    if not method.startswith("iceberg"):
+        raw_bytes, exact, write_seconds, read_seconds = files(directory, rows, method)
     else:
         raw_bytes, exact, write_seconds, read_seconds = iceberg(directory, rows)
     sizes = {"data": 0, "metadata": 0}
@@ -319,7 +353,7 @@ def measure(method, limit=None):
             path = os.path.join(folder, name)
             sizes[
                 "data"
-                if name.endswith(".parquet") and "/metadata" not in folder
+                if name.endswith((".parquet", ".vortex")) and "/metadata" not in folder
                 else "metadata"
             ] += os.path.getsize(path)
     row = {
