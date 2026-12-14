@@ -668,11 +668,12 @@ impl Executor {
         let engine = match &self.runs {
             Runs::Engine(engine) => engine,
             Runs::Workers(workers) => {
-                let (found, scans) = planned.ok_or_else(|| {
-                    DataFusionError::NotImplemented(
-                        "a region that asks no model does not run on workers".into(),
-                    )
-                })?;
+                let ((found, scans), (_, settings)) =
+                    planned.zip(self.planning.as_ref()).ok_or_else(|| {
+                        DataFusionError::NotImplemented(
+                            "a region that asks no model does not run on workers".into(),
+                        )
+                    })?;
                 let conformed = move |batch| conform(batch, &names, schema.inner());
                 let mut source_rows = BTreeMap::new();
                 for ((name, batches), input) in inputs.iter().zip(&region.inputs) {
@@ -699,6 +700,7 @@ impl Executor {
                 let ordered = region.has_sorted_input();
                 let ran = run_on_workers(WorkerRun {
                     workers,
+                    settings,
                     found,
                     scans,
                     inputs: inputs.to_vec(),
@@ -733,7 +735,7 @@ impl Executor {
     }
 }
 
-fn boot_setup(envelope: &serde_json::Value) -> Result<serde_json::Value> {
+fn boot_setup(envelope: &serde_json::Value, planning: &Settings) -> Result<serde_json::Value> {
     let settings = &envelope["settings"];
     let Some(writes_answers) = settings["writes_answers"].as_bool() else {
         return Err(DataFusionError::Execution(
@@ -741,17 +743,18 @@ fn boot_setup(envelope: &serde_json::Value) -> Result<serde_json::Value> {
         ));
     };
     Ok(serde_json::json!({
-        "model": envelope["model"], "device": envelope["device"],
+        "model": planning.model, "device": planning.device,
         "backend": envelope["backend"], "gpus": envelope["gpus"],
         "chunk_tokens": settings["chunk_tokens"], "true_ids": settings["true_ids"],
         "false_ids": settings["false_ids"], "arena_pages": settings["arena_pages"],
         "writes_answers": writes_answers,
-        "model_path": null, "extensions": [],
+        "model_path": null,
     }))
 }
 
 struct WorkerRun<'a, F> {
     workers: &'a Mutex<Workers>,
+    settings: &'a Settings,
     found: String,
     scans: Vec<ScanInputs>,
     inputs: Vec<InputRows>,
@@ -770,6 +773,7 @@ where
 {
     let WorkerRun {
         workers,
+        settings,
         found,
         scans,
         inputs,
@@ -811,7 +815,7 @@ where
         scans: &scanned,
         source_rows: &by_alias,
     };
-    let setup = boot_setup(envelope)?;
+    let setup = boot_setup(envelope, settings)?;
     let finished = Arc::new(Mutex::new(planned.finished_rows()?));
     let hinted = hint.as_ref().map(|hint| {
         (operators.scans.iter())

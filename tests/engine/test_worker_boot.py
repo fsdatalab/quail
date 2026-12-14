@@ -5,9 +5,11 @@ import gc
 import sys
 import types
 import weakref
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
+from helpers.sessions import TOKENIZER
 
 from quail.backends.base import GpuContext
 from quail.backends.quail import worker
@@ -60,8 +62,8 @@ ENVELOPE = {
     "gpus": 1,
     "settings": {"chunk_tokens": 8192, "true_ids": [1], "false_ids": [2]},
 }
-SETUP = {"model": "qwen3-4b-fp8", "device": "h100-sxm", "backend": "quail",
-         "gpus": 1, "model_path": None, "extensions": [],
+SETUP = {"model": asdict(MODELS["qwen3-4b-fp8"]), "device": asdict(H100_SXM),
+         "backend": "quail", "gpus": 1, "model_path": str(TOKENIZER),
          "writes_answers": False,
          **ENVELOPE["settings"]}
 
@@ -238,3 +240,27 @@ def test_a_failed_boot_releases_the_gpu_and_a_cold_boot_stays_out_of_collections
         assert not any(found is gpu for found in gc.get_objects())
     finally:
         gc.unfreeze()
+
+
+def test_workers_reload_when_the_model_revision_or_device_spec_changes():
+    model = MODELS["qwen3-4b-fp8"]
+    revised = replace(model, revision="another-revision")
+    device = replace(H100_SXM, mem_bytes=H100_SXM.mem_bytes / 2)
+    backend = built_in_registry().backend("quail")
+    try:
+        first = backend.workers(model, H100_SXM, 1)
+        assert backend.workers(replace(model), H100_SXM, 1) is first
+        second = backend.workers(revised, H100_SXM, 1)
+        assert not first.alive()
+        assert backend.workers(revised, device, 1) is not second
+        assert not second.alive()
+    finally:
+        worker._close_workers()
+
+
+def test_a_loaded_gpu_rejects_a_different_revision_of_the_same_model(booted):
+    state = worker.WorkerState(0, built_in_registry())
+    worker._boot_worker(state, SETUP)
+    revised = {**SETUP["model"], "revision": "another-revision"}
+    with pytest.raises(ValueError, match="cannot change the configuration"):
+        worker._boot_worker(state, {**SETUP, "model": revised})

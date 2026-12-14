@@ -129,3 +129,28 @@ def test_extension_registration_rollback_and_custom_backend(monkeypatch):
         alias="d", input_id="d")
     graph = PhysicalGraph((node,), PortRef("custom", "rows:d"))
     assert PhysicalGraph.from_json(graph.to_json()) == graph
+
+
+def test_workers_boot_a_model_registered_directly_on_the_session():
+    from helpers.transcript import Transcripts, assert_transcript
+
+    from quail.specs import qwen3_spec
+
+    config = TOKENIZER.parent / "qwen3_configs/qwen3-4b-fp8.json"
+    spec = qwen3_spec("custom-qwen3-4b", "Example/Custom-Qwen3-4B", config=config)
+    documents = pa.table({"id": ["a", "b"], "body": ["first", "second"]})
+    with Transcripts(
+        {"documents": documents}, lambda kind, prompt, rows: rows == ("a",), model=spec
+    ) as transcripts:
+        assert_transcript(transcripts.query(
+            "SELECT d.id FROM documents d WHERE AI_FILTER(PROMPT('keep {0}', d.body))"
+        ), """\
+--- SELECT d.id FROM documents d WHERE AI_FILTER(PROMPT('keep {0}', d.body)) ---
+plan
+  __quail_answer_1 = ai_filter('keep {0}', d.body), inline_predicate: __quail_answer_1,
+      returns: []
+asked 2 of 2
+  'keep {0}': a TRUE, b FALSE
+rows 1
+  a
+""")

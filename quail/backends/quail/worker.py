@@ -43,6 +43,7 @@ from quail.progress import (
     set_progress_sink,
 )
 from quail.specs.files import resolve_model_path
+from quail.specs.loading import read_specs
 
 _WORKERS = None
 
@@ -361,7 +362,7 @@ def _execution_state(gpu, payload, registry) -> dict:
         "texts": payload.get("texts", {}),
         "columns": payload.get("columns", {}),
         "runtimes": registry.runtimes,
-        "device": registry.device(payload["physical_plan"]["device"]),
+        "device": gpu.device,
         "chunk_tokens": payload["chunk_tokens"],
         "gpu_timing": payload.get("gpu_timing", False),
     }
@@ -372,24 +373,22 @@ class WorkerState:
     """The GPU resources of one worker process."""
 
     gpu_index: int
-    registry_of: Any = None
+    registry: Any
     gpu: LoadedGpu | None = None
-    registry: Any = None
 
 
-def main(path: str, gpu_index: int, registry_of, describe) -> None:
+def main(path: str, gpu_index: int, registry, describe) -> None:
     """Run a GPU worker: answer Quail's messages until it is done with us.
 
     Args:
         path: The socket Quail listens at for this worker.
         gpu_index: Which of the session's GPUs this worker runs.
-        registry_of: Callable(extension module names) that returns the
-            registry of the session's models, devices, and backends.
+        registry: The worker's backends and runtimes.
         describe: Callable(configuration) that returns what Quail plans
             the configuration's regions with.
     """
     set_gpu_index(gpu_index)
-    state = WorkerState(gpu_index, registry_of=registry_of)
+    state = WorkerState(gpu_index, registry)
     end = _quail_native.WorkerEnd(path)
     while (message := end.next()) is not None:
         try:
@@ -404,16 +403,15 @@ def main(path: str, gpu_index: int, registry_of, describe) -> None:
 
 
 def _boot_worker(state, setup) -> dict:
-    """Prepare this worker's GPU for a plan; returns the boot record."""
-    if state.registry is None:
-        state.registry = state.registry_of(setup["extensions"])
-    registry = state.registry
-    spec = registry.model(setup["model"])
+    """Prepare the worker's GPU for a plan and return the boot record."""
+    spec, device = read_specs(setup)
+    context = GpuContext(gpu_index=state.gpu_index, gpus=setup["gpus"],
+                         model=spec, device=device, query_settings={})
+    if state.gpu is not None and state.gpu.execution.context != context:
+        raise ValueError("cannot change the configuration of a loaded GPU")
     gpu, state.gpu = state.gpu, None
     state.gpu, boot = _boot_gpu(
-        gpu, registry.backend(setup["backend"]), GpuContext(
-            gpu_index=state.gpu_index, gpus=setup["gpus"], model=spec,
-            device=registry.device(setup["device"]), query_settings={}),
+        gpu, state.registry.backend(setup["backend"]), context,
         setup["chunk_tokens"], setup["true_ids"], setup["false_ids"],
         setup.get("arena_pages"), writes_answers=setup["writes_answers"],
         model_path=(setup["model_path"]
@@ -448,15 +446,10 @@ def _close_workers():
 atexit.register(_close_workers)
 
 
-def _ensure_workers(gpus, engine_key):
-    """Return live workers for the configuration, replacing any others.
-
-    Args:
-        gpus: How many GPUs, one worker process each.
-        engine_key: The model, device, backend, and GPU count the
-            workers load.
-    """
+def quail_workers(model, device, backend: str, gpus: int):
+    """Reuse live workers for the same model and device specs, backend and GPU count."""
     global _WORKERS
+    engine_key = (model, device, backend, gpus)
     if (_WORKERS is None or _WORKERS[0] != engine_key
             or not _WORKERS[1].alive()):
         _close_workers()
@@ -469,11 +462,6 @@ def _ensure_workers(gpus, engine_key):
             raise
         _WORKERS = (engine_key, workers)
     return _WORKERS[1]
-
-
-def quail_workers(model: str, device: str, backend: str, gpus: int):
-    """Return the GPUs' workers for a configuration, starting them if needed."""
-    return _ensure_workers(gpus, (model, device, backend, gpus))
 
 
 def boot_record(boots: list) -> dict:

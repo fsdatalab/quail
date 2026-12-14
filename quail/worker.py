@@ -13,18 +13,6 @@ from quail.backends.quail.worker import main
 from quail.builtins import built_in_registry
 
 
-def worker_registry(extensions):
-    """Return the built in registry with a session's extension modules loaded.
-
-    Args:
-        extensions: The names of the session's extension modules.
-    """
-    registry = built_in_registry()
-    for module in extensions:
-        registry.load_extension(module)
-    return registry
-
-
 def describe(config: dict) -> dict:
     """Return what Quail plans a configuration's regions with.
 
@@ -47,4 +35,4 @@ def describe(config: dict) -> dict:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]), worker_registry, describe)
+    main(sys.argv[1], int(sys.argv[2]), built_in_registry(), describe)

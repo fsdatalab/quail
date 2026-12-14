@@ -26,13 +26,14 @@ import os
 import re
 import textwrap
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
 
 import pyarrow as pa
 
 import quail
-from helpers.oracle import HINT_WAIT_SECONDS, Oracle, oracle_executor
+from helpers.oracle import HINT_WAIT_SECONDS, Oracle, finish, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER
 from quail.api.context import SessionContext
 from quail.builtins import LOGICAL_RULES, PHYSICAL_RULES, built_in_registry
@@ -112,6 +113,7 @@ class Transcripts:
             table holds, such as a computed one.
         rules: The logical rules of the optimized run; every rule when None.
         config: The sessions' engine configuration; ``CONFIG`` when None.
+        model: A custom model spec to register and boot on the workers.
         written: Whether to show where the executor stopped each map or
             extraction answer, and how many answer tokens the model wrote
             of those the run with every pushdown off wrote.
@@ -120,7 +122,7 @@ class Transcripts:
     """
 
     def __init__(self, tables: dict[str, pa.Table], answer, rules=None, *,
-                 config=None, written=False, chunk_tokens=None):
+                 config=None, model=None, written=False, chunk_tokens=None):
         self._answer = answer
         self._chunk_tokens = chunk_tokens
         self._written = written
@@ -163,6 +165,11 @@ class Transcripts:
                                 if rule not in QUAIL_RULES),
             physical_rules=tuple(rule for rule in PHYSICAL_RULES
                                  if rule not in EARLY_STOPS))
+        self._model = model
+        if model is not None:
+            self._config = replace(self._config, model=model.name)
+            everything.register_model(model)
+            nothing.register_model(model)
         self.session, self._optimized = self._context(tables, everything)
         _, self._plain = self._context(tables, nothing)
 
@@ -233,7 +240,10 @@ class Transcripts:
         self._unwritten = []
         oracle = self._oracles[id(context)]
         before = oracle.answer_tokens
-        table = context.sql(sql, dialect)
+        if self._model is None:
+            table = context.sql(sql, dialect)
+        else:
+            table = finish(context.session.sql(sql, dialect=dialect), oracle).collect()
         self._tokens_written = oracle.answer_tokens - before
         self._schema = table.schema
         rows = list(zip(*(column.to_pylist() for column in table.columns)))
