@@ -85,12 +85,9 @@ def plan_phases(arena, groups, stage):
        holds a question, from the slot back into it. The suffix ran
        from the state before them, so the slot advances after it.
 
-    Allocates a checkpoint slot for each fresh document and records the
-    tokens it covers, and a slot for each shared point. Retained suffix
-    tokens advance a second slot, so the document-end checkpoint
-    survives for an operator that asks at the document's length after
-    the KV rewinds. A group must be asked at one of the two lengths
-    exactly, since a state cannot rewind.
+    Admission reserves the checkpoint slots. A shared prefix ending at a
+    chunk boundary uses its shared slot so the next piece can read it.
+    An extension uses a separate slot to preserve the document checkpoint.
 
     Args:
         arena: KVArena with checkpoint slots.
@@ -113,50 +110,14 @@ def plan_phases(arena, groups, stage):
             advances a checkpoint in place that a question of the chunk
             reads at its current length, is an empty document, or has
             a suffix that holds no tokens.
-        ArenaFullError: Every checkpoint slot belongs to a pinned key.
     """
-    undo = []
-    parents = [group["borrow_key"] for group in groups
-               if group["fresh"] and group["start"]
-               and group.get("borrow_key") is not None]
-    arena.read_state(parents)
-    try:
-        return _plan_phases(arena, groups, stage, undo)
-    except Exception:
-        accounting = arena.accounting
-        for kind, key, *rest in reversed(undo):
-            if kind == "extension":
-                had_slot, previous = rest
-                if had_slot:
-                    accounting.ext_tokens[key] = previous
-                else:
-                    accounting.drop_extension(key)
-            elif kind == "checkpoint":
-                had_slot, previous = rest
-                if previous is None:
-                    accounting.slot_tokens.pop(key, None)
-                else:
-                    accounting.slot_tokens[key] = previous
-                if not had_slot and key in accounting.slots:
-                    accounting.free_slots.append(accounting.slots.pop(key))
-            else:
-                slot = accounting.share_slots.pop((key, rest[0]), None)
-                if slot is not None:
-                    accounting.free_slots.append(slot)
-        raise
-    finally:
-        arena.done_reading(parents)
-
-
-def _plan_phases(arena, groups, stage, undo):
-    """Plan a chunk's phases, logging each record and slot it takes in `undo`."""
     import torch
 
-    from quail.backends.quail.executor.chunk import (
-        ArenaFullError,
-        BorrowStateMissingError,
-    )
+    from quail.backends.quail.executor.chunk import BorrowStateMissingError
 
+    accounting = arena.accounting
+    checkpoints = {}
+    extensions = {}
     levels = {}
     ready = {}
     lists = {name: ([], [], []) for name in ("suffix", "extension")}
@@ -207,19 +168,11 @@ def _plan_phases(arena, groups, stage, undo):
                 raise ValueError(
                     f"group {key!r}: an empty document has no state to "
                     f"checkpoint")
-            had_slot = arena.has_checkpoint(key)
-            previous = arena.accounting.slot_tokens.get(key)
-            source = arena.checkpoint_slot(key)
-            if source is None:
-                raise ArenaFullError(
-                    f"no free checkpoint slot for {key!r}: all "
-                    f"{arena.num_state_slots} belong to documents in use")
-            undo.append(("checkpoint", key, had_slot, previous))
             first, last = group["row0"], group["prefix_end"]
             read = None
             if start:
                 parent = group.get("borrow_key")
-                read = (None if parent is None
+                read = (accounting.slots[parent] if checkpoints.get(parent) == start
                         else arena.shared_state(parent, start))
                 if read is None:
                     raise BorrowStateMissingError(
@@ -232,36 +185,27 @@ def _plan_phases(arena, groups, stage, undo):
                              if start < t < group["f"]})
             bounds = [start] + points + [group["f"]]
             for low, high in zip(bounds, bounds[1:]):
-                if high == group["f"]:
-                    write = source
-                else:
-                    existed = (key, high) in arena.accounting.share_slots
-                    write = arena.share_slot(key, high)
-                    if write is None:
-                        raise ArenaFullError(
-                            f"no free checkpoint slot to share {key!r} "
-                            f"at {high} tokens")
-                    if not existed:
-                        undo.append(("share", key, high))
+                write = accounting.share_slots.get((key, high))
+                if write is None:
+                    if high != group["f"]:
+                        raise BorrowStateMissingError(key, f"no slot at {high} tokens")
+                    write = accounting.slots[key]
+                    checkpoints[key] = high
                 if last > first:
                     segment(np.arange(first + low - start,
                                       first + high - start, dtype=np.int64),
                             read, write)
                 read = write
-            arena.record_checkpoint(key, group["f"])
+            source = read
         else:
-            source = None
-            if arena.checkpoint_tokens(key) == group["f"]:
-                source = arena.accounting.slots.get(key)
+            checkpoint = checkpoints.get(key, accounting.slot_tokens.get(key))
+            extension = extensions.get(key, accounting.ext_tokens.get(key))
+            if group["f"] == checkpoint:
+                source = accounting.slots[key]
+            elif group["f"] == extension:
+                source = accounting.ext_slots[key]
             else:
-                extension = arena.extension(key)
-                if extension is not None and extension[1] == group["f"]:
-                    source = extension[0]
-            if source is None:
-                extension = arena.extension(key)
-                covered = [arena.checkpoint_tokens(key)]
-                if extension is not None:
-                    covered.append(extension[1])
+                covered = [n for n in (checkpoint, extension) if n is not None]
                 raise ValueError(
                     f"group {key!r}: asked at {group['f']} tokens, but its "
                     f"checkpoints cover {covered}")
@@ -270,23 +214,13 @@ def _plan_phases(arena, groups, stage, undo):
                     f"group {key!r}: follows a group of its key whose "
                     f"suffix runs before its checkpoint extends")
         pure = bool(kept) and len(begins) == 1 and kept == ends[0] - begins[0]
-        target = source
         if kept:
-            held = arena.extension(key)
-            if held is not None and held[0] == source:
-                target = source
-            else:
-                target = arena.extension_slot(key)
-                if target is None:
-                    raise ArenaFullError(
-                        f"no free checkpoint slot to extend {key!r}")
+            target = accounting.ext_slots[key]
             if pure and target == source and source in suffix_slots:
                 raise ValueError(
                     f"group {key!r}: advances a checkpoint in place that "
                     f"a question of this chunk reads at {group['f']} tokens")
-            undo.append(("extension", key, held is not None,
-                         None if held is None else held[1]))
-            arena.record_extension(key, group["f"] + kept)
+            extensions[key] = group["f"] + kept
             head = np.arange(begins[0], begins[0] + kept, dtype=np.int64)
             if pure:
                 segment(head, source, target)
@@ -407,6 +341,8 @@ def _plan_phases(arena, groups, stage, undo):
         phases.append(build("extension", rows, lengths,
                             [pair[0] for pair in slots],
                             [pair[1] for pair in slots], output=False))
+    accounting.slot_tokens.update(checkpoints)
+    accounting.ext_tokens.update(extensions)
     return tuple(phases)
 
 

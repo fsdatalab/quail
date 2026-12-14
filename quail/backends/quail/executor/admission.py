@@ -74,9 +74,8 @@ class Borrowing:
     Args:
         n: Documents.
         tree: A PrefixTree over the documents, or None.
-        can_borrow: Callable(document, parent, same_chunk) -> bool, asked
-            before a borrow; same_chunk says the parent is admitted in
-            the chunk being built. None allows every borrow.
+        can_borrow: Callable(document, parent) -> bool, asked before a borrow.
+            None allows every borrow.
     """
 
     WAIT = "wait"
@@ -109,23 +108,14 @@ class Borrowing:
         """The document never runs a chunk, so its borrowers pack whole."""
         self.skipped.add(document)
 
-    def borrowers(self):
-        """Per document, how many documents the tree has borrow from it."""
-        counts = [0] * len(self.tree_parent)
-        for parent in self.tree_parent:
-            if parent is not None:
-                counts[parent] += 1
-        return counts
-
-    def decide(self, document, chunk):
+    def decide(self, document):
         """WAIT, None to pack the whole document, or (parent, shared)."""
         parent = self.tree_parent[document]
         if parent is None or parent in self.skipped:
             return None
         if parent not in self.admitted or parent in self.prefilling:
             return self.WAIT
-        if self.can_borrow is not None and not self.can_borrow(
-                document, parent, parent in chunk):
+        if self.can_borrow is not None and not self.can_borrow(document, parent):
             return None
         return parent, self.tree_shared[document]
 
@@ -213,9 +203,8 @@ class JoinAdmission:
             parent is still queued waits, one whose parent's pages can
             be borrowed packs and pays for only the tokens past its
             shared length, and one whose parent has left packs whole.
-        can_borrow: Callable(anchor, parent, same_chunk) -> bool, asked
-            before a borrow; same_chunk says the parent is admitted in
-            the chunk being built. None allows every borrow.
+        can_borrow: Callable(anchor, parent) -> bool, asked before a borrow.
+            None allows every borrow.
         advance: Callable(anchor, stage, row) -> bool deciding, once an
             anchor's whole row at a stage is in, whether it goes on to
             the next stage, or at the last stage whether it survives.
@@ -597,6 +586,13 @@ class JoinAdmission:
             self._zero_cost += 1
         return a
 
+    def cache_miss(self, a):
+        """Charge a queued document for prefill after its prefix was evicted."""
+        if not self._page_cost[a] and self._stage[a] != _DONE:
+            self._zero_cost -= 1
+        self._page_cost[a] = self.page_cost(self.prefix[a] + self._extra)
+        self._carried[a] = self.prefix[a]
+
     def take_prefills(self):
         """Remove and return this pass's chunked prefill pieces.
 
@@ -731,7 +727,6 @@ class JoinAdmission:
             room = self._continue_prefills(room)
         held = []
         blocked = False
-        admitted = set()
         paced = self.limit is not None and self.survival is not None
         expected_rows = self._live() if paced else 0
         held_waiting = []
@@ -769,7 +764,7 @@ class JoinAdmission:
                     for group in self.groups[a] if group not in self._group_done):
                 hold.append(a)
                 continue
-            borrow = self.borrowing.decide(a, admitted)
+            borrow = self.borrowing.decide(a)
             if borrow == Borrowing.WAIT:
                 hold.append(a)
                 continue
@@ -818,7 +813,6 @@ class JoinAdmission:
             if not self._page_cost[a]:
                 self._zero_cost -= 1
             self._stage[a] = j
-            admitted.add(a)
             expected_rows += int(dependency is None)
             if self.groups is not None:
                 for group in self.groups[a]:

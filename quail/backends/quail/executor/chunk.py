@@ -43,7 +43,6 @@ class Chunk:
         layout: (arena key, suffix count) per group in chunk order.
         row_spans: (arena key, first row, first suffix row, end row) per
             group in chunk order; a pipeline's forward hook reads them.
-        temporary_keys: Arena keys the loop frees after the forward pass.
         fresh_keys: Keys whose prefix this chunk computes; the loop
             trims their sliding pages after the pass.
         rows_per_answer: Rows of final_indices each answer takes, one
@@ -67,7 +66,6 @@ class Chunk:
     tokens: int
     layout: list
     row_spans: tuple = ()
-    temporary_keys: tuple = ()
     fresh_keys: tuple = ()
     rows_per_answer: np.ndarray | None = None
     decode_rows: Any = None
@@ -492,7 +490,7 @@ class _PoolBuilder:
 
 
 def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
-               attention_mode, staging=None, canvas=(), answer_row=0,
+               attention_mode, resources, staging=None, canvas=(), answer_row=0,
                decode=None, mask="causal"):
     """Pack scheduled document groups into tensors for one forward pass.
 
@@ -526,6 +524,7 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
         timing: Optional mapping receiving elapsed packing times.
         pinned: Whether host-to-device copies use pinned memory.
         attention_mode: Attention path, either tree or unified.
+        resources: ExitStack releasing temporary KV after the forward pass.
         staging: Optional reusable host and device transfer buffers.
         canvas: Default diffusion answer canvas token IDs.
         answer_row: Canvas row used for the answer when not reading all rows.
@@ -863,7 +862,6 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
     t = _tick(timing, "pack_reads", t)
 
     unified = None
-    temporary_keys = []
     if attention_mode == "unified" and (
             unified_groups or decode is not None
             or (mask != "causal" and layout)):
@@ -881,132 +879,127 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
         cu_q = [0]
         page_tokens = arena.page_tokens
 
-        try:
-            for spec in unified_groups:
-                key = spec["key"]
-                f = spec["f"]
-                r0, r1 = spec["row0"], spec["row1"]
-                begins, ends = spec["suffix_spans"]
-                logical_start = spec["start"] if spec["fresh"] else f
-                if spec["fresh"]:
-                    fresh_keys.append(key)
-                count = r1 - r0
-                views = [_PoolView(
-                    arena.capacity_rows(key), arena.owned_pages(key), 0)]
-                if sliding:
-                    views.append(_PoolView(
-                        arena.capacity_rows_sliding(key),
-                        arena.owned_sliding_pages(key),
-                        arena.sliding_start(key)))
-                direct = len(begins) == 1 and all(
-                    logical_start + count - view.start <= view.rows.numel()
-                    for view in views)
-                if mask != "causal":
-                    if spec["start"]:
-                        raise ValueError(
-                            f"group {key!r}: the {mask} mask reads each "
-                            f"document whole, so it cannot borrow a prefix")
-                    if spec["keeps"]:
-                        raise ValueError(
-                            f"group {key!r}: the {mask} mask keeps no suffix "
-                            f"KV; a kept token would read later questions")
-                    direct = False
-                suffix_total = int((ends - begins).sum())
-                if spec["keeps"] and not direct:
-                    raise ValueError(
-                        f"group {key!r} keeps suffix KV but its pages hold "
-                        f"{views[0].rows.numel()} rows, not "
-                        f"{logical_start + count}")
-                if direct:
-                    for pool, view in zip(pools, views):
-                        pool.scatter_direct(view, r0, r1, logical_start)
-                        pool.add_sequence(view.pages, f + suffix_total - view.start)
-                    cu_q.append(cu_q[-1] + count)
-                    if spec["canvas"]:
-                        canvas_seq.append(len(cu_q) - 2)
-                    continue
-
-                num_prefix_tokens = spec["prefix_end"] - r0
-                if num_prefix_tokens:
-                    for pool, view in zip(pools, views):
-                        pool.scatter_direct(view, r0, spec["prefix_end"],
-                                            spec["start"])
-                        pool.add_sequence(
-                            view.pages[:arena.pages_needed(f - view.start)],
-                            f - view.start)
-                    cu_q.append(cu_q[-1] + num_prefix_tokens)
-
-                for s0, s1 in zip(begins.tolist(), ends.tolist()):
-                    suffix_tokens = s1 - s0
-                    remainders = [(f - view.start) % page_tokens for view in views]
-                    got = arena.alloc_temporary(
-                        remainders[0] + suffix_tokens,
-                        sliding_tokens=(remainders[1] + suffix_tokens
-                                        if sliding else None))
-                    if got is None:
-                        sliding_free = (arena.sliding.free_pages
-                                        if sliding else None)
-                        raise ArenaFullError(
-                            "unified suffix pages exceed the free KV arena; "
-                            f"split the chunk (asked {remainders[0] + suffix_tokens}"
-                            f" rows; free pages {arena.accounting.free_pages}"
-                            f" every-token, {sliding_free} sliding; retained"
-                            f" {arena.retained_pages}; groups {len(groups)})")
-                    temp_key, _ = got
-                    temporary_keys.append(temp_key)
-                    temp_views = [_PoolView(
-                        arena.capacity_rows(temp_key),
-                        arena.owned_pages(temp_key), 0)]
-                    if sliding:
-                        temp_views.append(_PoolView(
-                            arena.capacity_rows_sliding(temp_key),
-                            arena.owned_sliding_pages(temp_key), 0))
-                    for pool, view, temp, remainder in zip(
-                            pools, views, temp_views, remainders):
-                        pool.scatter_suffix(view, temp, s0, s1, f, remainder,
-                                            page_tokens)
-                        kept_pages = (f - view.start) // page_tokens
-                        pool.add_sequence(
-                            view.pages[:kept_pages] + temp.pages,
-                            f - view.start + suffix_tokens)
-                    cu_q.append(cu_q[-1] + suffix_tokens)
-                    if spec["canvas"]:
-                        canvas_seq.append(len(cu_q) - 2)
-
-            prefill_seqs = len(cu_q) - 1
-            prefill_max_q = max((b - a for a, b in zip(cu_q, cu_q[1:])),
-                                default=0)
-            decode_max_q = 0
-            decode_cu_q = None
-            if decode is not None:
-                pools[0].add_block(decode, decode_row0)
-                if sliding:
-                    pools[1].add_block(arena.sliding_group.decode(decode), decode_row0)
-                cu_q.extend((cu_q[-1] + decode_offsets[1:]).tolist())
-                if prefill_seqs:
-                    decode_max_q = int(np.diff(decode_offsets).max())
-                    decode_cu_q = stage(
-                        "unified_decode_cu_q",
-                        decode_offsets.astype(np.int32), torch.int32)
-            built = [pool.build(arena, stage, torch, staging, index)
-                     for index, pool in enumerate(pools)]
-            unified = dict(
-                built[0],
-                causal=mask == "causal",
-                cu_q=stage("unified_cu_q", cu_q, torch.int32),
-                cu_q_host=cu_q,
-                max_q=max(b - a for a, b in zip(cu_q, cu_q[1:])),
-                prefill_seqs=prefill_seqs if decode is not None else 0,
-                prefill_max_q=prefill_max_q,
-                decode_row0=decode_row0,
-                decode_max_q=decode_max_q,
-                decode_cu_q=decode_cu_q)
+        for spec in unified_groups:
+            key = spec["key"]
+            f = spec["f"]
+            r0, r1 = spec["row0"], spec["row1"]
+            begins, ends = spec["suffix_spans"]
+            logical_start = spec["start"] if spec["fresh"] else f
+            if spec["fresh"]:
+                fresh_keys.append(key)
+            count = r1 - r0
+            views = [_PoolView(
+                arena.capacity_rows(key), arena.owned_pages(key), 0)]
             if sliding:
-                unified["sliding"] = built[1]
-        except Exception:
-            for key in temporary_keys:
-                arena.free_key(key)
-            raise
+                views.append(_PoolView(
+                    arena.capacity_rows_sliding(key),
+                    arena.owned_sliding_pages(key),
+                    arena.sliding_start(key)))
+            direct = len(begins) == 1 and all(
+                logical_start + count - view.start <= view.rows.numel()
+                for view in views)
+            if mask != "causal":
+                if spec["start"]:
+                    raise ValueError(
+                        f"group {key!r}: the {mask} mask reads each "
+                        f"document whole, so it cannot borrow a prefix")
+                if spec["keeps"]:
+                    raise ValueError(
+                        f"group {key!r}: the {mask} mask keeps no suffix "
+                        f"KV; a kept token would read later questions")
+                direct = False
+            suffix_total = int((ends - begins).sum())
+            if spec["keeps"] and not direct:
+                raise ValueError(
+                    f"group {key!r} keeps suffix KV but its pages hold "
+                    f"{views[0].rows.numel()} rows, not "
+                    f"{logical_start + count}")
+            if direct:
+                for pool, view in zip(pools, views):
+                    pool.scatter_direct(view, r0, r1, logical_start)
+                    pool.add_sequence(view.pages, f + suffix_total - view.start)
+                cu_q.append(cu_q[-1] + count)
+                if spec["canvas"]:
+                    canvas_seq.append(len(cu_q) - 2)
+                continue
+
+            num_prefix_tokens = spec["prefix_end"] - r0
+            if num_prefix_tokens:
+                for pool, view in zip(pools, views):
+                    pool.scatter_direct(view, r0, spec["prefix_end"],
+                                        spec["start"])
+                    pool.add_sequence(
+                        view.pages[:arena.pages_needed(f - view.start)],
+                        f - view.start)
+                cu_q.append(cu_q[-1] + num_prefix_tokens)
+
+            for s0, s1 in zip(begins.tolist(), ends.tolist()):
+                suffix_tokens = s1 - s0
+                remainders = [(f - view.start) % page_tokens for view in views]
+                got = arena.alloc_temporary(
+                    remainders[0] + suffix_tokens,
+                    sliding_tokens=(remainders[1] + suffix_tokens
+                                    if sliding else None))
+                if got is None:
+                    sliding_free = (arena.sliding.free_pages
+                                    if sliding else None)
+                    raise ArenaFullError(
+                        "unified suffix pages exceed the free KV arena; "
+                        f"split the chunk (asked {remainders[0] + suffix_tokens}"
+                        f" rows; free pages {arena.accounting.free_pages}"
+                        f" every-token, {sliding_free} sliding; retained"
+                        f" {arena.retained_pages}; groups {len(groups)})")
+                temp_key = got.key
+                resources.callback(arena.release, got)
+                temp_views = [_PoolView(
+                    arena.capacity_rows(temp_key),
+                    arena.owned_pages(temp_key), 0)]
+                if sliding:
+                    temp_views.append(_PoolView(
+                        arena.capacity_rows_sliding(temp_key),
+                        arena.owned_sliding_pages(temp_key), 0))
+                for pool, view, temp, remainder in zip(
+                        pools, views, temp_views, remainders):
+                    pool.scatter_suffix(view, temp, s0, s1, f, remainder,
+                                        page_tokens)
+                    kept_pages = (f - view.start) // page_tokens
+                    pool.add_sequence(
+                        view.pages[:kept_pages] + temp.pages,
+                        f - view.start + suffix_tokens)
+                cu_q.append(cu_q[-1] + suffix_tokens)
+                if spec["canvas"]:
+                    canvas_seq.append(len(cu_q) - 2)
+
+        prefill_seqs = len(cu_q) - 1
+        prefill_max_q = max((b - a for a, b in zip(cu_q, cu_q[1:])),
+                            default=0)
+        decode_max_q = 0
+        decode_cu_q = None
+        if decode is not None:
+            pools[0].add_block(decode, decode_row0)
+            if sliding:
+                pools[1].add_block(arena.sliding_group.decode(decode), decode_row0)
+            cu_q.extend((cu_q[-1] + decode_offsets[1:]).tolist())
+            if prefill_seqs:
+                decode_max_q = int(np.diff(decode_offsets).max())
+                decode_cu_q = stage(
+                    "unified_decode_cu_q",
+                    decode_offsets.astype(np.int32), torch.int32)
+        built = [pool.build(arena, stage, torch, staging, index)
+                 for index, pool in enumerate(pools)]
+        unified = dict(
+            built[0],
+            causal=mask == "causal",
+            cu_q=stage("unified_cu_q", cu_q, torch.int32),
+            cu_q_host=cu_q,
+            max_q=max(b - a for a, b in zip(cu_q, cu_q[1:])),
+            prefill_seqs=prefill_seqs if decode is not None else 0,
+            prefill_max_q=prefill_max_q,
+            decode_row0=decode_row0,
+            decode_max_q=decode_max_q,
+            decode_cu_q=decode_cu_q)
+        if sliding:
+            unified["sliding"] = built[1]
 
     kv_src = kv_dst = None
     if kv_writes or tree_decode:
@@ -1061,14 +1054,9 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
         if attention_mode != "unified":
             raise ValueError("a model with Gated DeltaNet layers runs "
                              "the unified attention path")
-        try:
-            state_groups = (arena.state_group.decode(decode, decode_row0)
-                            if decode is not None else [])
-            gdn = plan_phases(arena, unified_groups + state_groups, stage)
-        except Exception:
-            for key in temporary_keys:
-                arena.free_key(key)
-            raise
+        state_groups = (arena.state_group.decode(decode, decode_row0)
+                        if decode is not None else [])
+        gdn = plan_phases(arena, unified_groups + state_groups, stage)
     shared = None
     if (unified is not None and decode is not None
             and decode.shared_rows is not None and len(decode.shared_rows)):
@@ -1099,7 +1087,6 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
         final_indices=stage("finals", finals.joined(), torch.int64),
         meta=meta, attention_mode=attention_mode, tokens=num_tokens,
         layout=layout, row_spans=tuple(row_spans),
-        temporary_keys=tuple(temporary_keys),
         fresh_keys=tuple(fresh_keys),
         rows_per_answer=(np.concatenate(rows_per_answer) if multi_row else None),
         decode_rows=decode)

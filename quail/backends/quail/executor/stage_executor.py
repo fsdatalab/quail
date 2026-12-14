@@ -2,6 +2,7 @@
 
 import os
 import time
+from contextlib import ExitStack
 from functools import partial
 from itertools import groupby
 
@@ -62,55 +63,19 @@ def attention_path(pipeline, requested, default_attention="unified") -> str:
 
 
 def forward_chunk(pipeline, arena, chunk):
-    """Run the forward pass, then release the chunk's temporary pages.
-
-    The loop owns every page it hands the forward pass, so it frees the
-    temporaries whether the pass returns or raises.
-    """
-    try:
-        images = getattr(pipeline, "images", None)
-        if images:
-            chunk.rotary = images.rotary_positions(
-                chunk, getattr(arena, "answer_keys", ()))
-        rotary = getattr(chunk, "rotary", None)
-        if (pipeline.piecewise_graphs is not None
-                and (rotary is None or rotary.dim() == 1)):
-            out = pipeline.piecewise_graphs.forward(chunk)
-        else:
-            out = pipeline.forward_chunk(chunk)
-        arena.sample_memory(chunk.tokens, len(chunk.layout))
-        return out
-    finally:
-        keys, chunk.temporary_keys = chunk.temporary_keys, ()
-        for key in keys:
-            arena.free_key(key)
-
-
-def borrow_check(arena, keys, borrowing):
-    """can_borrow for Borrowing: whether the arena can serve a borrow.
-
-    A fresh parent admitted in the same chunk is not allocated yet;
-    its sliding pages will start at the window origin below the tokens
-    it borrows itself. A parent already resident, admitted in this
-    chunk or earlier, has the pages it has: it may have trimmed its
-    window in an earlier query.
-    """
-    def can_borrow(document, parent, same_chunk):
-        shared = borrowing.tree_shared[document]
-        if not same_chunk or arena.is_resident(keys[parent]):
-            return arena.can_borrow(keys[parent], shared)
-        return arena.origin(borrowing.shared(parent)) <= arena.origin(shared)
-    return can_borrow
-
-
-def lowest_borrows(borrowing):
-    """Per document, the fewest tokens any of its borrowers shares."""
-    lowest = {}
-    for document, parent in enumerate(borrowing.tree_parent):
-        if parent is not None:
-            shared = borrowing.tree_shared[document]
-            lowest[parent] = min(lowest.get(parent, shared), shared)
-    return lowest
+    """Run the forward pass and sample KV use."""
+    images = getattr(pipeline, "images", None)
+    if images:
+        chunk.rotary = images.rotary_positions(
+            chunk, getattr(arena, "answer_keys", ()))
+    rotary = getattr(chunk, "rotary", None)
+    if (pipeline.piecewise_graphs is not None
+            and (rotary is None or rotary.dim() == 1)):
+        out = pipeline.piecewise_graphs.forward(chunk)
+    else:
+        out = pipeline.forward_chunk(chunk)
+    arena.sample_memory(chunk.tokens, len(chunk.layout))
+    return out
 
 
 class StageExecutor:
@@ -129,9 +94,8 @@ class StageExecutor:
         anchor_keys: Stable arena key per document; list positions
             when omitted.
         on_settled: Optional callable(document index, survived, last
-            row) run when a document finishes; it owns the document's
-            retain or free decision. Without it a finished document's
-            pages are freed.
+            row). Return a prefix length and priority to retain when a
+            document finishes, or None to release it.
         staging: Optional reusable input transfer buffers.
         attention_mode: "tree" or "unified" as the plan chose; None
             and a model without tree attention run unified.
@@ -327,14 +291,13 @@ class StageExecutor:
         resident = {}
         if self.paged:
             for a, key in enumerate(self.keys):
-                if not self.arena.is_resident(key):
+                tokens = self.arena.retained_tokens(key)
+                if tokens is None:
                     continue
-                if self.arena.prefix_tokens(key) != self.prefix_lengths[a]:
-                    self.arena.free_key(key)
+                if tokens != self.prefix_lengths[a]:
+                    self.arena.evict(key, report=False)
                     continue
                 resident[a] = self._held_pages(key, self.prefix_lengths[a])
-        for a in resident:
-            self.arena.pin(self.keys[a])
 
         self.asking = any(stage.requests is not None or stage.own_suffixes
                           for stage in self.stages)
@@ -375,7 +338,7 @@ class StageExecutor:
             raise ValueError(f"{self.label}: document {self.keys[error.anchor]}: "
                              f"{error.reason}") from error
         self.borrowing = self.sched.borrowing
-        self.borrowing.can_borrow = borrow_check(self.arena, self.keys, self.borrowing)
+        self.borrowing.can_borrow = self._can_borrow
         self.admission_mode = answer_admission_mode()
         if self.answer_maps and decoder.constrained.all():
             self.admission_mode = "on demand"
@@ -415,14 +378,13 @@ class StageExecutor:
                     f"slots and this query holds {need} per document in "
                     f"flight; a document this long needs a smaller chunk "
                     f"or a larger pool")
-            self.borrowing.can_borrow = self._state_borrow_check(
-                self.borrowing.can_borrow)
-        self.borrowers = self.borrowing.borrowers()
-        self.lowest_borrow = lowest_borrows(self.borrowing)
-        self.held = [self.keys[a] for a, n in enumerate(self.borrowers) if n]
-
-        self._held_parents = set()
-        self._reserved_parents = {}
+        self.children = {}
+        for a, parent in enumerate(self.borrowing.tree_parent):
+            if parent is not None:
+                self.children.setdefault(parent, []).append(a)
+        self.writers = {}
+        self.readers = {}
+        self.resident = tuple(resident)
         self._prefill_keys = set()
         self.spans = []
         self.tokens = 0
@@ -513,39 +475,27 @@ class StageExecutor:
 
         return ask
 
-    def _state_borrow_check(self, can_borrow):
-        """Narrow can_borrow to borrows a parent's saved state can serve.
-
-        The borrower must start after the parent's own start and before
-        its own end, at a point the parent saves a state for or has
-        saved already.
-        """
-        def check(document, parent, same_chunk):
-            shared = self.borrowing.tree_shared[document]
-            if not shared < self.prefix_lengths[document]:
-                return False
-            if not shared > self.borrowing.shared(parent):
-                return False
-            if (shared != self.prefix_lengths[parent]
-                    and shared not in self.share_points[parent]):
-                return False
-            if ((not same_chunk or self.arena.is_resident(self.keys[parent]))
-                    and self.arena.shared_state(
-                        self.keys[parent], shared) is None):
-                return False
-            return can_borrow(document, parent, same_chunk)
-        return check
+    def _can_borrow(self, document, parent):
+        """Check whether the queued reader has its prefix and recurrent state."""
+        if document not in self.readers:
+            return False
+        if not self.arena.num_state_slots:
+            return True
+        shared = self.borrowing.tree_shared[document]
+        return (self.borrowing.shared(parent) < shared < self.prefix_lengths[document]
+                and (shared == self.prefix_lengths[parent]
+                     or shared in self.share_points[parent])
+                and self.arena.shared_state(self.keys[parent], shared) is not None)
 
     def _reserve(self, anchor, borrow, rows):
         """Reserve a document's KV and checkpoints before admitting its work."""
         key = self.keys[anchor]
         prefix = self.prefix_lengths[anchor]
-        parent, shared = (None, 0) if borrow is None else borrow
+        shared = borrow[1] if borrow else 0
         points = (() if self.arena.is_resident(key) else
                   tuple(t for t in self.share_points[anchor]
                         if shared < t < prefix))
         capacity = prefix + self.capacity_extra
-        borrowed = (self.keys[parent], shared) if shared else None
         if self.answer_admission is not None:
             prompt_pages = (self.arena.growth_cost(key, capacity)
                             if self.arena.is_resident(key)
@@ -554,25 +504,64 @@ class StageExecutor:
                     anchor, self.arena.free_pages, prompt_pages):
                 if self.answer_admission.waits():
                     return False
-        if not self.arena.reserve(
-                key, prefix, capacity_tokens=capacity, borrow=borrowed,
-                extension=self._extends, share_points=points):
+        parent = (self.readers[anchor], shared) if shared else None
+        got = self.arena.acquire(
+            key, capacity, tokens=prefix, parent=parent,
+            extension=self._extends, share_points=points)
+        if got is None:
             return False
-        return self._reserved(anchor, key, parent)
-
-    def _reserved(self, anchor, key, parent):
-        """Commit answer demand and hold the KV an admitted document reads and lends."""
+        self.writers[anchor], _ = got
+        if not shared:
+            self._release(self.readers, anchor)
         if self.answer_admission is not None:
             self.answer_admission.admit(anchor)
-        if parent is not None:
-            self.arena.read_state((self.keys[parent],))
-            self._reserved_parents[anchor] = self.keys[parent]
-        if (anchor not in self._held_parents and anchor < len(self.borrowers)
-                and self.borrowers[anchor]):
-            self._held_parents.add(anchor)
-            self.arena.hold(key, self.borrowers[anchor])
-            self.arena.keep_window(key, self.lowest_borrow[anchor])
+        for child in self.children.get(anchor, ()):
+            if child not in self.borrowing.skipped:
+                got = self.arena.acquire(key, shared=self.borrowing.tree_shared[child])
+                if got is not None:
+                    self.readers[child], _ = got
         return True
+
+    def _release(self, handles, anchor, keep_tokens=0, priority=None):
+        handle = handles.pop(anchor, None)
+        if handle is not None:
+            self.arena.release(handle, keep_tokens, priority=priority)
+
+    def _read_cached(self, anchors):
+        for a in anchors:
+            got = self.arena.acquire(self.keys[a])
+            if got is not None:
+                self.readers[a], tokens = got
+                if tokens == self.prefix_lengths[a]:
+                    continue
+                self._discard_reader(a)
+            self.sched.cache_miss(a)
+
+    def _discard_reader(self, a):
+        handle = self.readers.pop(a, None)
+        if handle is not None:
+            self.arena.release(handle)
+            if handle.key == self.keys[a]:
+                self.arena.evict(handle.key, report=False)
+
+    def _drop_borrowers(self, children):
+        queued = [a for a in children if a in self.readers
+                  and a not in self.borrowing.admitted
+                  and self.borrowing.tree_parent[a] is not None]
+        for a in queued:
+            self._release(self.readers, a)
+        return bool(queued)
+
+    def _drop_cached(self):
+        anchors = [a for a, handle in self.readers.items()
+                   if handle.key == self.keys[a]]
+        if not anchors:
+            return False
+        for a in anchors:
+            self._release(self.readers, a)
+        victims = self.arena.evict_retained(max(1, self.sched.blocked_pages))
+        self._read_cached(anchors)
+        return bool(victims)
 
     def _merged(self, j, start, end):
         """Return whether the group packs its frame and suffix as one entry."""
@@ -595,7 +584,7 @@ class StageExecutor:
                               * self.arena.page_tokens]
             if not len(growing):
                 return
-            added = self.arena.grow_pages([self.keys[a] for a in growing.tolist()])
+            added = self.arena.extend_pages([self.writers[a] for a in growing.tolist()])
             if added is not None:
                 decoder.kv.add_pages(growing, added)
                 continue
@@ -604,9 +593,8 @@ class StageExecutor:
             victim = int(order[0])
             for detached in decoder.pause(victim):
                 self.borrowing.chosen.pop(int(detached), None)
-            key = self.keys[victim]
-            self.arena.drop_holds((key,))
-            self.arena.free_key(key)
+            self._drop_borrowers(self.children.get(victim, ()))
+            self._release(self.writers, victim)
             self.recomputing[victim] = 0
             self.num_evictions += 1
 
@@ -627,18 +615,20 @@ class StageExecutor:
             written = int(self.decoder.written[q][a])
             length = int(self.decoder.origin[a]) + written
             key = self.keys[a]
-            if not self.arena.is_resident(key):
+            if a not in self.writers:
                 if full:
                     continue
                 reserve = min(self.arena.page_tokens,
                               int(self.decoder.limits[q]) - written - 1)
                 capacity = max(self.prefix_lengths[a] + self.capacity_extra,
                                length + reserve)
-                if not self.arena.reserve(
-                        key, self.prefix_lengths[a], capacity_tokens=capacity,
-                        extension=self._extends):
+                got = self.arena.acquire(
+                    key, capacity, tokens=self.prefix_lengths[a],
+                    extension=self._extends)
+                if got is None:
                     full = True
                     continue
+                self.writers[a], _ = got
                 decoder.kv.set_pages(a, self.arena.owned_pages(key))
             end = min(length, start + room)
             replays.append((a, start, end))
@@ -651,7 +641,7 @@ class StageExecutor:
         pages = 0
         for a in self.recomputing:
             q = int(self.decoder.map[a])
-            if a in reserved or q < 0 or self.arena.is_resident(self.keys[a]):
+            if a in reserved or q < 0 or a in self.writers:
                 continue
             length = (int(self.decoder.origin[a])
                       + int(self.decoder.written[q][a]) + self.arena.page_tokens)
@@ -659,7 +649,7 @@ class StageExecutor:
                 max(self.prefix_lengths[a] + self.capacity_extra, length))
         return pages
 
-    def _build(self, chunk_groups, decode=None, replays=(), prefills=()):
+    def _build(self, chunk_groups, resources, decode=None, replays=(), prefills=()):
         """Pack a chunk and identify each entry's stage and answer row count.
 
         A chunked prefill piece writes prefix tokens start to end after
@@ -739,7 +729,7 @@ class StageExecutor:
                     and j + 1 == len(self.stages) and j not in self.answer_maps
                     and len(sufs) == 1 and start == 0
                     and end == self.sched.num_partners(a, j) == 1
-                    and not self.borrowers[a] and not self.share_points[a]):
+                    and a not in self.children and not self.share_points[a]):
                 carry["transient_state"] = True
             if append or (rewinds and start == 0):
                 appended[a] = path + kept
@@ -828,8 +818,8 @@ class StageExecutor:
                               write_suffix_tokens=len(ids), read_rows=[0], single=True))
         chunk = pack_chunk(
             self.torch, self.arena, specs, attention_mode=self.mode,
-            staging=self.staging, canvas=self.canvas, answer_row=self.answer_row,
-            decode=decode, mask=self.mask)
+            resources=resources, staging=self.staging, canvas=self.canvas,
+            answer_row=self.answer_row, decode=decode, mask=self.mask)
         for a, tokens in appended.items():
             self.appended[a] = tokens
         for a, start, end in replays:
@@ -851,21 +841,20 @@ class StageExecutor:
                     shared_tokens=self.borrowing.shared(a))
         return chunk, entries, [(row, a) for row, a, _ in firsts]
 
-    def _settle(self, settlement):
-        anchor = settlement.anchor
-        if self.on_settled is None or anchor in self.sched.dependencies:
-            if self.arena.is_resident(self.keys[anchor]):
-                self.arena.free_key(self.keys[anchor])
-        else:
-            self.on_settled(
-                anchor, settlement.survived, self.sched.answers[-1].get(anchor, []))
-
     def _event(self, settlement):
-        self.finished += int(settlement.anchor not in self.sched.dependencies)
-        if settlement.kind == "finished":
-            self._settle(settlement)
-        elif self.arena.is_resident(self.keys[settlement.anchor]):
-            self.arena.free_key(self.keys[settlement.anchor])
+        anchor = settlement.anchor
+        self.finished += int(anchor not in self.sched.dependencies)
+        decision = None
+        if (settlement.kind == "finished" and self.on_settled is not None
+                and anchor not in self.sched.dependencies):
+            decision = self.on_settled(
+                anchor, settlement.survived, self.sched.answers[-1].get(anchor, []))
+        if anchor in self.writers:
+            self._release(self.writers, anchor, *(decision or ()))
+        elif decision:
+            self._release(self.readers, anchor)
+        else:
+            self._discard_reader(anchor)
 
     def _report(self, entry):
         if entry.values is None:
@@ -953,27 +942,11 @@ class StageExecutor:
             self.outstanding.pop(0)
 
     def _release_skipped(self) -> bool:
-        """Let go of what the documents a stop key skipped would have used.
-
-        A skipped document never packs, so its parent's hold for it is
-        released, or not counted when the parent is still queued, and
-        its own borrowers pack their whole prefix.
-
-        Returns:
-            Whether any document was skipped since the last call.
-        """
+        """Release the prefix handles of documents skipped before admission."""
         skipped = self.sched.take_skipped()
         for a in skipped:
             self.borrowing.skip(a)
-            parent = (self.borrowing.tree_parent[a]
-                      if a < len(self.borrowing.tree_parent) else None)
-            if parent is not None:
-                if parent in self.borrowing.admitted:
-                    self.arena.release(self.keys[parent])
-                else:
-                    self.borrowers[parent] -= 1
-            if self.arena.is_resident(self.keys[a]):
-                self.arena.free_key(self.keys[a])
+            self._discard_reader(a)
         return bool(skipped)
 
     def _log_memory_event(self, kind, **detail):
@@ -1066,24 +1039,26 @@ class StageExecutor:
         started = time.perf_counter()
         reads = (None if self.decoder is None
                  else sum(self._decode_reads(self.decoder.read_tokens)))
-        chunk, entries, firsts = self._build(part, decode, replays, prefills)
-        self.pack_s += time.perf_counter() - started
-        if reads is not None:
-            reads = sum(self._decode_reads(self.decoder.read_tokens)) - reads
-        self._count_pass(part, chunk.tokens, decode, replays, reads, prefills)
-        self.tokens += chunk.tokens
-        self.pass_rows.append(chunk.tokens)
-        self.pass_started.append(started)
-        self.pass_decode_alone.append(
-            decode is not None and len(decode.positions) == chunk.tokens)
-        if decode is not None:
-            self.pass_decode_rows.append(len(decode.positions))
-        self.pass_queued.append(bool(self.sched.pending or self.sched.waiting))
-        if self.gpu_timing:
-            e0 = self.torch.cuda.Event(enable_timing=True)
-            e1 = self.torch.cuda.Event(enable_timing=True)
-            e0.record()
-        normed = forward_chunk(self.pipeline, self.arena, chunk)
+        with ExitStack() as resources:
+            chunk, entries, firsts = self._build(
+                part, resources, decode, replays, prefills)
+            self.pack_s += time.perf_counter() - started
+            if reads is not None:
+                reads = sum(self._decode_reads(self.decoder.read_tokens)) - reads
+            self._count_pass(part, chunk.tokens, decode, replays, reads, prefills)
+            self.tokens += chunk.tokens
+            self.pass_rows.append(chunk.tokens)
+            self.pass_started.append(started)
+            self.pass_decode_alone.append(
+                decode is not None and len(decode.positions) == chunk.tokens)
+            if decode is not None:
+                self.pass_decode_rows.append(len(decode.positions))
+            self.pass_queued.append(bool(self.sched.pending or self.sched.waiting))
+            if self.gpu_timing:
+                e0 = self.torch.cuda.Event(enable_timing=True)
+                e1 = self.torch.cuda.Event(enable_timing=True)
+                e0.record()
+            normed = forward_chunk(self.pipeline, self.arena, chunk)
         if self.gpu_timing:
             e1.record()
             by_stage = {}
@@ -1118,22 +1093,22 @@ class StageExecutor:
         self.outstanding.append(PendingAnswers(part, handles))
 
     def _prefilled(self, prefills):
-        """Let go of the parents first prefill pieces read.
-
-        Once its first piece has run, a document reads its own pages
-        and state; its parent's hold for it and its read are released.
-        """
+        """Release each parent after the first prefill piece reads it."""
         for a, start, _ in prefills:
-            if start != self.borrowing.shared(a):
-                continue
-            parent = self.borrowing.tree_parent[a]
-            if parent is not None:
-                self.arena.release(self.keys[parent])
-            if a in self._reserved_parents:
-                self.arena.done_reading((self._reserved_parents.pop(a),))
+            if start == self.borrowing.shared(a):
+                self._release(self.readers, a)
 
     def run(self):
-        """Drive admission and drain the launched answer handles in order."""
+        """Run the stages and release all sequence handles on exit."""
+        try:
+            self._read_cached(self.resident)
+            return self._run()
+        finally:
+            for handles in (self.readers, self.writers):
+                for a in list(handles):
+                    self._release(handles, a)
+
+    def _run(self):
         while True:
             for settlement in self.sched.take_settled():
                 self._event(settlement)
@@ -1187,26 +1162,19 @@ class StageExecutor:
                 if (self.sched.blocked_pages
                         and self.arena.evict_retained(self.sched.blocked_pages)):
                     continue
-                if self.arena.drop_holds(self.held):
+                if self._drop_borrowers(self.readers) or self._drop_cached():
                     continue
                 raise AssertionError("nothing buildable and nothing in flight")
             self._run_part(groups, decode, replays, prefills)
             self._prefilled(prefills)
-            for a, _, start, _, carried in groups:
-                parent = (self.borrowing.tree_parent[a]
-                          if a < len(self.borrowing.tree_parent) else None)
-                if carried and start == 0 and parent is not None:
-                    self.arena.release(self.keys[parent])
-                if a in self._reserved_parents:
-                    self.arena.done_reading((self._reserved_parents.pop(a),))
+            for a, *_ in groups:
+                self._release(self.readers, a)
         while self.outstanding:
             self._report_next()
         self._release_skipped()
         for anchor in self.sched.drain():
-            if self.arena.is_resident(self.keys[anchor]):
-                self.arena.free_key(self.keys[anchor])
+            self._discard_reader(anchor)
         self.progress.finish(f"{self.label} done", f"{self.tokens:,} fresh tokens")
-        self.arena.drop_holds(self.held)
         if self.stats is not None:
             self.stats["borrowed_tokens"] = self.borrowing.borrowed_tokens
             self.stats["pack_s"] = self.pack_s

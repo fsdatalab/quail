@@ -20,7 +20,7 @@ def apply_retention(arena, config, uses, survivors=None):
     for key in arena.retained_keys():
         alias, document = key
         if alias not in uses or (alias in alive and document not in alive[alias]):
-            arena.free_key(key)
+            arena.evict(key, report=False)
     arena.configure_retention(
         policy(config, uses), min(config["cap_pages"], arena.num_pages))
     arena.evict_retained(max(0, arena.retained_pages - arena.retention_cap_pages))
@@ -33,14 +33,10 @@ def join_settlement(arena, keys, prefixes, node, config):
 
     def settle(anchor, row):
         key = keys[anchor]
-        if not arena.is_resident(key):
-            return
         if node.keeps(any(row)) and node.keep_kv:
             tokens = len(prefixes[anchor])
             value = (priority.priority(key, tokens, arena.pages_needed(tokens))
                      if priority is not None else None)
-            arena.retain(key, tokens, priority=value)
-        else:
-            arena.free_key(key)
+            return tokens, value
 
     return settle

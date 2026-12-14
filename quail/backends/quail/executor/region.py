@@ -354,8 +354,7 @@ class RegionExecution:
         owner = next((operator for operator in operators
                       if getattr(operator, "settles_kv", False)), None)
         settled = (owner.settle_kv if owner is not None else settle_documents(
-            state.loaded_model.arena, keys, prefixes, keep_kv, state.chunk_tokens,
-            dependencies))
+            state.loaded_model.arena, prefixes, keep_kv, state.chunk_tokens))
         decoder = self._decoder(operators, len(prefixes))
         stats = {}
         skip = settings.skip or hinted_out(keys)

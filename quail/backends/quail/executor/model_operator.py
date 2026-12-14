@@ -487,20 +487,14 @@ def gpu_seconds(spans) -> float:
         for rows, tokens, start, end in spans if tokens) / 1000.0
 
 
-def settle_documents(arena, keys, prefixes, keep_kv: bool, budget: int,
-                     dependencies=()):
+def settle_documents(arena, prefixes, keep_kv: bool, budget: int):
     """Return a callback that applies the final operator's KV retention setting."""
     if keep_kv and arena.retention_cap_pages is None:
         arena.retention_cap_pages = max(
             0, arena.num_pages - arena.pages_needed(2 * budget))
 
     def settled(anchor, survived, row):
-        key = keys[anchor]
-        if not arena.is_resident(key):
-            return
-        if survived and keep_kv and anchor not in dependencies:
-            arena.retain(key, len(prefixes[anchor]))
-        else:
-            arena.free_key(key)
+        if survived and keep_kv:
+            return len(prefixes[anchor]), None
 
     return settled

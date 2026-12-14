@@ -1,6 +1,7 @@
 """Compile kernel shapes once and load cached kernels in each GPU process."""
 
 import time
+from contextlib import ExitStack
 
 from quail.backends.quail.executor.model_loading import full_output_head
 from quail.backends.quail.executor.readout import AsyncSlotMargins
@@ -231,32 +232,32 @@ def _warm_row_classes(torch, arena, pipeline, attention_mode):
         return
     keys = [("warm-rows", index) for index in range(readers)]
     prefix = list(range(10, 10 + cached))
-    for key in keys:
-        arena.activate(key, cached, capacity_tokens=cached + 1,
-                       base_tokens=cached)
-    try:
+    with ExitStack() as resources:
+        for key in keys:
+            got = arena.acquire(key, cached + 1, tokens=cached, extension=True)
+            if got is None:
+                return
+            resources.callback(arena.release, got[0])
         forward_chunk(pipeline, arena, pack_chunk(
             torch, arena, [dict(key=key, prefix=prefix, f=cached, suffixes=[[11]])
-                           for key in keys], attention_mode=attention_mode))
+                           for key in keys],
+            attention_mode=attention_mode, resources=resources))
         for n, m in ROW_CLASSES:
             groups = [dict(key=key, prefix=None, f=cached, suffixes=[[11]],
                            write_suffix_tokens=1, single=True)
                       for key in keys[:m]]
             filler = ("warm-rows", "filler", n, m)
-            if n > m:
-                arena.activate(filler, n - m, base_tokens=n - m)
-                groups.append(dict(key=filler, prefix=prefix[:n - m],
-                                   f=n - m, suffixes=[]))
-            try:
+            with ExitStack() as batch:
+                if n > m:
+                    got = arena.acquire(filler, n - m)
+                    if got is None:
+                        continue
+                    batch.callback(arena.release, got[0])
+                    groups.append(dict(key=filler, prefix=prefix[:n - m],
+                                       f=n - m, suffixes=[]))
                 forward_chunk(pipeline, arena, pack_chunk(
-                    torch, arena, groups, attention_mode=attention_mode))
-            finally:
-                if arena.is_resident(filler):
-                    arena.free_key(filler)
-    finally:
-        for key in keys:
-            if arena.is_resident(key):
-                arena.free_key(key)
+                    torch, arena, groups, attention_mode=attention_mode,
+                    resources=batch))
 
 
 def warm_label_readout(torch, head):

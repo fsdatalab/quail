@@ -130,6 +130,9 @@ ALLOWED_PYTHON: dict[str, str] = {
     "tests/engine/test_kernel_dispatch.py": (
         "GPU attention and FP8 GEMM capability dispatch without a GPU"
     ),
+    "tests/engine/test_kv_handles.py": (
+        "GPU page and checkpoint lifetimes across cancellation and failed acquisition"
+    ),
     "tests/engine/test_mammoth_model.py": (
         "Decision-model prompt layout, LetterReadout, and DecisionRows"
     ),

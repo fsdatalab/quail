@@ -145,7 +145,8 @@ def test_copy_answers_and_spans_match_the_recurrent_token_rule():
 
 # every setting appears in some case
 def check_copy_branches_match_reference_after_filters_and_limits(
-    monkeypatch, draft_tokens, limit, filtered, lag, pages, state_slots=0
+    monkeypatch, draft_tokens, limit, filtered, lag, pages, state_slots=0,
+    separate=False,
 ):
     from helpers.fakes import cpu_staging, fake_pipeline
     from helpers.kv_checker import Setup, chain, make_arena
@@ -206,9 +207,31 @@ def check_copy_branches_match_reference_after_filters_and_limits(
     part = ExtractOperator(state, nodes, ids, inputs)
     parts = [part]
     question = [700, 701]
+    skip = None
     if filtered:
         node = SimpleNamespace(question_token_ids=question, negated=False)
-        parts.insert(0, FilterOperator(node, ids, Bits()))
+        predicate = FilterOperator(node, ids, Bits())
+        if separate:
+            from quail.backends.quail.executor.model_operator import settle_documents
+
+            documents = part.extraction.prefixes
+            keys = part.extraction.keys
+            every, _, _ = StageExecutor(
+                torch_, arena, fake_pipeline(forward_chunk=model.forward_chunk),
+                gated_stages([predicate]), documents, setup.budget, anchor_keys=keys,
+                on_settled=settle_documents(arena, documents, True, setup.budget),
+                attention_mode=setup.path).run()
+            passed = [a for a in ids if every[0][a][0]]
+            assert 1 < len(passed) < len(ids)
+            assert set(arena.retained_keys()) == {keys[a] for a in passed}
+            for a in passed:
+                assert arena.retained_tokens(keys[a]) == len(documents[a])
+            evicted = keys[passed[0]]
+            arena.evict(evicted)
+            model.admitted.clear()
+            skip = set(ids).difference(passed).__contains__
+        else:
+            parts.insert(0, predicate)
     stages = gated_stages(parts)
     prefixes, keys, tree, dependencies = part.branch_inputs(
         part.extraction.prefixes,
@@ -247,7 +270,6 @@ def check_copy_branches_match_reference_after_filters_and_limits(
     def settled(anchor, survived, row):
         if anchor < len(texts) and survived:
             survivors.append(anchor)
-        arena.free_key(keys[anchor])
 
     every, timed_spans, fresh = StageExecutor(
         torch_,
@@ -261,10 +283,13 @@ def check_copy_branches_match_reference_after_filters_and_limits(
         dependencies=dependencies,
         decoder=decoder,
         on_settled=settled,
+        skip=skip,
         limit=limit,
         survival=1.0,
         attention_mode=setup.path if state_slots else None,
     ).run()
+    if separate:
+        assert model.admitted.intersection(keys[:len(ids)]) == {evicted}
     expected_survivors = [
         d
         for d, document in enumerate(part.extraction.documents)
@@ -341,6 +366,12 @@ def check_copy_branches_match_reference_after_filters_and_limits(
                        for q, slot, position, token in fed), (
                            "the workload must continue after rejecting a draft")
             assert rejected
+
+
+def test_extraction_prefills_only_the_evicted_survivor_after_filtering(monkeypatch):
+    check_copy_branches_match_reference_after_filters_and_limits(
+        monkeypatch, draft_tokens=0, limit=None, filtered=True, lag=0,
+        pages=600, separate=True)
 
 
 def test_copy_branches_match_reference_after_filters_and_limits(monkeypatch):

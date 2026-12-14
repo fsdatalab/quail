@@ -129,12 +129,14 @@ def stock_layers(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def quail(prompts, stock_layers):
+def quail(prompts, stock_layers, request):
     """Quail's rows after each layer for the same prompts, plus the model.
 
     Built after the stock rows so the two model copies never share
     the GPU.
     """
+    from contextlib import ExitStack
+
     from quail.backends.quail.executor.arena import KVArena
     from quail.backends.quail.executor.chunk import pack_chunk
     from quail.backends.quail.executor.model_loading import load_model
@@ -159,17 +161,20 @@ def quail(prompts, stock_layers):
                     sliding_window=spec.sliding_window,
                     num_sliding_pages=2048)
     pipeline = build_pipeline(spec, model, arena)
+    resources = ExitStack()
+    request.addfinalizer(resources.close)
     groups = []
     for index, ids in enumerate(prompts):
         key = ("review", index)
         # the last eight tokens go in as the suffix, the rest as the
         # kept document prefix
         split = len(ids) - 8
-        arena.activate(key, len(ids), capacity_tokens=len(ids) + 64,
-                       base_tokens=split)
+        handle, _ = arena.acquire(key, len(ids) + 64, tokens=split)
+        resources.callback(arena.release, handle)
         groups.append(dict(key=key, prefix=ids[:split], f=split,
                            suffixes=[ids[split:]]))
-    chunk = pack_chunk(torch, arena, groups, attention_mode="unified",
+    chunk = pack_chunk(torch, arena, groups, resources=resources,
+                       attention_mode="unified",
                        canvas=pipeline.canvas_ids,
                        answer_row=pipeline.canvas_answer_row)
     layers = list(pipeline.layers)

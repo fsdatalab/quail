@@ -28,7 +28,6 @@ class PageArena:
         self.borrowed = {}
         self.holds = np.zeros(num_pages, dtype=np.int32)
         self.tokens = {}
-        self.pinned = set()
         self.retained = {}
         self._retained_heap = []
         self._retained_versions = {}
@@ -105,51 +104,17 @@ class PageArena:
         self.free.extend(freed.tolist())
         return len(freed)
 
-    def alloc_slot(self, key):
-        """A checkpoint slot for a resident key, or None when none is free.
-
-        A key that already holds a slot keeps it.
-        """
-        if key not in self.owned:
-            raise KeyError(key)
-        if key in self.slots:
-            return self.slots[key]
-        if not self.free_slots:
-            return None
-        self.slots[key] = self.free_slots.pop()
-        return self.slots[key]
-
-    def alloc_extension(self, key):
-        """A second checkpoint slot for a resident key, or None when none is free.
-
-        Holds the state past tokens the key's KV retains beyond its
-        document, so the document-end checkpoint stays for a later
-        operator that asks at the document's length.
-        """
-        if key not in self.owned:
-            raise KeyError(key)
-        if key in self.ext_slots:
-            return self.ext_slots[key]
-        if not self.free_slots:
-            return None
-        self.ext_slots[key] = self.free_slots.pop()
-        return self.ext_slots[key]
-
-    def alloc_share(self, key, tokens: int):
-        """A slot for the key's state after `tokens` tokens, or None.
-
-        A borrower of the key's first `tokens` tokens starts from it.
-        The slot lives until the key is freed.
-        """
-        if key not in self.owned:
-            raise KeyError(key)
-        point = (key, tokens)
-        if point in self.share_slots:
-            return self.share_slots[point]
-        if not self.free_slots:
-            return None
-        self.share_slots[point] = self.free_slots.pop()
-        return self.share_slots[point]
+    def missing_slots(self, key, extension, share_points):
+        """List the checkpoint slots a writer still needs before admission."""
+        needed = []
+        if key not in self.slots:
+            needed.append((self.slots, key))
+        if extension and key not in self.ext_slots:
+            needed.append((self.ext_slots, key))
+        for point in dict.fromkeys(share_points):
+            if (key, point) not in self.share_slots:
+                needed.append((self.share_slots, (key, point)))
+        return needed
 
     def drop_extension(self, key) -> None:
         """Free the key's second checkpoint slot, if it has one."""
@@ -170,18 +135,10 @@ class PageArena:
         pages = self.owned.pop(key)
         borrowed = self.borrowed.pop(key)
         self.tokens.pop(key)
-        self.pinned.discard(key)
-        self._forget_retained(key)
+        self.forget_retained(key)
         return self.release_pages(borrowed + pages)
 
-    def pin(self, key) -> None:
-        """Protect a resident key while an operator uses it."""
-        if key not in self.owned:
-            raise KeyError(key)
-        self._forget_retained(key)
-        self.pinned.add(key)
-
-    def _forget_retained(self, key):
+    def forget_retained(self, key):
         self.retained.pop(key, None)
         self._retained_versions.pop(key, None)
 
@@ -189,9 +146,8 @@ class PageArena:
         """Make a resident key evictable after its current use."""
         if key not in self.owned:
             raise KeyError(key)
-        self.pinned.discard(key)
         prefix_tokens = self.tokens[key]
-        self._forget_retained(key)
+        self.forget_retained(key)
         pages = self._pages_alone(key)
         self.retained[key] = prefix_tokens
         self._retention_version += 1
@@ -234,7 +190,7 @@ class PageArena:
                 passed.append(entry)
                 continue
             victim = key, self._pages_alone(key), prefix_tokens
-            self._forget_retained(key)
+            self.forget_retained(key)
             break
         for entry in passed:
             heapq.heappush(self._retained_heap, entry)
