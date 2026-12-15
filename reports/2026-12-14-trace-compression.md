@@ -12,6 +12,7 @@ Leaderboard. Every method below rebuilt all 10,000 traces byte-exactly.
 |---|---|---|---|
 | dataset | zstd 19 long, traces in sample order | 7.54 | 1,286 |
 | dataset | zstd 19 long, traces sorted by task | 9.40 | 1,021 |
+| dataset | zstd 19 long, one frame per task | 9.24 | 743 |
 | dataset | typed columns + line dedupe + zstd 19 long, one frame per task | 9.62 | 70 |
 | dataset | line dedupe + PPMd, one frame per task (`tracecodec-corpus`) | 11.19 | 9.5 |
 | trace | zstd 19 | 6.50 | 1,199 |
@@ -92,7 +93,9 @@ library call counts as 1.
 | tracecodec-zstd | per-trace | 7.99 | 768,930,295 | 184,122,044 | 4.6 | 85.1 | yes | 213 |
 | tracecodec-ppmd-small-assets | per-trace | 8.76 | 701,668,480 | 20,186,849 | 10.4 | 10.5 | yes | 213 |
 | tracecodec-corpus-zstd | corpus | 9.14 | 672,357,623 | 0 | 3.4 | 100.6 | yes | 271 |
+| frames-zstd-19-long | corpus | 9.24 | 665,494,360 | 0 | 1.9 | 743.4 | yes | 46 |
 | sorted-zstd-19-long | corpus | 9.40 | 653,651,834 | 0 | 2.2 | 1021.3 | yes | 1 |
+| sorted-zstd-19-w31 | corpus | 9.45 | 650,304,770 | 0 | 2.3 | 978.1 | yes | 1 |
 | tracecodec-ppmd | per-trace | 9.58 | 641,624,201 | 184,122,044 | 10.0 | 11.2 | yes | 213 |
 | shred-corpus-zstd | corpus | 9.62 | 639,084,910 | 0 | 4.3 | 70.2 | yes | 343 |
 | tracecodec-corpus | corpus | 11.19 | 549,529,544 | 0 | 10.8 | 9.5 | yes | 271 |
@@ -103,7 +106,9 @@ library call counts as 1.
 1. **Sorting the dataset by task: +25%.** One zstd 19 stream with the long
    window (128 MB) gives 7.54x in sample order and 9.40x sorted by benchmark,
    task, harness, and trace ID. Traces of one task read the same files, and
-   the sort puts the copies inside the window.
+   the sort puts the copies inside the window. One frame per task keeps
+   9.24x and lets a reader decode one task alone. At level 3 the sorted
+   stream gives 6.70x and compresses at 203 MB/s.
 2. **PPMd in place of zstd: +18% per trace, +19% per dataset.** PPMd
    (Shkarin's Prediction by Partial Matching, order 16) predicts each byte
    from the preceding bytes and arithmetic-codes it. PPMd on the raw bytes
@@ -138,9 +143,13 @@ adds only 5% (11.19x to 11.73x).
   92%.
 - **Line dedupe inside one trace.** `tracecodec` without assets gives 7.76x
   against 7.67x for PPMd on the raw bytes.
-- **Line dedupe before zstd, in dataset mode.** Line dedupe plus zstd in
-  per-task frames (9.14x) is below the plain sorted zstd stream (9.40x). The
-  long-distance matcher of zstd already finds the repeated files.
+- **Line dedupe before zstd, in dataset mode.** Per-task frames give 9.14x
+  with line dedupe plus zstd and 9.24x with zstd alone. The long-distance
+  matcher of zstd already finds the repeated files.
+- **A larger window on the sorted stream.** A 2 GB window gives 9.45x against
+  9.40x for the 128 MB window.
+- **xz over the dataset.** xz -9e in sample order gives 7.73x at 1.7 MB/s,
+  above unsorted zstd 19 long (7.54x) and below the sorted stream.
 - **Small zstd dictionaries.** The 112 KB dictionary makes zstd 19 worse
   (6.39x against 6.50x). The 1 MB and 4 MB dictionaries give 6.91x and 7.15x.
 - **The long window per trace.** zstd 19 long gives 6.54x against 6.50x; few
@@ -326,8 +335,9 @@ line reassembly is Python. A cold cluster loads in 5–75 ms.
 Random access:
 
 - Per trace: decode one trace (median 384 KB).
-- `tracecodec-corpus`: decode the frame of the task (mean 28.9 MB, largest
-  144 MB), about 3 seconds with PPMd.
+- One frame per task: decode the frame of the task (mean 28.9 MB, largest
+  144 MB). The mean frame takes about 3 seconds with PPMd
+  (`tracecodec-corpus`) and about 40 ms with zstd (`frames-zstd-19-long`).
 - One zstd stream: decode from the start, on average half of 6.15 GB, about
   3 seconds at 1 GB/s. xz and PPMd streams take minutes.
 
