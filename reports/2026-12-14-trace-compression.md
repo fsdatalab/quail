@@ -86,6 +86,7 @@ library call counts as 1.
 | zstd-19-dict-4m | per-trace | 7.15 | 860,188,507 | 4,194,304 | 2.4 | 725.4 | yes | 1 |
 | concat-zstd-19-long | corpus | 7.54 | 815,831,277 | 0 | 2.3 | 1285.7 | yes | 1 |
 | ppmd-raw | per-trace | 7.67 | 801,704,327 | 0 | 13.4 | 9.2 | yes | 1 |
+| concat-xz-9e | corpus | 7.73 | 794,804,800 | 0 | 1.7 | 125.0 | yes | 1 |
 | shred-ppmd | per-trace | 7.74 | 793,923,028 | 0 | 11.9 | 9.2 | yes | 190 |
 | tracecodec-ppmd-no-assets | per-trace | 7.76 | 792,459,556 | 0 | 11.9 | 9.3 | yes | 213 |
 | tracecodec-zstd | per-trace | 7.99 | 768,930,295 | 184,122,044 | 4.6 | 85.1 | yes | 213 |
