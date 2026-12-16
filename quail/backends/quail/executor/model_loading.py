@@ -364,7 +364,11 @@ def _quantized(model_path) -> bool:
 
 def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
                      images=False, quantize_fp8=False):
-    """Load a checkpoint through vLLM's model loader, with no engine."""
+    """Load a checkpoint through vLLM's model loader, with no engine.
+
+    Triton keeps block FP8 weights in the layout Engine.gemm reads on
+    Ada GPUs. Automatic selection lets Marlin pack the weights into int32.
+    """
     import torch
     from vllm.config import set_current_vllm_config
     from vllm.engine.arg_utils import EngineArgs
