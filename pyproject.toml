@@ -30,6 +30,7 @@ Issues = "https://github.com/fsdatalab/quail/issues"
 
 [dependency-groups]
 dev = [
+    "adbc-driver-sqlite==1.13.0",
     # Modal demos and experiments need proxy support behind HTTPS proxies.
     "modal[api-proxy-support]==1.5.4",
     # uploads a finished labeling pass to the public bucket

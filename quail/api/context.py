@@ -94,7 +94,8 @@ def as_provider(table, id_col: str = "") -> TableProvider:
                 f"id column {id_col!r} not in table schema {tuple(table.column_names)}")
         return MemoryTableProvider(table, id_col)
     raise TypeError(
-        "register takes a TableProvider, a pyarrow Table, Dataset, or "
+        "register takes an ADBC or ODBC table, a TableProvider, a pyarrow "
+        "Table, Dataset, or "
         "RecordBatchReader, an object with __arrow_c_stream__, or a "
         f"datafusion-python table; got {type(table).__name__}")
 

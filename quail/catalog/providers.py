@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -12,6 +13,30 @@ import pyarrow as pa
 from quail.common.expressions import CompileError
 
 INPUT_SEPARATOR = "@"
+
+
+@dataclass(frozen=True)
+class ADBC:
+    """An external table read through an ADBC driver.
+
+    The URI selects the driver unless you pass a driver name or library path.
+    """
+
+    uri: str = field(repr=False)
+    table: str
+    driver: str | None = None
+
+    def __post_init__(self):
+        if self.driver is None and not re.match(r"[a-zA-Z][a-zA-Z0-9+._-]*:", self.uri):
+            raise ValueError("Pass an ADBC URI or specify the driver for a file path")
+
+
+@dataclass(frozen=True)
+class ODBC:
+    """An external table read through an ODBC connection string."""
+
+    connection_string: str = field(repr=False)
+    table: str
 
 
 def table_name(provider: str) -> str:

@@ -5,9 +5,11 @@ import contextlib
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
+from importlib.resources import files
 from pathlib import Path
 
 import pyarrow as pa
@@ -134,6 +136,23 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
         failed = session.sql("SELECT * FROM missing").submit()
         with pytest.raises(quail.QueryFailedError, match="missing"):
             failed.result(wait_s=0.05)
+
+
+def test_a_remote_session_uploads_the_database_rows_at_registration(
+        tmp_path, monkeypatch):
+    library = files("adbc_driver_sqlite") / "libadbc_driver_sqlite.so"
+    (tmp_path / "sqlite.toml").write_text(f'[Driver]\nshared = "{library}"\n')
+    monkeypatch.setenv("ADBC_DRIVER_PATH", str(tmp_path))
+    path = tmp_path / "shop.db"
+    with (contextlib.closing(sqlite3.connect(path, autocommit=True)) as connection,
+          serving(tmp_path) as client,
+          quail.Session(CONFIG, endpoint=client.endpoint) as session):
+        connection.execute("CREATE TABLE feedback (body TEXT)")
+        connection.execute("INSERT INTO feedback VALUES ('good ending')")
+        session.register("notes", quail.ADBC(f"sqlite:file:{path}", table="feedback"))
+        connection.execute("DELETE FROM feedback")
+        query = session.sql("SELECT body FROM notes")
+        assert query.collect().column(0).to_pylist() == ["good ending"]
 
 
 def test_a_session_with_an_endpoint_uploads_a_table_without_an_id_column(tmp_path):

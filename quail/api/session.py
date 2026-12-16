@@ -11,7 +11,7 @@ from quail.api.config import EngineConfig, resolve_model
 from quail.api.context import as_provider, register_provider
 from quail.api.query import QueryLike
 from quail.builtins import built_in_registry
-from quail.catalog import ArrowDatasetProvider, Catalog
+from quail.catalog import ADBC, ODBC, ArrowDatasetProvider, Catalog
 from quail.common.expressions import CompileError
 from quail.common.tokens import Tokenizer
 from quail.extensions import ExtensionRegistry
@@ -79,13 +79,14 @@ class Session:
         return None if self._remote is None else self._remote.client.endpoint
 
     def close(self):
-        """Wait for background tokenization and remove temporary token files.
+        """Release the local tables and their database connections.
 
         Closing a remote session closes its connection only; the
         server keeps its tables and every submitted query.
         """
         if self._remote is not None:
             self._remote.close()
+        self.datafusion = None
 
     def __enter__(self):
         return self
@@ -98,23 +99,25 @@ class Session:
 
         Args:
             name: The table's name in SQL.
-            table: A ``TableProvider``, such as ``DocumentProvider``
-                returns; a pyarrow Table, Dataset, or RecordBatchReader;
-                any object with ``__arrow_c_stream__``; or a
-                datafusion-python table, any object with
-                ``__datafusion_table_provider__``.
+            table: An ``ADBC`` or ``ODBC`` table, a ``TableProvider``, a PyArrow
+                Table, Dataset, or RecordBatchReader, or an object with
+                ``__arrow_c_stream__`` or ``__datafusion_table_provider__``.
             id_col: The column that identifies each row of a table that
                 is not a ``TableProvider``; Quail numbers the rows
                 without one.
 
         A remote session uploads the table's rows to the server.
         """
-        if hasattr(table, "__datafusion_table_provider__"):
+        database = isinstance(table, (ADBC, ODBC))
+        if database or hasattr(table, "__datafusion_table_provider__"):
+            reader = (self.datafusion if self._remote is None
+                      else _quail_native.DataFusionContext())
+            if database:
+                reader.register_database(name, table, id_col or None)
+            else:
+                reader.register_foreign(name, table)
             if self._remote is None:
-                self.datafusion.register_foreign(name, table)
                 return
-            reader = _quail_native.DataFusionContext()
-            reader.register_foreign(name, table)
             table = reader.read(name)
         provider = as_provider(table, id_col)
         self.catalog.register(name, provider)

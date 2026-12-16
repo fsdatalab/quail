@@ -32,6 +32,10 @@ session.register_parquet("reviews", "data/reviews/", id_col="id")
 `register_json` reads newline-delimited JSON, and `register_csv` reads CSV
 files whose first line names the columns.
 
+Use `quail.ADBC` or `quail.ODBC` to register a database table.
+[Querying databases](/docs/user-guide/databases) shows how to connect
+to ClickHouse, DuckDB, PostgreSQL, and SQLite.
+
 `session.register` also takes a table from another library built on Apache
 DataFusion, such as a Delta Lake or Iceberg table, and a
 `quail.TableProvider`, a class you write to read any other source.

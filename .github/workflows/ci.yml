@@ -41,7 +41,7 @@ jobs:
           "https://github.com/"
       - uses: Swatinem/rust-cache@v2
       # .cargo/config.toml links Linux builds with clang and lld
-      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: sudo apt-get update && sudo apt-get install -y clang lld libsqliteodbc
       # builds _quail_native and quail-server with the Rust that
       # rust-toolchain.toml pins; cargo test reuses the dependencies
       - run: tools/build.sh --compile

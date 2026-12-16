@@ -1,5 +1,10 @@
 """Session.register takes each kind of table, and the file loaders read files."""
 
+import sqlite3
+from contextlib import closing
+from importlib.resources import files
+from pathlib import Path
+
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
@@ -39,6 +44,76 @@ def _kept(session) -> list[str]:
 def test_register_takes_an_arrow_object(session, table):
     session.register("reviews", table, id_col="id")
     assert _kept(session) == ["r0", "r2", "r3"]
+
+
+def _sqlite_odbc(path):
+    library = Path("/opt/homebrew/lib/libsqlite3odbc.dylib")
+    if not library.exists():
+        library = next(Path("/usr/lib").glob("*/odbc/libsqlite3odbc.so"), None)
+    if not library:
+        pytest.skip("install the SQLite ODBC driver")
+    return quail.ODBC(f"Driver={library};Database={path};BigInt=1", table="feedback")
+
+
+@pytest.fixture(params=["adbc", "odbc"])
+def database(request, tmp_path):
+    path = tmp_path / "reviews.db"
+    if request.param == "adbc":
+        library = files("adbc_driver_sqlite") / "libadbc_driver_sqlite.so"
+        source = quail.ADBC(str(path), table="feedback", driver=str(library))
+    else:
+        source = _sqlite_odbc(path)
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        yield connection, source
+
+
+def test_a_database_table_reads_current_rows_for_each_query(session, database):
+    connection, source = database
+    connection.execute("CREATE TABLE feedback (id TEXT PRIMARY KEY, body TEXT)")
+    connection.execute("INSERT INTO feedback VALUES ('r0', 'good ending')")
+    session.register("reviews", source, id_col="id")
+    query = "SELECT id FROM reviews WHERE body LIKE '%ending' ORDER BY id"
+    assert session.sql(query).collect().column(0).to_pylist() == ["r0"]
+    connection.executemany(
+        "INSERT INTO feedback VALUES (:id, :body)", REVIEWS.slice(1).to_pylist())
+    assert session.sql(query).collect().column(0).to_pylist() == ["r0", "r3"]
+    count = session.sql("SELECT COUNT(*) FROM reviews").collect()
+    assert count.column(0).to_pylist() == [4]
+    query = "SELECT id FROM reviews WHERE body LIKE 'G%'"
+    assert session.sql(query).collect().num_rows == 0
+    query = "SELECT id FROM reviews WHERE body ILIKE 'G%' ORDER BY id"
+    assert session.sql(query).collect().column(0).to_pylist() == ["r0", "r2"]
+    assert _kept(session) == ["r0", "r2", "r3"]
+
+
+def test_a_database_query_rejects_a_changed_column_type(session, database):
+    connection, source = database
+    connection.execute("CREATE TABLE feedback (id INTEGER)")
+    connection.execute("INSERT INTO feedback VALUES (1)")
+    session.register("reviews", source)
+    connection.execute("DROP TABLE feedback")
+    connection.execute("CREATE TABLE feedback (id TEXT)")
+    connection.execute("INSERT INTO feedback VALUES ('r0')")
+    with pytest.raises(RuntimeError, match="schema changed"):
+        session.sql("SELECT id FROM reviews").collect()
+
+
+def test_an_odbc_read_error_cannot_drop_rows_from_a_count(session, tmp_path):
+    path = tmp_path / "reviews.db"
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        connection.execute("CREATE TABLE feedback (id INTEGER, body TEXT)")
+        connection.execute("INSERT INTO feedback VALUES (?, ?)", (2**40, "x" * 2**20))
+        session.register("reviews", _sqlite_odbc(path))
+        ids = session.sql("SELECT id FROM reviews").collect()
+        assert ids.column(0).to_pylist() == [2**40]
+        with pytest.raises(RuntimeError, match="truncation"):
+            session.sql("SELECT COUNT(body) FROM reviews").collect()
+
+
+def test_an_invalid_adbc_uri_keeps_the_password_out_of_the_error(session):
+    with pytest.raises(ValueError, match="ADBC URI") as error:
+        session.register("reviews", quail.ADBC("password=secret", table="feedback"))
+    assert "secret" not in str(error.value)
 
 
 @pytest.mark.parametrize("file_format", ["parquet", "json", "csv"])

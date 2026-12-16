@@ -14,6 +14,12 @@ Use Quail to run AI functions in SQL when any of the following is true:
 - You want open models. [Models and GPUs](/docs/user-guide/models) lists
   the models Quail runs.
 
+## Start with a database table
+
+Use [ADBC or ODBC](/docs/user-guide/databases) to read reviews from
+ClickHouse, DuckDB, PostgreSQL, or SQLite. Use `AI.IF` to find refund
+requests in the reviews.
+
 ## Start with an Iceberg table
 
 The easiest way to start is to read a table that your warehouse stores
