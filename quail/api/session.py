@@ -11,7 +11,7 @@ from quail.api.config import EngineConfig, resolve_model
 from quail.api.context import as_provider, register_provider
 from quail.api.query import QueryLike
 from quail.builtins import built_in_registry
-from quail.catalog import ArrowDatasetProvider, Catalog
+from quail.catalog import ADBC, ODBC, ArrowDatasetProvider, Catalog
 from quail.common.expressions import CompileError
 from quail.common.tokens import Tokenizer
 from quail.extensions import ExtensionRegistry
@@ -100,16 +100,19 @@ class Session:
             name: The table's name in SQL.
             table: A ``TableProvider``, such as ``DocumentProvider``
                 returns; a pyarrow Table, Dataset, or RecordBatchReader;
-                any object with ``__arrow_c_stream__``; or a
+                any object with ``__arrow_c_stream__``; a
                 datafusion-python table, any object with
-                ``__datafusion_table_provider__``.
+                ``__datafusion_table_provider__``; or a database table,
+                ``quail.ADBC`` or ``quail.ODBC``.
             id_col: The column that identifies each row of a table that
                 is not a ``TableProvider``; Quail numbers the rows
                 without one.
 
-        A remote session uploads the table's rows to the server.
+        Each query reads a database table's current rows. A remote
+        session uploads the table's rows to the server.
         """
-        if hasattr(table, "__datafusion_table_provider__"):
+        if (isinstance(table, ADBC | ODBC)
+                or hasattr(table, "__datafusion_table_provider__")):
             if self._remote is None:
                 self.datafusion.register_foreign(name, table)
                 return

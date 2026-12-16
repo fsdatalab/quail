@@ -46,6 +46,39 @@ session.sql("CREATE VIEW long_reviews AS "
 session.sql("SELECT COUNT(*) FROM long_reviews").run()
 ```
 
+## Read a database table
+
+`quail.ADBC` and `quail.ODBC` each name a table in another database, such as
+PostgreSQL or Snowflake:
+
+```python
+session.register("reviews", quail.ADBC(
+    driver="postgresql",
+    uri="postgresql://localhost:5432/shop",
+    table="public.reviews",
+))
+session.register("tickets", quail.ODBC(
+    connection_string="Driver={PostgreSQL Unicode};Server=localhost;Database=shop",
+    table="public.tickets",
+))
+```
+
+Each query reads the table's current rows. DataFusion sends the database one
+`SELECT` with only the columns the query reads and the filters on them, so
+the database returns only the rows the AI functions need.
+
+`quail.ADBC` takes the same `driver`, `uri`, and `db_kwargs` as `connect` in
+the [ADBC Python driver manager](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html).
+`driver` is the name of an
+[installed ADBC driver](https://arrow.apache.org/adbc/current/format/driver_manifests.html),
+or the path of the driver's shared library. `quail.ODBC` takes an ODBC
+connection string, as `pyodbc.connect` does. Quail includes both driver
+managers; install the driver for your database.
+
+The ODBC table reads its columns with `SELECT * FROM table LIMIT 1`, so a
+database without `LIMIT`, such as SQL Server, fails at `register`. A session
+with an `endpoint` uploads the table's rows once, at `register`.
+
 ## Run a query
 
 For example, the program below registers two reviews and returns each

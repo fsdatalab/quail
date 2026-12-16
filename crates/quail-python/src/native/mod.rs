@@ -1,5 +1,6 @@
 mod budgets;
 mod cost;
+mod database;
 mod graph;
 mod physical;
 mod workers;
@@ -122,6 +123,13 @@ impl DataFusionContext {
     ) -> PyResult<()> {
         use datafusion_ffi::table_provider::FFI_TableProvider;
 
+        if let Ok(database) = table.extract::<database::DatabaseTable>() {
+            let provider = (slf.py())
+                .detach(|| quail::runtime()?.block_on(database.provider()))
+                .map_err(python_error)?;
+            return quail::register_table(&slf.borrow().context, name, provider)
+                .map_err(python_error);
+        }
         let method = table.getattr("__datafusion_table_provider__")?;
         let capsule = match method.call1((slf,)) {
             Ok(capsule) => capsule,

@@ -54,6 +54,38 @@ class TableProvider(Protocol):
     def scan(self, request: ScanRequest) -> pa.RecordBatchReader: ...
 
 
+@dataclass(frozen=True, kw_only=True)
+class ADBC:
+    """A table DataFusion reads from a database through an ADBC driver.
+
+    Args:
+        driver: The driver's name, such as ``postgresql``, or the path
+            of its shared library.
+        table: The table's name in the database.
+        uri: The database's address, as the driver reads it.
+        db_kwargs: The driver's other database options.
+    """
+
+    driver: str
+    table: str
+    uri: str | None = field(default=None, repr=False)
+    db_kwargs: dict[str, str] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ODBC:
+    """A table DataFusion reads from a database through an ODBC driver.
+
+    Args:
+        connection_string: The ODBC connection string, such as
+            ``Driver={PostgreSQL Unicode};Server=localhost;Database=shop``.
+        table: The table's name in the database.
+    """
+
+    connection_string: str = field(repr=False)
+    table: str
+
+
 def _check_request(schema: pa.Schema, request: ScanRequest) -> None:
     missing = [name for name in request.columns
                if name not in schema.names]

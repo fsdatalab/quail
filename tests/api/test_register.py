@@ -1,9 +1,12 @@
 """Session.register takes each kind of table, and the file loaders read files."""
 
+from contextlib import closing
+
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
+from helpers.databases import SQLITE_ODBC, adbc_table, odbc_table, sqlite_reviews
 from helpers.oracle import Oracle, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER
 
@@ -55,6 +58,22 @@ def test_a_file_loader_registers_files_that_datafusion_reads(session, tmp_path,
                                               for row in REVIEWS.to_pylist()))
     getattr(session, f"register_{file_format}")("reviews", str(path), id_col="id")
     assert _kept(session) == ["r0", "r2", "r3"]
+
+
+@pytest.mark.parametrize("database_table", [
+    adbc_table,
+    pytest.param(odbc_table, marks=pytest.mark.skipif(
+        not SQLITE_ODBC, reason="the SQLite ODBC driver is not installed")),
+], ids=["adbc", "odbc"])
+def test_a_database_table_answers_each_query_from_its_current_rows(
+        session, tmp_path, database_table):
+    path = tmp_path / "reviews.sqlite"
+    with closing(sqlite_reviews(path, REVIEWS)) as database:
+        session.register("reviews", database_table(path))
+        assert _kept(session) == ["r0", "r2", "r3"]
+        database.execute("DELETE FROM reviews WHERE id = 'r3'")
+        database.commit()
+        assert _kept(session) == ["r0", "r2"]
 
 
 def test_from_dataset_and_from_hf_validate_and_scan_through_session(

@@ -36,6 +36,8 @@ dev = [
     "boto3==1.43.89",
     # a datafusion-python table, which Session.register reads through FFI
     "datafusion==55.0.0",
+    # the SQLite driver the tests read a database table through
+    "adbc-driver-sqlite==1.13.0",
     "matplotlib==3.11.1",
     "pytest==9.1.1",
     # the quail-b benchmark; bench/ is its runner for Quail

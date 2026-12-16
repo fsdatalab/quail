@@ -13,6 +13,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.flight as flight
 import pytest
+from helpers.databases import adbc_table, sqlite_reviews
 from helpers.sessions import CONFIG
 
 import quail
@@ -140,6 +141,18 @@ def test_a_session_with_an_endpoint_uploads_a_table_without_an_id_column(tmp_pat
     with serving(tmp_path) as client, quail.Session(
             CONFIG, endpoint=client.endpoint) as session:
         session.register("notes", REVIEWS)
+        query = session.sql(QUERY.replace("reviews", "notes"))
+        assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+
+
+def test_a_session_with_an_endpoint_uploads_a_database_tables_rows(tmp_path):
+    path = tmp_path / "reviews.sqlite"
+    with serving(tmp_path) as client, quail.Session(
+            CONFIG, endpoint=client.endpoint) as session, contextlib.closing(
+            sqlite_reviews(path, REVIEWS)) as database:
+        session.register("notes", adbc_table(path))
+        database.execute("DELETE FROM reviews")
+        database.commit()
         query = session.sql(QUERY.replace("reviews", "notes"))
         assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
 

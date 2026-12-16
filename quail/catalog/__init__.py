@@ -1,7 +1,9 @@
 """Registered tables and their providers."""
 
 from .providers import (
+    ADBC,
     INPUT_SEPARATOR,
+    ODBC,
     ArrowDatasetProvider,
     Catalog,
     DocumentProvider,
@@ -14,7 +16,9 @@ from .providers import (
 )
 
 __all__ = [
+    "ADBC",
     "INPUT_SEPARATOR",
+    "ODBC",
     "ArrowDatasetProvider",
     "Catalog",
     "DocumentProvider",
