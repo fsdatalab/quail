@@ -1,4 +1,4 @@
-"""Quail: a declarative query engine for AI_FILTER and AI_JOIN."""
+"""Quail: AI functions in SQL on DataFusion, with the model's work on GPU workers."""
 
 import _quail_native
 

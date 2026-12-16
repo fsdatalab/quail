@@ -1,7 +1,7 @@
 [project]
 name = "quail-engine"
 dynamic = ["version"]
-description = "Quail: a declarative query engine for AI.IF and AI_JOIN"
+description = "Quail: AI functions in SQL on DataFusion, with the model's work on GPU workers"
 readme = "README.md"
 license = "MIT"
 # The Modal image and tested vLLM build use Python 3.12
