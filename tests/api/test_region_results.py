@@ -4,10 +4,11 @@ import re
 
 import pyarrow as pa
 import pytest
-from helpers.oracle import Oracle, oracle_executor
+from helpers.oracle import Oracle, finish, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER
 
 import quail
+from bench.quailb import _submission_to_answer_s
 from quail.api.query import RegionQuery
 
 SINGLE = ("SELECT r.id FROM reviews r "
@@ -16,6 +17,12 @@ CHAIN = ("WITH kept AS (SELECT r.id, r.body FROM reviews r "
          "WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) ORDER BY r.id LIMIT 2) "
          "SELECT r.id FROM kept r WHERE AI_FILTER(PROMPT('q2: {0}', r.body)) "
          "ORDER BY r.id")
+FILTER_THEN_MAP_SQL = (
+    "WITH kept AS (SELECT r.id, r.body FROM reviews r "
+    "WHERE AI.IF(PROMPT('keep {0}', r.body)) ORDER BY r.id LIMIT 2) "
+    "SELECT id, AI.MAP(body, 'Name the color.', 16) AS color FROM kept "
+    "ORDER BY id"
+)
 
 
 @pytest.fixture
@@ -145,3 +152,74 @@ def test_analyze_labels_an_unexecuted_region_and_refuses_an_unknown_one(
     monkeypatch.setattr(query, "run", lambda: result)
     with pytest.raises(RuntimeError, match="do not match the query"):
         query.explain(analyze=True)
+
+
+def test_a_multi_region_query_aggregates_report_metrics_at_the_top_level(session):
+    query = session.sql(FILTER_THEN_MAP_SQL, dialect="bq")
+    assert query.num_regions == 2
+    oracle = Oracle(
+        filters=lambda *_: True,
+        maps=lambda spec, document: f"blue {document}",
+    )
+
+    result = finish(query, oracle)
+    assert result.to_rows() == [("r0", "blue 0"), ("r1", "blue 1")]
+    regions = result.report["regions"]
+    assert len(regions) == 2
+    assert result.report["fresh_tokens"] == sum(r["fresh_tokens"] for r in regions)
+    assert isinstance(result.report["fresh_tokens"], int)
+    assert result.report["fresh_tokens"] > 0
+    assert result.report["cached_tokens"] == sum(r["cached_tokens"] for r in regions)
+    assert isinstance(result.report["cached_tokens"], int)
+    assert result.report["usd_per_query"] == pytest.approx(
+        sum(r["usd_per_query"] for r in regions))
+    assert result.report["usd_per_query"] > 0
+    assert result.report["model_wall_s"] == pytest.approx(
+        sum(r["model_wall_s"] for r in regions))
+    assert result.report["planning_s"] == pytest.approx(
+        sum(r["planning_s"] for r in regions))
+    assert result.report["input_ready_s"] == pytest.approx(
+        sum(r["input_ready_s"] for r in regions))
+    assert result.report["physical_prepare_s"] == pytest.approx(
+        sum(r["physical_prepare_s"] for r in regions))
+    assert result.report["finish_s"] == pytest.approx(
+        sum(r["finish_s"] for r in regions))
+    assert result.report["worker_total_s"] == pytest.approx(
+        sum(r["worker_total_s"] for r in regions))
+    assert result.report["evaluated_documents"] == sum(
+        r["evaluated_documents"] for r in regions)
+    assert result.report["datafusion_s"] >= 0
+    assert result.report["wall_s"] > 0
+    runtime_s = _submission_to_answer_s(
+        "quail", result.report, frontend_s=0.0, answer_prepare_s=0.0)
+    assert runtime_s >= result.report["model_wall_s"]
+
+    stage_metrics = iter([
+        {"wall_s": 1.25, "fresh_tokens": 300, "cached_tokens": 40,
+         "usd_per_query": 0.002},
+        {"wall_s": 0.75, "fresh_tokens": 150, "cached_tokens": 20,
+         "usd_per_query": 0.001},
+    ])
+    execute = oracle_executor(oracle)
+
+    def executor(request):
+        response = execute(request)
+        response.metrics.update(next(stage_metrics))
+        return response
+
+    staged = query.run(physical_executor=executor)
+    staged_regions = staged.report["regions"]
+    assert len(staged_regions) == 2
+    assert staged.report["fresh_tokens"] == 450
+    assert staged.report["cached_tokens"] == 60
+    assert staged.report["model_wall_s"] == pytest.approx(2.0)
+    assert staged.report["usd_per_query"] == pytest.approx(0.003)
+    assert staged.report["finish_s"] == pytest.approx(
+        sum(r["finish_s"] for r in staged_regions))
+    assert staged.report["planning_s"] == pytest.approx(
+        sum(r["planning_s"] for r in staged_regions))
+    assert staged.report["datafusion_s"] >= 0
+    assert staged.report["wall_s"] > 0
+
+    plain = session.sql("SELECT r.id FROM reviews r ORDER BY r.id").run()
+    assert plain.report == {}
