@@ -12,20 +12,18 @@ name = "quail_python"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+adbc_core = "0.25"
+adbc_driver_manager = "0.25"
+arrow-odbc = "25.3"
+datafusion-table-providers-adbc = { version = "0.15.1", default-features = false }
+datafusion-table-providers-common = "0.15.1"
+datafusion-table-providers-odbc = { version = "0.15.1", default-features = false }
+odbc-sys = { version = "0.31", features = ["vendored-unix-odbc"] }
 async-trait = "0.1"
 futures = "0.3"
 datafusion = { version = "55.2.0", default-features = false, features = ["sql", "nested_expressions", "parquet"] }
 # tables from other DataFusion builds, such as datafusion-python's
 datafusion-ffi = "55.2.0"
-# quail.ADBC and quail.ODBC: tables DataFusion reads from another database
-datafusion-table-providers-adbc = { version = "0.15.1", default-features = false }
-datafusion-table-providers-odbc = { version = "0.15.1", default-features = false }
-# loads the driver a quail.ADBC names
-adbc_core = "0.25"
-adbc_driver_manager = "0.25"
-# builds the unixODBC driver manager into the module, so importing
-# Quail needs no libodbc
-odbc-api = { version = "29", features = ["vendored-unix-odbc"] }
 # the Arrow C stream interface, to share buffers with pyarrow
 arrow = { version = "59.3.2", default-features = false, features = ["ffi", "ipc"] }
 # a Rust program links libpython and starts the interpreter; maturin sets

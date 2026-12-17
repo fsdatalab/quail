@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -12,6 +13,36 @@ import pyarrow as pa
 from quail.common.expressions import CompileError
 
 INPUT_SEPARATOR = "@"
+
+
+@dataclass(frozen=True)
+class ADBC:
+    """An external table read through an ADBC driver.
+
+    The URI selects the driver unless you pass a driver name or library path.
+    """
+
+    uri: str = field(repr=False)
+    table: str
+    driver: str | None = None
+
+    def __post_init__(self):
+        if "\x00" in self.uri or "\x00" in (self.driver or "") or "\x00" in self.table:
+            raise ValueError("ADBC settings cannot contain a null byte")
+        if self.driver is None and not re.match(r"[a-zA-Z][a-zA-Z0-9+._-]*:", self.uri):
+            raise ValueError("Pass an ADBC URI or specify the driver for a file path")
+
+
+@dataclass(frozen=True)
+class ODBC:
+    """An external table read through an ODBC connection string."""
+
+    connection_string: str = field(repr=False)
+    table: str
+
+    def __post_init__(self):
+        if "\x00" in self.connection_string or "\x00" in self.table:
+            raise ValueError("ODBC settings cannot contain a null byte")
 
 
 def table_name(provider: str) -> str:
@@ -52,38 +83,6 @@ class TableProvider(Protocol):
     def statistics(self) -> TableStatistics: ...
 
     def scan(self, request: ScanRequest) -> pa.RecordBatchReader: ...
-
-
-@dataclass(frozen=True, kw_only=True)
-class ADBC:
-    """A table DataFusion reads from a database through an ADBC driver.
-
-    Args:
-        driver: The driver's name, such as ``postgresql``, or the path
-            of its shared library.
-        table: The table's name in the database.
-        uri: The database's address, as the driver reads it.
-        db_kwargs: The driver's other database options.
-    """
-
-    driver: str
-    table: str
-    uri: str | None = field(default=None, repr=False)
-    db_kwargs: dict[str, str] = field(default_factory=dict, repr=False)
-
-
-@dataclass(frozen=True, kw_only=True)
-class ODBC:
-    """A table DataFusion reads from a database through an ODBC driver.
-
-    Args:
-        connection_string: The ODBC connection string, such as
-            ``Driver={PostgreSQL Unicode};Server=localhost;Database=shop``.
-        table: The table's name in the database.
-    """
-
-    connection_string: str = field(repr=False)
-    table: str
 
 
 def _check_request(schema: pa.Schema, request: ScanRequest) -> None:

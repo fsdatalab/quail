@@ -3,6 +3,7 @@
   "pages": [
     "quickstart",
     "sessions",
+    "databases",
     "sql",
     "multimodal-data",
     "results",

@@ -1,12 +1,14 @@
 """Session.register takes each kind of table, and the file loaders read files."""
 
+import sqlite3
 from contextlib import closing
+from importlib.resources import files
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
-from helpers.databases import SQLITE_ODBC, adbc_table, odbc_table, sqlite_reviews
 from helpers.oracle import Oracle, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER
 
@@ -44,6 +46,124 @@ def test_register_takes_an_arrow_object(session, table):
     assert _kept(session) == ["r0", "r2", "r3"]
 
 
+def _sqlite_odbc(path, table="feedback"):
+    library = Path("/opt/homebrew/lib/libsqlite3odbc.dylib")
+    if not library.exists():
+        library = next(Path("/usr/lib").glob("*/odbc/libsqlite3odbc.so"), None)
+    if not library:
+        pytest.skip("install the SQLite ODBC driver")
+    return quail.ODBC(f"Driver={library};Database={path};BigInt=1", table=table)
+
+
+@pytest.fixture(params=["adbc", "odbc"])
+def database(request, tmp_path):
+    path = tmp_path / "reviews.db"
+    if request.param == "adbc":
+        library = files("adbc_driver_sqlite") / "libadbc_driver_sqlite.so"
+        source = quail.ADBC(str(path), table="feedback", driver=str(library))
+    else:
+        source = _sqlite_odbc(path)
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        yield connection, source
+
+
+def test_a_database_table_reads_current_rows_for_each_query(session, database):
+    connection, source = database
+    connection.execute("CREATE TABLE feedback (id TEXT PRIMARY KEY, body TEXT)")
+    connection.execute("INSERT INTO feedback VALUES ('r0', 'good ending')")
+    session.register("reviews", source, id_col="id")
+    query = "SELECT id FROM reviews WHERE body LIKE '%ending' ORDER BY id"
+    assert session.sql(query).collect().column(0).to_pylist() == ["r0"]
+    connection.executemany(
+        "INSERT INTO feedback VALUES (:id, :body)", REVIEWS.slice(1).to_pylist())
+    assert session.sql(query).collect().column(0).to_pylist() == ["r0", "r3"]
+    count = session.sql("SELECT COUNT(*) FROM reviews").collect()
+    assert count.column(0).to_pylist() == [4]
+    query = "SELECT id FROM reviews WHERE body LIKE 'G%'"
+    assert session.sql(query).collect().num_rows == 0
+    query = "SELECT id FROM reviews WHERE body ILIKE 'G%' ORDER BY id"
+    assert session.sql(query).collect().column(0).to_pylist() == ["r0", "r2"]
+    assert _kept(session) == ["r0", "r2", "r3"]
+
+
+def test_a_database_query_rejects_a_changed_column_type(session, database):
+    connection, source = database
+    connection.execute("CREATE TABLE feedback (id INTEGER)")
+    connection.execute("INSERT INTO feedback VALUES (1)")
+    session.register("reviews", source)
+    connection.execute("DROP TABLE feedback")
+    connection.execute("CREATE TABLE feedback (id TEXT)")
+    connection.execute("INSERT INTO feedback VALUES ('r0')")
+    with pytest.raises(RuntimeError, match="schema changed"):
+        session.sql("SELECT id FROM reviews").collect()
+
+
+@pytest.mark.parametrize("read_first", [False, True])
+def test_closing_a_database_stream_releases_the_workers(session, database, read_first):
+    connection, source = database
+    connection.execute("CREATE TABLE feedback (id TEXT, body TEXT)")
+    connection.executemany(
+        "INSERT INTO feedback VALUES (:id, :body)", REVIEWS.to_pylist())
+    session.register("reviews", source, id_col="id")
+    workers = oracle_executor(Oracle(filters={"r": {"q1:": [1, 0, 1, 1]}}))
+    query = session.sql(QUERY)
+    stream = query.execute_stream(batch_rows=1, physical_executor=workers)
+    with closing(stream) as reader:
+        if read_first:
+            assert next(reader).column(0).to_pylist() == ["r0"]
+    assert workers._workers is None
+
+
+def test_odbc_reads_blobs_from_a_table_named_order(session, tmp_path):
+    path = tmp_path / "reviews.db"
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        connection.execute('CREATE TABLE "order" (id INTEGER, data BLOB)')
+        connection.executemany('INSERT INTO "order" VALUES (?, ?)',
+                               [(1, b"ab"), (2, None), (3, b"\x00")])
+        session.register("files", _sqlite_odbc(path, 'main."order"'))
+        data = session.sql("SELECT data FROM files ORDER BY id").collect()
+        assert data.column(0).to_pylist() == [b"ab", None, b"\x00"]
+
+
+def test_an_odbc_read_error_cannot_drop_rows_from_a_count(session, tmp_path):
+    path = tmp_path / "reviews.db"
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        connection.execute("CREATE TABLE feedback (id INTEGER, body TEXT)")
+        connection.execute("INSERT INTO feedback VALUES (?, ?)", (2**40, "x" * 2**20))
+        session.register("reviews", _sqlite_odbc(path))
+        ids = session.sql("SELECT id FROM reviews").collect()
+        assert ids.column(0).to_pylist() == [2**40]
+        with pytest.raises(RuntimeError, match="truncation"):
+            session.sql("SELECT COUNT(body) FROM reviews").collect()
+
+
+def test_an_invalid_adbc_uri_keeps_the_password_out_of_the_error(session):
+    with pytest.raises(ValueError, match="ADBC URI") as error:
+        session.register("reviews", quail.ADBC("password=secret", table="feedback"))
+    assert "secret" not in str(error.value)
+
+
+def test_a_connection_error_keeps_credentials_out_of_the_message(session, tmp_path):
+    profile = tmp_path / "shop.toml"
+    profile.write_text('profile_version = 1\ndriver = "sqlite"\n'
+                       '[Options]\npassword = "secret\n')
+    library = files("adbc_driver_sqlite") / "libadbc_driver_sqlite.so"
+    for source in (
+        quail.ADBC(f"profile://{profile}", table="feedback"),
+        quail.ADBC(f"file:{tmp_path}/x?mode=bad&password=secret",
+                   table="feedback", driver=str(library)),
+        quail.ODBC("Driver={Missing;PWD=secret", table="feedback"),
+    ):
+        with pytest.raises(RuntimeError, match="Cannot open") as error:
+            session.register("reviews", source)
+        assert "secret" not in str(error.value)
+
+
+def test_a_null_byte_cannot_shorten_an_odbc_database_path(session, tmp_path):
+    with pytest.raises(ValueError, match="null byte"):
+        session.register("reviews", _sqlite_odbc(f"{tmp_path}/shop.db\x00other"))
+
+
 @pytest.mark.parametrize("file_format", ["parquet", "json", "csv"])
 def test_a_file_loader_registers_files_that_datafusion_reads(session, tmp_path,
                                                              file_format):
@@ -58,22 +178,6 @@ def test_a_file_loader_registers_files_that_datafusion_reads(session, tmp_path,
                                               for row in REVIEWS.to_pylist()))
     getattr(session, f"register_{file_format}")("reviews", str(path), id_col="id")
     assert _kept(session) == ["r0", "r2", "r3"]
-
-
-@pytest.mark.parametrize("database_table", [
-    adbc_table,
-    pytest.param(odbc_table, marks=pytest.mark.skipif(
-        not SQLITE_ODBC, reason="the SQLite ODBC driver is not installed")),
-], ids=["adbc", "odbc"])
-def test_a_database_table_answers_each_query_from_its_current_rows(
-        session, tmp_path, database_table):
-    path = tmp_path / "reviews.sqlite"
-    with closing(sqlite_reviews(path, REVIEWS)) as database:
-        session.register("reviews", database_table(path))
-        assert _kept(session) == ["r0", "r2", "r3"]
-        database.execute("DELETE FROM reviews WHERE id = 'r3'")
-        database.commit()
-        assert _kept(session) == ["r0", "r2"]
 
 
 def test_from_dataset_and_from_hf_validate_and_scan_through_session(

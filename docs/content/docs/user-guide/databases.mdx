@@ -1,0 +1,230 @@
+---
+title: Querying databases
+description: Read reviews from ClickHouse, DuckDB, PostgreSQL, or SQLite and use AI.IF to find refund requests.
+---
+
+Use `session.register` to query a database table from Quail. The examples
+read three reviews from your database and use [`AI.IF`](#find-refund-requests)
+to find refund requests.
+
+Start with [Arrow Database Connectivity (ADBC)](https://arrow.apache.org/adbc/current/)
+for [ClickHouse](#clickhouse), [DuckDB](#duckdb), or [PostgreSQL](#postgresql).
+A driver is a library Quail uses to connect to your database. ADBC drivers
+return data in Apache Arrow format, the format Quail uses to run queries.
+
+Use Open Database Connectivity (ODBC) if you already have an ODBC
+connection or your database lacks an ADBC driver. See the
+[SQLite example](#connect-to-sqlite-with-odbc).
+
+## Create a sample table
+
+Run the SQL for your database to create a `feedback` table with three reviews.
+
+<Tabs items={['ClickHouse', 'Other databases']} groupId="database-table" className="quail-code-tabs">
+<Tab value="ClickHouse">
+
+Use the `default` database in ClickHouse. The `Memory` engine keeps the
+reviews in memory until you restart ClickHouse.
+
+```sql
+CREATE TABLE feedback (id String, rating Int32, body String) ENGINE = Memory;
+
+INSERT INTO feedback VALUES
+    ('r1', 1, 'I want a refund.'),
+    ('r2', 5, 'The ending was excellent.'),
+    ('r3', 2, 'The film was too long.');
+```
+
+</Tab>
+<Tab value="Other databases">
+
+Open your database with one of the following commands. Run the SQL,
+then close the database client.
+
+| Database | Command |
+| --- | --- |
+| DuckDB | `duckdb shop.duckdb` |
+| PostgreSQL | `psql -d shop` |
+| SQLite | `sqlite3 shop.db` |
+
+```sql
+CREATE TABLE feedback (id TEXT, rating INTEGER, body TEXT);
+
+INSERT INTO feedback VALUES
+    ('r1', 1, 'I want a refund.'),
+    ('r2', 5, 'The ending was excellent.'),
+    ('r3', 2, 'The film was too long.');
+```
+
+</Tab>
+</Tabs>
+
+## Connect with ADBC
+
+Install [`dbc`](https://docs.columnar.tech/dbc/), a tool for installing
+ADBC drivers, on the computer running Python.
+
+```bash
+uv tool install dbc
+```
+
+### ClickHouse
+
+Use the [ClickHouse ADBC driver](https://adbc-drivers.org/drivers/clickhouse/)
+for `String` columns. We tested `SELECT * FROM reviews` on ClickHouse
+26.5.7.64. Quail read all three reviews with the ADBC driver 0.1.2.
+The ODBC driver 1.7.0 omitted the maximum size of each `String` column,
+so Quail could not read the reviews.
+
+```bash
+dbc install --level user clickhouse
+```
+
+Save your ClickHouse HTTP or HTTPS address, username, and password in
+`shop.toml`. ADBC calls the file a connection profile. Keep the file
+outside version control.
+
+```toml title="shop.toml"
+profile_version = 1
+driver = "clickhouse"
+
+[Options]
+uri = "http://localhost:8123/"
+username = "default"
+password = "your-password"
+```
+
+Run Python from the directory containing `shop.toml`.
+
+```python
+import quail
+
+source = quail.ADBC("profile://shop.toml", table="feedback")
+```
+
+The ClickHouse ADBC driver 0.1.2 returns `Date` values as dates and
+`DateTime` values as seconds since the start of 1970 in UTC.
+
+### DuckDB
+
+Install the [DuckDB ADBC driver](https://arrow.apache.org/adbc/current/driver/duckdb.html).
+
+```bash
+dbc install --level user duckdb
+```
+
+Pass the database file path and set `driver="duckdb"`.
+
+```python
+import quail
+
+source = quail.ADBC("shop.duckdb", table="feedback", driver="duckdb")
+```
+
+### PostgreSQL
+
+Install the [PostgreSQL ADBC driver](https://arrow.apache.org/adbc/current/driver/postgresql.html).
+Set `DATABASE_URL` to your PostgreSQL connection URL.
+
+```bash
+dbc install --level user postgresql
+export DATABASE_URL="postgresql://localhost:5432/shop"
+```
+
+Quail finds the driver from the `postgresql://` prefix.
+
+```python
+import os
+
+import quail
+
+source = quail.ADBC(os.environ["DATABASE_URL"], table="feedback")
+```
+
+Use the exact table name, including capital letters.
+Pass `table="sales.Reviews"` to read `"sales"."Reviews"`.
+
+The PostgreSQL ADBC driver 1.13.0 returns `NUMERIC` columns as text.
+Cast a price to a decimal before comparing prices or adding them up.
+Use `SUM(CAST(price AS DECIMAL(18, 2)))` for a `NUMERIC(18, 2)` column.
+
+## Connect to SQLite with ODBC
+
+Install the SQLite ODBC driver and set `SQLITE_ODBC_DRIVER` to the
+path of the driver library.
+
+<Tabs items={['Ubuntu', 'macOS']} groupId="odbc-platform" className="quail-code-tabs">
+<Tab value="ubuntu">
+
+```bash
+sudo apt install libsqliteodbc
+export SQLITE_ODBC_DRIVER="$(dpkg -L libsqliteodbc | grep '/libsqlite3odbc.so$')"
+```
+
+</Tab>
+<Tab value="macos">
+
+```bash
+brew install sqliteodbc
+export SQLITE_ODBC_DRIVER="$(brew --prefix sqliteodbc)/lib/libsqlite3odbc.dylib"
+```
+
+</Tab>
+</Tabs>
+
+The ODBC connection string names the driver library and the database file.
+Set `BigInt=1` to preserve 64-bit integers in SQLite.
+
+```python
+import os
+
+import quail
+
+driver = os.environ["SQLITE_ODBC_DRIVER"]
+source = quail.ODBC(f"Driver={driver};Database=shop.db;BigInt=1", table="feedback")
+```
+
+A data source name (DSN) identifies saved ODBC connection settings.
+Use `quail.ODBC("DSN=shop", table="feedback")` for a DSN named `shop`.
+
+Keep each SQLite column consistent with its declared type. The SQLite
+ODBC driver 0.99991 can return `NULL` for text in an integer column.
+It also drops fractional seconds from timestamps and stops reading text
+at the first null byte. Use the SQLite ADBC driver to preserve both.
+
+## Find refund requests
+
+Continue in the Python program where you set `source`. Choose a
+[model and GPU](/docs/user-guide/models) for the session.
+Register `feedback` as `reviews` in Quail. The `id` column identifies
+each review.
+
+```python
+config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
+
+with quail.Session(config=config) as session:
+    session.register("reviews", source, id_col="id")
+    rows = session.sql("""
+        SELECT r.id
+        FROM reviews r
+        WHERE r.rating <= 2
+          AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
+        ORDER BY r.id
+    """).collect()
+    print(rows.column(0).to_pylist())
+```
+
+The rating filter keeps `r1` and `r3`. [`AI.IF`](/docs/user-guide/sql/ai-functions)
+asks the model whether each reviewer wants a refund. Only `r1` asks for
+one, so the expected output is `['r1']`.
+
+## When Quail reads the rows
+
+A local session reads the column names and types at registration. Each
+query reads the current rows. Quail asks the database for the columns
+the query needs and applies SQL filters locally.
+
+A [remote session](/docs/user-guide/server) reads the whole table on the
+client and uploads the rows to Quail Server at registration. Later queries
+use the uploaded rows. The client releases its copy after the upload.
+The database credentials stay on the client.
