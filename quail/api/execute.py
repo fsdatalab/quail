@@ -305,27 +305,30 @@ def stream_query(query, physical_executor=None, batch_rows: int = 65_536,
     from quail.api.compile import DATAFUSION_DIALECTS, compile_message
     from quail.api.context import SessionContext
 
-    session = query.session
-    workers = _start_workers(session, physical_executor)
-    with contextlib.ExitStack() as stack:
-        if physical_executor is not None:
-            stack.callback(physical_executor.close)
-        context = SessionContext(session, order=query.order, workers=workers)
-        try:
-            rows = context._native.sql_stream(
-                query.text, DATAFUSION_DIALECTS[query.dialect])
-        except RuntimeError as error:
-            raise RuntimeError(compile_message(error, query.text)) from None
-        schema = rows.schema
-        closing = stack.pop_all()
-
     def batches():
-        with closing:
+        session = query.session
+        workers = _start_workers(session, physical_executor)
+        with contextlib.ExitStack() as stack:
+            if physical_executor is not None:
+                stack.callback(physical_executor.close)
+            context = SessionContext(session, order=query.order, workers=workers)
+            try:
+                rows = context._native.sql_stream(
+                    query.text, DATAFUSION_DIALECTS[query.dialect])
+            except RuntimeError as error:
+                raise RuntimeError(compile_message(error, query.text)) from None
+            yield rows.schema
             yield from limited_batches(
                 (batch for table in rows for batch in table.to_batches()),
                 batch_rows, limit)
 
-    return pa.RecordBatchReader.from_batches(schema, batches())
+    stream = batches()
+    try:
+        reader = pa.RecordBatchReader.from_batches(next(stream), stream)
+        return pa.RecordBatchReader.from_stream(reader)
+    except BaseException:
+        stream.close()
+        raise
 
 
 def _query_result(query, context, table, whole, started, results, region_tables,
