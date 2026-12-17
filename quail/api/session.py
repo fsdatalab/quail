@@ -137,22 +137,21 @@ class Session:
             raise
 
     def attach(self, name: str, database: ADBC | ODBC) -> None:
-        """Attach a database, so SQL reads any of its tables.
+        """Attach a database to a local session.
 
-        SQL names a table as ``name.schema.table``, such as
-        ``shop.public.reviews``. Each query reads the table's current
-        columns and rows.
+        Use ``shop.reviews`` for the default schema or ``shop.sales.reviews``
+        for the ``sales`` schema. Quail opens each table when a query names it.
 
         Args:
             name: The database's name in SQL.
             database: A ``quail.ADBC`` or ``quail.ODBC`` without ``table``.
 
         Raises:
-            ValueError: ``database`` names a table, or the session has
-                an endpoint; a remote session registers each table.
+            ValueError: ``database`` names a table or the session has an
+                endpoint. Use ``register`` for either case.
         """
         if database.table is not None:
-            raise ValueError("attach reads every table: omit table=")
+            raise ValueError("To attach a database, omit table=")
         if self._remote is not None:
             raise ValueError(
                 "a remote session cannot attach a database; register each table")

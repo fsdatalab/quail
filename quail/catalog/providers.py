@@ -18,15 +18,11 @@ INPUT_SEPARATOR = "@"
 class ADBC:
     """A database, or one of its tables, read through an ADBC driver.
 
-    ``uri``, ``driver``, and ``db_kwargs`` are the arguments of
-    ``adbc_driver_manager.dbapi.connect``.
-
     Args:
-        table: One table's name in the database, such as
-            ``sales.reviews``, for ``Session.register``. Omit it for
-            ``Session.attach``, which reads every table.
-        uri: The database's address. Its scheme names the driver
-            unless ``driver`` does.
+        table: The table to register, such as ``sales.reviews``.
+            Omit ``table`` for ``Session.attach``.
+        uri: The database address or a connection profile such as
+            ``profile://shop.toml``.
         driver: The driver's name, or the path of its shared library.
         db_kwargs: The driver's other options, such as ``username``.
 
@@ -54,9 +50,8 @@ class ODBC:
     Args:
         connection_string: The ODBC connection string, as
             ``pyodbc.connect`` takes it.
-        table: One table's name in the database, such as
-            ``sales.reviews``, for ``Session.register``. Omit it for
-            ``Session.attach``, which reads every table.
+        table: The table to register, such as ``sales.reviews``.
+            Omit ``table`` for ``Session.attach``.
     """
 
     connection_string: str = field(repr=False)

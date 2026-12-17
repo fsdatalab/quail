@@ -1,131 +1,228 @@
 ---
 title: Querying databases
-description: Attach a database through its ADBC or ODBC driver, then run AI functions on any of its tables.
+description: Attach a database to Quail, join two tables, and use AI.IF to find refund requests.
 ---
 
-Quail reads a database through a driver, a library for connecting to the
-database. The steps are the same for every database:
+Attach a database once with `session.attach`, then use its tables in SQL.
+Quail opens each table when a query names it. Use
+[`session.register`](#register-a-single-table) for a remote session.
 
-1. Install the driver.
-2. Attach the database with the settings the driver documents.
-3. Name any table in SQL.
+## Query a database
 
-## Install the driver
+Find refund requests in reviews with a rating of 2 or lower.
+Join `reviews` with `products` to get the product name for each request.
 
-Arrow Database Connectivity (ADBC) drivers return Arrow data.
-[`dbc`](https://docs.columnar.tech/dbc/) is a tool for installing ADBC
-drivers, and `dbc search` lists the drivers it installs, such as
-`postgresql`, `snowflake`, `bigquery`, and `mysql`:
+<details>
+<summary>Create the sample tables</summary>
+
+Run the SQL in an empty PostgreSQL database named `shop`, a SQLite
+file named `shop.db`, or the `default` database in ClickHouse.
+
+<Tabs items={['PostgreSQL, SQLite', 'ClickHouse']} groupId="sample-tables" className="quail-code-tabs">
+<Tab value="PostgreSQL, SQLite">
+
+```sql
+CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE reviews (
+    id TEXT PRIMARY KEY, product_id INTEGER, rating INTEGER, body TEXT
+);
+
+INSERT INTO products VALUES (1, 'Kettle'), (2, 'Toaster');
+INSERT INTO reviews VALUES
+    ('r1', 1, 1, 'It leaks. Can I get a refund?'),
+    ('r2', 2, 2, 'The cord is too short.'),
+    ('r3', 1, 5, 'Boils water in two minutes.');
+```
+
+</Tab>
+<Tab value="clickhouse">
+
+```sql
+CREATE TABLE products (id Int32, name String) ENGINE = Memory;
+CREATE TABLE reviews (
+    id String, product_id Int32, rating Int32, body String
+) ENGINE = Memory;
+
+INSERT INTO products VALUES (1, 'Kettle'), (2, 'Toaster');
+INSERT INTO reviews VALUES
+    ('r1', 1, 1, 'It leaks. Can I get a refund?'),
+    ('r2', 2, 2, 'The cord is too short.'),
+    ('r3', 1, 5, 'Boils water in two minutes.');
+```
+
+</Tab>
+</Tabs>
+
+</details>
+
+Install the [PostgreSQL driver](https://arrow.apache.org/adbc/current/driver/postgresql.html)
+with [`dbc`](https://docs.columnar.tech/dbc/). A driver is a library
+Quail uses to connect to a database.
 
 ```bash
 uv tool install dbc
 dbc install --level user postgresql
 ```
 
-## Attach the database
-
-`quail.ADBC` takes the `driver`, `uri`, and `db_kwargs` of `connect` in the
-[ADBC Python driver manager](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html).
-Copy the three from the driver's documentation. PostgreSQL takes a `uri`:
+Set `uri` to your PostgreSQL address. Choose your
+[model and GPU](/docs/user-guide/models) in `EngineConfig`.
 
 ```python
 import quail
 
+shop = quail.ADBC(driver="postgresql", uri="postgresql://localhost:5432/shop")
 config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
-shop = quail.ADBC(
-    driver="postgresql",
-    uri="postgresql://user:password@localhost:5432/shop",
-)
 
 with quail.Session(config=config) as session:
     session.attach("shop", shop)
-    rows = session.sql("""
-        SELECT r.id
+    refunds = session.sql("""
+        SELECT r.id, p.name
         FROM shop.reviews r
+        JOIN shop.products p ON r.product_id = p.id
         WHERE r.rating <= 2
           AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
     """).collect()
+
+print(refunds.to_pylist())
 ```
 
-Snowflake documents options, which go in `db_kwargs`:
-
-```python
-warehouse = quail.ADBC(
-    driver="snowflake",
-    db_kwargs={
-        "username": "USER",
-        "password": "PASS",
-        "adbc.snowflake.sql.account": "ACCOUNT-IDENT",
-        "adbc.snowflake.sql.db": "SNOWFLAKE_SAMPLE_DATA",
-        "adbc.snowflake.sql.schema": "TPCH_SF1",
-        "adbc.snowflake.sql.warehouse": "MY_WAREHOUSE",
-    },
-)
+```text title="Sample result"
+[{'r.id': 'r1', 'p.name': 'Kettle'}]
 ```
 
-A connection profile keeps the settings out of the program. A profile is a
-file with the driver's name and options, and `uri="profile://shop.toml"`
-reads it:
+The first argument to `session.attach` names the database in SQL.
+`shop.reviews` reads `reviews` in the default schema.
+`shop.sales.reviews` reads it in the `sales` schema.
+Use double quotes to preserve capital letters, as in `shop.sales."Reviews"`.
+
+## Choose between ADBC and ODBC
+
+Prefer [Arrow Database Connectivity (ADBC)](https://arrow.apache.org/adbc/current/)
+when your database has an ADBC driver. The driver returns data in
+Apache Arrow, the format Quail uses to run queries.
+
+Use Open Database Connectivity (ODBC) if you already have an ODBC
+connection or your database lacks an ADBC driver.
+
+## Examples
+
+The following three examples show how to run the same query on
+PostgreSQL, SQLite, and ClickHouse. Replace the `shop = ...` line in
+the [Python program](#query-a-database).
+
+### PostgreSQL
+
+Keep the PostgreSQL address in a connection profile, a file with
+the driver name and connection settings.
 
 ```toml title="shop.toml"
 profile_version = 1
 driver = "postgresql"
 
 [Options]
-uri = "postgresql://user:password@localhost:5432/shop"
+uri = "postgresql://localhost:5432/shop"
 ```
 
-## Name a table
+Run Python from the directory containing `shop.toml`.
 
-| SQL name | Table in the database |
-| --- | --- |
-| `shop.reviews` | `reviews`, in the database's default schema |
-| `shop.sales.reviews` | `reviews`, in the schema `sales` |
-| `shop.sales."Reviews"` | `Reviews`; quote a name with capital letters |
+```python
+shop = quail.ADBC(uri="profile://shop.toml")
+```
 
-Each query reads the table's current columns and rows.
+### SQLite
 
-## Register one table
+Pass the path to your SQLite file. Use `shop.reviews` in SQL.
+The SQLite ADBC driver rejects the schema name in `shop.main.reviews`.
 
-`session.register` gives one table a name in Quail. Pass `table`, and
-`id_col` when a column identifies each row:
+<Tabs items={['ADBC', 'ODBC']} groupId="sqlite-driver" className="quail-code-tabs">
+<Tab value="adbc">
+
+```bash
+dbc install --level user sqlite
+```
+
+```python
+shop = quail.ADBC(driver="sqlite", uri="shop.db")
+```
+
+</Tab>
+<Tab value="odbc">
+
+Install the SQLite ODBC driver and set `SQLITE_ODBC_DRIVER` to the
+path of its library.
+
+```bash title="Ubuntu"
+sudo apt install libsqliteodbc
+export SQLITE_ODBC_DRIVER="$(dpkg -L libsqliteodbc | grep '/libsqlite3odbc.so$')"
+```
+
+```bash title="macOS"
+brew install sqliteodbc
+export SQLITE_ODBC_DRIVER="$(brew --prefix sqliteodbc)/lib/libsqlite3odbc.dylib"
+```
+
+Set `BigInt=1` to read 64-bit integers.
+
+```python
+import os
+
+driver = os.environ["SQLITE_ODBC_DRIVER"]
+shop = quail.ODBC(f"Driver={driver};Database=shop.db;BigInt=1")
+```
+
+</Tab>
+</Tabs>
+
+### ClickHouse
+
+Install the [ClickHouse ADBC driver](https://adbc-drivers.org/drivers/clickhouse/).
+
+```bash
+dbc install --level user clickhouse
+```
+
+Set `uri` to the HTTP address of your ClickHouse server.
+
+```python
+shop = quail.ADBC(driver="clickhouse", uri="http://localhost:8123/")
+```
+
+Pass any other driver options, such as `username` and `password`,
+in the `db_kwargs` dictionary.
+
+## Which parts of a query run in the database?
+
+Quail asks PostgreSQL for the columns the query uses from each table.
+PostgreSQL applies `rating <= 2` and returns two of the three reviews.
+Quail joins the tables and runs `AI.IF` on the two reviews.
+
+Quail can send integer comparisons such as `rating <= 2` and text
+equality tests such as `name = 'Kettle'` to the database. Quail checks
+each filter again because databases can compare text differently.
+
+Quail can send `LIMIT` to an ADBC driver. Quail stops reading from
+an ODBC driver once it has enough rows.
+
+## Register a single table
+
+Use `session.register` to give one table a name in SQL. Pass `table`
+to select the table. The optional `id_col` names the column Quail uses
+to identify each row.
 
 ```python
 reviews = quail.ADBC(
     driver="postgresql",
-    uri="postgresql://user:password@localhost:5432/shop",
-    table="sales.reviews",
+    uri="postgresql://localhost:5432/shop",
+    table="reviews",
 )
-session.register("reviews", reviews, id_col="id")
+with quail.Session(config=config) as session:
+    session.register("feedback", reviews, id_col="id")
+    rows = session.sql("SELECT id, body FROM feedback").collect()
 ```
 
-A remote session, a session with an `endpoint` for
-[Quail Server](/docs/user-guide/server), registers each table. The client
-reads the whole table and uploads the rows once, and the credentials stay
-on the client.
+A local session reads the current rows on each query.
 
-## ODBC
-
-Use Open Database Connectivity (ODBC) for a database without an ADBC
-driver. `quail.ODBC` takes a connection string, as `pyodbc.connect` does,
-and attaches or registers as `quail.ADBC` does:
-
-```python
-session.attach("support", quail.ODBC("DSN=support"))
-```
-
-A data source name (DSN) is a saved set of connection settings. Quail loads
-the driver without a system ODBC installation, so install only the driver
-for your database. Name the driver by the path of its library, in the
-connection string or in the DSN.
-
-## What the database receives
-
-| Part of the query | What the database receives |
-| --- | --- |
-| Columns | Only the columns the query reads. |
-| Filters | A comparison of an integer column with a constant, and an equality test of a text column with a constant. |
-| `LIMIT` | The `LIMIT`, from an ADBC table. An ODBC table sends no `LIMIT`, and Quail stops reading after the last row the query needs. |
-
-Quail applies every filter again to the rows the database returns, so a
-database's rules for comparing text cannot change the result.
+A remote session connects to [Quail Server](/docs/user-guide/server)
+through an `endpoint`. Register each table separately. The client uploads
+the entire table once at registration. Later queries read the uploaded
+rows. Your database credentials stay on the client.
