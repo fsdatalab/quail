@@ -150,6 +150,7 @@ def test_a_remote_session_uploads_the_database_rows_at_registration(
         connection.execute("CREATE TABLE feedback (body TEXT)")
         connection.execute("INSERT INTO feedback VALUES ('good ending')")
         session.register("notes", quail.ADBC(f"sqlite:file:{path}", table="feedback"))
+        assert "notes" not in session.catalog.providers
         connection.execute("DELETE FROM feedback")
         query = session.sql("SELECT body FROM notes")
         assert query.collect().column(0).to_pylist() == ["good ending"]

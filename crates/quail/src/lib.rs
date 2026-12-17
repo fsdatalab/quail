@@ -102,35 +102,28 @@ pub fn register_scanned_table(
     id_column: Option<&str>,
     identity: &str,
 ) -> Result<()> {
-    let table = ScannedTable::with_id_column(context, table, id_column)?;
+    let schema = table.schema();
+    let keys: Vec<usize> = id_column
+        .and_then(|column| schema.index_of(column).ok())
+        .into_iter()
+        .collect();
+    let constraints = if keys.is_empty() {
+        Constraints::default()
+    } else {
+        Constraints::new_unverified(vec![Constraint::PrimaryKey(keys)])
+    };
+    let state = context.state();
+    let state = datafusion::execution::SessionStateBuilder::new()
+        .with_config(state.config().clone())
+        .with_runtime_env(Arc::clone(state.runtime_env()))
+        .with_default_features()
+        .build();
+    let table = ScannedTable::new(table, state, constraints);
     register_table(
         context,
         name,
         Arc::new(IdentifiedTable::new(Arc::new(table), identity)),
     )
-}
-
-impl ScannedTable {
-    pub fn with_id_column(
-        context: &SessionContext,
-        table: Arc<dyn TableProvider>,
-        id_column: Option<&str>,
-    ) -> Result<Self> {
-        let constraints = match id_column {
-            Some(column) => {
-                let index = table.schema().index_of(column)?;
-                Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![index])])
-            }
-            None => Constraints::default(),
-        };
-        let state = context.state();
-        let state = datafusion::execution::SessionStateBuilder::new()
-            .with_config(state.config().clone())
-            .with_runtime_env(Arc::clone(state.runtime_env()))
-            .with_default_features()
-            .build();
-        Ok(Self::new(table, state, constraints))
-    }
 }
 
 impl Session {

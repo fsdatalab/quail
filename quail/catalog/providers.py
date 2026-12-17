@@ -27,6 +27,8 @@ class ADBC:
     driver: str | None = None
 
     def __post_init__(self):
+        if "\x00" in self.uri or "\x00" in (self.driver or "") or "\x00" in self.table:
+            raise ValueError("ADBC settings cannot contain a null byte")
         if self.driver is None and not re.match(r"[a-zA-Z][a-zA-Z0-9+._-]*:", self.uri):
             raise ValueError("Pass an ADBC URI or specify the driver for a file path")
 
@@ -37,6 +39,10 @@ class ODBC:
 
     connection_string: str = field(repr=False)
     table: str
+
+    def __post_init__(self):
+        if "\x00" in self.connection_string or "\x00" in self.table:
+            raise ValueError("ODBC settings cannot contain a null byte")
 
 
 def table_name(provider: str) -> str:

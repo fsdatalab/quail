@@ -119,6 +119,9 @@ class Session:
             if self._remote is None:
                 return
             table = reader.read(name)
+            if database:
+                self._remote.register(name, as_provider(table, id_col))
+                return
         provider = as_provider(table, id_col)
         self.catalog.register(name, provider)
         try:

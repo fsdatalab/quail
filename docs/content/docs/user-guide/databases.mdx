@@ -102,6 +102,9 @@ import quail
 source = quail.ADBC("profile://shop.toml", table="feedback")
 ```
 
+The ClickHouse ADBC driver 0.1.2 returns `Date` values as dates and
+`DateTime` values as seconds since the start of 1970 in UTC.
+
 ### DuckDB
 
 Install the [DuckDB ADBC driver](https://arrow.apache.org/adbc/current/driver/duckdb.html).
@@ -137,6 +140,13 @@ import quail
 
 source = quail.ADBC(os.environ["DATABASE_URL"], table="feedback")
 ```
+
+Use the exact table name, including capital letters.
+Pass `table="sales.Reviews"` to read `"sales"."Reviews"`.
+
+The PostgreSQL ADBC driver 1.13.0 returns `NUMERIC` columns as text.
+Cast a price to a decimal before comparing prices or adding them up.
+Use `SUM(CAST(price AS DECIMAL(18, 2)))` for a `NUMERIC(18, 2)` column.
 
 ## Connect to SQLite with ODBC
 
@@ -177,6 +187,11 @@ source = quail.ODBC(f"Driver={driver};Database=shop.db;BigInt=1", table="feedbac
 A data source name (DSN) identifies saved ODBC connection settings.
 Use `quail.ODBC("DSN=shop", table="feedback")` for a DSN named `shop`.
 
+Keep each SQLite column consistent with its declared type. The SQLite
+ODBC driver 0.99991 can return `NULL` for text in an integer column.
+It also drops fractional seconds from timestamps and stops reading text
+at the first null byte. Use the SQLite ADBC driver to preserve both.
+
 ## Find refund requests
 
 Continue in the Python program where you set `source`. Choose a
@@ -211,4 +226,5 @@ the query needs and applies SQL filters locally.
 
 A [remote session](/docs/user-guide/server) reads the whole table on the
 client and uploads the rows to Quail Server at registration. Later queries
-use the uploaded rows. The database credentials stay on the client.
+use the uploaded rows. The client releases its copy after the upload.
+The database credentials stay on the client.
