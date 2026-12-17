@@ -1,16 +1,33 @@
 ---
-title: Querying databases
-description: Attach a database to Quail, join two tables, and use AI.IF to find refund requests.
+title: Querying databases with ADBC and ODBC
+description: Query tables in PostgreSQL, SQLite, and ClickHouse without exporting your data.
 ---
 
-Attach a database once with `session.attach`, then use its tables in SQL.
-Quail opens each table when a query names it. Use
-[`session.register`](#register-a-single-table) for a remote session.
+Quail runs SQL queries and AI functions on tables in your database.
+For example, you can use `AI.IF` to find refund requests in product
+reviews stored in PostgreSQL. Quail runs `AI.IF`, so you don't need
+to install an extension in PostgreSQL.
+
+[Arrow Database Connectivity (ADBC)](https://arrow.apache.org/adbc/current/)
+and [Open Database Connectivity (ODBC)](https://learn.microsoft.com/en-us/sql/odbc/reference/what-is-odbc)
+are standard interfaces for connecting applications to databases.
+You install an ADBC or ODBC driver for your database. A driver is
+a library Quail uses to send SQL to the database and read the results.
+
+Prefer ADBC when your database supports both. ADBC drivers return
+results in Apache Arrow, the format Quail uses to run queries.
+Quail converts ODBC results to Arrow. Use ODBC if you already have
+an ODBC connection or your database lacks an ADBC driver.
 
 ## Query a database
 
-Find refund requests in reviews with a rating of 2 or lower.
-Join `reviews` with `products` to get the product name for each request.
+Use [`dbc`](https://docs.columnar.tech/dbc/) to install the
+[PostgreSQL ADBC driver](https://arrow.apache.org/adbc/current/driver/postgresql.html).
+
+```bash
+uv tool install dbc
+dbc install --level user postgresql
+```
 
 <details>
 <summary>Create the sample tables</summary>
@@ -55,17 +72,10 @@ INSERT INTO reviews VALUES
 
 </details>
 
-Install the [PostgreSQL driver](https://arrow.apache.org/adbc/current/driver/postgresql.html)
-with [`dbc`](https://docs.columnar.tech/dbc/). A driver is a library
-Quail uses to connect to a database.
-
-```bash
-uv tool install dbc
-dbc install --level user postgresql
-```
-
 Set `uri` to your PostgreSQL address. Choose your
 [model and GPU](/docs/user-guide/models) in `EngineConfig`.
+Attach the database once with `session.attach`, then use its tables
+by name in SQL.
 
 ```python
 import quail
@@ -95,14 +105,8 @@ The first argument to `session.attach` names the database in SQL.
 `shop.sales.reviews` reads it in the `sales` schema.
 Use double quotes to preserve capital letters, as in `shop.sales."Reviews"`.
 
-## Choose between ADBC and ODBC
-
-Prefer [Arrow Database Connectivity (ADBC)](https://arrow.apache.org/adbc/current/)
-when your database has an ADBC driver. The driver returns data in
-Apache Arrow, the format Quail uses to run queries.
-
-Use Open Database Connectivity (ODBC) if you already have an ODBC
-connection or your database lacks an ADBC driver.
+A local session opens each table when a query names it. Remote sessions
+[register each table separately](#register-a-single-table).
 
 ## Examples
 
@@ -192,9 +196,15 @@ in the `db_kwargs` dictionary.
 
 ## Which parts of a query run in the database?
 
-Quail asks PostgreSQL for the columns the query uses from each table.
-PostgreSQL applies `rating <= 2` and returns two of the three reviews.
-Quail joins the tables and runs `AI.IF` on the two reviews.
+You submit one query to Quail. Quail reads the two tables separately
+through the PostgreSQL driver.
+
+- PostgreSQL returns the product IDs and names from `products`.
+- PostgreSQL applies `rating <= 2` to `reviews` and returns two of
+  the three reviews.
+
+Quail joins the results and runs `AI.IF` on the two reviews.
+The query returns `r1`, the refund request for the kettle.
 
 Quail can send integer comparisons such as `rating <= 2` and text
 equality tests such as `name = 'Kettle'` to the database. Quail checks
