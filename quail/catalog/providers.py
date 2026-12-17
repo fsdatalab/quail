@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -15,34 +14,49 @@ from quail.common.expressions import CompileError
 INPUT_SEPARATOR = "@"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ADBC:
-    """An external table read through an ADBC driver.
+    """A database table read through an ADBC driver.
 
-    The URI selects the driver unless you pass a driver name or library path.
+    ``uri``, ``driver``, and ``db_kwargs`` are the arguments of
+    ``adbc_driver_manager.dbapi.connect``.
+
+    Args:
+        table: The table's name in the database, such as ``sales.reviews``.
+        uri: The database's address. Its scheme names the driver
+            unless ``driver`` does.
+        driver: The driver's name, or the path of its shared library.
+        db_kwargs: The driver's other options, such as ``username``.
+
+    Raises:
+        ValueError: Neither ``driver`` nor the scheme of ``uri`` names
+            a driver.
     """
 
-    uri: str = field(repr=False)
     table: str
+    uri: str | None = field(default=None, repr=False)
     driver: str | None = None
+    db_kwargs: dict[str, str] | None = field(default=None, repr=False)
 
     def __post_init__(self):
-        if "\x00" in self.uri or "\x00" in (self.driver or "") or "\x00" in self.table:
-            raise ValueError("ADBC settings cannot contain a null byte")
-        if self.driver is None and not re.match(r"[a-zA-Z][a-zA-Z0-9+._-]*:", self.uri):
-            raise ValueError("Pass an ADBC URI or specify the driver for a file path")
+        if self.driver is None and ":" not in (self.uri or ""):
+            raise ValueError(
+                "ADBC takes a driver, or a uri whose scheme names one, such "
+                "as postgresql://localhost/shop")
 
 
 @dataclass(frozen=True)
 class ODBC:
-    """An external table read through an ODBC connection string."""
+    """A database table read through an ODBC driver.
+
+    Args:
+        connection_string: The ODBC connection string, as
+            ``pyodbc.connect`` takes it.
+        table: The table's name in the database, such as ``sales.reviews``.
+    """
 
     connection_string: str = field(repr=False)
-    table: str
-
-    def __post_init__(self):
-        if "\x00" in self.connection_string or "\x00" in self.table:
-            raise ValueError("ODBC settings cannot contain a null byte")
+    table: str = field(kw_only=True)
 
 
 def table_name(provider: str) -> str:

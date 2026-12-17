@@ -106,9 +106,10 @@ class Session:
                 is not a ``TableProvider``; Quail numbers the rows
                 without one.
 
-        A remote session uploads the table's rows to the server.
+        Each query of a local session reads a database table's current
+        rows. A remote session uploads the table's rows to the server.
         """
-        database = isinstance(table, (ADBC, ODBC))
+        database = isinstance(table, ADBC | ODBC)
         if database or hasattr(table, "__datafusion_table_provider__"):
             reader = (self.datafusion if self._remote is None
                       else _quail_native.DataFusionContext())
@@ -116,12 +117,10 @@ class Session:
                 reader.register_database(name, table, id_col or None)
             else:
                 reader.register_foreign(name, table)
-            if self._remote is None:
-                return
-            table = reader.read(name)
-            if database:
-                self._remote.register(name, as_provider(table, id_col))
-                return
+            if self._remote is not None:
+                self._remote.register(
+                    name, as_provider(reader.read(name), id_col))
+            return
         provider = as_provider(table, id_col)
         self.catalog.register(name, provider)
         try:

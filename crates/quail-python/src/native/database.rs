@@ -1,20 +1,26 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use adbc_core::options::{AdbcVersion, OptionDatabase};
-use adbc_core::{Driver, LOAD_FLAG_DEFAULT};
+use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
+use adbc_core::{Database, Driver, LOAD_FLAG_DEFAULT};
 use adbc_driver_manager::{ManagedDatabase, ManagedDriver};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow_odbc::{
     OdbcReaderBuilder, arrow_schema_from,
-    odbc_api::{Connection, ResultSetMetadata},
+    odbc_api::{self, Connection, ResultSetMetadata},
 };
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{
-    Constraint, Constraints, Result, TableReference, exec_datafusion_err, internal_datafusion_err,
+    Column, Constraint, Constraints, Result, TableReference, exec_datafusion_err,
+    internal_datafusion_err,
 };
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{Expr, TableType};
+use datafusion::logical_expr::expr::InList;
+use datafusion::logical_expr::{
+    BinaryExpr, Expr, Operator, TableProviderFilterPushDown, TableType,
+};
 use datafusion::physical_plan::stream::{
     RecordBatchReceiverStreamBuilder, RecordBatchStreamAdapter,
 };
@@ -22,6 +28,7 @@ use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::Ident;
+use datafusion::sql::unparser::dialect::{DefaultDialect, Dialect};
 use datafusion_table_providers_adbc::{AdbcTableFactory, pool::AdbcConnectionPoolBuilder};
 use datafusion_table_providers_common::sql::sql_provider_datafusion::{
     SqlTable, get_stream, to_execution_error,
@@ -36,9 +43,10 @@ use pyo3::FromPyObject;
 #[derive(FromPyObject)]
 pub(super) enum Source {
     Adbc {
-        uri: String,
         table: String,
+        uri: Option<String>,
         driver: Option<String>,
+        db_kwargs: Option<HashMap<String, String>>,
     },
     Odbc {
         connection_string: String,
@@ -70,9 +78,14 @@ impl Source {
 
     async fn open(self) -> Result<(Provider, SchemaRef)> {
         match self {
-            Self::Adbc { uri, table, driver } => {
+            Self::Adbc {
+                table,
+                uri,
+                driver,
+                db_kwargs,
+            } => {
                 let table = TableReference::parse_str_normalized(&table, true);
-                adbc_table(uri, driver, table).await
+                adbc_table(uri, driver, db_kwargs.unwrap_or_default(), table).await
             }
             Self::Odbc {
                 connection_string,
@@ -94,22 +107,35 @@ enum Provider {
 }
 
 async fn adbc_table(
-    uri: String,
+    uri: Option<String>,
     driver: Option<String>,
+    db_kwargs: HashMap<String, String>,
     table: TableReference,
 ) -> Result<(Provider, SchemaRef)> {
+    let (version, flags) = (AdbcVersion::V110, LOAD_FLAG_DEFAULT);
+    let options = (db_kwargs.into_iter()).map(|(key, value)| {
+        (
+            OptionDatabase::from(key.as_str()),
+            OptionValue::String(value),
+        )
+    });
     let database = match driver {
-        Some(driver) => {
-            ManagedDriver::load_from_name(driver, None, AdbcVersion::V110, LOAD_FLAG_DEFAULT, None)
-                .and_then(|mut driver| {
-                    driver.new_database_with_opts([(OptionDatabase::Uri, uri.into())])
-                })
+        Some(driver) => ManagedDriver::load_from_name(driver, None, version, flags, None).and_then(
+            |mut driver| {
+                let uri = uri.map(|uri| (OptionDatabase::Uri, OptionValue::String(uri)));
+                driver.new_database_with_opts(uri.into_iter().chain(options))
+            },
+        ),
+        None => {
+            let uri = uri.unwrap_or_default();
+            ManagedDatabase::from_uri_with_opts(&uri, None, version, flags, None, options)
         }
-        None => ManagedDatabase::from_uri(&uri, None, AdbcVersion::V110, LOAD_FLAG_DEFAULT, None),
     }
+    .and_then(|database| database.new_connection().map(|_| database))
     .map_err(|error| {
         exec_datafusion_err!(
-            "Cannot open ADBC database ({:?}). Check the driver, URI or connection profile.",
+            "Cannot open ADBC database ({:?}). Check the driver, URI, options or connection \
+             profile.",
             error.status
         )
     })?;
@@ -121,11 +147,7 @@ async fn adbc_table(
     let provider = AdbcTableFactory::new(Arc::clone(&pool))
         .table_provider(table.clone(), None)
         .await
-        .map_err(|_| {
-            exec_datafusion_err!(
-                "Cannot read the ADBC schema for {table}. Check the connection and table name."
-            )
-        })?;
+        .map_err(to_execution_error)?;
     let mut schema = provider.schema();
     if schema
         .fields()
@@ -162,7 +184,12 @@ fn schema_query(table: &TableReference) -> String {
     let name = table
         .to_vec()
         .into_iter()
-        .map(|part| Ident::with_quote('"', part).to_string())
+        .map(
+            |part| match (DefaultDialect {}).identifier_quote_style(&part) {
+                Some(quote) => Ident::with_quote(quote, part).to_string(),
+                None => part,
+            },
+        )
         .collect::<Vec<_>>()
         .join(".");
     format!("SELECT * FROM {name} WHERE 1 = 0")
@@ -171,8 +198,15 @@ fn schema_query(table: &TableReference) -> String {
 async fn odbc_connection(
     pool: &Arc<ODBCDbConnectionPool<'static>>,
 ) -> Result<OwnedMutexGuard<Connection<'static>>> {
-    let connection = pool.connect().await.map_err(|_| {
-        exec_datafusion_err!("Cannot open ODBC connection. Check the driver and connection string.")
+    let connection = pool.connect().await.map_err(|error| {
+        let state = match error.downcast_ref::<odbc_api::Error>() {
+            Some(odbc_api::Error::Diagnostics { record, .. }) => record.state.as_str(),
+            _ => "unknown",
+        };
+        exec_datafusion_err!(
+            "Cannot open ODBC connection (SQLSTATE {state}). Check the driver and connection \
+             string."
+        )
     })?;
     let connection = connection
         .as_any()
@@ -218,6 +252,18 @@ impl TableProvider for DatabaseTable {
         TableType::Base
     }
 
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        Ok((filters.iter())
+            .map(|filter| match self.same_in_the_database(filter) {
+                true => TableProviderFilterPushDown::Inexact,
+                false => TableProviderFilterPushDown::Unsupported,
+            })
+            .collect())
+    }
+
     async fn scan(
         &self,
         state: &dyn Session,
@@ -225,12 +271,23 @@ impl TableProvider for DatabaseTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let filters = (filters.iter().cloned())
+            .map(|filter| {
+                filter.transform(|expr| match expr {
+                    Expr::Column(column) => Ok(Transformed::yes(Expr::Column(
+                        Column::new_unqualified(column.name),
+                    ))),
+                    other => Ok(Transformed::no(other)),
+                })
+            })
+            .map(|filter| Ok(filter?.data))
+            .collect::<Result<Vec<_>>>()?;
         let plan = match &self.provider {
             Provider::Adbc(table) => {
-                Scan::Adbc(table.scan(state, projection, filters, limit).await?)
+                Scan::Adbc(table.scan(state, projection, &filters, limit).await?)
             }
             Provider::Odbc(table) => {
-                let sql = table.scan_to_sql(projection, filters, None)?;
+                let sql = table.scan_to_sql(projection, &filters, None)?;
                 Scan::Odbc(Arc::clone(table), sql)
             }
         };
@@ -250,6 +307,51 @@ impl TableProvider for DatabaseTable {
             false,
             limit,
         )?))
+    }
+}
+
+impl DatabaseTable {
+    fn same_in_the_database(&self, filter: &Expr) -> bool {
+        let compares = |column: &Expr, op: &Operator, value: &Expr| {
+            let (Expr::Column(column), Expr::Literal(value, _)) = (column, value) else {
+                return false;
+            };
+            let Ok(field) = self.schema.field_with_name(&column.name) else {
+                return false;
+            };
+            let kind = field.data_type();
+            let text = matches!(kind, DataType::Utf8 | DataType::LargeUtf8)
+                && *op == Operator::Eq
+                && !value.to_string().contains('\\');
+            *kind == value.data_type() && (kind.is_integer() || text)
+        };
+        match filter {
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::And | Operator::Or,
+                right,
+            }) => self.same_in_the_database(left) && self.same_in_the_database(right),
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                let comparison = matches!(
+                    op,
+                    Operator::Eq
+                        | Operator::NotEq
+                        | Operator::Lt
+                        | Operator::LtEq
+                        | Operator::Gt
+                        | Operator::GtEq
+                );
+                comparison && compares(left, op, right)
+            }
+            Expr::InList(InList {
+                expr,
+                list,
+                negated: false,
+            }) => list
+                .iter()
+                .all(|value| compares(expr, &Operator::Eq, value)),
+            _ => false,
+        }
     }
 }
 
@@ -285,19 +387,19 @@ impl PartitionStream for DatabaseScan {
                 if schema.fields().is_empty() {
                     return Ok(batch.project(&[])?);
                 }
-                if schema.fields().len() != batch.num_columns()
-                    || schema.fields().iter().zip(batch.schema().fields()).any(
-                        |(expected, actual)| {
-                            expected.name() != actual.name()
-                                || expected.data_type() != actual.data_type()
-                        },
-                    )
-                {
-                    return datafusion::common::exec_err!(
-                        "Database schema changed since registration"
-                    );
+                let actual = batch.schema();
+                let changed = (schema.fields().iter().zip(actual.fields()))
+                    .find(|(was, is)| was.name() != is.name() || was.data_type() != is.data_type());
+                match changed {
+                    Some((was, is)) => datafusion::common::exec_err!(
+                        "Database schema changed since registration: column {} {} is now {} {}",
+                        was.name(),
+                        was.data_type(),
+                        is.name(),
+                        is.data_type()
+                    ),
+                    None => Ok(batch),
                 }
-                Ok(batch)
             });
         Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.schema),

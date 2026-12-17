@@ -9,12 +9,12 @@ import sqlite3
 import subprocess
 import sys
 import time
-from importlib.resources import files
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.flight as flight
 import pytest
+from helpers.databases import SQLITE_ADBC
 from helpers.sessions import CONFIG
 
 import quail
@@ -140,8 +140,7 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
 
 def test_a_remote_session_uploads_the_database_rows_at_registration(
         tmp_path, monkeypatch):
-    library = files("adbc_driver_sqlite") / "libadbc_driver_sqlite.so"
-    (tmp_path / "sqlite.toml").write_text(f'[Driver]\nshared = "{library}"\n')
+    (tmp_path / "sqlite.toml").write_text(f'[Driver]\nshared = "{SQLITE_ADBC}"\n')
     monkeypatch.setenv("ADBC_DRIVER_PATH", str(tmp_path))
     path = tmp_path / "shop.db"
     with (contextlib.closing(sqlite3.connect(path, autocommit=True)) as connection,
@@ -149,7 +148,8 @@ def test_a_remote_session_uploads_the_database_rows_at_registration(
           quail.Session(CONFIG, endpoint=client.endpoint) as session):
         connection.execute("CREATE TABLE feedback (body TEXT)")
         connection.execute("INSERT INTO feedback VALUES ('good ending')")
-        session.register("notes", quail.ADBC(f"sqlite:file:{path}", table="feedback"))
+        session.register(
+            "notes", quail.ADBC(uri=f"sqlite:file:{path}", table="feedback"))
         assert "notes" not in session.catalog.providers
         connection.execute("DELETE FROM feedback")
         query = session.sql("SELECT body FROM notes")

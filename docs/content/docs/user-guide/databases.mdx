@@ -71,10 +71,8 @@ uv tool install dbc
 ### ClickHouse
 
 Use the [ClickHouse ADBC driver](https://adbc-drivers.org/drivers/clickhouse/)
-for `String` columns. We tested `SELECT * FROM reviews` on ClickHouse
-26.5.7.64. Quail read all three reviews with the ADBC driver 0.1.2.
-The ODBC driver 1.7.0 omitted the maximum size of each `String` column,
-so Quail could not read the reviews.
+for `String` columns. The ClickHouse ODBC driver 1.7.0 omits the maximum
+size of a `String` column, so Quail cannot read the column through ODBC.
 
 ```bash
 dbc install --level user clickhouse
@@ -99,7 +97,7 @@ Run Python from the directory containing `shop.toml`.
 ```python
 import quail
 
-source = quail.ADBC("profile://shop.toml", table="feedback")
+source = quail.ADBC(uri="profile://shop.toml", table="feedback")
 ```
 
 The ClickHouse ADBC driver 0.1.2 returns `Date` values as dates and
@@ -113,12 +111,12 @@ Install the [DuckDB ADBC driver](https://arrow.apache.org/adbc/current/driver/du
 dbc install --level user duckdb
 ```
 
-Pass the database file path and set `driver="duckdb"`.
+Name the driver and pass the database file path as `uri`.
 
 ```python
 import quail
 
-source = quail.ADBC("shop.duckdb", table="feedback", driver="duckdb")
+source = quail.ADBC(driver="duckdb", uri="shop.duckdb", table="feedback")
 ```
 
 ### PostgreSQL
@@ -138,8 +136,12 @@ import os
 
 import quail
 
-source = quail.ADBC(os.environ["DATABASE_URL"], table="feedback")
+source = quail.ADBC(uri=os.environ["DATABASE_URL"], table="feedback")
 ```
+
+`quail.ADBC` takes the `uri`, `driver`, and `db_kwargs` of `connect` in the
+[ADBC Python driver manager](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html).
+Pass a driver's other database options in `db_kwargs`.
 
 Use the exact table name, including capital letters.
 Pass `table="sales.Reviews"` to read `"sales"."Reviews"`.
@@ -222,7 +224,14 @@ one, so the expected output is `['r1']`.
 
 A local session reads the column names and types at registration. Each
 query reads the current rows. Quail asks the database for the columns
-the query needs and applies SQL filters locally.
+the query needs.
+
+Quail also sends the database each filter that compares an integer column
+with a constant, or tests a text column for equality with a constant.
+Quail applies every filter again to the rows the database returns, so the
+database's rules for comparing text cannot change the result.
+`EXPLAIN` lists the filters Quail sends as `partial_filters`.
+An ADBC table sends `LIMIT` too. An ODBC table stops reading at the limit.
 
 A [remote session](/docs/user-guide/server) reads the whole table on the
 client and uploads the rows to Quail Server at registration. Later queries
