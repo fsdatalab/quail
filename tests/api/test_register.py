@@ -2,6 +2,7 @@
 
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 
 import pyarrow as pa
 import pyarrow.dataset as ds
@@ -18,6 +19,7 @@ from helpers.oracle import Oracle, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER
 
 import quail
+from quail.common.expressions import CompileError
 
 REVIEWS = pa.table({
     "id": ["r0", "r1", "r2", "r3"],
@@ -75,6 +77,41 @@ def test_a_database_table_reads_current_rows_for_each_query(session, database):
     query = "SELECT id FROM reviews WHERE body ILIKE 'G%' ORDER BY id"
     assert session.sql(query).collect().column(0).to_pylist() == ["r0", "r2"]
     assert _kept(session) == ["r0", "r2", "r3"]
+
+
+def test_an_attached_database_answers_queries_over_any_of_its_tables(
+        session, database):
+    connection, source = database
+    connection.execute("CREATE TABLE feedback (id TEXT, product INTEGER, body TEXT)")
+    connection.executemany(
+        "INSERT INTO feedback VALUES (?, ?, ?)",
+        [(row["id"], index % 2, row["body"])
+         for index, row in enumerate(REVIEWS.to_pylist())])
+    connection.execute("CREATE TABLE products (id INTEGER, name TEXT)")
+    connection.execute("INSERT INTO products VALUES (0, 'film'), (1, 'book')")
+    session.attach("shop", replace(source, table=None))
+    oracle = Oracle(filters={"r": {"q1:": [1, 0, 1, 1]}})
+    kept = session.sql(
+        "SELECT r.id, p.name FROM shop.feedback r "
+        "JOIN shop.products p ON r.product = p.id "
+        "WHERE AI.IF(PROMPT('q1: {0}', r.body)) ORDER BY r.id"
+    ).run(physical_executor=oracle_executor(oracle)).collect()
+    assert kept.to_pydict() == {
+        "r.id": ["r0", "r2", "r3"], "p.name": ["film", "film", "book"]}
+    connection.execute("CREATE TABLE late (id INTEGER)")
+    connection.execute("INSERT INTO late VALUES (7)")
+    late = session.sql("SELECT id FROM shop.late").collect()
+    assert late.column(0).to_pylist() == [7]
+    with pytest.raises(CompileError, match="no such table"):
+        session.sql("SELECT * FROM shop.missing")
+
+
+def test_register_takes_one_database_table_and_attach_takes_none(session, tmp_path):
+    source = sqlite_adbc(tmp_path / "reviews.db")
+    with pytest.raises(ValueError, match="omit table="):
+        session.attach("shop", source)
+    with pytest.raises(ValueError, match="Session.attach"):
+        session.register("reviews", replace(source, table=None))
 
 
 def test_a_database_query_rejects_a_changed_column_type(session, database):
@@ -158,6 +195,9 @@ def test_a_postgresql_table_answers_an_ai_filter_from_its_current_rows(session):
         assert ids("ORDER BY r.id LIMIT 2 OFFSET 1") == ["r1", "r2"]
         cursor.execute("DELETE FROM \"Feedback\" WHERE id = 'r3'")
         assert _kept(session) == ["r0", "r2"]
+        session.attach("shop", quail.ADBC(driver=POSTGRESQL_ADBC, uri=POSTGRESQL_URI))
+        count = session.sql('SELECT COUNT(*) FROM shop.public."Feedback"').collect()
+        assert count.column(0).to_pylist() == [3]
         cursor.execute('DROP TABLE "Feedback"')
 
 
@@ -218,7 +258,6 @@ def test_from_dataset_and_from_hf_validate_and_scan_through_session(
     from datasets import Dataset
 
     from quail.catalog import DocumentProvider, ScanRequest
-    from quail.common.expressions import CompileError
 
     with pytest.raises(TypeError, match="pyarrow.dataset.Dataset"):
         DocumentProvider.from_dataset(REVIEWS, id_col="id")

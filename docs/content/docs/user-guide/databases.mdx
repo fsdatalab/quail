@@ -1,93 +1,123 @@
 ---
 title: Querying databases
-description: Register a table from PostgreSQL, DuckDB, ClickHouse, or any database with an ADBC or ODBC driver.
+description: Attach a database through its ADBC or ODBC driver, then run AI functions on any of its tables.
 ---
 
-`session.register` takes a table in another database. Each query reads the
-table's current rows through a driver, a library for connecting to the
-database:
+Quail reads a database through a driver, a library for connecting to the
+database. The steps are the same for every database:
 
-```python
-import quail
+1. Install the driver.
+2. Attach the database with the settings the driver documents.
+3. Name any table in SQL.
 
-config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
-reviews = quail.ADBC(
-    uri="postgresql://user:password@localhost:5432/shop", table="reviews")
+## Install the driver
 
-with quail.Session(config=config) as session:
-    session.register("reviews", reviews, id_col="id")
-    rows = session.sql("""
-        SELECT r.id
-        FROM reviews r
-        WHERE r.rating <= 2
-          AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
-    """).collect()
-```
-
-`quail.ADBC` loads an Arrow Database Connectivity (ADBC) driver, and
-`quail.ODBC` loads an Open Database Connectivity (ODBC) driver. Prefer
-ADBC, whose drivers return Arrow data. Use ODBC for a database without an
-ADBC driver.
-
-## ADBC
-
-Install a driver with [`dbc`](https://docs.columnar.tech/dbc/), a tool
-for installing ADBC drivers:
+Arrow Database Connectivity (ADBC) drivers return Arrow data.
+[`dbc`](https://docs.columnar.tech/dbc/) is a tool for installing ADBC
+drivers, and `dbc search` lists the drivers it installs, such as
+`postgresql`, `snowflake`, `bigquery`, and `mysql`:
 
 ```bash
 uv tool install dbc
 dbc install --level user postgresql
 ```
 
-`quail.ADBC` takes the `uri`, `driver`, and `db_kwargs` of `connect` in the
+## Attach the database
+
+`quail.ADBC` takes the `driver`, `uri`, and `db_kwargs` of `connect` in the
 [ADBC Python driver manager](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html).
-The scheme of `uri`, the part before the first colon, names the driver
-unless `driver` does.
+Copy the three from the driver's documentation. PostgreSQL takes a `uri`:
 
-| Database | Arguments |
-| --- | --- |
-| PostgreSQL | `uri="postgresql://user:password@localhost:5432/shop"` |
-| DuckDB | `driver="duckdb", uri="shop.duckdb"` |
-| ClickHouse | `uri="profile://shop.toml"` |
+```python
+import quail
 
-The PostgreSQL driver also reads the password from the `PGPASSWORD`
-environment variable. `profile://` reads a connection profile, a file with
-the driver's name and options. A profile keeps a password out of the
-program for any driver:
+config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
+shop = quail.ADBC(
+    driver="postgresql",
+    uri="postgresql://user:password@localhost:5432/shop",
+)
+
+with quail.Session(config=config) as session:
+    session.attach("shop", shop)
+    rows = session.sql("""
+        SELECT r.id
+        FROM shop.reviews r
+        WHERE r.rating <= 2
+          AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
+    """).collect()
+```
+
+Snowflake documents options, which go in `db_kwargs`:
+
+```python
+warehouse = quail.ADBC(
+    driver="snowflake",
+    db_kwargs={
+        "username": "USER",
+        "password": "PASS",
+        "adbc.snowflake.sql.account": "ACCOUNT-IDENT",
+        "adbc.snowflake.sql.db": "SNOWFLAKE_SAMPLE_DATA",
+        "adbc.snowflake.sql.schema": "TPCH_SF1",
+        "adbc.snowflake.sql.warehouse": "MY_WAREHOUSE",
+    },
+)
+```
+
+A connection profile keeps the settings out of the program. A profile is a
+file with the driver's name and options, and `uri="profile://shop.toml"`
+reads it:
 
 ```toml title="shop.toml"
 profile_version = 1
-driver = "clickhouse"
+driver = "postgresql"
 
 [Options]
-uri = "http://localhost:8123/"
-username = "default"
-password = "your-password"
+uri = "postgresql://user:password@localhost:5432/shop"
 ```
 
-`table` is the exact name in the database, capital letters included:
-`table="sales.Reviews"` reads `"sales"."Reviews"`.
+## Name a table
+
+| SQL name | Table in the database |
+| --- | --- |
+| `shop.reviews` | `reviews`, in the database's default schema |
+| `shop.sales.reviews` | `reviews`, in the schema `sales` |
+| `shop.sales."Reviews"` | `Reviews`; quote a name with capital letters |
+
+Each query reads the table's current columns and rows.
+
+## Register one table
+
+`session.register` gives one table a name in Quail. Pass `table`, and
+`id_col` when a column identifies each row:
+
+```python
+reviews = quail.ADBC(
+    driver="postgresql",
+    uri="postgresql://user:password@localhost:5432/shop",
+    table="sales.reviews",
+)
+session.register("reviews", reviews, id_col="id")
+```
+
+A remote session, a session with an `endpoint` for
+[Quail Server](/docs/user-guide/server), registers each table. The client
+reads the whole table and uploads the rows once, and the credentials stay
+on the client.
 
 ## ODBC
 
-`quail.ODBC` takes a connection string, as `pyodbc.connect` does. A
-connection string gives a data source name (DSN), a saved set of
-connection settings:
+Use Open Database Connectivity (ODBC) for a database without an ADBC
+driver. `quail.ODBC` takes a connection string, as `pyodbc.connect` does,
+and attaches or registers as `quail.ADBC` does:
 
 ```python
-tickets = quail.ODBC("DSN=support", table="tickets")
+session.attach("support", quail.ODBC("DSN=support"))
 ```
 
-A connection string can name a driver in place of a DSN. Quail loads the driver
-without a system ODBC installation, so install only the driver for your
-database. Name the driver by the path of its library, in the connection
-string or in the DSN:
-
-```python
-driver = "/usr/lib/x86_64-linux-gnu/odbc/libsqlite3odbc.so"
-reviews = quail.ODBC(
-    f"Driver={driver};Database=shop.db;BigInt=1", table="reviews")
-```
+A data source name (DSN) is a saved set of connection settings. Quail loads
+the driver without a system ODBC installation, so install only the driver
+for your database. Name the driver by the path of its library, in the
+connection string or in the DSN.
 
 ## What the database receives
 
@@ -99,20 +129,3 @@ reviews = quail.ODBC(
 
 Quail applies every filter again to the rows the database returns, so a
 database's rules for comparing text cannot change the result.
-
-Quail reads the column names and types at `register`. A query fails when
-a column's type has changed since.
-
-A remote session, a session with an `endpoint` for
-[Quail Server](/docs/user-guide/server), reads the whole table on the
-client and uploads the rows once, at `register`. The credentials stay on
-the client.
-
-## Driver problems
-
-| Driver | Problem |
-| --- | --- |
-| PostgreSQL ADBC 1.13.0 | Returns `NUMERIC` as text. Cast before arithmetic: `SUM(CAST(price AS DECIMAL(18, 2)))`. |
-| ClickHouse ADBC 0.1.2 | Returns `DateTime` as seconds since 1970 in UTC. |
-| ClickHouse ODBC 1.7.0 | Cannot read `String` columns. Use the ADBC driver. |
-| SQLite ODBC 0.99991 | Needs `BigInt=1` for 64-bit integers. Returns `NULL` for text in an integer column, drops fractional seconds, and stops text at the first null byte. |

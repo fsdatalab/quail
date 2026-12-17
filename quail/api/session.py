@@ -110,6 +110,10 @@ class Session:
         rows. A remote session uploads the table's rows to the server.
         """
         database = isinstance(table, ADBC | ODBC)
+        if database and table.table is None:
+            raise ValueError(
+                "register reads one table: name it with table=, or attach "
+                "the whole database with Session.attach")
         if database or hasattr(table, "__datafusion_table_provider__"):
             reader = (self.datafusion if self._remote is None
                       else _quail_native.DataFusionContext())
@@ -131,6 +135,28 @@ class Session:
         except Exception:
             del self.catalog.providers[name]
             raise
+
+    def attach(self, name: str, database: ADBC | ODBC) -> None:
+        """Attach a database, so SQL reads any of its tables.
+
+        SQL names a table as ``name.schema.table``, such as
+        ``shop.public.reviews``. Each query reads the table's current
+        columns and rows.
+
+        Args:
+            name: The database's name in SQL.
+            database: A ``quail.ADBC`` or ``quail.ODBC`` without ``table``.
+
+        Raises:
+            ValueError: ``database`` names a table, or the session has
+                an endpoint; a remote session registers each table.
+        """
+        if database.table is not None:
+            raise ValueError("attach reads every table: omit table=")
+        if self._remote is not None:
+            raise ValueError(
+                "a remote session cannot attach a database; register each table")
+        self.datafusion.attach_database(name, database)
 
     def register_parquet(self, name: str, path: str, id_col: str = "") -> None:
         """Register the Parquet file or folder at ``path``.

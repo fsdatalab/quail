@@ -151,6 +151,8 @@ def test_a_remote_session_uploads_the_database_rows_at_registration(
         session.register(
             "notes", quail.ADBC(uri=f"sqlite:file:{path}", table="feedback"))
         assert "notes" not in session.catalog.providers
+        with pytest.raises(ValueError, match="register each table"):
+            session.attach("shop", quail.ADBC(uri=f"sqlite:file:{path}"))
         connection.execute("DELETE FROM feedback")
         query = session.sql("SELECT body FROM notes")
         assert query.collect().column(0).to_pylist() == ["good ending"]

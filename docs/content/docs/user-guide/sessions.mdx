@@ -32,8 +32,9 @@ session.register_parquet("reviews", "data/reviews/", id_col="id")
 `register_json` reads newline-delimited JSON, and `register_csv` reads CSV
 files whose first line names the columns.
 
-`session.register` also takes `quail.ADBC` and `quail.ODBC`, a table in
-another database. See [Querying databases](/docs/user-guide/databases).
+`session.attach` reads every table of a database through an ADBC or ODBC
+driver, and `session.register` takes one of its tables. See
+[Querying databases](/docs/user-guide/databases).
 
 `session.register` also takes a table from another library built on Apache
 DataFusion, such as a Delta Lake or Iceberg table, and a

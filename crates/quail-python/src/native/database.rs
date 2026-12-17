@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
-use adbc_core::{Database, Driver, LOAD_FLAG_DEFAULT};
+use adbc_core::{Database as _, Driver, LOAD_FLAG_DEFAULT};
 use adbc_driver_manager::{ManagedDatabase, ManagedDriver};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow_odbc::{
@@ -10,11 +10,11 @@ use arrow_odbc::{
     odbc_api::{self, Connection, ResultSetMetadata},
 };
 use async_trait::async_trait;
-use datafusion::catalog::{Session, TableProvider};
+use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{
     Column, Constraint, Constraints, Result, TableReference, exec_datafusion_err,
-    internal_datafusion_err,
+    internal_datafusion_err, plan_err,
 };
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::expr::InList;
@@ -29,9 +29,12 @@ use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::Ident;
 use datafusion::sql::unparser::dialect::{DefaultDialect, Dialect};
-use datafusion_table_providers_adbc::{AdbcTableFactory, pool::AdbcConnectionPoolBuilder};
+use datafusion_table_providers_adbc::{
+    AdbcTableFactory,
+    pool::{ADBCPool, AdbcConnectionPoolBuilder},
+};
 use datafusion_table_providers_common::sql::sql_provider_datafusion::{
-    SqlTable, get_stream, to_execution_error,
+    SqlTable, to_execution_error,
 };
 use datafusion_table_providers_odbc::{
     conn::{ODBCConnection, ODBCDbConnectionPool, ODBCParameter},
@@ -43,14 +46,14 @@ use pyo3::FromPyObject;
 #[derive(FromPyObject)]
 pub(super) enum Source {
     Adbc {
-        table: String,
+        table: Option<String>,
         uri: Option<String>,
         driver: Option<String>,
         db_kwargs: Option<HashMap<String, String>>,
     },
     Odbc {
         connection_string: String,
-        table: String,
+        table: Option<String>,
     },
 }
 
@@ -61,22 +64,35 @@ impl Source {
         name: &str,
         id_column: Option<&str>,
     ) -> Result<()> {
-        let (provider, schema) = quail::runtime()?.block_on(self.open())?;
-        let constraints = match id_column {
-            Some(column) => Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![
-                schema.index_of(column)?,
-            ])]),
-            None => Constraints::default(),
-        };
-        let table = DatabaseTable {
-            provider,
-            schema,
-            constraints,
-        };
+        let (database, table) = self.open()?;
+        let table = TableReference::parse_str_normalized(&table.unwrap_or_default(), true);
+        let table = quail::runtime()?.block_on(database.table(table, id_column))?;
         quail::register_table(context, name, Arc::new(table))
     }
 
-    async fn open(self) -> Result<(Provider, SchemaRef)> {
+    pub(super) fn attach(self, context: &SessionContext, name: &str) -> Result<()> {
+        let state = context.state();
+        let tables = context
+            .catalog(&state.config_options().catalog.default_catalog)
+            .ok_or_else(|| internal_datafusion_err!("Expected a default catalog"))?;
+        if context.catalog(name).is_some() || tables.schema(name).is_some() {
+            return plan_err!("The name {name} is already attached");
+        }
+        let (database, _) = self.open()?;
+        if let Database::Odbc(pool, secrets) = &database {
+            quail::runtime()?.block_on(odbc_connection(pool, Some(secrets)))?;
+        }
+        let database = Arc::new(database);
+        let schema = DatabaseSchema {
+            database: Arc::clone(&database),
+            name: None,
+        };
+        tables.register_schema(name, Arc::new(schema))?;
+        context.register_catalog(name, Arc::new(DatabaseCatalog(database)));
+        Ok(())
+    }
+
+    fn open(self) -> Result<(Database, Option<String>)> {
         match self {
             Self::Adbc {
                 table,
@@ -84,17 +100,92 @@ impl Source {
                 driver,
                 db_kwargs,
             } => {
-                let table = TableReference::parse_str_normalized(&table, true);
-                adbc_table(uri, driver, db_kwargs.unwrap_or_default(), table).await
+                let pool = adbc_pool(uri, driver, db_kwargs.unwrap_or_default())?;
+                Ok((Database::Adbc(pool), table))
             }
             Self::Odbc {
                 connection_string,
                 table,
             } => {
-                let table = TableReference::parse_str_normalized(&table, true);
-                odbc_table(connection_string, table).await
+                let (pool, secrets) = odbc_pool(connection_string)?;
+                Ok((Database::Odbc(pool, secrets), table))
             }
         }
+    }
+}
+
+type AdbcPool = ADBCPool<ManagedDatabase>;
+type OdbcPool = ODBCDbConnectionPool<'static>;
+
+enum Database {
+    Adbc(Arc<AdbcPool>),
+    Odbc(Arc<OdbcPool>, Vec<String>),
+}
+
+impl std::fmt::Debug for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Database")
+    }
+}
+
+impl Database {
+    async fn table(&self, table: TableReference, id_column: Option<&str>) -> Result<DatabaseTable> {
+        let (provider, schema) = match self {
+            Self::Adbc(pool) => adbc_table(pool, table).await?,
+            Self::Odbc(pool, secrets) => odbc_table(pool, secrets, table).await?,
+        };
+        let constraints = match id_column {
+            Some(column) => Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![
+                schema.index_of(column)?,
+            ])]),
+            None => Constraints::default(),
+        };
+        Ok(DatabaseTable {
+            provider,
+            schema,
+            constraints,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct DatabaseCatalog(Arc<Database>);
+
+impl CatalogProvider for DatabaseCatalog {
+    fn schema_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+        Some(Arc::new(DatabaseSchema {
+            database: Arc::clone(&self.0),
+            name: Some(name.to_string()),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct DatabaseSchema {
+    database: Arc<Database>,
+    name: Option<String>,
+}
+
+#[async_trait]
+impl SchemaProvider for DatabaseSchema {
+    fn table_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        let table = match &self.name {
+            Some(schema) => TableReference::partial(schema.as_str(), name),
+            None => TableReference::bare(name),
+        };
+        Ok(Some(Arc::new(self.database.table(table, None).await?)))
+    }
+
+    fn table_exist(&self, _name: &str) -> bool {
+        false
     }
 }
 
@@ -106,12 +197,11 @@ enum Provider {
     Odbc(Arc<OdbcTable>),
 }
 
-async fn adbc_table(
+fn adbc_pool(
     uri: Option<String>,
     driver: Option<String>,
     db_kwargs: HashMap<String, String>,
-    table: TableReference,
-) -> Result<(Provider, SchemaRef)> {
+) -> Result<Arc<AdbcPool>> {
     let (version, flags) = (AdbcVersion::V110, LOAD_FLAG_DEFAULT);
     let profile = (uri.as_deref()).is_some_and(|uri| uri.starts_with("profile://"));
     let password = uri.as_deref().and_then(|uri| {
@@ -152,28 +242,19 @@ async fn adbc_table(
         .with_min_idle(Some(0))
         .build()
         .map_err(to_execution_error)?;
-    let pool = Arc::new(pool);
-    let provider = AdbcTableFactory::new(Arc::clone(&pool))
+    Ok(Arc::new(pool))
+}
+
+async fn adbc_table(pool: &Arc<AdbcPool>, table: TableReference) -> Result<(Provider, SchemaRef)> {
+    let provider = AdbcTableFactory::new(Arc::clone(pool))
         .table_provider(table.clone(), None)
         .await
         .map_err(|error| exec_datafusion_err!("Cannot read ADBC table {table}: {error}"))?;
-    let mut schema = provider.schema();
-    if schema
-        .fields()
-        .iter()
-        .any(|field| field.metadata().contains_key("CLICKHOUSE:type"))
-    {
-        let mut rows = get_stream(pool, schema_query(&table), schema).await?;
-        schema = rows.schema();
-        while rows.try_next().await?.is_some() {}
-    }
+    let schema = provider.schema();
     Ok((Provider::Adbc(provider), schema))
 }
 
-async fn odbc_table(
-    connection_string: String,
-    table: TableReference,
-) -> Result<(Provider, SchemaRef)> {
+fn odbc_pool(connection_string: String) -> Result<(Arc<OdbcPool>, Vec<String>)> {
     let secrets: Vec<String> = (connection_string.split(';'))
         .filter_map(|setting| setting.split_once('='))
         .filter(|(name, _)| {
@@ -184,16 +265,23 @@ async fn odbc_table(
         .collect();
     let pool = ODBCPool::new([("connection_string".into(), connection_string.into())].into())
         .map_err(to_execution_error)?;
-    let pool: Arc<ODBCDbConnectionPool<'static>> = Arc::new(pool);
+    Ok((Arc::new(pool), secrets))
+}
+
+async fn odbc_table(
+    pool: &Arc<OdbcPool>,
+    secrets: &[String],
+    table: TableReference,
+) -> Result<(Provider, SchemaRef)> {
     let sql = schema_query(&table);
-    let connection = odbc_connection(&pool, Some(&secrets)).await?;
+    let connection = odbc_connection(pool, Some(secrets)).await?;
     let schema = tokio::task::spawn_blocking(move || {
         let mut statement = connection.prepare(&sql).map_err(to_execution_error)?;
         odbc_schema(&mut statement)
     })
     .await
     .map_err(to_execution_error)??;
-    let provider = SqlTable::new_with_schema("odbc", &pool, Arc::clone(&schema), table);
+    let provider = SqlTable::new_with_schema("odbc", pool, Arc::clone(&schema), table);
     Ok((Provider::Odbc(Arc::new(provider)), schema))
 }
 
@@ -220,7 +308,7 @@ fn without(message: &str, secrets: &[String]) -> String {
 }
 
 async fn odbc_connection(
-    pool: &Arc<ODBCDbConnectionPool<'static>>,
+    pool: &Arc<OdbcPool>,
     secrets: Option<&[String]>,
 ) -> Result<OwnedMutexGuard<Connection<'static>>> {
     let connection = pool.connect().await.map_err(|error| match secrets {
@@ -406,7 +494,9 @@ impl PartitionStream for DatabaseScan {
             Scan::Adbc(plan) => {
                 datafusion::physical_plan::execute_stream(Arc::clone(plan), context)
             }
-            Scan::Odbc(table, sql) => Ok(self.read_odbc(table, sql)),
+            Scan::Odbc(table, sql) => {
+                Ok(self.read_odbc(table, sql, context.session_config().batch_size()))
+            }
         };
         let stream = futures::stream::iter([result])
             .try_flatten()
@@ -437,8 +527,13 @@ impl PartitionStream for DatabaseScan {
 }
 
 impl DatabaseScan {
-    fn read_odbc(&self, table: &OdbcTable, sql: &str) -> SendableRecordBatchStream {
-        let mut stream = RecordBatchReceiverStreamBuilder::new(Arc::clone(&self.schema), 2);
+    fn read_odbc(
+        &self,
+        table: &OdbcTable,
+        sql: &str,
+        batch_rows: usize,
+    ) -> SendableRecordBatchStream {
+        let mut stream = RecordBatchReceiverStreamBuilder::new(Arc::clone(&self.schema), 1);
         let sender = stream.tx();
         let pool = table.clone_pool();
         let sql = sql.to_string();
@@ -453,7 +548,7 @@ impl DatabaseScan {
                 let reader = OdbcReaderBuilder::new()
                     .with_schema(schema)
                     .with_fallibale_allocations(true)
-                    .with_max_num_rows_per_batch(4000)
+                    .with_max_num_rows_per_batch(batch_rows)
                     .build(cursor)
                     .map_err(to_execution_error)?;
                 for batch in reader {
