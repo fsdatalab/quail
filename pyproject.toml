@@ -30,6 +30,8 @@ Issues = "https://github.com/fsdatalab/quail/issues"
 
 [dependency-groups]
 dev = [
+    # the drivers the tests read a database table through
+    "adbc-driver-postgresql==1.13.0",
     "adbc-driver-sqlite==1.13.0",
     # Modal demos and experiments need proxy support behind HTTPS proxies.
     "modal[api-proxy-support]==1.5.4",

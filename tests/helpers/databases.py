@@ -1,5 +1,6 @@
-"""SQLite tables for the tests, read through an ADBC or an ODBC driver."""
+"""Database tables for the tests, read through an ADBC or an ODBC driver."""
 
+import os
 from importlib.resources import files
 from pathlib import Path
 
@@ -8,6 +9,11 @@ import pytest
 import quail
 
 SQLITE_ADBC = str(files("adbc_driver_sqlite") / "libadbc_driver_sqlite.so")
+POSTGRESQL_ADBC = str(
+    files("adbc_driver_postgresql") / "libadbc_driver_postgresql.so")
+# the URI of a PostgreSQL database the tests may write to, with its
+# password, such as postgresql://postgres:postgres@localhost:5432/postgres
+POSTGRESQL_URI = os.environ.get("QUAIL_TEST_POSTGRESQL", "")
 
 
 def sqlite_adbc(path, table: str = "feedback") -> quail.ADBC:

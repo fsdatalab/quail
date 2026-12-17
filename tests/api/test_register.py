@@ -7,7 +7,13 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
-from helpers.databases import SQLITE_ADBC, sqlite_adbc, sqlite_odbc
+from helpers.databases import (
+    POSTGRESQL_ADBC,
+    POSTGRESQL_URI,
+    SQLITE_ADBC,
+    sqlite_adbc,
+    sqlite_odbc,
+)
 from helpers.oracle import Oracle, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER
 
@@ -127,6 +133,42 @@ def test_an_odbc_read_error_cannot_drop_rows_from_a_count(session, tmp_path):
         assert ids.column(0).to_pylist() == [2**40]
         with pytest.raises(RuntimeError, match="truncation"):
             session.sql("SELECT COUNT(body) FROM reviews").collect()
+
+
+@pytest.mark.skipif(not POSTGRESQL_URI, reason="set QUAIL_TEST_POSTGRESQL")
+def test_a_postgresql_table_answers_an_ai_filter_from_its_current_rows(session):
+    from adbc_driver_postgresql import dbapi
+
+    rows = ", ".join(f"('{row['id']}', {index}, '{row['body']}')"
+                     for index, row in enumerate(REVIEWS.to_pylist()))
+    with (dbapi.connect(POSTGRESQL_URI, autocommit=True) as connection,
+          connection.cursor() as cursor):
+        cursor.execute('DROP TABLE IF EXISTS "Feedback"')
+        cursor.execute('CREATE TABLE "Feedback" (id TEXT, rating INTEGER, body TEXT)')
+        cursor.execute(f'INSERT INTO "Feedback" VALUES {rows}')
+        session.register("reviews", quail.ADBC(
+            driver=POSTGRESQL_ADBC, uri=POSTGRESQL_URI, table="Feedback"), id_col="id")
+        assert _kept(session) == ["r0", "r2", "r3"]
+
+        def ids(clause: str) -> list[str]:
+            found = session.sql(f"SELECT r.id FROM reviews r {clause}").collect()
+            return found.column(0).to_pylist()
+
+        assert ids("WHERE r.rating >= 1 AND r.body = 'great cast'") == ["r2"]
+        assert ids("ORDER BY r.id LIMIT 2 OFFSET 1") == ["r1", "r2"]
+        cursor.execute("DELETE FROM \"Feedback\" WHERE id = 'r3'")
+        assert _kept(session) == ["r0", "r2"]
+        cursor.execute('DROP TABLE "Feedback"')
+
+
+@pytest.mark.skipif(not POSTGRESQL_URI, reason="set QUAIL_TEST_POSTGRESQL")
+def test_a_wrong_postgresql_password_names_the_cause_and_hides_the_password(session):
+    user, _, host = POSTGRESQL_URI.partition("://")[2].rpartition("@")
+    uri = f"postgresql://{user.split(':')[0]}:not-the-password@{host}"
+    with pytest.raises(RuntimeError, match="password authentication failed") as error:
+        session.register("reviews", quail.ADBC(
+            driver=POSTGRESQL_ADBC, uri=uri, table="Feedback"))
+    assert "not-the-password" not in str(error.value)
 
 
 def test_adbc_without_a_driver_needs_a_uri_scheme_and_hides_the_uri():

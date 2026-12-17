@@ -11,7 +11,8 @@ database:
 import quail
 
 config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
-reviews = quail.ADBC(uri="postgresql://localhost:5432/shop", table="reviews")
+reviews = quail.ADBC(
+    uri="postgresql://user:password@localhost:5432/shop", table="reviews")
 
 with quail.Session(config=config) as session:
     session.register("reviews", reviews, id_col="id")
@@ -45,12 +46,14 @@ unless `driver` does.
 
 | Database | Arguments |
 | --- | --- |
-| PostgreSQL | `uri="postgresql://localhost:5432/shop"` |
+| PostgreSQL | `uri="postgresql://user:password@localhost:5432/shop"` |
 | DuckDB | `driver="duckdb", uri="shop.duckdb"` |
 | ClickHouse | `uri="profile://shop.toml"` |
 
-`profile://` reads a connection profile, a file with the driver's name and
-options. A profile keeps a password out of the program:
+The PostgreSQL driver also reads the password from the `PGPASSWORD`
+environment variable. `profile://` reads a connection profile, a file with
+the driver's name and options. A profile keeps a password out of the
+program for any driver:
 
 ```toml title="shop.toml"
 profile_version = 1
@@ -82,7 +85,8 @@ string or in the DSN:
 
 ```python
 driver = "/usr/lib/x86_64-linux-gnu/odbc/libsqlite3odbc.so"
-reviews = quail.ODBC(f"Driver={driver};Database=shop.db;BigInt=1", table="reviews")
+reviews = quail.ODBC(
+    f"Driver={driver};Database=shop.db;BigInt=1", table="reviews")
 ```
 
 ## What the database receives

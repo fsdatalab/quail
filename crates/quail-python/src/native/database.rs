@@ -113,6 +113,15 @@ async fn adbc_table(
     table: TableReference,
 ) -> Result<(Provider, SchemaRef)> {
     let (version, flags) = (AdbcVersion::V110, LOAD_FLAG_DEFAULT);
+    let profile = (uri.as_deref()).is_some_and(|uri| uri.starts_with("profile://"));
+    let password = uri.as_deref().and_then(|uri| {
+        let (user, _) = uri.split_once("://")?.1.rsplit_once('@')?;
+        Some(user.split_once(':')?.1.to_string())
+    });
+    let secrets: Vec<String> = (uri.iter().cloned())
+        .chain(password)
+        .chain(db_kwargs.get("password").cloned())
+        .collect();
     let options = (db_kwargs.into_iter()).map(|(key, value)| {
         (
             OptionDatabase::from(key.as_str()),
@@ -133,11 +142,11 @@ async fn adbc_table(
     }
     .and_then(|database| database.new_connection().map(|_| database))
     .map_err(|error| {
-        exec_datafusion_err!(
-            "Cannot open ADBC database ({:?}). Check the driver, URI, options or connection \
-             profile.",
-            error.status
-        )
+        let message = match profile {
+            true => "Quail hides the driver's message for a connection profile".to_string(),
+            false => without(&error.message, &secrets),
+        };
+        exec_datafusion_err!("Cannot open ADBC database ({:?}): {message}", error.status)
     })?;
     let pool = AdbcConnectionPoolBuilder::new(database)
         .with_min_idle(Some(0))
@@ -147,7 +156,7 @@ async fn adbc_table(
     let provider = AdbcTableFactory::new(Arc::clone(&pool))
         .table_provider(table.clone(), None)
         .await
-        .map_err(to_execution_error)?;
+        .map_err(|error| exec_datafusion_err!("Cannot read ADBC table {table}: {error}"))?;
     let mut schema = provider.schema();
     if schema
         .fields()
@@ -165,11 +174,19 @@ async fn odbc_table(
     connection_string: String,
     table: TableReference,
 ) -> Result<(Provider, SchemaRef)> {
+    let secrets: Vec<String> = (connection_string.split(';'))
+        .filter_map(|setting| setting.split_once('='))
+        .filter(|(name, _)| {
+            let name = name.to_ascii_lowercase();
+            name.contains("pwd") || name.contains("password")
+        })
+        .map(|(_, value)| value.to_string())
+        .collect();
     let pool = ODBCPool::new([("connection_string".into(), connection_string.into())].into())
         .map_err(to_execution_error)?;
     let pool: Arc<ODBCDbConnectionPool<'static>> = Arc::new(pool);
     let sql = schema_query(&table);
-    let connection = odbc_connection(&pool).await?;
+    let connection = odbc_connection(&pool, Some(&secrets)).await?;
     let schema = tokio::task::spawn_blocking(move || {
         let mut statement = connection.prepare(&sql).map_err(to_execution_error)?;
         odbc_schema(&mut statement)
@@ -195,18 +212,29 @@ fn schema_query(table: &TableReference) -> String {
     format!("SELECT * FROM {name} WHERE 1 = 0")
 }
 
+fn without(message: &str, secrets: &[String]) -> String {
+    (secrets.iter().filter(|secret| !secret.is_empty()))
+        .fold(message.to_string(), |text, secret| {
+            text.replace(secret, "***")
+        })
+}
+
 async fn odbc_connection(
     pool: &Arc<ODBCDbConnectionPool<'static>>,
+    secrets: Option<&[String]>,
 ) -> Result<OwnedMutexGuard<Connection<'static>>> {
-    let connection = pool.connect().await.map_err(|error| {
-        let state = match error.downcast_ref::<odbc_api::Error>() {
-            Some(odbc_api::Error::Diagnostics { record, .. }) => record.state.as_str(),
-            _ => "unknown",
-        };
-        exec_datafusion_err!(
-            "Cannot open ODBC connection (SQLSTATE {state}). Check the driver and connection \
-             string."
-        )
+    let connection = pool.connect().await.map_err(|error| match secrets {
+        Some(secrets) => exec_datafusion_err!(
+            "Cannot open ODBC connection: {}",
+            without(&error.to_string(), secrets)
+        ),
+        None => {
+            let state = match error.downcast_ref::<odbc_api::Error>() {
+                Some(odbc_api::Error::Diagnostics { record, .. }) => record.state.as_str(),
+                _ => "unknown",
+            };
+            exec_datafusion_err!("Cannot open ODBC connection (SQLSTATE {state}).")
+        }
     })?;
     let connection = connection
         .as_any()
@@ -415,7 +443,7 @@ impl DatabaseScan {
         let pool = table.clone_pool();
         let sql = sql.to_string();
         stream.spawn(async move {
-            let connection = odbc_connection(&pool).await?;
+            let connection = odbc_connection(&pool, None).await?;
             tokio::task::spawn_blocking(move || {
                 let mut cursor = connection
                     .execute(&sql, (), None)
