@@ -4,7 +4,8 @@ description: Register a table from PostgreSQL, DuckDB, ClickHouse, or any databa
 ---
 
 `session.register` takes a table in another database. Each query reads the
-table's current rows through an ADBC or ODBC driver:
+table's current rows through a driver, a library for connecting to the
+database:
 
 ```python
 import quail
@@ -22,12 +23,15 @@ with quail.Session(config=config) as session:
     """).collect()
 ```
 
-Prefer ADBC, whose drivers return Arrow data. Use ODBC for a database
-without an ADBC driver.
+`quail.ADBC` loads an Arrow Database Connectivity (ADBC) driver, and
+`quail.ODBC` loads an Open Database Connectivity (ODBC) driver. Prefer
+ADBC, whose drivers return Arrow data. Use ODBC for a database without an
+ADBC driver.
 
 ## ADBC
 
-Install a driver with [`dbc`](https://docs.columnar.tech/dbc/):
+Install a driver with [`dbc`](https://docs.columnar.tech/dbc/), a tool
+for installing ADBC drivers:
 
 ```bash
 uv tool install dbc
@@ -36,7 +40,8 @@ dbc install --level user postgresql
 
 `quail.ADBC` takes the `uri`, `driver`, and `db_kwargs` of `connect` in the
 [ADBC Python driver manager](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html).
-The scheme of `uri` names the driver unless `driver` does.
+The scheme of `uri`, the part before the first colon, names the driver
+unless `driver` does.
 
 | Database | Arguments |
 | --- | --- |
@@ -62,28 +67,31 @@ password = "your-password"
 
 ## ODBC
 
-`quail.ODBC` takes a connection string, as `pyodbc.connect` does:
+`quail.ODBC` takes a connection string, as `pyodbc.connect` does. A
+connection string gives a data source name (DSN), a saved set of
+connection settings:
 
 ```python
 tickets = quail.ODBC("DSN=support", table="tickets")
 ```
 
-Quail includes the unixODBC driver manager, so install only the driver
-for your database. Name the driver by the path of its library, in the
-connection string or in the DSN:
+A connection string can name a driver in place of a DSN. Quail loads the driver
+without a system ODBC installation, so install only the driver for your
+database. Name the driver by the path of its library, in the connection
+string or in the DSN:
 
 ```python
 driver = "/usr/lib/x86_64-linux-gnu/odbc/libsqlite3odbc.so"
 reviews = quail.ODBC(f"Driver={driver};Database=shop.db;BigInt=1", table="reviews")
 ```
 
-## What Quail reads
+## What the database receives
 
 | Part of the query | What the database receives |
 | --- | --- |
 | Columns | Only the columns the query reads. |
 | Filters | A comparison of an integer column with a constant, and an equality test of a text column with a constant. |
-| `LIMIT` | The limit, through ADBC. Through ODBC, Quail stops reading at the limit. |
+| `LIMIT` | The `LIMIT`, from an ADBC table. An ODBC table sends no `LIMIT`, and Quail stops reading after the last row the query needs. |
 
 Quail applies every filter again to the rows the database returns, so a
 database's rules for comparing text cannot change the result.
@@ -91,13 +99,14 @@ database's rules for comparing text cannot change the result.
 Quail reads the column names and types at `register`. A query fails when
 a column's type has changed since.
 
-A [remote session](/docs/user-guide/server) reads the whole table on the
+A remote session, a session with an `endpoint` for
+[Quail Server](/docs/user-guide/server), reads the whole table on the
 client and uploads the rows once, at `register`. The credentials stay on
 the client.
 
-## Driver limits
+## Driver problems
 
-| Driver | Limit |
+| Driver | Problem |
 | --- | --- |
 | PostgreSQL ADBC 1.13.0 | Returns `NUMERIC` as text. Cast before arithmetic: `SUM(CAST(price AS DECIMAL(18, 2)))`. |
 | ClickHouse ADBC 0.1.2 | Returns `DateTime` as seconds since 1970 in UTC. |
