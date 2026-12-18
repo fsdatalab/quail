@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+from dataclasses import asdict
 
 import _quail_native
 
@@ -24,7 +26,8 @@ class Session:
 
     Without ``endpoint`` every query runs in this process. With one,
     such as ``grpc://127.0.0.1:8642``, ``register`` uploads each table
-    to the server over Arrow Flight, ``sql`` returns a query that
+    to the server over Arrow Flight, ``attach`` has the server open the
+    database, ``sql`` returns a query that
     ``submit()`` sends there, and ``get_run`` reattaches to a submitted
     query by id. The query API is the same either way.
     """
@@ -82,7 +85,8 @@ class Session:
         """Release the local tables and their database connections.
 
         Closing a remote session closes its connection only; the
-        server keeps its tables and every submitted query.
+        server keeps its tables, its attached databases, and every
+        submitted query.
         """
         if self._remote is not None:
             self._remote.close()
@@ -132,23 +136,21 @@ class Session:
             raise
 
     def attach(self, name: str, database: ADBC | ODBC) -> None:
-        """Attach a database to a local session.
+        """Attach a database, whose tables SQL then names under ``name``.
 
         Use ``shop.reviews`` for the default schema or ``shop.sales.reviews``
-        for the ``sales`` schema. Quail opens each table when a query names it.
+        for the ``sales`` schema. Quail opens each table when a query names
+        it. In a remote session the server opens the database, with the
+        server's drivers, files, and network.
 
         Args:
             name: The database's name in SQL.
             database: A ``quail.ADBC`` or ``quail.ODBC``.
-
-        Raises:
-            ValueError: The session has an endpoint.
         """
         if self._remote is not None:
-            raise ValueError(
-                "a remote session cannot attach a database; read the rows "
-                "on the client and register them")
-        self.datafusion.attach_database(name, database)
+            self._remote.attach(name, database)
+        else:
+            self.datafusion.attach_database(name, json.dumps(asdict(database)))
 
     def register_parquet(self, name: str, path: str, id_col: str = "") -> None:
         """Register the Parquet file or folder at ``path``.

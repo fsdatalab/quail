@@ -127,7 +127,11 @@ pub fn check_token<T>(token: Option<&str>, request: Request<T>) -> Result<Reques
     }
 }
 
-const ACTIONS: [(&str, &str); 7] = [
+const ACTIONS: [(&str, &str); 8] = [
+    (
+        "attach",
+        "Attach a database the server reads; the body is JSON with name, database",
+    ),
     (
         "explain",
         "Return a query's plan; the body is JSON with sql, dialect",
@@ -285,6 +289,24 @@ impl FlightService for QuailService {
         let body = text(&action.body, "the action's body")?;
         let json = |value: serde_json::Value| value.to_string();
         let answer = match action.r#type.as_str() {
+            "attach" => {
+                let invalid =
+                    |error: serde_json::Error| Status::invalid_argument(error.to_string());
+                let mut asked: serde_json::Value = serde_json::from_str(&body).map_err(invalid)?;
+                let name = (asked["name"].as_str())
+                    .ok_or_else(|| Status::invalid_argument("an attached database needs a name"))?
+                    .to_string();
+                let source: quail_database::Source =
+                    serde_json::from_value(asked["database"].take()).map_err(invalid)?;
+                let attached = self
+                    .blocking(move |session| {
+                        let (tables, schemas) = source.open()?;
+                        session.attach_database(&name, tables, schemas)?;
+                        Ok(name)
+                    })
+                    .await?;
+                json(serde_json::json!(attached))
+            }
             "explain" => {
                 let (sql, dialect) = asked_query(&body)?;
                 self.blocking(move |session| session.explain(&sql, dialect.as_deref()))

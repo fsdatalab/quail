@@ -1,6 +1,5 @@
 mod budgets;
 mod cost;
-mod database;
 mod graph;
 mod physical;
 mod workers;
@@ -116,14 +115,14 @@ impl DataFusionContext {
         .map_err(python_error)
     }
 
-    fn attach_database(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        source: database::Source,
-    ) -> PyResult<()> {
-        py.detach(|| source.attach(&self.context, name))
-            .map_err(python_error)
+    fn attach_database(&self, py: Python<'_>, name: &str, source: &str) -> PyResult<()> {
+        let source: quail_database::Source = serde_json::from_str(source)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        py.detach(|| {
+            let (tables, schemas) = source.open()?;
+            quail::attach_database(&self.context, name, tables, schemas)
+        })
+        .map_err(python_error)
     }
 
     fn register_foreign(
