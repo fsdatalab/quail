@@ -194,9 +194,9 @@ shop = quail.ADBC(driver="clickhouse", uri="http://localhost:8123/")
 Pass any other driver options, such as `username` and `password`,
 in the `db_kwargs` dictionary.
 
-A query that reads a `Date` or `DateTime64` column fails with the
-ClickHouse ADBC driver 0.1.2, the version `dbc` installs. Leave both
-column types out of the query until a later release of the driver fixes
+With the published ClickHouse ADBC driver, version 0.1.2, a query fails
+when it reads a `Date` or `DateTime64` column. Leave both column types
+out of the query until the driver fixes
 [`Date`](https://github.com/ClickHouse/adbc_clickhouse/issues/123) and
 [`DateTime64`](https://github.com/ClickHouse/adbc_clickhouse/issues/115).
 
