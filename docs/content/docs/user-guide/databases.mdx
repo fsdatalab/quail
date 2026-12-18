@@ -3,11 +3,11 @@ title: Attaching external databases
 description: Query tables in an existing database from Quail using ADBC or ODBC drivers.
 ---
 
-Query tables in an existing database directly from Quail using an
+You can query tables in an existing database directly from Quail using an
 [ADBC](https://arrow.apache.org/adbc/current/) or
 [ODBC](https://learn.microsoft.com/en-us/sql/odbc/reference/what-is-odbc)
-driver, with no data exports or database extensions. Prefer ADBC when available,
-since it returns Arrow directly.
+driver. We recommend you use ADBC when available, since it returns Arrow
+directly.
 
 ## Attach a database
 
@@ -115,20 +115,23 @@ Quail pushes down.
 
 ## Quail Server
 
-`session.attach` is local-only. With [Quail Server](/docs/user-guide/server),
-fetch an Arrow table on the client and call `session.register` so credentials
-stay local:
+`session.attach` also works with [Quail Server](/docs/user-guide/server). Add
+`endpoint` to the session:
 
 ```python
-from adbc_driver_manager import dbapi
-
-with dbapi.connect(driver="postgresql", uri="postgresql://localhost:5432/shop") as conn:
-    with conn.cursor() as cursor:
-        cursor.execute("SELECT id, body FROM reviews WHERE rating <= 2")
-        session.register("reviews", cursor.fetch_arrow_table(), id_col="id")
+with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
+    session.attach("shop", shop)
 ```
 
-## Driver caveats
+The server machine connects to the database, not your machine.
+
+- Make sure to install the driver on the server machine.
+- In `uri`, `localhost` means the server machine.
+- Quail Server does not encrypt network traffic. You can instead keep the
+  password in a profile in the server's working directory and pass
+  `uri="profile://shop.toml"`.
+
+## Known issues/caveats with specific drivers
 
 - **SQLite (ADBC):** Omit the schema prefix (`shop.reviews`, not `shop.main.reviews`).
 - **SQLite (ODBC):** Include `BigInt=1` in the connection string for 64-bit integers.

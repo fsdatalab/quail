@@ -4737,6 +4737,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "quail-database"
+version = "0.2.0"
+dependencies = [
+ "adbc_core",
+ "adbc_driver_manager",
+ "arrow 59.3.2",
+ "arrow-odbc",
+ "async-trait",
+ "datafusion",
+ "datafusion-table-providers-adbc",
+ "datafusion-table-providers-common",
+ "datafusion-table-providers-odbc",
+ "futures",
+ "odbc-sys",
+ "quail-engine",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "quail-datafusion"
 version = "0.2.0"
 dependencies = [
@@ -4800,20 +4820,14 @@ dependencies = [
 name = "quail-python"
 version = "0.2.0"
 dependencies = [
- "adbc_core",
- "adbc_driver_manager",
  "arrow 59.3.2",
- "arrow-odbc",
  "async-trait",
  "datafusion",
  "datafusion-ffi",
- "datafusion-table-providers-adbc",
- "datafusion-table-providers-common",
- "datafusion-table-providers-odbc",
  "futures",
- "odbc-sys",
  "pyo3",
  "pyo3-build-config",
+ "quail-database",
  "quail-datafusion",
  "quail-dylib",
  "quail-engine",
@@ -4832,6 +4846,7 @@ dependencies = [
  "arrow-flight",
  "datafusion",
  "futures",
+ "quail-database",
  "quail-engine",
  "serde",
  "serde_json",

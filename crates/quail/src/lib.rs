@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::catalog::TableProvider;
+use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Constraint, Constraints, DataFusionError, Result};
 use datafusion::logical_expr::{LogicalPlan, Statement};
@@ -92,6 +92,26 @@ pub fn register_table(
         );
     }
     context.register_table(name, table)?;
+    Ok(())
+}
+
+pub fn attach_database(
+    context: &SessionContext,
+    name: &str,
+    tables: Arc<dyn SchemaProvider>,
+    schemas: Arc<dyn CatalogProvider>,
+) -> Result<()> {
+    let state = context.state();
+    let default = context
+        .catalog(&state.config_options().catalog.default_catalog)
+        .ok_or_else(|| {
+            datafusion::common::internal_datafusion_err!("Expected a default catalog")
+        })?;
+    if context.catalog(name).is_some() || default.schema(name).is_some() {
+        return datafusion::common::plan_err!("The name {name} is already attached");
+    }
+    default.register_schema(name, tables)?;
+    context.register_catalog(name, schemas);
     Ok(())
 }
 
@@ -190,6 +210,15 @@ impl Session {
 
     pub fn register_table(&self, name: &str, table: Arc<dyn TableProvider>) -> Result<()> {
         register_table(&self.context, name, table)
+    }
+
+    pub fn attach_database(
+        &self,
+        name: &str,
+        tables: Arc<dyn SchemaProvider>,
+        schemas: Arc<dyn CatalogProvider>,
+    ) -> Result<()> {
+        attach_database(&self.context, name, tables, schemas)
     }
 
     pub fn register_scanned_table(
