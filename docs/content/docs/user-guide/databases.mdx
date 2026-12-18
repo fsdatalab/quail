@@ -1,28 +1,22 @@
 ---
 title: Querying databases with ADBC and ODBC
-description: Query tables in PostgreSQL, SQLite, and ClickHouse without exporting your data.
+description: Run SQL and AI functions on database tables without exporting your data.
 ---
-
-Quail runs SQL queries and AI functions on tables in your database.
-For example, you can use `AI.IF` to find refund requests in product
-reviews stored in PostgreSQL. Quail runs `AI.IF`, so you don't need
-to install an extension in PostgreSQL.
 
 [Arrow Database Connectivity (ADBC)](https://arrow.apache.org/adbc/current/)
 and [Open Database Connectivity (ODBC)](https://learn.microsoft.com/en-us/sql/odbc/reference/what-is-odbc)
-are standard interfaces for connecting applications to databases.
-You install an ADBC or ODBC driver for your database. A driver is
-a library Quail uses to send SQL to the database and read the results.
+are standard interfaces for querying databases. Quail uses a driver,
+a library for your database, to send SQL queries and read the results.
 
-Prefer ADBC when your database supports both. ADBC drivers return
-results in Apache Arrow, the format Quail uses to run queries.
-Quail converts ODBC results to Arrow. Use ODBC if you already have
-an ODBC connection or your database lacks an ADBC driver.
+ADBC drivers return results in Apache Arrow format. Quail converts
+ODBC results to Arrow. The [SQLite example](#sqlite) shows how to
+run the same query with either driver.
 
 ## Query a database
 
-Use [`dbc`](https://docs.columnar.tech/dbc/) to install the
-[PostgreSQL ADBC driver](https://arrow.apache.org/adbc/current/driver/postgresql.html).
+The following example uses `AI.IF` to find refund requests in product
+reviews stored in PostgreSQL. Use [`dbc`](https://docs.columnar.tech/dbc/)
+to install the [PostgreSQL ADBC driver](https://arrow.apache.org/adbc/current/driver/postgresql.html).
 
 ```bash
 uv tool install dbc
