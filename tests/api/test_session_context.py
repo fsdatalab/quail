@@ -7,6 +7,7 @@ questions the model answered, and the rows (helpers/transcript.py).
 import threading
 
 import pyarrow as pa
+import pyarrow.dataset as dataset
 import pytest
 from helpers.oracle import Oracle, finish, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER, check_table
@@ -15,6 +16,7 @@ from helpers.transcript import Transcripts, assert_transcript
 import quail
 from quail.api.context import SessionContext
 from quail.api.engine import Engine
+from quail.catalog.providers import TableStatistics
 
 pytest.importorskip("_quail_native")
 
@@ -378,6 +380,50 @@ def test_a_join_with_a_small_build_side_skips_probe_rows_whose_key_is_absent():
     context.session.close()
 
 
+class Uncounted:
+    """A provider that reports no row count."""
+
+    def __init__(self, provider):
+        self.provider = provider
+
+    def __getattr__(self, name):
+        return getattr(self.provider, name)
+
+    def statistics(self):
+        return TableStatistics()
+
+
+def _picked(rows: int) -> pa.Table:
+    """A table of `rows` picks, two of them the reviews r03 and r07."""
+    review = ["r03", "r07"] + ["none"] * (rows - 2)
+    return pa.table({"id": pa.array(range(rows)).cast(pa.string()), "review": review})
+
+
+@pytest.mark.parametrize("provider, asked", [
+    # DataFusion builds from a table under 128,000 rows by itself, once an
+    # Arrow dataset's row count reaches it
+    (quail.DocumentProvider.from_dataset(dataset.dataset(_picked(2)), id_col="id"), 2),
+    (quail.DocumentProvider.from_table(_picked(200_000), id_col="id"), 2),
+    # a hash table of over a million rows, or of an unknown size, may not fit
+    (quail.DocumentProvider.from_table(_picked(1_000_001), id_col="id"), 12),
+    (Uncounted(quail.DocumentProvider.from_table(_picked(2), id_col="id")), 12),
+])
+def test_a_region_written_first_probes_a_join_whose_other_table_fits_in_memory(
+        provider, asked):
+    question = "AI_FILTER(PROMPT('q1: {0}', r.body))"
+    for text in (
+        f"SELECT r.id FROM reviews r JOIN picked p ON r.id = p.review WHERE {question}",
+        f"SELECT r.id FROM reviews r WHERE r.id IN (SELECT review FROM picked) "
+        f"AND {question}",
+    ):
+        every = Oracle(filters=lambda alias, document, position: True)
+        context = _reviews_context(every, 12)
+        context.register("picked", provider)
+        assert sorted(_rows(context.sql(text))) == [("r03",), ("r07",)], text
+        assert len(every.asked) == asked, text
+        context.session.close()
+
+
 def test_a_join_hint_that_skips_a_shared_prefix_still_asks_its_borrowers():
     # the empty document's prompt is a prefix of r0's, and its NULL key
     # makes the join's hint skip it
@@ -690,6 +736,72 @@ rows 3
   r1, d1
   r2, d2
   r3, d3
+""")
+
+
+def test_a_join_with_ai_filters_on_both_tables_builds_from_the_unique_key(
+        monkeypatch):
+    monkeypatch.setenv("DATAFUSION_OPTIMIZER_ENABLE_DYNAMIC_FILTER_PUSHDOWN", "true")
+    tables = {
+        "steps": pa.table({"id": ["s1", "s2", "s3"], "run_id": ["r1", "r1", "r3"],
+                           "text": ["first", "second", "third"]}),
+        # r1 and r2 share a run_key, so run_key is no unique key
+        "runs": pa.table({"id": ["r1", "r2", "r3"], "run_key": ["r1", "r1", "r3"],
+                          "name": ["one", "two", "three"],
+                          "baseline": [True, True, False]}),
+    }
+    where = ("WHERE r.baseline AND AI.IF(PROMPT('ok? step {0}', s.text)) "
+             "AND AI.IF(PROMPT('ok? run {0}', r.name))")
+    assert_transcript(_transcript(
+        tables,
+        f"SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id {where}",
+        f"SELECT s.id FROM runs r JOIN steps s ON s.run_id = r.id {where}",
+        f"SELECT s.id, r.id FROM steps s JOIN runs r ON s.run_id = r.run_key {where}",
+    ), """\
+--- SELECT s.id FROM steps s JOIN runs r ON s.run_id = r.id WHERE r.baseline AND
+    AI.IF(PROMPT('ok? step {0}', s.text)) AND AI.IF(PROMPT('ok? run {0}', r.name)) ---
+plan
+  __quail_answer_1 = ai_filter('ok? step {0}', s.text), inline_predicate:
+      __quail_answer_1, returns: []
+  __quail_answer_2 = ai_filter('ok? run {0}', r.name), inline_predicate:
+      __quail_answer_2, row_limit: 1 per [id], returns: []
+asked 4 of 4
+  'ok? run {0}': r1 TRUE, r2 TRUE
+  'ok? step {0}': s1 TRUE, s2 TRUE
+rows 2
+  s1
+  s2
+
+--- SELECT s.id FROM runs r JOIN steps s ON s.run_id = r.id WHERE r.baseline AND
+    AI.IF(PROMPT('ok? step {0}', s.text)) AND AI.IF(PROMPT('ok? run {0}', r.name)) ---
+plan
+  __quail_answer_2 = ai_filter('ok? run {0}', r.name), inline_predicate:
+      __quail_answer_2, row_limit: 1 per [id], returns: []
+  __quail_answer_1 = ai_filter('ok? step {0}', s.text), inline_predicate:
+      __quail_answer_1, returns: []
+asked 4 of 4
+  'ok? run {0}': r1 TRUE, r2 TRUE
+  'ok? step {0}': s1 TRUE, s2 TRUE
+rows 2
+  s1
+  s2
+
+--- SELECT s.id, r.id FROM steps s JOIN runs r ON s.run_id = r.run_key WHERE r.baseline
+    AND AI.IF(PROMPT('ok? step {0}', s.text)) AND AI.IF(PROMPT('ok? run {0}', r.name))
+    ---
+plan
+  __quail_answer_1 = ai_filter('ok? step {0}', s.text), inline_predicate:
+      __quail_answer_1, returns: []
+  __quail_answer_2 = ai_filter('ok? run {0}', r.name), inline_predicate:
+      __quail_answer_2, returns: []
+asked 5 of 8
+  'ok? step {0}': s1 TRUE, s2 TRUE, s3 TRUE
+  'ok? run {0}': r1 TRUE, r2 TRUE
+rows 4
+  s1, r1
+  s1, r2
+  s2, r1
+  s2, r2
 """)
 
 

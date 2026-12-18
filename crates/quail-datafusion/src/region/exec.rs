@@ -127,6 +127,17 @@ impl ModelRegionExec {
     pub fn region(&self) -> &ModelRegion {
         &self.region
     }
+
+    pub(crate) fn has_unique_key(&self, keys: &[Arc<dyn PhysicalExpr>]) -> bool {
+        use datafusion::physical_expr::expressions::Column;
+        let schema = self.region.plan.schema();
+        let columns = keys
+            .iter()
+            .filter_map(|key| key.downcast_ref::<Column>())
+            .map(|key| schema.qualified_field(key.index()).into())
+            .collect();
+        crate::rules::distinct::is_unique(&self.region.plan, &columns)
+    }
 }
 
 impl DisplayAs for ModelRegionExec {
