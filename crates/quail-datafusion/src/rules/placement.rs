@@ -118,7 +118,7 @@ fn role(node: &AiNode) -> Role {
     if !node.is_predicate() {
         return Role::Column;
     }
-    if !node.is_join() && expr_tables(&node.call(), &[]).len() < 2 {
+    if !node.is_cross_table() {
         return Role::TableFilter;
     }
     Role::Join
@@ -283,6 +283,7 @@ fn push_down(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             .any(|expr| !expr_answers(expr).is_disjoint(&moving.added))
     };
     let moved = match &input {
+        LogicalPlan::Join(_) if crate::rules::semi_join::is_reduction(&input) => None,
         LogicalPlan::Join(join) => {
             let (left, right) = (plan_tables(&join.left), plan_tables(&join.right));
             let (keeps_left, keeps_right) = preserved_sides(join.join_type);

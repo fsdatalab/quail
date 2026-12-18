@@ -450,6 +450,14 @@ impl AiNode {
         self.semantics != Semantics::Rows
     }
 
+    pub(crate) fn is_cross_table(&self) -> bool {
+        let tables: std::collections::BTreeSet<&str> = (self.call.column_refs().into_iter())
+            .filter_map(|column| column.relation.as_ref())
+            .map(|relation| relation.table())
+            .collect();
+        self.is_join() || tables.len() >= 2
+    }
+
     pub fn is_anti(&self) -> bool {
         self.semantics == Semantics::Anti
     }
