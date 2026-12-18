@@ -1,11 +1,20 @@
 DataFusion:
-SortExec: TopK(fetch=25), expr=[commit_score@1 DESC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    ModelRegionExec: hint=[DynamicFilter [ empty ]], calls=[ai_score], tables=[sales_calls@c]
-      CoalescePartitionsExec
-        FilterExec: deal_stage@1 = Negotiation, projection=[id@0, transcript@2]
-          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-            DataSourceExec: file_groups={1 group: [[<data>/sales_calls.parquet]]}, projection=[id, deal_stage, transcript], file_type=parquet, predicate=deal_stage@5 = Negotiation, pruning_predicate=deal_stage_null_count@2 != row_count@3 AND deal_stage_min@0 <= Negotiation AND Negotiation <= deal_stage_max@1, required_guarantees=[deal_stage in (Negotiation)]
+  logical:
+    Sort: commit_score DESC NULLS LAST, c.id ASC NULLS LAST, fetch=25
+      ModelRegion: calls=[ai_score], tables=[sales_calls@c]
+        SubqueryAlias: c
+          Projection: sales_calls.id, sales_calls.transcript
+            Filter: sales_calls.deal_stage = Utf8("Negotiation")
+              TableScan: sales_calls projection=[id, deal_stage, transcript], partial_filters=[sales_calls.deal_stage = Utf8("Negotiation")]
+
+  physical:
+    SortExec: TopK(fetch=25), expr=[commit_score@1 DESC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
+      CooperativeExec
+        ModelRegionExec: hint=[DynamicFilter [ empty ]], calls=[ai_score], tables=[sales_calls@c]
+          CoalescePartitionsExec
+            FilterExec: deal_stage@1 = Negotiation, projection=[id@0, transcript@2]
+              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                DataSourceExec: file_groups={1 group: [[<data>/sales_calls.parquet]]}, projection=[id, deal_stage, transcript], file_type=parquet, predicate=deal_stage@5 = Negotiation, pruning_predicate=deal_stage_null_count@2 != row_count@3 AND deal_stage_min@0 <= Negotiation AND Negotiation <= deal_stage_max@1, required_guarantees=[deal_stage in (Negotiation)]
 
 model region:
 logical:

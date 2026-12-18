@@ -206,7 +206,7 @@ class SessionContext:
         return regions
 
     def explain(self, text: str, dialect: str = "snowflake") -> str:
-        """Return DataFusion's optimized logical plan for a query."""
+        """Return DataFusion's logical and physical plans for a query."""
         try:
             return self._native.explain(text, DATAFUSION_DIALECTS[dialect])
         except RuntimeError as error:

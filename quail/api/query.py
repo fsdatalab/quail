@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import textwrap
 import warnings
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -270,10 +271,14 @@ class Query:
         around = (result.datafusion_plan if result is not None
                   and result.datafusion_plan is not None
                   else self._native().explain(self.text, self._dialect()))
+        if not texts:
+            return around
+        indented = textwrap.indent(around, "  ")
         if len(texts) == 1:
-            return f"DataFusion:\n{around}\n\nmodel region:\n{texts[0]}"
-        return "\n\n".join([around, *(f"model region {index + 1}:\n{text}"
-                                       for index, text in enumerate(texts))])
+            return f"DataFusion:\n{indented}\n\nmodel region:\n{texts[0]}"
+        return "\n\n".join([f"DataFusion:\n{indented}",
+                            *(f"model region {index + 1}:\n{text}"
+                              for index, text in enumerate(texts))])
 
     def run(self, *, physical_executor=None) -> QueryResult:
         """Execute the query in the current process.

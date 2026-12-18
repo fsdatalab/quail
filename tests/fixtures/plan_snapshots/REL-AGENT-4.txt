@@ -1,7 +1,12 @@
 DataFusion:
-SortExec: TopK(fetch=20), expr=[recovered_score@1 DESC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    ModelRegionExec: hint=[DynamicFilter [ empty ]], calls=[ai_score], tables=[agent_traces]
+  logical:
+    Sort: recovered_score DESC NULLS LAST, t.id ASC NULLS LAST, fetch=20
+      ModelRegion: calls=[ai_score], tables=[agent_traces]
+
+  physical:
+    SortExec: TopK(fetch=20), expr=[recovered_score@1 DESC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
+      CooperativeExec
+        ModelRegionExec: hint=[DynamicFilter [ empty ]], calls=[ai_score], tables=[agent_traces]
 
 model region:
 logical:
@@ -11,7 +16,7 @@ logical:
         TableScan: agent_traces projection=[id, trace]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

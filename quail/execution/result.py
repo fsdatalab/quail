@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import textwrap
 from collections.abc import Iterable
 
 import pyarrow as pa
@@ -359,7 +360,8 @@ class QueryResult:
                              node_metrics=self.node_metrics, report=self.report)
         if self.datafusion_plan is None:
             return tree
-        return f"DataFusion:\n{self.datafusion_plan}\n\nmodel region:\n{tree}"
+        indented = textwrap.indent(self.datafusion_plan, "  ")
+        return f"DataFusion:\n{indented}\n\nmodel region:\n{tree}"
 
     def observer(self, observer) -> dict:
         """Return the report one execution observer attached.

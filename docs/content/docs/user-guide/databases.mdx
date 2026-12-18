@@ -76,6 +76,43 @@ shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
 </Tab>
 </Tabs>
 
+## Querying large tables
+
+Quail does not copy whole tables over the network. Quail reads only referenced
+columns, pushes down simple filters (integer comparisons, string `=`, and `IN`
+lists) and unfiltered `LIMIT` clauses where supported, and runs remaining
+operations and AI functions in Quail. Create a database view and query the view
+when you want heavier work like joins or aggregations to run in your database.
+
+Call [`query.explain()`](/docs/user-guide/results#preview-the-plan) before
+running a query on a large table to check what Quail pushes down:
+
+```python
+query = session.sql("""
+    SELECT r.id, r.body
+    FROM shop.reviews r
+    WHERE r.rating <= 2 AND r.body LIKE '%refund%'
+""")
+print(query.explain())
+```
+
+```text title="Output"
+logical:
+  SubqueryAlias: r
+    Projection: shop.reviews.id, shop.reviews.body
+      Filter: shop.reviews.rating <= Int64(2) AND shop.reviews.body LIKE Utf8("%refund%")
+        TableScan: shop.reviews projection=[id, rating, body], partial_filters=[shop.reviews.rating <= Int64(2)]
+
+physical:
+  FilterExec: rating@1 <= 2 AND body@2 LIKE %refund%, projection=[id@0, body@2]
+    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+      StreamingTableExec: partition_sizes=1, projection=[id, rating, body]
+```
+
+Look at the `TableScan` line in the output. `projection=[...]` lists the columns
+Quail reads from the database, and `partial_filters=[...]` lists the filters
+Quail pushes down.
+
 ## Quail Server
 
 `session.attach` also works with [Quail Server](/docs/user-guide/server). Add
