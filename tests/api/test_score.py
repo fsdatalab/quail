@@ -649,6 +649,6 @@ rows 2
     for sql, pipeline in zip(queries, pipelines):
         explained = session.sql(sql).explain()
         assert explained.count("ModelRegionExec") <= 1, sql
-        assert "model region 2" not in explained, sql
+        assert "model_region_2" not in explained, sql
         assert pipeline is None or pipeline in explained, sql
     session.close()

@@ -355,7 +355,8 @@ def _query_result(query, context, table, whole, started, results, region_tables,
     result.true_join_tables = region.true_join_tables
     result.region_rows = region_tables[0].num_rows
     if not whole:
-        result.datafusion_plan = context.explain(query.text, query.dialect)
+        result.datafusion_plan = dict(context.explain(
+            query.text, query.dialect, regions=False)).get("physical_plan")
     return result
 
 

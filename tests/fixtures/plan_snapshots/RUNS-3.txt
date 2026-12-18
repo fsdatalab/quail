@@ -1,4 +1,4 @@
-DataFusion:
+physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_filter], tables=[issue_runs@s, issue_runs@f]
     CoalescePartitionsExec
@@ -10,7 +10,7 @@ CooperativeExec
         RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
           DataSourceExec: file_groups={1 group: [[<data>/issue_runs.parquet]]}, projection=[id, patch, instance_id, resolved], file_type=parquet, predicate=resolved@7 = 0, pruning_predicate=resolved_null_count@2 != row_count@3 AND resolved_min@0 <= 0 AND 0 <= resolved_max@1, required_guarantees=[resolved in (0)]
 
-model region:
+model_region_1:
 logical:
   Projection: s.id, f.id
     AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("DOCUMENT {0} and DOCUMENT {1} are the patches of two agent runs on the same issue. Does the patch in DOCUMENT {1} take a different approach from the patch in DOCUMENT {0}? Answer TRUE if the two patches change different code or fix the issue in different ways, FALSE if they make essentially the same change."), s.patch, f.patch), named_struct(Utf8("selectivity"), Float64(0.06837606837606838))), inline_predicate: __quail_answer_1, returns: []

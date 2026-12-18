@@ -40,7 +40,7 @@ def test_group_by_runs_on_the_result(session):
     # DataFusion groups the rows the model region returns
     explained = result.explain()
     assert "AggregateExec: mode=FinalPartitioned, gby=[lang@0 as lang]" in explained
-    assert explained.index("ModelRegion") < explained.index("model region:")
+    assert explained.index("ModelRegion") < explained.index("model_region_1:")
 
     whole = _run(session.sql("""
         SELECT COUNT(*) AS n, MAX(r.stars) AS top FROM reviews r

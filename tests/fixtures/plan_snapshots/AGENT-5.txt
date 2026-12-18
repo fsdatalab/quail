@@ -1,3 +1,8 @@
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_classify, ai_classify, ai_classify], tables=[agent_traces]
+
+model_region_1:
 logical:
   Projection: t.id, progress, domain, root_cause
     AiNode: root_cause = ai_classify(prompt(Utf8("Judge strictly from the agent trace above what kind of defect causes the reported issue.\n\n{0}"), t.trace), make_array(struct(Utf8("assignment"), Utf8("a value is set or initialized wrong")), struct(Utf8("checking"), Utf8("a condition or validation is missing or wrong")), struct(Utf8("algorithm"), Utf8("the steps that compute a result are wrong")), struct(Utf8("function"), Utf8("a needed function, class, or feature is missing")), struct(Utf8("interface"), Utf8("components pass the wrong arguments, return values, or messages")), struct(Utf8("timing or serialization"), Utf8("shared resources, concurrency, or the order of events are wrong")), struct(Utf8("build, package, or merge"), Utf8("a dependency, version, build, or packaging setting is wrong")), struct(Utf8("documentation"), Utf8("documentation, comments, or messages are wrong"))))
@@ -7,7 +12,7 @@ logical:
             TableScan: agent_traces projection=[id, trace]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

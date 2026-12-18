@@ -43,6 +43,16 @@ def _model_spec(model: str):
     return None if spec is None else asdict(spec)
 
 
+def plan_sections(rows) -> str:
+    """Return the rows of SQL EXPLAIN as text, each plan under its plan type.
+
+    Args:
+        rows: (plan type, plan) pairs, such as ``("physical_plan", ...)``
+            and ``("model_region_1", ...)``.
+    """
+    return "\n\n".join(f"{kind}:\n{plan}" for kind, plan in rows)
+
+
 def explain(logical, operators, physical, *, verbose: bool = False, result=None,
             usd_per_hour: float | None = None, rules=None) -> str:
     """Format DataFusion's plan of a region and its physical operator tree.

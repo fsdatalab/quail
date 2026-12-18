@@ -1,3 +1,8 @@
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_filter], tables=[sales_calls, sales_calls]
+
+model_region_1:
 logical:
   Projection: c1.id, c2.id
     AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("DOCUMENT {1} is the next call about the same deal as the sales call in DOCUMENT {0}. Does the sales rep in DOCUMENT {1} quote a price, discount, or payment term that differs from what the rep quoted for the same offer in DOCUMENT {0}? Answer TRUE if the two calls give different numbers for the same offer, FALSE if they give the same numbers or if one of the calls quotes none."), c1.transcript, c2.transcript), named_struct(Utf8("selectivity"), Float64(0.08763693270735524))), inline_predicate: __quail_answer_1, returns: []
@@ -8,7 +13,7 @@ logical:
           TableScan: sales_calls projection=[id, prev_call_id, transcript]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

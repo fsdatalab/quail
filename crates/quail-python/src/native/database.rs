@@ -11,7 +11,7 @@ use arrow_odbc::{
 };
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableProvider};
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     Column, Result, TableReference, exec_datafusion_err, internal_datafusion_err, plan_err,
 };
@@ -20,11 +20,17 @@ use datafusion::logical_expr::expr::InList;
 use datafusion::logical_expr::{
     BinaryExpr, Expr, Operator, TableProviderFilterPushDown, TableType,
 };
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::limit::LimitStream;
+use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::{
     RecordBatchReceiverStreamBuilder, RecordBatchStreamAdapter,
 };
-use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+    SendableRecordBatchStream, displayable,
+};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::Ident;
 use datafusion::sql::unparser::dialect::{DefaultDialect, Dialect};
@@ -365,31 +371,25 @@ impl TableProvider for DatabaseTable {
             })
             .map(|filter| Ok(filter?.data))
             .collect::<Result<Vec<_>>>()?;
-        let plan = match &self.provider {
+        let (scan, sql) = match &self.provider {
             Provider::Adbc(table) => {
-                Scan::Adbc(table.scan(state, projection, &filters, limit).await?)
+                let plan = table.scan(state, projection, &filters, limit).await?;
+                let shown = displayable(plan.as_ref()).one_line().to_string();
+                let sql = shown
+                    .split_once("sql=")
+                    .map_or(shown.as_str(), |(_, sql)| sql);
+                (Scan::Adbc(plan), sql.trim_end().to_string())
             }
             Provider::Odbc(table) => {
                 let sql = table.scan_to_sql(projection, &filters, None)?;
-                Scan::Odbc(Arc::clone(table), sql)
+                (Scan::Odbc(Arc::clone(table), sql.clone()), sql)
             }
         };
         let schema = match projection {
             Some(columns) => Arc::new(self.schema().project(columns)?),
             None => self.schema(),
         };
-        let scan = DatabaseScan {
-            schema: Arc::clone(&schema),
-            plan,
-        };
-        Ok(Arc::new(StreamingTableExec::try_new(
-            schema,
-            vec![Arc::new(scan)],
-            None,
-            [],
-            false,
-            limit,
-        )?))
+        Ok(Arc::new(DatabaseScanExec::new(scan, sql, limit, schema)))
     }
 }
 
@@ -438,26 +438,103 @@ impl DatabaseTable {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Scan {
     Adbc(Arc<dyn ExecutionPlan>),
     Odbc(Arc<OdbcTable>, String),
 }
 
 #[derive(Debug)]
-struct DatabaseScan {
-    schema: SchemaRef,
-    plan: Scan,
+struct DatabaseScanExec {
+    scan: Scan,
+    sql: String,
+    fetch: Option<usize>,
+    properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
-impl PartitionStream for DatabaseScan {
-    fn schema(&self) -> &SchemaRef {
-        &self.schema
+impl DatabaseScanExec {
+    fn new(scan: Scan, sql: String, fetch: Option<usize>, schema: SchemaRef) -> Self {
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(schema),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        );
+        Self {
+            scan,
+            sql,
+            fetch,
+            properties: Arc::new(properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+}
+
+impl DisplayAs for DatabaseScanExec {
+    fn fmt_as(&self, format: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if !matches!(format, DisplayFormatType::TreeRender) {
+            write!(f, "DatabaseScanExec: ")?;
+        }
+        write!(f, "sql={}", self.sql)?;
+        match self.fetch {
+            Some(fetch) => write!(f, ", fetch={fetch}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl ExecutionPlan for DatabaseScanExec {
+    fn name(&self) -> &'static str {
+        "DatabaseScanExec"
     }
 
-    fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let schema = Arc::clone(&self.schema);
-        let result = match &self.plan {
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.fetch
+    }
+
+    fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        Some(Arc::new(Self::new(
+            self.scan.clone(),
+            self.sql.clone(),
+            fetch,
+            self.schema(),
+        )))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let schema = self.schema();
+        let result = match &self.scan {
             Scan::Adbc(plan) => {
                 datafusion::physical_plan::execute_stream(Arc::clone(plan), context)
             }
@@ -486,21 +563,24 @@ impl PartitionStream for DatabaseScan {
                     None => Ok(batch),
                 }
             });
-        Box::pin(RecordBatchStreamAdapter::new(
-            Arc::clone(&self.schema),
-            stream,
-        ))
+        let rows = Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream));
+        Ok(Box::pin(LimitStream::new(
+            rows,
+            0,
+            self.fetch,
+            BaselineMetrics::new(&self.metrics, partition),
+        )))
     }
 }
 
-impl DatabaseScan {
+impl DatabaseScanExec {
     fn read_odbc(
         &self,
         table: &OdbcTable,
         sql: &str,
         batch_rows: usize,
     ) -> SendableRecordBatchStream {
-        let mut stream = RecordBatchReceiverStreamBuilder::new(Arc::clone(&self.schema), 1);
+        let mut stream = RecordBatchReceiverStreamBuilder::new(self.schema(), 1);
         let sender = stream.tx();
         let pool = table.clone_pool();
         let sql = sql.to_string();

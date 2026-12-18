@@ -15,11 +15,13 @@ pub mod workers;
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::array::{ArrayRef, AsArray, RecordBatch, StringArray};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Constraint, Constraints, DataFusionError, Result};
+use datafusion::execution::SessionState;
 use datafusion::logical_expr::{LogicalPlan, Statement};
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
@@ -211,6 +213,9 @@ impl Session {
         query: &str,
         dialect: Option<&str>,
     ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+        if let Some(explained) = self.explained(query, dialect)? {
+            return Ok((explained.schema(), vec![explained]));
+        }
         let (sender, received) = std::sync::mpsc::channel();
         self.query_run()
             .run(query.to_string(), dialect.map(str::to_string), &sender)?;
@@ -232,6 +237,16 @@ impl Session {
 
     pub fn sql_stream(&self, query: &str, dialect: Option<&str>) -> Result<RowStream> {
         let (sender, received) = std::sync::mpsc::channel();
+        if let Some(explained) = self.explained(query, dialect)? {
+            let schema = explained.schema();
+            let _ = sender.send(Streamed::Batch(explained));
+            let _ = sender.send(Streamed::Done);
+            return Ok(RowStream {
+                schema,
+                received,
+                ended: false,
+            });
+        }
         let run = self.query_run();
         let (query, dialect) = (query.to_string(), dialect.map(str::to_string));
         std::thread::Builder::new()
@@ -264,17 +279,78 @@ impl Session {
         }
     }
 
-    pub fn explain(&self, query: &str, dialect: Option<&str>) -> Result<String> {
-        self.runtime().block_on(async {
-            let plan = frame(&self.context, query, dialect)
-                .await?
-                .create_physical_plan()
-                .await?;
-            let text = datafusion::physical_plan::displayable(plan.as_ref())
-                .indent(false)
-                .to_string();
-            Ok(text.trim_end().to_string())
-        })
+    pub fn explain(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        verbose: bool,
+    ) -> Result<Vec<(String, String)>> {
+        let (verbose, mut rows) = self.plan_rows(query, dialect, verbose)?;
+        let regions = self.explain_regions(query, dialect, verbose)?;
+        for (index, region) in regions.into_iter().enumerate() {
+            rows.push((format!("model_region_{}", index + 1), region));
+        }
+        Ok(rows)
+    }
+
+    pub fn explain_plan(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        verbose: bool,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(self.plan_rows(query, dialect, verbose)?.1)
+    }
+
+    fn plan_rows(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        verbose: bool,
+    ) -> Result<(bool, Vec<(String, String)>)> {
+        let (verbose, batches) = self.runtime().block_on(async {
+            let frame = frame(&self.context, query, dialect).await?;
+            let (verbose, frame) = match frame.logical_plan() {
+                LogicalPlan::Explain(explain) => (explain.verbose, frame),
+                _ => (verbose, frame.explain(verbose, false)?),
+            };
+            Ok::<_, DataFusionError>((verbose, frame.collect().await?))
+        })?;
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let texts = |column: usize| cast(batch.column(column), &DataType::Utf8);
+            let (kinds, plans) = (texts(0)?, texts(1)?);
+            for (kind, plan) in kinds
+                .as_string::<i32>()
+                .iter()
+                .zip(plans.as_string::<i32>())
+            {
+                let (kind, plan) = (kind.unwrap_or_default(), plan.unwrap_or_default());
+                if verbose || kind != "logical_plan" {
+                    rows.push((kind.to_string(), plan.trim_end().to_string()));
+                }
+            }
+        }
+        Ok((verbose, rows))
+    }
+
+    fn explained(&self, query: &str, dialect: Option<&str>) -> Result<Option<RecordBatch>> {
+        let (_, statement) = parsed(&self.context, query, dialect)?;
+        match statement {
+            datafusion::sql::parser::Statement::Explain(explain) if !explain.options.analyze => {}
+            _ => return Ok(None),
+        }
+        let (kinds, plans): (Vec<String>, Vec<String>) =
+            self.explain(query, dialect, false)?.into_iter().unzip();
+        let schema = Schema::new(vec![
+            Field::new("plan_type", DataType::Utf8, false),
+            Field::new("plan", DataType::Utf8, false),
+        ]);
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(kinds)),
+            Arc::new(StringArray::from(plans)),
+        ];
+        Ok(Some(RecordBatch::try_new(Arc::new(schema), columns)?))
     }
 
     pub fn optimized_plan(&self, query: &str, dialect: Option<&str>) -> Result<LogicalPlan> {
@@ -344,7 +420,7 @@ impl Session {
 }
 
 impl Session {
-    pub fn explain_regions(
+    fn explain_regions(
         &self,
         query: &str,
         dialect: Option<&str>,
@@ -571,11 +647,11 @@ impl QueryRun {
     }
 }
 
-async fn frame(
+fn parsed(
     context: &SessionContext,
     query: &str,
     dialect: Option<&str>,
-) -> Result<datafusion::dataframe::DataFrame> {
+) -> Result<(SessionState, datafusion::sql::parser::Statement)> {
     let mut state = context.state();
     if let Some(name) = dialect {
         let dialect: datafusion::config::Dialect = name.parse()?;
@@ -592,6 +668,15 @@ async fn frame(
             .map_err(|_| original)?,
         parsed => parsed?,
     };
+    Ok((state, statement))
+}
+
+async fn frame(
+    context: &SessionContext,
+    query: &str,
+    dialect: Option<&str>,
+) -> Result<datafusion::dataframe::DataFrame> {
+    let (state, statement) = parsed(context, query, dialect)?;
     let plan = state.statement_to_plan(statement).await?;
     Ok(datafusion::dataframe::DataFrame::new(state, plan))
 }

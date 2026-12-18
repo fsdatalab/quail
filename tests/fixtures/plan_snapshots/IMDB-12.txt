@@ -1,3 +1,8 @@
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_classify, ai_filter], tables=[reviews]
+
+model_region_1:
 logical:
   Projection: r.id, genre
     AiNode: genre = ai_classify(prompt(Utf8("Judge strictly from the review above which genre best describes the movie it reviews.\n\n{0}"), r.body), make_array(Utf8("action"), Utf8("adventure"), Utf8("animation"), Utf8("biography"), Utf8("comedy"), Utf8("crime"), Utf8("documentary"), Utf8("drama"), Utf8("family"), Utf8("fantasy"), Utf8("history"), Utf8("horror"), Utf8("music"), Utf8("musical"), Utf8("mystery"), Utf8("romance"), Utf8("sci-fi"), Utf8("sport"), Utf8("thriller"), Utf8("war"), Utf8("western")))
@@ -6,7 +11,7 @@ logical:
           TableScan: reviews projection=[id, body]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

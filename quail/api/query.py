@@ -11,7 +11,6 @@ import _quail_native
 import pyarrow as pa
 
 from quail.api.execute import execute_query, stream_query, streams
-from quail.api.region_inputs import input_scans
 from quail.common.expressions import CompileError, SimilarCallWarning
 from quail.common.pairs import columns_key
 from quail.common.tokens import ScanInput, TokenStore
@@ -21,7 +20,7 @@ from quail.execution.result import QueryResult
 from quail.execution.rows import as_table
 from quail.execution.runner import compute_subgraph
 from quail.execution.types import PhysicalRequest, document_input
-from quail.explain import explain
+from quail.explain import explain, plan_sections
 from quail.physical import Limit, Scan, decode_plan_value
 from quail.physical.plan import Refusal, RefusalError, plan_from_json
 
@@ -240,40 +239,42 @@ class Query:
         return plans[0] if len(plans) == 1 else plans
 
     def explain(self, *, verbose: bool = False, analyze: bool = False) -> str:
-        """Return DataFusion's plan around the regions, then each region's plan.
+        """Return what SQL EXPLAIN returns: the plan, then each model region's plan.
+
+        Each row of ``EXPLAIN <query>`` is printed under its plan type:
+        ``physical_plan``, then ``model_region_1`` and so on. Planning a
+        region reads its input rows; no model runs.
 
         Args:
-            verbose: Include runtime settings and internal node fields.
-            analyze: Run the query first, like EXPLAIN ANALYZE, and show
-                each node's measured rows, time, and tokens beside the
-                planner's estimates. Regions SQL did not read are labeled
-                not executed and show estimates only.
+            verbose: Add what EXPLAIN VERBOSE adds: the logical plan, each
+                optimizer pass, runtime settings, and internal node fields.
+            analyze: Run the query first and show each region's measured
+                rows, time, and tokens beside the planner's estimates.
+                Regions SQL did not read are labeled not executed and
+                show estimates only.
         """
+        from quail.api.context import SessionContext
+
+        context = SessionContext(self.session, order=self.order)
+        if not analyze:
+            return plan_sections(context.explain(
+                self.text, self.dialect, verbose=verbose))
         regions = self.regions()
-        result = self.run() if analyze else None
-        if result is not None:
-            unexpected = (set(result.region_results)
-                          - {region.region_id for region in regions})
-            if unexpected:
-                raise RuntimeError(
-                    f"executed model regions do not match the query: {unexpected}")
-        texts = []
-        for region in regions:
-            executed = (result.region_results.get(region.region_id)
-                        if result is not None else None)
+        result = self.run()
+        unexpected = (set(result.region_results)
+                      - {region.region_id for region in regions})
+        if unexpected:
+            raise RuntimeError(
+                f"executed model regions do not match the query: {unexpected}")
+        rows = context.explain(self.text, self.dialect, verbose=verbose,
+                               regions=False)
+        for index, region in enumerate(regions):
+            executed = result.region_results.get(region.region_id)
             text = region._explain(executed, verbose)
-            if result is not None and executed is None:
+            if executed is None:
                 text = "not executed (estimated plan):\n" + text
-            texts.append(text)
-        if len(regions) == 1 and self._whole and not regions[0].has_inputs():
-            return texts[0]
-        around = (result.datafusion_plan if result is not None
-                  and result.datafusion_plan is not None
-                  else self._native().explain(self.text, self._dialect()))
-        if len(texts) == 1:
-            return f"DataFusion:\n{around}\n\nmodel region:\n{texts[0]}"
-        return "\n\n".join([around, *(f"model region {index + 1}:\n{text}"
-                                       for index, text in enumerate(texts))])
+            rows.append((f"model_region_{index + 1}", text))
+        return plan_sections(rows)
 
     def run(self, *, physical_executor=None) -> QueryResult:
         """Execute the query in the current process.
@@ -455,11 +456,6 @@ class RegionQuery:
                        usd_per_hour=(
                            self.session.device.usd_per_hour or None))
         return text
-
-    def has_inputs(self) -> bool:
-        """Whether the region reads a table the session did not register."""
-        return bool(input_scans(self.facts(self._operators_input),
-                                self.session.catalog))
 
     def run(self) -> QueryResult:
         """Execute the query in the current process."""

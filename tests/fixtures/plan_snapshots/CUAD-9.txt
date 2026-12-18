@@ -1,3 +1,8 @@
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_extract, ai_filter, ai_filter], tables=[contracts]
+
+model_region_1:
 logical:
   Projection: c.id, contract
     AiNode: contract = ai_extract(c.text, named_struct(Utf8("license_grant"), Utf8("Does the contract contain a license granted by one party to its counterparty?"))), returns: [contract]

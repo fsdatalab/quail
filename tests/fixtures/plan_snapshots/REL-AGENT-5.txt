@@ -1,4 +1,4 @@
-DataFusion:
+physical_plan:
 SortPreservingMergeExec: [n@1 DESC NULLS LAST, test_result@0 ASC NULLS LAST]
   ProjectionExec: expr=[AI.CLASSIFY(prompt(Utf8("Judge strictly from the agent trace above what the most recent test or reproduction run showed.
 
@@ -20,7 +20,7 @@ SortPreservingMergeExec: [n@1 DESC NULLS LAST, test_result@0 ASC NULLS LAST]
 {0}"), t.trace),make_array(struct(Utf8("bug fixed, tests pass"), Utf8("the reported bug no longer occurs and other tests pass")), struct(Utf8("bug still occurs"), Utf8("the reported bug still happens")), struct(Utf8("bug fixed, other tests fail"), Utf8("the reported bug no longer occurs but other tests fail")), struct(Utf8("run errored"), Utf8("the run crashed or errored before testing anything"))))], aggr=[count(Int64(1)), count(DISTINCT t.trajectory_id)]
               ModelRegionExec: calls=[ai_classify, ai_classify], tables=[agent_traces]
 
-model region:
+model_region_1:
 logical:
   Projection: t.trajectory_id, test_result
     AiNode: test_result = ai_classify(prompt(Utf8("Judge strictly from the agent trace above what the most recent test or reproduction run showed.\n\n{0}"), t.trace), make_array(struct(Utf8("bug fixed, tests pass"), Utf8("the reported bug no longer occurs and other tests pass")), struct(Utf8("bug still occurs"), Utf8("the reported bug still happens")), struct(Utf8("bug fixed, other tests fail"), Utf8("the reported bug no longer occurs but other tests fail")), struct(Utf8("run errored"), Utf8("the run crashed or errored before testing anything"))))
@@ -29,7 +29,7 @@ logical:
           TableScan: agent_traces projection=[trace, trajectory_id]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

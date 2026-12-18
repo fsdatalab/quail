@@ -53,12 +53,17 @@ def test_rust_runs_each_region_on_workers_and_returns_the_engines_rows():
         assert found.num_rows > 0, text
 
 
-def test_rust_explains_a_region_as_the_python_query_does():
+def test_sql_explain_returns_the_rows_query_explain_prints_and_starts_no_worker():
     for text in QUERIES:
         with _session() as session:
-            expected = session.sql(text).explain()
-            (found,) = SessionContext(session)._native.explain_regions(text)
-        assert found == expected, text
+            rows = session.sql(f"EXPLAIN {text}").collect()
+            printed = session.sql(text).explain()
+        assert rows.column_names == ["plan_type", "plan"]
+        kinds, plans = (column.to_pylist() for column in rows.columns)
+        assert kinds == ["physical_plan", "model_region_1"], text
+        assert "ModelRegionExec" in plans[0] and "est. rows" in plans[1], text
+        assert printed == (
+            f"physical_plan:\n{plans[0]}\n\nmodel_region_1:\n{plans[1]}"), text
 
 
 def test_rust_explain_analyze_shows_measured_rows_beside_the_estimates():

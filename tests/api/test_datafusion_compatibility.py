@@ -214,8 +214,8 @@ def _rows(table):
 
 
 def _plan(context, query, plan_type):
-    """Return the `plan_type` text that EXPLAIN prints for `query`."""
-    plans = context.sql("EXPLAIN " + query)
+    """Return the `plan_type` text that EXPLAIN VERBOSE prints for `query`."""
+    plans = context.sql("EXPLAIN VERBOSE " + query)
     return plans.column("plan").to_pylist()[
         plans.column("plan_type").to_pylist().index(plan_type)]
 

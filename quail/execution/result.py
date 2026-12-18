@@ -347,19 +347,20 @@ class QueryResult:
 
     def explain(self, *, verbose: bool = False) -> str:
         """Return the executed operator tree with measured rows and time."""
-        from quail.explain import physical_tree
+        from quail.explain import physical_tree, plan_sections
 
         if self.plan is None:
             if self.region_results:
-                return "\n\n".join(
-                    f"model region {key + 1}:\n{region.explain(verbose=verbose)}"
+                return plan_sections(
+                    (f"model_region_{key + 1}", region.explain(verbose=verbose))
                     for key, region in sorted(self.region_results.items()))
             return "no physical plan was executed"
         tree = physical_tree(self.plan, verbose=verbose,
                              node_metrics=self.node_metrics, report=self.report)
         if self.datafusion_plan is None:
             return tree
-        return f"DataFusion:\n{self.datafusion_plan}\n\nmodel region:\n{tree}"
+        return plan_sections([("physical_plan", self.datafusion_plan),
+                              ("model_region_1", tree)])
 
     def observer(self, observer) -> dict:
         """Return the report one execution observer attached.

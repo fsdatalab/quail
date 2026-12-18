@@ -70,7 +70,7 @@ def test_analyze_matches_reverse_execution_order_and_uses_downstream_actual_plan
     assert len(requests) == 2
     assert result.to_rows() == [("r0",), ("r1",)]
     assert list(result.region_results) == list(reversed(logical_order))
-    assert result.explain().count("model region") == 2
+    assert result.explain().count("model_region_") == 2
     assert [report["region_id"] for report in result.report["regions"]] == logical_order
     executed = result.region_results[downstream.region_id]
     assert executed.physical_plan is not placeholder
