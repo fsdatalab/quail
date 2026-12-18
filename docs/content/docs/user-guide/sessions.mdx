@@ -13,8 +13,8 @@ lists the supported values.
 
 ## Register tables
 
-Register each table before you use it in SQL. `session.register` takes a
-PyArrow table, dataset, or record batch reader:
+Register a PyArrow table, dataset, or record batch reader with
+`session.register`:
 
 ```python
 session.register("reviews", reviews, id_col="id")
@@ -31,6 +31,10 @@ session.register_parquet("reviews", "data/reviews/", id_col="id")
 
 `register_json` reads newline-delimited JSON, and `register_csv` reads CSV
 files whose first line names the columns.
+
+Use `session.attach` to
+[query an existing database](/docs/user-guide/databases) in a local session
+without copying data.
 
 `session.register` also takes a table from another library built on Apache
 DataFusion, such as a Delta Lake or Iceberg table, and a

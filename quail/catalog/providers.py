@@ -14,6 +14,44 @@ from quail.common.expressions import CompileError
 INPUT_SEPARATOR = "@"
 
 
+@dataclass(frozen=True, kw_only=True)
+class ADBC:
+    """A database that ``Session.attach`` reads through an ADBC driver.
+
+    Args:
+        uri: The database address or a connection profile such as
+            ``profile://shop.toml``.
+        driver: The driver's name, or the path of its shared library.
+        db_kwargs: The driver's other options, such as ``username``.
+
+    Raises:
+        ValueError: Neither ``driver`` nor the scheme of ``uri`` names
+            a driver.
+    """
+
+    uri: str | None = field(default=None, repr=False)
+    driver: str | None = None
+    db_kwargs: dict[str, str] | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        if self.driver is None and ":" not in (self.uri or ""):
+            raise ValueError(
+                "ADBC takes a driver, or a uri whose scheme names one, such "
+                "as postgresql://localhost/shop")
+
+
+@dataclass(frozen=True)
+class ODBC:
+    """A database that ``Session.attach`` reads through an ODBC driver.
+
+    Args:
+        connection_string: The ODBC connection string, as
+            ``pyodbc.connect`` takes it.
+    """
+
+    connection_string: str = field(repr=False)
+
+
 def table_name(provider: str) -> str:
     """Return the registered table a scanned provider reads."""
     return provider.split(INPUT_SEPARATOR, 1)[0]

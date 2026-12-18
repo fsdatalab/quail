@@ -7,7 +7,7 @@ from quail.api.compile import SQLDialect
 from quail.api.config import EngineConfig
 from quail.api.prompts import bind_join_prompt, bind_prompt
 from quail.api.sol import SpeedOfLightEstimate, speed_of_light_estimate
-from quail.catalog import DocumentProvider, ScanRequest, TableProvider
+from quail.catalog import ADBC, ODBC, DocumentProvider, ScanRequest, TableProvider
 from quail.common.expressions import ColumnRef
 from quail.execution.result import QueryResult
 from quail.extensions import ExtensionRegistry
@@ -18,6 +18,8 @@ from quail.remote.client import QueryFailedError, QueryRun, QueryStatus
 SHARED_PRE = _quail_native.SHARED_PRE
 
 __all__ = [
+    "ADBC",
+    "ODBC",
     "SHARED_PRE",
     "ColumnRef",
     "DocumentProvider",

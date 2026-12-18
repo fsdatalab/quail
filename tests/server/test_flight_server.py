@@ -13,6 +13,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.flight as flight
 import pytest
+from helpers.databases import SQLITE_ADBC
 from helpers.sessions import CONFIG
 
 import quail
@@ -134,6 +135,14 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
         failed = session.sql("SELECT * FROM missing").submit()
         with pytest.raises(quail.QueryFailedError, match="missing"):
             failed.result(wait_s=0.05)
+
+
+def test_a_session_with_an_endpoint_cannot_attach_a_database(tmp_path):
+    with serving(tmp_path) as client, quail.Session(
+            CONFIG, endpoint=client.endpoint) as session:
+        with pytest.raises(ValueError, match="register them"):
+            session.attach("shop", quail.ADBC(
+                driver=SQLITE_ADBC, uri=str(tmp_path / "shop.db")))
 
 
 def test_a_session_with_an_endpoint_uploads_a_table_without_an_id_column(tmp_path):

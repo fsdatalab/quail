@@ -332,10 +332,13 @@ pub(super) fn split_inputs(plan: LogicalPlan) -> Result<Split> {
             let Ok(table) = MemTable::try_new(schema, vec![vec![]]) else {
                 return Ok(Transformed::no(node));
             };
-            let read =
-                LogicalPlanBuilder::scan(name.as_str(), provider_as_source(Arc::new(table)), None)?
-                    .alias(alias.alias.clone())?
-                    .build()?;
+            let read = LogicalPlanBuilder::scan(
+                TableReference::bare(name.as_str()),
+                provider_as_source(Arc::new(table)),
+                None,
+            )?
+            .alias(alias.alias.clone())?
+            .build()?;
             if !read_before {
                 inputs.push((name, body));
             }
@@ -402,7 +405,7 @@ fn cut_input(
             ]));
     }
     let read = LogicalPlanBuilder::scan(
-        name.as_str(),
+        TableReference::bare(name.as_str()),
         provider_as_source(Arc::new(placeholder)),
         None,
     )?

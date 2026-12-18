@@ -41,7 +41,7 @@ jobs:
           "https://github.com/"
       - uses: Swatinem/rust-cache@v2
       # .cargo/config.toml links Linux builds with clang and lld
-      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: sudo apt-get update && sudo apt-get install -y clang lld libsqliteodbc
       # builds _quail_native and quail-server with the Rust that
       # rust-toolchain.toml pins; cargo test reuses the dependencies
       - run: tools/build.sh --compile
@@ -59,4 +59,11 @@ jobs:
       - run: uv run --no-sync python tools/check_names.py
       - run: uv run --no-sync vulture
       - run: uv run --no-sync lint-imports
+      # the runner has PostgreSQL installed and stopped; two tests read a
+      # table from it
+      - run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres'"
       - run: uv run --no-sync pytest -q
+        env:
+          QUAIL_TEST_POSTGRESQL: postgresql://postgres:postgres@localhost:5432/postgres

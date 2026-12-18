@@ -11,7 +11,7 @@ from quail.api.config import EngineConfig, resolve_model
 from quail.api.context import as_provider, register_provider
 from quail.api.query import QueryLike
 from quail.builtins import built_in_registry
-from quail.catalog import ArrowDatasetProvider, Catalog
+from quail.catalog import ADBC, ODBC, ArrowDatasetProvider, Catalog
 from quail.common.expressions import CompileError
 from quail.common.tokens import Tokenizer
 from quail.extensions import ExtensionRegistry
@@ -79,13 +79,14 @@ class Session:
         return None if self._remote is None else self._remote.client.endpoint
 
     def close(self):
-        """Wait for background tokenization and remove temporary token files.
+        """Release the local tables and their database connections.
 
         Closing a remote session closes its connection only; the
         server keeps its tables and every submitted query.
         """
         if self._remote is not None:
             self._remote.close()
+        self.datafusion = None
 
     def __enter__(self):
         return self
@@ -109,6 +110,9 @@ class Session:
 
         A remote session uploads the table's rows to the server.
         """
+        if isinstance(table, ADBC | ODBC):
+            raise TypeError(
+                "register takes a table; attach a database with Session.attach")
         if hasattr(table, "__datafusion_table_provider__"):
             if self._remote is None:
                 self.datafusion.register_foreign(name, table)
@@ -126,6 +130,25 @@ class Session:
         except Exception:
             del self.catalog.providers[name]
             raise
+
+    def attach(self, name: str, database: ADBC | ODBC) -> None:
+        """Attach a database to a local session.
+
+        Use ``shop.reviews`` for the default schema or ``shop.sales.reviews``
+        for the ``sales`` schema. Quail opens each table when a query names it.
+
+        Args:
+            name: The database's name in SQL.
+            database: A ``quail.ADBC`` or ``quail.ODBC``.
+
+        Raises:
+            ValueError: The session has an endpoint.
+        """
+        if self._remote is not None:
+            raise ValueError(
+                "a remote session cannot attach a database; read the rows "
+                "on the client and register them")
+        self.datafusion.attach_database(name, database)
 
     def register_parquet(self, name: str, path: str, id_col: str = "") -> None:
         """Register the Parquet file or folder at ``path``.

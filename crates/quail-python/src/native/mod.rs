@@ -1,5 +1,6 @@
 mod budgets;
 mod cost;
+mod database;
 mod graph;
 mod physical;
 mod workers;
@@ -113,6 +114,16 @@ impl DataFusionContext {
             )
         })
         .map_err(python_error)
+    }
+
+    fn attach_database(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        source: database::Source,
+    ) -> PyResult<()> {
+        py.detach(|| source.attach(&self.context, name))
+            .map_err(python_error)
     }
 
     fn register_foreign(

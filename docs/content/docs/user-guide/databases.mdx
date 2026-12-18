@@ -1,0 +1,113 @@
+---
+title: Querying databases
+description: Query tables in an existing database from Quail using ADBC or ODBC drivers.
+---
+
+Query tables in an existing database directly from Quail using an
+[ADBC](https://arrow.apache.org/adbc/current/) or
+[ODBC](https://learn.microsoft.com/en-us/sql/odbc/reference/what-is-odbc)
+driver, with no data exports or database extensions. Prefer ADBC when available,
+since it returns Arrow directly.
+
+## Attach a database
+
+Attach a database with `session.attach(name, source)`, then query its tables
+under `name`. Queries read live rows on demand without copying data.
+
+```python
+import quail
+
+shop = quail.ADBC(driver="postgresql", uri="postgresql://localhost:5432/shop")
+config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
+
+with quail.Session(config=config) as session:
+    session.attach("shop", shop)
+    refunds = session.sql("""
+        SELECT r.id, p.name
+        FROM shop.reviews r
+        JOIN shop.products p ON r.product_id = p.id
+        WHERE r.rating <= 2
+          AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
+    """).collect()
+```
+
+| SQL name | Database table |
+| --- | --- |
+| `shop.reviews` | `reviews` in the default schema |
+| `shop.sales.reviews` | `reviews` in the `sales` schema |
+| `shop.sales."Reviews"` | `Reviews` (double-quote mixed-case names) |
+
+## Configure a driver
+
+<Tabs items={['ADBC', 'ODBC']} groupId="database-driver" className="quail-code-tabs">
+<Tab value="adbc">
+
+Install a driver with [`dbc`](https://docs.columnar.tech/dbc/) (`dbc search`
+lists drivers), or pass a shared-library path to `driver`:
+
+```bash
+uv tool install dbc
+dbc install --level user postgresql
+```
+
+`quail.ADBC` takes `driver`, `uri`, and `db_kwargs` (same as
+[`adbc_driver_manager`](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html)).
+To keep credentials out of code, put options in a TOML profile and pass
+`uri="profile://shop.toml"` (relative to the working directory):
+
+```toml title="shop.toml"
+profile_version = 1
+driver = "postgresql"
+
+[Options]
+uri = "postgresql://localhost:5432/shop"
+```
+
+</Tab>
+<Tab value="odbc">
+
+`quail.ODBC` takes a standard ODBC connection string (same format as
+`pyodbc.connect`) with the full shared-library path for `Driver=`:
+
+```python
+shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
+```
+
+</Tab>
+</Tabs>
+
+## What runs in the database
+
+Quail sends one `SELECT` per table to the database and runs joins, unpushed
+filters, and AI functions in Quail.
+
+| Operation | Pushed down? |
+| --- | --- |
+| Columns | Yes (referenced columns only). |
+| Filters | Integer comparisons, string `=`, `IN` lists of integers or strings, and their `AND`/`OR` combinations. Everything else (`LIKE`, floats, dates) runs in Quail. |
+| `LIMIT` | ADBC only, on unfiltered queries. ODBC stops reading once the limit is reached. |
+| Joins | No. Query a database view to push a join down. |
+
+Quail re-checks pushed filters locally so database collation differences cannot
+change results.
+
+## Quail Server
+
+`session.attach` is local-only. With [Quail Server](/docs/user-guide/server),
+fetch an Arrow table on the client and call `session.register` so credentials
+stay local:
+
+```python
+from adbc_driver_manager import dbapi
+
+with dbapi.connect(driver="postgresql", uri="postgresql://localhost:5432/shop") as conn:
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT id, body FROM reviews WHERE rating <= 2")
+        session.register("reviews", cursor.fetch_arrow_table(), id_col="id")
+```
+
+## Driver caveats
+
+- **SQLite (ADBC):** Omit the schema prefix (`shop.reviews`, not `shop.main.reviews`).
+- **SQLite (ODBC):** Include `BigInt=1` in the connection string for 64-bit integers.
+- **ClickHouse (ADBC `0.1.2`):** Omit `Date` and `DateTime64` columns ([`Date`](https://github.com/ClickHouse/adbc_clickhouse/issues/123), [`DateTime64`](https://github.com/ClickHouse/adbc_clickhouse/issues/115)).
