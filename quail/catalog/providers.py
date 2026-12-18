@@ -16,11 +16,9 @@ INPUT_SEPARATOR = "@"
 
 @dataclass(frozen=True, kw_only=True)
 class ADBC:
-    """A database, or one of its tables, read through an ADBC driver.
+    """A database that ``Session.attach`` reads through an ADBC driver.
 
     Args:
-        table: The table to register, such as ``sales.reviews``.
-            Omit ``table`` for ``Session.attach``.
         uri: The database address or a connection profile such as
             ``profile://shop.toml``.
         driver: The driver's name, or the path of its shared library.
@@ -31,7 +29,6 @@ class ADBC:
             a driver.
     """
 
-    table: str | None = None
     uri: str | None = field(default=None, repr=False)
     driver: str | None = None
     db_kwargs: dict[str, str] | None = field(default=None, repr=False)
@@ -45,17 +42,14 @@ class ADBC:
 
 @dataclass(frozen=True)
 class ODBC:
-    """A database, or one of its tables, read through an ODBC driver.
+    """A database that ``Session.attach`` reads through an ODBC driver.
 
     Args:
         connection_string: The ODBC connection string, as
             ``pyodbc.connect`` takes it.
-        table: The table to register, such as ``sales.reviews``.
-            Omit ``table`` for ``Session.attach``.
     """
 
     connection_string: str = field(repr=False)
-    table: str | None = field(default=None, kw_only=True)
 
 
 def table_name(provider: str) -> str:

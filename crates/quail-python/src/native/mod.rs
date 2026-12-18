@@ -116,17 +116,6 @@ impl DataFusionContext {
         .map_err(python_error)
     }
 
-    fn register_database(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        source: database::Source,
-        id_column: Option<&str>,
-    ) -> PyResult<()> {
-        py.detach(|| source.register(&self.context, name, id_column))
-            .map_err(python_error)
-    }
-
     fn attach_database(
         &self,
         py: Python<'_>,

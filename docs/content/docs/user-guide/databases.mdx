@@ -216,23 +216,21 @@ FROM products;
 Quail re-applies pushed filters locally so database collation differences (such
 as case-insensitive string equality) cannot change results.
 
-## Register a single table
+## Quail Server
 
-Use `session.register` to expose one table under an alias or set `id_col`
-explicitly. Pass `table` to `quail.ADBC` or `quail.ODBC`:
+A session with an `endpoint` for [Quail Server](/docs/user-guide/server)
+cannot attach a database. Read the rows on the client with
+`adbc-driver-manager` and register the Arrow table:
 
 ```python
-reviews = quail.ADBC(
-    driver="postgresql",
-    uri="postgresql://localhost:5432/shop",
-    table="reviews",
-)
-with quail.Session(config=config) as session:
-    session.register("feedback", reviews, id_col="id")
-    rows = session.sql("SELECT id, body FROM feedback").collect()
+from adbc_driver_manager import dbapi
+
+uri = "postgresql://localhost:5432/shop"
+with dbapi.connect(driver="postgresql", uri=uri) as connection:
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT id, body FROM reviews WHERE rating <= 2")
+        session.register("reviews", cursor.fetch_arrow_table(), id_col="id")
 ```
 
-Remote sessions (`endpoint` set for [Quail Server](/docs/user-guide/server)) do
-not support `session.attach`. Register each table individually instead: the
-client fetches and uploads the table once, later queries read the uploaded
-snapshot, and database credentials stay on the client.
+The client uploads the rows once, and the database credentials stay on the
+client.

@@ -16,13 +16,13 @@ POSTGRESQL_ADBC = str(
 POSTGRESQL_URI = os.environ.get("QUAIL_TEST_POSTGRESQL", "")
 
 
-def sqlite_adbc(path, table: str = "feedback") -> quail.ADBC:
-    """Return a table of the SQLite database at ``path``, through ADBC."""
-    return quail.ADBC(driver=SQLITE_ADBC, uri=str(path), table=table)
+def sqlite_adbc(path) -> quail.ADBC:
+    """Return the SQLite database at ``path``, through ADBC."""
+    return quail.ADBC(driver=SQLITE_ADBC, uri=str(path))
 
 
-def sqlite_odbc(path, table: str = "feedback") -> quail.ODBC:
-    """Return a table of the SQLite database at ``path``, through ODBC.
+def sqlite_odbc(path) -> quail.ODBC:
+    """Return the SQLite database at ``path``, through ODBC.
 
     The test is skipped when the SQLite ODBC driver is not installed.
     """
@@ -30,5 +30,4 @@ def sqlite_odbc(path, table: str = "feedback") -> quail.ODBC:
                  *Path("/opt/homebrew/lib").glob("libsqlite3odbc.dylib")]
     if not libraries:
         pytest.skip("install the SQLite ODBC driver")
-    return quail.ODBC(f"Driver={libraries[0]};Database={path};BigInt=1",
-                      table=table)
+    return quail.ODBC(f"Driver={libraries[0]};Database={path};BigInt=1")

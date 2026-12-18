@@ -99,32 +99,27 @@ class Session:
 
         Args:
             name: The table's name in SQL.
-            table: An ``ADBC`` or ``ODBC`` table, a ``TableProvider``, a PyArrow
-                Table, Dataset, or RecordBatchReader, or an object with
-                ``__arrow_c_stream__`` or ``__datafusion_table_provider__``.
+            table: A ``TableProvider``, such as ``DocumentProvider``
+                returns; a pyarrow Table, Dataset, or RecordBatchReader;
+                any object with ``__arrow_c_stream__``; or a
+                datafusion-python table, any object with
+                ``__datafusion_table_provider__``.
             id_col: The column that identifies each row of a table that
                 is not a ``TableProvider``; Quail numbers the rows
                 without one.
 
-        Each query of a local session reads a database table's current
-        rows. A remote session uploads the table's rows to the server.
+        A remote session uploads the table's rows to the server.
         """
-        database = isinstance(table, ADBC | ODBC)
-        if database and table.table is None:
-            raise ValueError(
-                "register reads one table: name it with table=, or attach "
-                "the whole database with Session.attach")
-        if database or hasattr(table, "__datafusion_table_provider__"):
-            reader = (self.datafusion if self._remote is None
-                      else _quail_native.DataFusionContext())
-            if database:
-                reader.register_database(name, table, id_col or None)
-            else:
-                reader.register_foreign(name, table)
-            if self._remote is not None:
-                self._remote.register(
-                    name, as_provider(reader.read(name), id_col))
-            return
+        if isinstance(table, ADBC | ODBC):
+            raise TypeError(
+                "register takes a table; attach a database with Session.attach")
+        if hasattr(table, "__datafusion_table_provider__"):
+            if self._remote is None:
+                self.datafusion.register_foreign(name, table)
+                return
+            reader = _quail_native.DataFusionContext()
+            reader.register_foreign(name, table)
+            table = reader.read(name)
         provider = as_provider(table, id_col)
         self.catalog.register(name, provider)
         try:
@@ -144,17 +139,15 @@ class Session:
 
         Args:
             name: The database's name in SQL.
-            database: A ``quail.ADBC`` or ``quail.ODBC`` without ``table``.
+            database: A ``quail.ADBC`` or ``quail.ODBC``.
 
         Raises:
-            ValueError: ``database`` names a table or the session has an
-                endpoint. Use ``register`` for either case.
+            ValueError: The session has an endpoint.
         """
-        if database.table is not None:
-            raise ValueError("To attach a database, omit table=")
         if self._remote is not None:
             raise ValueError(
-                "a remote session cannot attach a database; register each table")
+                "a remote session cannot attach a database; read the rows "
+                "on the client and register them")
         self.datafusion.attach_database(name, database)
 
     def register_parquet(self, name: str, path: str, id_col: str = "") -> None:

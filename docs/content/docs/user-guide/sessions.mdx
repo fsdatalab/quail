@@ -34,8 +34,7 @@ files whose first line names the columns.
 
 Attach a database with `session.attach` to
 [query its tables directly](/docs/user-guide/databases) in a local session.
-Quail fetches only the tables each query references. Use `session.register`
-with `quail.ADBC` or `quail.ODBC` for a single table or a remote session.
+Quail fetches only the tables each query references.
 
 `session.register` also takes a table from another library built on Apache
 DataFusion, such as a Delta Lake or Iceberg table, and a

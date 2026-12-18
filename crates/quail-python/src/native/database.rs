@@ -13,8 +13,7 @@ use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{
-    Column, Constraint, Constraints, Result, TableReference, exec_datafusion_err,
-    internal_datafusion_err, plan_err,
+    Column, Result, TableReference, exec_datafusion_err, internal_datafusion_err, plan_err,
 };
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::expr::InList;
@@ -46,30 +45,16 @@ use pyo3::FromPyObject;
 #[derive(FromPyObject)]
 pub(super) enum Source {
     Adbc {
-        table: Option<String>,
         uri: Option<String>,
         driver: Option<String>,
         db_kwargs: Option<HashMap<String, String>>,
     },
     Odbc {
         connection_string: String,
-        table: Option<String>,
     },
 }
 
 impl Source {
-    pub(super) fn register(
-        self,
-        context: &SessionContext,
-        name: &str,
-        id_column: Option<&str>,
-    ) -> Result<()> {
-        let (database, table) = self.open()?;
-        let table = TableReference::parse_str_normalized(&table.unwrap_or_default(), true);
-        let table = quail::runtime()?.block_on(database.table(table, id_column))?;
-        quail::register_table(context, name, Arc::new(table))
-    }
-
     pub(super) fn attach(self, context: &SessionContext, name: &str) -> Result<()> {
         let state = context.state();
         let tables = context
@@ -78,7 +63,7 @@ impl Source {
         if context.catalog(name).is_some() || tables.schema(name).is_some() {
             return plan_err!("The name {name} is already attached");
         }
-        let (database, _) = self.open()?;
+        let database = self.open()?;
         if let Database::Odbc(pool, secrets) = &database {
             quail::runtime()?.block_on(odbc_connection(pool, Some(secrets)))?;
         }
@@ -92,23 +77,20 @@ impl Source {
         Ok(())
     }
 
-    fn open(self) -> Result<(Database, Option<String>)> {
+    fn open(self) -> Result<Database> {
         match self {
             Self::Adbc {
-                table,
                 uri,
                 driver,
                 db_kwargs,
-            } => {
-                let pool = adbc_pool(uri, driver, db_kwargs.unwrap_or_default())?;
-                Ok((Database::Adbc(pool), table))
-            }
-            Self::Odbc {
-                connection_string,
-                table,
-            } => {
+            } => Ok(Database::Adbc(adbc_pool(
+                uri,
+                driver,
+                db_kwargs.unwrap_or_default(),
+            )?)),
+            Self::Odbc { connection_string } => {
                 let (pool, secrets) = odbc_pool(connection_string)?;
-                Ok((Database::Odbc(pool, secrets), table))
+                Ok(Database::Odbc(pool, secrets))
             }
         }
     }
@@ -129,22 +111,12 @@ impl std::fmt::Debug for Database {
 }
 
 impl Database {
-    async fn table(&self, table: TableReference, id_column: Option<&str>) -> Result<DatabaseTable> {
+    async fn table(&self, table: TableReference) -> Result<DatabaseTable> {
         let (provider, schema) = match self {
             Self::Adbc(pool) => adbc_table(pool, table).await?,
             Self::Odbc(pool, secrets) => odbc_table(pool, secrets, table).await?,
         };
-        let constraints = match id_column {
-            Some(column) => Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![
-                schema.index_of(column)?,
-            ])]),
-            None => Constraints::default(),
-        };
-        Ok(DatabaseTable {
-            provider,
-            schema,
-            constraints,
-        })
+        Ok(DatabaseTable { provider, schema })
     }
 }
 
@@ -181,7 +153,7 @@ impl SchemaProvider for DatabaseSchema {
             Some(schema) => TableReference::partial(schema.as_str(), name),
             None => TableReference::bare(name),
         };
-        Ok(Some(Arc::new(self.database.table(table, None).await?)))
+        Ok(Some(Arc::new(self.database.table(table).await?)))
     }
 
     fn table_exist(&self, _name: &str) -> bool {
@@ -351,17 +323,12 @@ fn odbc_schema(cursor: &mut impl ResultSetMetadata) -> Result<SchemaRef> {
 struct DatabaseTable {
     provider: Provider,
     schema: SchemaRef,
-    constraints: Constraints,
 }
 
 #[async_trait]
 impl TableProvider for DatabaseTable {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
-    }
-
-    fn constraints(&self) -> Option<&Constraints> {
-        Some(&self.constraints)
     }
 
     fn table_type(&self) -> TableType {

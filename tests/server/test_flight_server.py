@@ -5,7 +5,6 @@ import contextlib
 import json
 import os
 import socket
-import sqlite3
 import subprocess
 import sys
 import time
@@ -138,24 +137,12 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
             failed.result(wait_s=0.05)
 
 
-def test_a_remote_session_uploads_the_database_rows_at_registration(
-        tmp_path, monkeypatch):
-    (tmp_path / "sqlite.toml").write_text(f'[Driver]\nshared = "{SQLITE_ADBC}"\n')
-    monkeypatch.setenv("ADBC_DRIVER_PATH", str(tmp_path))
-    path = tmp_path / "shop.db"
-    with (contextlib.closing(sqlite3.connect(path, autocommit=True)) as connection,
-          serving(tmp_path) as client,
-          quail.Session(CONFIG, endpoint=client.endpoint) as session):
-        connection.execute("CREATE TABLE feedback (body TEXT)")
-        connection.execute("INSERT INTO feedback VALUES ('good ending')")
-        session.register(
-            "notes", quail.ADBC(uri=f"sqlite:file:{path}", table="feedback"))
-        assert "notes" not in session.catalog.providers
-        with pytest.raises(ValueError, match="register each table"):
-            session.attach("shop", quail.ADBC(uri=f"sqlite:file:{path}"))
-        connection.execute("DELETE FROM feedback")
-        query = session.sql("SELECT body FROM notes")
-        assert query.collect().column(0).to_pylist() == ["good ending"]
+def test_a_session_with_an_endpoint_cannot_attach_a_database(tmp_path):
+    with serving(tmp_path) as client, quail.Session(
+            CONFIG, endpoint=client.endpoint) as session:
+        with pytest.raises(ValueError, match="register them"):
+            session.attach("shop", quail.ADBC(
+                driver=SQLITE_ADBC, uri=str(tmp_path / "shop.db")))
 
 
 def test_a_session_with_an_endpoint_uploads_a_table_without_an_id_column(tmp_path):
