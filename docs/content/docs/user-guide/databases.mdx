@@ -3,11 +3,11 @@ title: Attaching external databases
 description: Query tables in an existing database from Quail using ADBC or ODBC drivers.
 ---
 
-Query tables in an existing database directly from Quail using an
+You can query tables in an existing database directly from Quail using an
 [ADBC](https://arrow.apache.org/adbc/current/) or
 [ODBC](https://learn.microsoft.com/en-us/sql/odbc/reference/what-is-odbc)
-driver, with no data exports or database extensions. Prefer ADBC when available,
-since it returns Arrow directly.
+driver. We recommend you use ADBC when available, since it returns Arrow
+directly.
 
 ## Attach a database
 
@@ -76,35 +76,29 @@ shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
 </Tab>
 </Tabs>
 
-## What runs in the database
-
-Quail sends one `SELECT` per table to the database and runs joins, unpushed
-filters, and AI functions in Quail.
-
-| Operation | Pushed down? |
-| --- | --- |
-| Columns | Yes (referenced columns only). |
-| Filters | Integer comparisons, string `=`, `IN` lists of integers or strings, and their `AND`/`OR` combinations. Everything else (`LIKE`, floats, dates) runs in Quail. |
-| `LIMIT` | ADBC only, on unfiltered queries. ODBC stops reading once the limit is reached. |
-| Joins | No. Query a database view to push a join down. |
-
-Quail re-checks pushed filters locally so database collation differences cannot
-change results.
-
 ## Quail Server
 
-`session.attach` is local-only. With [Quail Server](/docs/user-guide/server),
-fetch an Arrow table on the client and call `session.register` so credentials
-stay local:
+`session.attach` also works with [Quail Server](/docs/user-guide/server). The
+server opens the database, so the SQL names and the live reads stay the same:
 
 ```python
-from adbc_driver_manager import dbapi
-
-with dbapi.connect(driver="postgresql", uri="postgresql://localhost:5432/shop") as conn:
-    with conn.cursor() as cursor:
-        cursor.execute("SELECT id, body FROM reviews WHERE rating <= 2")
-        session.register("reviews", cursor.fetch_arrow_table(), id_col="id")
+with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
+    session.attach("shop", shop)
 ```
+
+Because the server opens the database:
+
+- Install the driver on the server machine.
+- `uri` resolves on the server. `localhost` means the server machine, and a
+  profile path is relative to the server's working directory.
+- Quail Server does not encrypt network traffic. Keep the password in a
+  profile on the server and pass `uri="profile://shop.toml"`, so the client
+  sends only the profile's name.
+- Every client of the server can query an attached database. Attach each
+  database again after a server restart.
+
+To query a database that only the client can reach, read the rows on the
+client and call `session.register`.
 
 ## Driver caveats
 
