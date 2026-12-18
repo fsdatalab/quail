@@ -14,11 +14,11 @@ Use Quail to run AI functions in SQL when any of the following is true:
 - You want open models. [Models and GPUs](/docs/user-guide/models) lists
   the models Quail runs.
 
-## Start with a database table
+## Start with a database
 
-Attach a database once, then use its tables in SQL.
-[Querying databases](/docs/user-guide/databases) shows how to join
-products with reviews and use `AI.IF` to find refund requests.
+Connect to PostgreSQL, SQLite, ClickHouse, or any database with an ADBC or
+ODBC driver using `session.attach`, then query its tables directly in SQL.
+See [Querying databases](/docs/user-guide/databases) for setup and examples.
 
 ## Start with an Iceberg table
 

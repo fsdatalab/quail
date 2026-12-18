@@ -1,24 +1,20 @@
 ---
-title: Querying databases with ADBC and ODBC
-description: Run AI functions on tables in your database through the driver your database already publishes.
+title: Querying databases
+description: Attach PostgreSQL, SQLite, ClickHouse, or any ADBC or ODBC database and run AI functions in SQL.
 ---
 
-Quail reads your database through the driver your database already
-publishes. A driver is a library for sending SQL to one database and
-reading the rows. You install nothing in the database: Quail asks the
-database for rows and runs the AI functions on a GPU.
+Query tables in PostgreSQL, SQLite, ClickHouse, or any database with an
+[ADBC](https://arrow.apache.org/adbc/current/) or
+[ODBC](https://learn.microsoft.com/en-us/sql/odbc/reference/what-is-odbc)
+driver, with no database extensions or server-side setup. Quail fetches the
+rows it needs and runs AI functions on your GPU.
 
-Quail loads two kinds of driver:
-[Arrow Database Connectivity (ADBC)](https://arrow.apache.org/adbc/current/)
-and [Open Database Connectivity (ODBC)](https://learn.microsoft.com/en-us/sql/odbc/reference/what-is-odbc).
-Use the ADBC driver when your database has one, because ADBC returns
-rows in Apache Arrow, the format Quail runs queries on.
+Prefer ADBC when available: ADBC returns Apache Arrow batches directly, without
+row-to-column conversion.
 
-## Query a database
+## Attach a database
 
-The example finds refund requests in reviews stored in PostgreSQL.
-Install the PostgreSQL driver with [`dbc`](https://docs.columnar.tech/dbc/),
-a tool for installing ADBC drivers.
+Install the PostgreSQL ADBC driver with [`dbc`](https://docs.columnar.tech/dbc/):
 
 ```bash
 uv tool install dbc
@@ -28,8 +24,8 @@ dbc install --level user postgresql
 <details>
 <summary>Create the sample tables</summary>
 
-Run the SQL in an empty PostgreSQL database named `shop`, a SQLite
-file named `shop.db`, or the `default` database in ClickHouse.
+Run the SQL below in an empty PostgreSQL database named `shop`, a SQLite file
+named `shop.db`, or the `default` database in ClickHouse.
 
 <Tabs items={['PostgreSQL, SQLite', 'ClickHouse']} groupId="sample-tables" className="quail-code-tabs">
 <Tab value="PostgreSQL, SQLite">
@@ -68,8 +64,9 @@ INSERT INTO reviews VALUES
 
 </details>
 
-Set `uri` to your PostgreSQL address, and choose your
-[model and GPU](/docs/user-guide/models) in `EngineConfig`.
+Attach the database with `session.attach`, then query any of its tables in SQL.
+Set `uri` to your connection URI and choose a
+[model and GPU](/docs/user-guide/models) in `EngineConfig`:
 
 ```python
 import quail
@@ -94,31 +91,29 @@ print(refunds.to_pylist())
 [{'r.id': 'r1', 'p.name': 'Kettle'}]
 ```
 
-`session.attach` copies nothing: each query reads the current rows of the
-tables it names.
+`session.attach` does not copy data. Each query reads live rows from the tables
+it references.
 
-| SQL name | Table in the database |
+| SQL name | Database table |
 | --- | --- |
-| `shop.reviews` | `reviews`, in the default schema |
-| `shop.sales.reviews` | `reviews`, in the schema `sales` |
-| `shop.sales."Reviews"` | `Reviews`; quote a name with capital letters |
+| `shop.reviews` | `reviews` in the default schema |
+| `shop.sales.reviews` | `reviews` in the `sales` schema |
+| `shop.sales."Reviews"` | `Reviews` (double-quote mixed-case names) |
 
 ## Other databases
 
-Every database takes the same three steps: install the driver, pass the
-settings the driver documents, and attach. `dbc search` lists the ADBC
-drivers. `quail.ADBC` takes the `driver`, `uri`, and `db_kwargs` of
-`connect` in the
+Run `dbc search` to list available ADBC drivers. `quail.ADBC` mirrors the
+`driver`, `uri`, and `db_kwargs` parameters of `connect` in the
 [ADBC Python driver manager](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html),
-so the settings on a driver's page work unchanged.
+so any driver's documented options work directly.
 
-Replace the `shop = ...` line of the [program](#query-a-database) with
-one of the lines below.
+Replace `shop = ...` in the [example above](#attach-a-database) with any
+configuration below.
 
-### PostgreSQL, with a connection profile
+### Connection profiles
 
-A connection profile is a file with the driver name and settings. A
-profile keeps a password out of the program.
+Store credentials in a TOML profile instead of code and pass `profile://` as
+the URI. Relative paths resolve from the current working directory.
 
 ```toml title="shop.toml"
 profile_version = 1
@@ -132,12 +127,7 @@ uri = "postgresql://localhost:5432/shop"
 shop = quail.ADBC(uri="profile://shop.toml")
 ```
 
-Quail looks for `shop.toml` in the directory Python runs in.
-
 ### SQLite
-
-Name a SQLite table as `shop.reviews`: the SQLite ADBC driver rejects
-the schema in `shop.main.reviews`.
 
 <Tabs items={['ADBC', 'ODBC']} groupId="sqlite-driver" className="quail-code-tabs">
 <Tab value="adbc">
@@ -150,11 +140,14 @@ dbc install --level user sqlite
 shop = quail.ADBC(driver="sqlite", uri="shop.db")
 ```
 
+Omit the schema prefix in SQL (`shop.reviews`, not `shop.main.reviews`): the
+SQLite ADBC driver rejects schema-qualified names.
+
 </Tab>
 <Tab value="odbc">
 
-`quail.ODBC` takes a connection string, as `pyodbc.connect` does. Name the
-driver by the path of its library.
+`quail.ODBC` takes a standard ODBC connection string (the same format as
+`pyodbc.connect`). Pass the full shared-library path for `Driver=`.
 
 ```bash title="Ubuntu"
 sudo apt install libsqliteodbc
@@ -166,14 +159,14 @@ brew install sqliteodbc
 export SQLITE_ODBC_DRIVER="$(brew --prefix sqliteodbc)/lib/libsqlite3odbc.dylib"
 ```
 
-`BigInt=1` makes the SQLite driver return 64-bit integers.
-
 ```python
 import os
 
 driver = os.environ["SQLITE_ODBC_DRIVER"]
 shop = quail.ODBC(f"Driver={driver};Database=shop.db;BigInt=1")
 ```
+
+Include `BigInt=1` so the SQLite ODBC driver returns 64-bit integers.
 
 </Tab>
 </Tabs>
@@ -188,28 +181,21 @@ dbc install --level user clickhouse
 shop = quail.ADBC(driver="clickhouse", uri="http://localhost:8123/")
 ```
 
-Pass a `username` and `password` in `db_kwargs`.
+Pass `username` and `password` in `db_kwargs` when authentication is enabled.
 
-With the published ClickHouse ADBC driver, version 0.1.2, a query fails
-when it reads a `Date` or `DateTime64` column. Leave both column types
-out of the query until the driver fixes
+ClickHouse ADBC driver `0.1.2` fails on `Date` and `DateTime64` columns. Omit
+both column types from queries until upstream fixes
 [`Date`](https://github.com/ClickHouse/adbc_clickhouse/issues/123) and
 [`DateTime64`](https://github.com/ClickHouse/adbc_clickhouse/issues/115).
 
-## Which parts of a query run in the database?
+## What runs in the database
 
-Quail splits each query with the database in four steps:
+Quail plans queries with [Apache DataFusion](https://datafusion.apache.org/),
+sends one `SELECT` per referenced table through the driver, and runs joins,
+remaining filters, and AI functions locally.
 
-1. Quail plans the query with [Apache DataFusion](https://datafusion.apache.org/),
-   the SQL engine inside Quail.
-2. Quail writes one `SELECT` for each table, with the columns the query
-   reads and the filters the database can apply.
-3. The driver sends each `SELECT` to the database and returns the rows.
-4. Quail joins the rows, checks each filter again, and runs the AI
-   functions.
-
-PostgreSQL receives two statements in the [refund example](#query-a-database)
-and returns two of the three reviews:
+PostgreSQL runs two queries for the [example above](#attach-a-database) and
+returns only the two reviews with `rating <= 2`:
 
 ```sql
 SELECT reviews.id, reviews.product_id, reviews.rating, reviews.body
@@ -220,19 +206,20 @@ SELECT products.id, products."name"
 FROM products;
 ```
 
-| Part of the query | What the database receives |
+| Operation | Pushed down to the database? |
 | --- | --- |
-| Columns | Only the columns the query reads. |
-| Filters | An integer comparison such as `rating <= 2`, and a text equality test such as `name = 'Kettle'`. Every other filter, such as `LIKE`, runs in Quail. |
-| `LIMIT` | The `LIMIT` of a query without a filter, through ADBC. ODBC receives no `LIMIT`, and Quail stops reading once it has enough rows. |
-| Joins | None. To run a join in the database, save the join as a view and query the view. |
+| Columns | Yes. Quail fetches only referenced columns. |
+| Filters | Integer comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`), string equality (`=`), `IN` lists of integers or strings, and their `AND`/`OR` combinations. Other filters (such as `LIKE`, floats, and dates) run in Quail. |
+| `LIMIT` | ADBC only, on unfiltered queries. ODBC never sends `LIMIT`; Quail stops reading once it has enough rows. |
+| Joins | No. Create a view in the database and query the view to push a join down. |
 
-Quail checks each filter again because databases compare text differently.
+Quail re-applies pushed filters locally so database collation differences (such
+as case-insensitive string equality) cannot change results.
 
 ## Register a single table
 
-`session.register` gives one table a name in SQL. Pass `table`, and
-`id_col` to name the column identifying each row.
+Use `session.register` to expose one table under an alias or set `id_col`
+explicitly. Pass `table` to `quail.ADBC` or `quail.ODBC`:
 
 ```python
 reviews = quail.ADBC(
@@ -245,7 +232,7 @@ with quail.Session(config=config) as session:
     rows = session.sql("SELECT id, body FROM feedback").collect()
 ```
 
-A remote session, a session with an `endpoint` for
-[Quail Server](/docs/user-guide/server), cannot attach a database, so
-register each table. The client uploads the table once, later queries
-read the uploaded rows, and the database credentials stay on the client.
+Remote sessions (`endpoint` set for [Quail Server](/docs/user-guide/server)) do
+not support `session.attach`. Register each table individually instead: the
+client fetches and uploads the table once, later queries read the uploaded
+snapshot, and database credentials stay on the client.
