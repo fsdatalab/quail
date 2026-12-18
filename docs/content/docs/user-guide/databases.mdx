@@ -1,23 +1,18 @@
 ---
 title: Querying databases
-description: Attach an external database to a Quail session over ADBC or ODBC and run AI functions directly on live tables.
+description: Query tables in an existing database from Quail using ADBC or ODBC drivers.
 ---
 
-Attach an external database to a Quail session with `session.attach` to run SQL
-and AI functions directly over live tables, without exporting files or copying
-data. Quail connects through any [ADBC](https://arrow.apache.org/adbc/current/)
-or [ODBC](https://learn.microsoft.com/en-us/sql/odbc/reference/what-is-odbc)
-driver, fetches the rows a query needs, and runs AI functions on your GPU.
-Quail requires no database extensions or server-side setup.
-
-Prefer ADBC when available: ADBC streams Apache Arrow batches directly into
-Quail without row-to-column conversion.
+Query tables in an existing database directly from Quail using an
+[ADBC](https://arrow.apache.org/adbc/current/) or
+[ODBC](https://learn.microsoft.com/en-us/sql/odbc/reference/what-is-odbc)
+driver, with no data exports or database extensions. Prefer ADBC when available,
+since it returns Arrow directly.
 
 ## Attach a database
 
-Call `session.attach(name, source)` with a `quail.ADBC` or `quail.ODBC`
-connection, then reference tables under `name` in SQL. Each query opens only
-the tables it references and reads live rows from the database.
+Attach a database with `session.attach(name, source)`, then query its tables
+under `name`. Queries read live rows on demand without copying data.
 
 ```python
 import quail
@@ -36,8 +31,6 @@ with quail.Session(config=config) as session:
     """).collect()
 ```
 
-Reference attached tables with two-part or three-part SQL names:
-
 | SQL name | Database table |
 | --- | --- |
 | `shop.reviews` | `reviews` in the default schema |
@@ -49,31 +42,18 @@ Reference attached tables with two-part or three-part SQL names:
 <Tabs items={['ADBC', 'ODBC']} groupId="database-driver" className="quail-code-tabs">
 <Tab value="adbc">
 
-Install ADBC drivers with [`dbc`](https://docs.columnar.tech/dbc/) (`dbc search`
-lists available drivers), or pass a driver's shared-library path directly to
-`driver`:
+Install a driver with [`dbc`](https://docs.columnar.tech/dbc/) (`dbc search`
+lists drivers), or pass a shared-library path to `driver`:
 
 ```bash
 uv tool install dbc
 dbc install --level user postgresql
 ```
 
-`quail.ADBC` accepts the `driver`, `uri`, and `db_kwargs` options of `connect`
-in the
-[ADBC Python driver manager](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html),
-so any driver's documented settings work directly:
-
-```python
-source = quail.ADBC(
-    driver="<driver>",
-    uri="<uri>",
-    db_kwargs={"username": "...", "password": "..."},
-)
-```
-
-To keep credentials out of code, put connection settings in a TOML profile and
-pass `profile://` as `uri` (relative paths resolve from the current working
-directory):
+`quail.ADBC` takes `driver`, `uri`, and `db_kwargs` (same as
+[`adbc_driver_manager`](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html)).
+To keep credentials out of code, put options in a TOML profile and pass
+`uri="profile://shop.toml"` (relative to the working directory):
 
 ```toml title="shop.toml"
 profile_version = 1
@@ -83,16 +63,11 @@ driver = "postgresql"
 uri = "postgresql://localhost:5432/shop"
 ```
 
-```python
-shop = quail.ADBC(uri="profile://shop.toml")
-```
-
 </Tab>
 <Tab value="odbc">
 
-`quail.ODBC` accepts a standard ODBC connection string (the same format as
-`pyodbc.connect`). Pass the full path to the driver's shared library for
-`Driver=`:
+`quail.ODBC` takes a standard ODBC connection string (same format as
+`pyodbc.connect`) with the full shared-library path for `Driver=`:
 
 ```python
 shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
@@ -103,45 +78,36 @@ shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
 
 ## What runs in the database
 
-Quail plans queries with [Apache DataFusion](https://datafusion.apache.org/)
-and sends one `SELECT` per referenced table through the driver. Joins,
-unpushed filters, and AI functions run in Quail.
+Quail sends one `SELECT` per table to the database and runs joins, unpushed
+filters, and AI functions in Quail.
 
-| Operation | Runs in the database? |
+| Operation | Pushed down? |
 | --- | --- |
-| Columns | Yes. Quail selects only referenced columns. |
-| Filters | Integer comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`), string equality (`=`), `IN` lists of integers or strings, and their `AND`/`OR` combinations. Other filters (such as `LIKE`, floats, and dates) run in Quail. |
-| `LIMIT` | ADBC only, on unfiltered queries. ODBC never sends `LIMIT`; Quail stops reading once it has enough rows. |
-| Joins | No. Create a view in the database and query the view to push a join down. |
+| Columns | Yes (referenced columns only). |
+| Filters | Integer comparisons, string `=`, `IN` lists of integers or strings, and their `AND`/`OR` combinations. Everything else (`LIKE`, floats, dates) runs in Quail. |
+| `LIMIT` | ADBC only, on unfiltered queries. ODBC stops reading once the limit is reached. |
+| Joins | No. Query a database view to push a join down. |
 
-Quail re-evaluates pushed filters locally so database collation differences
-(such as case-insensitive string equality) cannot change results.
+Quail re-checks pushed filters locally so database collation differences cannot
+change results.
 
-## Remote sessions (Quail Server)
+## Quail Server
 
-`session.attach` works in local sessions only. When using
-[Quail Server](/docs/user-guide/server) (`endpoint` set), fetch an Arrow table
-on the client and register it with `session.register`:
+`session.attach` is local-only. With [Quail Server](/docs/user-guide/server),
+fetch an Arrow table on the client and call `session.register` so credentials
+stay local:
 
 ```python
 from adbc_driver_manager import dbapi
 
-uri = "postgresql://localhost:5432/shop"
-with dbapi.connect(driver="postgresql", uri=uri) as conn:
+with dbapi.connect(driver="postgresql", uri="postgresql://localhost:5432/shop") as conn:
     with conn.cursor() as cursor:
         cursor.execute("SELECT id, body FROM reviews WHERE rating <= 2")
         session.register("reviews", cursor.fetch_arrow_table(), id_col="id")
 ```
 
-The client uploads the rows once, and database credentials stay on the client.
+## Driver caveats
 
-## Known driver caveats
-
-- **SQLite (ADBC):** Omit the schema prefix (`shop.reviews`, not
-  `shop.main.reviews`); the SQLite ADBC driver rejects schema-qualified names.
-- **SQLite (ODBC):** Include `BigInt=1` in the connection string so integers
-  return as 64-bit.
-- **ClickHouse (ADBC `0.1.2`):** Omit `Date` and `DateTime64` columns from
-  queries until upstream fixes
-  [`Date`](https://github.com/ClickHouse/adbc_clickhouse/issues/123) and
-  [`DateTime64`](https://github.com/ClickHouse/adbc_clickhouse/issues/115).
+- **SQLite (ADBC):** Omit the schema prefix (`shop.reviews`, not `shop.main.reviews`).
+- **SQLite (ODBC):** Include `BigInt=1` in the connection string for 64-bit integers.
+- **ClickHouse (ADBC `0.1.2`):** Omit `Date` and `DateTime64` columns ([`Date`](https://github.com/ClickHouse/adbc_clickhouse/issues/123), [`DateTime64`](https://github.com/ClickHouse/adbc_clickhouse/issues/115)).

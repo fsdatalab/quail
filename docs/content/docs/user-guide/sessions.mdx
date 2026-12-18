@@ -32,9 +32,9 @@ session.register_parquet("reviews", "data/reviews/", id_col="id")
 `register_json` reads newline-delimited JSON, and `register_csv` reads CSV
 files whose first line names the columns.
 
-Attach a database with `session.attach` to
-[query its tables directly](/docs/user-guide/databases) in a local session.
-Quail fetches only the tables each query references.
+Use `session.attach` to
+[query an existing database](/docs/user-guide/databases) in a local session
+without copying data.
 
 `session.register` also takes a table from another library built on Apache
 DataFusion, such as a Delta Lake or Iceberg table, and a
