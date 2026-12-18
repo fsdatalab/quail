@@ -1,7 +1,12 @@
 DataFusion:
-SortExec: TopK(fetch=20), expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
-  CooperativeExec
-    ModelRegionExec: hint=[DynamicFilter [ empty ]], calls=[ai_extract, ai_filter], tables=[contracts]
+  logical:
+    Sort: c.id ASC NULLS LAST, fetch=20
+      ModelRegion: calls=[ai_extract, ai_filter], tables=[contracts]
+
+  physical:
+    SortExec: TopK(fetch=20), expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+      CooperativeExec
+        ModelRegionExec: hint=[DynamicFilter [ empty ]], calls=[ai_extract, ai_filter], tables=[contracts]
 
 model region:
 logical:

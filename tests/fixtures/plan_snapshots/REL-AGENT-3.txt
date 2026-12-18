@@ -1,8 +1,13 @@
 DataFusion:
-AggregateExec: mode=FinalPartitioned, gby=[trajectory_id@0 as trajectory_id], aggr=[]
-  RepartitionExec: partitioning=Hash([trajectory_id@0], 4), input_partitions=1
-    AggregateExec: mode=Partial, gby=[trajectory_id@0 as trajectory_id], aggr=[]
-      ModelRegionExec: calls=[ai_filter], tables=[agent_traces]
+  logical:
+    Aggregate: groupBy=[[t.trajectory_id]], aggr=[[]]
+      ModelRegion: calls=[ai_filter], tables=[agent_traces]
+
+  physical:
+    AggregateExec: mode=FinalPartitioned, gby=[trajectory_id@0 as trajectory_id], aggr=[]
+      RepartitionExec: partitioning=Hash([trajectory_id@0], 4), input_partitions=1
+        AggregateExec: mode=Partial, gby=[trajectory_id@0 as trajectory_id], aggr=[]
+          ModelRegionExec: calls=[ai_filter], tables=[agent_traces]
 
 model region:
 logical:
@@ -12,7 +17,7 @@ logical:
         TableScan: agent_traces projection=[trace, trajectory_id]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

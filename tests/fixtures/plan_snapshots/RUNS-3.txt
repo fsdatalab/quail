@@ -1,14 +1,26 @@
 DataFusion:
-CooperativeExec
-  ModelRegionExec: calls=[ai_filter], tables=[issue_runs@s, issue_runs@f]
-    CoalescePartitionsExec
-      FilterExec: resolved@3 = 1, projection=[id@0, patch@1, instance_id@2]
-        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-          DataSourceExec: file_groups={1 group: [[<data>/issue_runs.parquet]]}, projection=[id, patch, instance_id, resolved], file_type=parquet, predicate=resolved@7 = 1, pruning_predicate=resolved_null_count@2 != row_count@3 AND resolved_min@0 <= 1 AND 1 <= resolved_max@1, required_guarantees=[resolved in (1)]
-    CoalescePartitionsExec
-      FilterExec: resolved@3 = 0, projection=[id@0, patch@1, instance_id@2]
-        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-          DataSourceExec: file_groups={1 group: [[<data>/issue_runs.parquet]]}, projection=[id, patch, instance_id, resolved], file_type=parquet, predicate=resolved@7 = 0, pruning_predicate=resolved_null_count@2 != row_count@3 AND resolved_min@0 <= 0 AND 0 <= resolved_max@1, required_guarantees=[resolved in (0)]
+  logical:
+    ModelRegion: calls=[ai_filter], tables=[issue_runs@s, issue_runs@f]
+      SubqueryAlias: s
+        Projection: issue_runs.id, issue_runs.patch, issue_runs.instance_id
+          Filter: issue_runs.resolved = Int32(1)
+            TableScan: issue_runs projection=[id, patch, instance_id, resolved], partial_filters=[issue_runs.resolved = Int32(1)]
+      SubqueryAlias: f
+        Projection: issue_runs.id, issue_runs.patch, issue_runs.instance_id
+          Filter: issue_runs.resolved = Int32(0)
+            TableScan: issue_runs projection=[id, patch, instance_id, resolved], partial_filters=[issue_runs.resolved = Int32(0)]
+
+  physical:
+    CooperativeExec
+      ModelRegionExec: calls=[ai_filter], tables=[issue_runs@s, issue_runs@f]
+        CoalescePartitionsExec
+          FilterExec: resolved@3 = 1, projection=[id@0, patch@1, instance_id@2]
+            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+              DataSourceExec: file_groups={1 group: [[<data>/issue_runs.parquet]]}, projection=[id, patch, instance_id, resolved], file_type=parquet, predicate=resolved@7 = 1, pruning_predicate=resolved_null_count@2 != row_count@3 AND resolved_min@0 <= 1 AND 1 <= resolved_max@1, required_guarantees=[resolved in (1)]
+        CoalescePartitionsExec
+          FilterExec: resolved@3 = 0, projection=[id@0, patch@1, instance_id@2]
+            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+              DataSourceExec: file_groups={1 group: [[<data>/issue_runs.parquet]]}, projection=[id, patch, instance_id, resolved], file_type=parquet, predicate=resolved@7 = 0, pruning_predicate=resolved_null_count@2 != row_count@3 AND resolved_min@0 <= 0 AND 0 <= resolved_max@1, required_guarantees=[resolved in (0)]
 
 model region:
 logical:

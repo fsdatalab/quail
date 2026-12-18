@@ -1,8 +1,14 @@
 DataFusion:
-GlobalLimitExec: skip=10, fetch=10
-  SortExec: TopK(fetch=20), expr=[token_count@1 ASC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
-    CooperativeExec
-      ModelRegionExec: hint=[DynamicFilter [ empty ]], calls=[ai_filter], tables=[agent_traces]
+  logical:
+    Limit: skip=10, fetch=10
+      Sort: t.token_count ASC NULLS LAST, t.id ASC NULLS LAST, fetch=20
+        ModelRegion: calls=[ai_filter], tables=[agent_traces]
+
+  physical:
+    GlobalLimitExec: skip=10, fetch=10
+      SortExec: TopK(fetch=20), expr=[token_count@1 ASC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
+        CooperativeExec
+          ModelRegionExec: hint=[DynamicFilter [ empty ]], calls=[ai_filter], tables=[agent_traces]
 
 model region:
 logical:
@@ -12,7 +18,7 @@ logical:
         TableScan: agent_traces projection=[id, trace, token_count]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

@@ -265,15 +265,27 @@ impl Session {
     }
 
     pub fn explain(&self, query: &str, dialect: Option<&str>) -> Result<String> {
+        let indent = |text: &str| {
+            text.lines()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         self.runtime().block_on(async {
-            let plan = frame(&self.context, query, dialect)
-                .await?
-                .create_physical_plan()
-                .await?;
-            let text = datafusion::physical_plan::displayable(plan.as_ref())
-                .indent(false)
-                .to_string();
-            Ok(text.trim_end().to_string())
+            let built = frame(&self.context, query, dialect).await?;
+            let logical = quail_datafusion::claim_model_regions(
+                built.clone().into_optimized_plan()?,
+                &self.context.state(),
+            )?;
+            let physical = built.create_physical_plan().await?;
+            let logical = indent(&logical.display_indent().to_string());
+            let physical = indent(
+                datafusion::physical_plan::displayable(physical.as_ref())
+                    .indent(false)
+                    .to_string()
+                    .trim_end(),
+            );
+            Ok(format!("logical:\n{logical}\n\nphysical:\n{physical}"))
         })
     }
 
@@ -288,6 +300,9 @@ impl Session {
 
     pub fn regions(&self, query: &str, dialect: Option<&str>) -> Result<Vec<ModelRegion>> {
         let plan = self.optimized_plan(query, dialect)?;
+        if matches!(plan, LogicalPlan::Explain(_)) {
+            return Ok(Vec::new());
+        }
         let mut regions = Vec::new();
         let mut shared = Vec::new();
         plan.apply_with_subqueries(|node| {
