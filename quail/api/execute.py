@@ -334,7 +334,8 @@ def stream_query(query, physical_executor=None, batch_rows: int = 65_536,
 def _query_result(query, context, table, whole, started, results, region_tables,
                   region_s, region_results):
     """Return a query's result from its rows and its regions' results."""
-    if query.analyzes is not None:
+    kinds = table.column(0).to_pylist() if query.analyzes is not None else None
+    if kinds is not None and "model_region_1" not in kinds:
         measured = query.measured_regions(region_results)
         columns = [pa.array([row[column] for row in measured], pa.string())
                    for column in range(2)]

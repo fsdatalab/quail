@@ -233,23 +233,6 @@ impl NativeSession {
         Ok(Self { session })
     }
 
-    #[pyo3(signature = (query, dialect=None, verbose=false))]
-    fn explain_analyze<'py>(
-        &self,
-        py: Python<'py>,
-        query: &str,
-        dialect: Option<String>,
-        verbose: bool,
-    ) -> PyResult<(Bound<'py, PyAny>, Vec<String>)> {
-        let (schema, batches, explained) = py
-            .detach(|| {
-                self.session
-                    .explain_analyze(query, dialect.as_deref(), verbose)
-            })
-            .map_err(python_error)?;
-        Ok((to_pyarrow(py, schema, batches)?, explained))
-    }
-
     #[pyo3(signature = (ready=None))]
     fn when_ready(&self, ready: Option<Py<PyAny>>) {
         let observer = ready.map(|ready| {

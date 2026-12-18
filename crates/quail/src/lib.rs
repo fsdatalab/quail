@@ -242,9 +242,17 @@ impl Session {
         query: &str,
         dialect: Option<&str>,
     ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        if let Some(explained) = self.explained(query, dialect)? {
-            return Ok((explained.schema(), vec![explained]));
+        match self.explained(query, dialect)? {
+            Some(explained) => Ok(explained),
+            None => self.collected(query, dialect),
         }
+    }
+
+    fn collected(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
         let (sender, received) = std::sync::mpsc::channel();
         self.query_run()
             .run(query.to_string(), dialect.map(str::to_string), &sender)?;
@@ -266,9 +274,10 @@ impl Session {
 
     pub fn sql_stream(&self, query: &str, dialect: Option<&str>) -> Result<RowStream> {
         let (sender, received) = std::sync::mpsc::channel();
-        if let Some(explained) = self.explained(query, dialect)? {
-            let schema = explained.schema();
-            let _ = sender.send(Streamed::Batch(explained));
+        if let Some((schema, batches)) = self.explained(query, dialect)? {
+            for batch in batches {
+                let _ = sender.send(Streamed::Batch(batch));
+            }
             let _ = sender.send(Streamed::Done);
             return Ok(RowStream {
                 schema,
@@ -377,21 +386,66 @@ impl Session {
         })
     }
 
-    fn explained(&self, query: &str, dialect: Option<&str>) -> Result<Option<RecordBatch>> {
-        if !matches!(self.explain_statement(query, dialect)?, Some((false, _))) {
+    fn explained(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+    ) -> Result<Option<(SchemaRef, Vec<RecordBatch>)>> {
+        let Some((analyze, verbose)) = self.explain_statement(query, dialect)? else {
             return Ok(None);
-        }
-        let (kinds, plans): (Vec<String>, Vec<String>) =
-            self.explain(query, dialect, false)?.into_iter().unzip();
-        let schema = Schema::new(vec![
-            Field::new("plan_type", DataType::Utf8, false),
-            Field::new("plan", DataType::Utf8, false),
-        ]);
+        };
+        let (schema, mut batches, rows) = if analyze {
+            self.runner.discard_regions();
+            let (schema, batches) = self.collected(query, dialect)?;
+            let rows = self.analyzed_regions(query, dialect, verbose)?;
+            (schema, batches, rows)
+        } else {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("plan_type", DataType::Utf8, false),
+                Field::new("plan", DataType::Utf8, false),
+            ]));
+            (schema, Vec::new(), self.explain(query, dialect, false)?)
+        };
+        let (kinds, plans): (Vec<String>, Vec<String>) = rows.into_iter().unzip();
         let columns: Vec<ArrayRef> = vec![
             Arc::new(StringArray::from(kinds)),
             Arc::new(StringArray::from(plans)),
         ];
-        Ok(Some(RecordBatch::try_new(Arc::new(schema), columns)?))
+        batches.push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
+        Ok(Some((schema, batches)))
+    }
+
+    fn analyzed_regions(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        verbose: bool,
+    ) -> Result<Vec<(String, String)>> {
+        let Some(mut measured) = self.runner.analyzed_regions(verbose)? else {
+            return Ok(Vec::new());
+        };
+        let regions = self.regions(query, dialect)?;
+        let ran = |region: &ModelRegion| {
+            region
+                .id
+                .is_some_and(|id| measured.contains_key(&(id as u64)))
+        };
+        let estimates = match regions.iter().all(ran) {
+            true => Vec::new(),
+            false => self.explain_regions(query, dialect, verbose)?,
+        };
+        let mut rows = Vec::new();
+        for (index, region) in regions.iter().enumerate() {
+            let text = match region.id.and_then(|id| measured.remove(&(id as u64))) {
+                Some(text) => text,
+                None => format!(
+                    "not executed (estimated plan):\n{}",
+                    estimates.get(index).cloned().unwrap_or_default()
+                ),
+            };
+            rows.push((format!("model_region_{}", index + 1), text));
+        }
+        Ok(rows)
     }
 
     pub fn optimized_plan(&self, query: &str, dialect: Option<&str>) -> Result<LogicalPlan> {
@@ -481,22 +535,6 @@ impl Session {
                     .map_err(DataFusionError::Execution)
             })
             .collect()
-    }
-
-    pub fn explain_analyze(
-        &self,
-        query: &str,
-        dialect: Option<&str>,
-        verbose: bool,
-    ) -> Result<(SchemaRef, Vec<RecordBatch>, Vec<String>)> {
-        let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
-        let (schema, batches) = self.sql_in_dialect(query, dialect)?;
-        let explained = self.take_regions(|region| {
-            let request = self.runner.analyzed_request(&region, verbose)?;
-            let request = serde_json::from_value(request).map_err(read)?;
-            quail_planner::plan::explain::explain_text(&request).map_err(DataFusionError::Execution)
-        })?;
-        Ok((schema, batches, explained))
     }
 
     pub fn region_report(

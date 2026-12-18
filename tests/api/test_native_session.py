@@ -76,8 +76,11 @@ def test_rust_explain_analyze_shows_measured_rows_beside_the_estimates():
                   engine_description(Engine(session)))).start()
         workers.connect()
         context = SessionContext(session, workers=workers)
-        table, (explained,) = context._native.explain_analyze(text)
-    assert table.num_rows == 2
+        table = context.sql(f"EXPLAIN ANALYZE {text}")
+    assert table.column("plan_type").to_pylist() == ["Plan with Metrics",
+                                                     "model_region_1"]
+    metrics, explained = table.column("plan").to_pylist()
+    assert "ModelRegionExec" in metrics and "output_rows=2" in metrics
     lines = explained.splitlines()
     header = next(line for line in lines if "est. rows" in line)
     assert header.split()[:3] == ["est.", "rows", "rows"]
@@ -86,4 +89,6 @@ def test_rust_explain_analyze_shows_measured_rows_beside_the_estimates():
     assert filtered.split()[3] == "2"
     scanned = next(line for line in lines if "Scan reviews as r" in line)
     assert scanned.split()[4:6] == ["4", "4"]
+    predicate = next(line for line in lines if "predicate 1" in line)
+    assert predicate.split()[-4:] == ["4", "4", "20%*", "50%"]
     assert any("startup" in line and "warm" in line for line in lines)
