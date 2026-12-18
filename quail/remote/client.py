@@ -11,12 +11,12 @@ import contextlib
 import json
 import os
 from collections.abc import Iterator
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 
 import pyarrow as pa
 import pyarrow.flight as flight
 
-from quail.catalog.providers import ScanRequest
+from quail.catalog.providers import ADBC, ODBC, ScanRequest
 from quail.execution.result import QueryResult, limited_batches
 
 DEFAULT_WAIT_S = 1.0
@@ -125,6 +125,10 @@ class ServerClient:
                 writer.write_batch(batch)
         finally:
             writer.close()
+
+    def attach(self, name: str, database: ADBC | ODBC) -> None:
+        """Have the server open ``database`` and name its tables under ``name``."""
+        self._act("attach", {"name": name, "database": asdict(database)})
 
     def submit(self, sql: str, *, dialect: str | None = None,
                query_id: str | None = None,
@@ -283,6 +287,10 @@ class RemoteConnection:
             self.client.upload(name, reader, provider.id_col)
         finally:
             reader.close()
+
+    def attach(self, name: str, database: ADBC | ODBC) -> None:
+        """Attach ``database`` on the server as ``name``."""
+        self.client.attach(name, database)
 
     def close(self) -> None:
         """Close the connection; the server keeps its tables and queries."""

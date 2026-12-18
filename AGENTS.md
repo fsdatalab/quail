@@ -47,6 +47,8 @@ boilerplate or commentary.
   functions, the optimizer rules, and model regions.
 - `crates/quail`: the session and the executor. It starts one Python
   worker per GPU. The package name is `quail-engine`.
+- `crates/quail-database`: attaches a database through ADBC or ODBC, for
+  `Session.attach` in a local session and on Quail Server.
 - `crates/quail-server`: Quail Server, over Arrow Flight.
 - `crates/quail-python`: the Python module `_quail_native`.
 - `crates/quail-dylib`: a shared library that only test programs link.

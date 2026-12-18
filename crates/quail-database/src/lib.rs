@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
-    Column, Result, TableReference, exec_datafusion_err, internal_datafusion_err, plan_err,
+    Column, Result, TableReference, exec_datafusion_err, internal_datafusion_err,
 };
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::expr::InList;
@@ -31,7 +31,6 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream, displayable,
 };
-use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::Ident;
 use datafusion::sql::unparser::dialect::{DefaultDialect, Dialect};
 use datafusion_table_providers_adbc::{
@@ -46,59 +45,41 @@ use datafusion_table_providers_odbc::{
     pool::ODBCPool,
 };
 use futures::{StreamExt, TryStreamExt, lock::OwnedMutexGuard};
-use pyo3::FromPyObject;
+use serde::Deserialize;
 
-#[derive(FromPyObject)]
-pub(super) enum Source {
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Source {
+    Odbc {
+        connection_string: String,
+    },
     Adbc {
         uri: Option<String>,
         driver: Option<String>,
         db_kwargs: Option<HashMap<String, String>>,
     },
-    Odbc {
-        connection_string: String,
-    },
 }
 
 impl Source {
-    pub(super) fn attach(self, context: &SessionContext, name: &str) -> Result<()> {
-        let state = context.state();
-        let tables = context
-            .catalog(&state.config_options().catalog.default_catalog)
-            .ok_or_else(|| internal_datafusion_err!("Expected a default catalog"))?;
-        if context.catalog(name).is_some() || tables.schema(name).is_some() {
-            return plan_err!("The name {name} is already attached");
-        }
-        let database = self.open()?;
-        if let Database::Odbc(pool, secrets) = &database {
-            quail::runtime()?.block_on(odbc_connection(pool, Some(secrets)))?;
-        }
-        let database = Arc::new(database);
-        let schema = DatabaseSchema {
-            database: Arc::clone(&database),
-            name: None,
-        };
-        tables.register_schema(name, Arc::new(schema))?;
-        context.register_catalog(name, Arc::new(DatabaseCatalog(database)));
-        Ok(())
-    }
-
-    fn open(self) -> Result<Database> {
-        match self {
+    pub fn open(self) -> Result<(Arc<dyn SchemaProvider>, Arc<dyn CatalogProvider>)> {
+        let database = match self {
             Self::Adbc {
                 uri,
                 driver,
                 db_kwargs,
-            } => Ok(Database::Adbc(adbc_pool(
-                uri,
-                driver,
-                db_kwargs.unwrap_or_default(),
-            )?)),
+            } => Database::Adbc(adbc_pool(uri, driver, db_kwargs.unwrap_or_default())?),
             Self::Odbc { connection_string } => {
                 let (pool, secrets) = odbc_pool(connection_string)?;
-                Ok(Database::Odbc(pool, secrets))
+                quail::runtime()?.block_on(odbc_connection(&pool, Some(&secrets)))?;
+                Database::Odbc(pool, secrets)
             }
-        }
+        };
+        let database = Arc::new(database);
+        let tables = DatabaseSchema {
+            database: Arc::clone(&database),
+            name: None,
+        };
+        Ok((Arc::new(tables), Arc::new(DatabaseCatalog(database))))
     }
 }
 

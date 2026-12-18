@@ -5,15 +5,17 @@ import contextlib
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.flight as flight
 import pytest
-from helpers.databases import SQLITE_ADBC
+from helpers.databases import SQLITE_ADBC, sqlite_adbc, sqlite_odbc
 from helpers.sessions import CONFIG
 
 import quail
@@ -139,12 +141,34 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
             failed.result(wait_s=0.05)
 
 
-def test_a_session_with_an_endpoint_cannot_attach_a_database(tmp_path):
+@pytest.mark.parametrize("source", [sqlite_adbc, sqlite_odbc], ids=["adbc", "odbc"])
+def test_a_session_with_an_endpoint_attaches_a_database_the_server_reads(
+        tmp_path, source):
+    path = tmp_path / "shop.db"
+    shop = source(path)
+    rows = REVIEWS.to_pylist()
+    with (closing(sqlite3.connect(path, autocommit=True)) as database,
+          serving(tmp_path) as client,
+          quail.Session(CONFIG, endpoint=client.endpoint) as session):
+        database.execute("CREATE TABLE feedback (id TEXT, body TEXT)")
+        database.executemany("INSERT INTO feedback VALUES (:id, :body)", rows[:4])
+        session.attach("shop", shop)
+        query = session.sql(QUERY.replace("reviews", "shop.feedback"))
+        assert query.collect().to_pydict() == {"r.id": ["r0", "r2"]}
+        database.executemany("INSERT INTO feedback VALUES (:id, :body)", rows[4:])
+        assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+        with pytest.raises(pa.ArrowInvalid, match="already attached"):
+            session.attach("shop", shop)
+
+
+def test_a_server_that_cannot_open_a_database_hides_its_password(tmp_path):
     with serving(tmp_path) as client, quail.Session(
             CONFIG, endpoint=client.endpoint) as session:
-        with pytest.raises(ValueError, match="register them"):
+        with pytest.raises(pa.ArrowException, match="Cannot open") as error:
             session.attach("shop", quail.ADBC(
-                driver=SQLITE_ADBC, uri=str(tmp_path / "shop.db")))
+                driver=SQLITE_ADBC,
+                uri=f"file:{tmp_path}/x?mode=bad&password=secret"))
+        assert "secret" not in str(error.value)
 
 
 def test_a_session_with_an_endpoint_uploads_a_table_without_an_id_column(tmp_path):

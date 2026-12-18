@@ -33,8 +33,8 @@ session.register_parquet("reviews", "data/reviews/", id_col="id")
 files whose first line names the columns.
 
 Use `session.attach` to
-[query an existing database](/docs/user-guide/databases) in a local session
-without copying data.
+[query an existing database](/docs/user-guide/databases) without copying
+data.
 
 `session.register` also takes a table from another library built on Apache
 DataFusion, such as a Delta Lake or Iceberg table, and a

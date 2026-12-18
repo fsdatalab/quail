@@ -154,14 +154,20 @@ rows. The default creates `quail-server-data` in the directory where the
 server starts. A client can reconnect to a finished query after a server
 restart.
 
-The server keeps registered tables in memory, so register each table again
-after a restart. A restart marks every unfinished query as failed. Submit a
-failed query again with a new ID.
+The server keeps registered tables and
+[attached databases](/docs/user-guide/databases#quail-server) in memory, so
+register each table and attach each database again after a restart. A
+restart marks every unfinished query as failed. Submit a failed query again
+with a new ID.
 
 ## Secure the connection
 
 Set `QUAIL_SERVER_TOKEN` on the server to require a token. Set the same
 environment variable on each client so `Session` sends the token.
+
+A client that may call the server may also
+[attach a database](/docs/user-guide/databases#quail-server), which the
+server opens with the server's drivers, files, and network.
 
 Quail Server does not encrypt network traffic. The default address accepts
 connections only from the same machine. Use another address, such as
