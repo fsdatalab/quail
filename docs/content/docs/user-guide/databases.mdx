@@ -86,12 +86,12 @@ with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
     session.attach("shop", shop)
 ```
 
-The server machine connects to the database, not your machine:
+The server machine connects to the database, not your machine.
 
-- Install the driver on the server machine.
+- Make sure to install the driver on the server machine.
 - In `uri`, `localhost` means the server machine.
-- Quail Server does not encrypt network traffic. Keep the password in a
-  profile in the server's working directory and pass
+- Quail Server does not encrypt network traffic. You can instead keep the
+  password in a profile in the server's working directory and pass
   `uri="profile://shop.toml"`.
 
 ## Known issues/caveats with specific drivers
