@@ -124,7 +124,7 @@ def test_session_sql_runs_a_query_that_needs_sql_around_its_model_region(context
     # one model region: a Query, with DataFusion's union and sort around it
     assert isinstance(query, quail.api.query.Query) and not query.whole
     assert query.plan().graph.nodes
-    assert "Union" in query.explain() and "model region:" in query.explain()
+    assert "Union" in query.explain() and "model_region_1:" in query.explain()
     table = finish(query, ORACLE).collect()
     assert _rows(table) == [("a0",), ("a1",), ("r0",), ("r2",), ("r3",)]
     # two model regions
@@ -310,7 +310,8 @@ def test_a_top_k_on_an_input_column_hands_the_region_its_threshold():
     every = Oracle(filters=lambda alias, document, position: True,
                    tightens_after={1}, chunk_tokens=SMALL_PASS)
     context = _reviews_context(every, 12)
-    assert "ModelRegionExec: hint=[DynamicFilter" in context._native.explain(text)
+    plan = dict(context.explain(text))["physical_plan"]
+    assert "ModelRegionExec: hint=[DynamicFilter" in plan
     table = context.sql(text)
     assert _rows(table) == [("r00",), ("r01",)]
     # every later id is past the top two; the pass that asks r02 was
@@ -370,7 +371,7 @@ def test_a_join_with_a_small_build_side_skips_probe_rows_whose_key_is_absent():
     context = _reviews_context(every, 12)
     picked = pa.table({"id": ["p0", "p1"], "review": ["r03", "r07"]})
     context.register("picked", quail.DocumentProvider.from_table(picked, id_col="id"))
-    plan = context._native.explain(text)
+    plan = dict(context.explain(text))["physical_plan"]
     assert "HashJoinExec" in plan and "ModelRegionExec: hint=[DynamicFilter" in plan
     assert sorted(_rows(context.sql(text))) == [("r03",), ("r07",)]
     # the join's keys are complete before the region starts
@@ -419,7 +420,8 @@ def test_a_top_k_over_a_join_skips_the_anchors_past_its_threshold():
     topics = pa.table({"tid": ["t0", "t1", "t2"],
                        "topic": ["ending", "pacing", "cast"]})
     context.register("topics", quail.DocumentProvider.from_table(topics, id_col="tid"))
-    assert "ModelRegionExec: hint=[DynamicFilter" in context._native.explain(text)
+    plan = dict(context.explain(text))["physical_plan"]
+    assert "ModelRegionExec: hint=[DynamicFilter" in plan
     assert [row[1] for row in _rows(context.sql(text))] == ["t0"]
     # t1 and t2 are past the top row
     assert sorted(set(asked)) == [0]

@@ -130,10 +130,16 @@ def test_an_attached_table_answers_filters_and_offsets_as_datafusion_does(
     assert ids("WHERE r.body <> 'a' ORDER BY r.id") == [1, 2]
     assert ids("WHERE r.rating <= 2 AND r.body IN ('a', 'b') ORDER BY r.id") == [0, 2]
     assert ids("LIMIT 2 OFFSET 2") == [2, 3]
-    plan = session.sql("EXPLAIN SELECT r.id FROM shop.feedback r WHERE r.rating <= 2 "
-                       "AND r.body = 'a' AND r.body <> 'b'").collect()
-    assert ('partial_filters=[shop.feedback.rating <= Int64(2), '
-            'shop.feedback.body = Utf8("a")]' in plan.column(1)[0].as_py())
+    text = ("SELECT r.id FROM shop.feedback r WHERE r.rating <= 2 "
+            "AND r.body = 'a' AND r.body <> 'b'")
+    explained = session.sql(text).explain()
+    scan = next(line for line in explained.splitlines() if "DatabaseScanExec" in line)
+    pushed = scan.replace('"', "").replace("feedback.", "")
+    assert "rating <= 2" in pushed and "body = 'a'" in pushed
+    assert "<>" not in scan and "body@2 != b" in explained
+    plan = session.sql(f"EXPLAIN {text}").collect()
+    assert plan.to_pylist() == [{"plan_type": "physical_plan",
+                                 "plan": explained.removeprefix("physical_plan:\n")}]
 
 
 def test_odbc_reads_blobs_from_a_table_named_order(session, tmp_path):

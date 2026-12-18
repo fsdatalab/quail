@@ -31,6 +31,11 @@ print(query.explain())
 ```
 
 ```text title="Output"
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_filter], tables=[reviews]
+
+model_region_1:
 logical:
   Projection: r.id
     AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("Is the following review positive? {0}"), r.body)), inline_predicate: __quail_answer_1, returns: []
@@ -53,6 +58,10 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   because chunk packing shares forward passes across nodes
 ```
 
+`physical_plan` is the plan DataFusion runs. Each `ModelRegionExec` line is
+one model region: a group of AI calls that run together on the GPU.
+`model_region_1` is the plan of the first model region, in two parts.
+
 The logical plan describes the SQL operations. Read the logical plan from
 the bottom upward:
 
@@ -70,6 +79,20 @@ The physical plan describes the GPU work. The estimated columns mean:
 
 The `*` marks the default pass estimate of 20%. The estimate does not
 include model startup or DataFusion work.
+
+SQL `EXPLAIN` returns the same plans as a table, one row for each plan:
+
+```python
+plans = session.sql("EXPLAIN " + query.text, dialect="bq").collect()
+print(plans.column("plan_type").to_pylist())
+```
+
+```text title="Output"
+['physical_plan', 'model_region_1']
+```
+
+Neither call starts the model. Both read the input rows of each model
+region to count tokens.
 
 ## Run the query
 
@@ -156,7 +179,12 @@ More passing rows give later operations more work. `result.report` holds
 the totals for the same run. [Metrics](/docs/user-guide/metrics) explains
 each total and the GPU cost.
 
-Use `query.explain(verbose=True)` when you need operator IDs, node
+`query.explain(analyze=True)` runs the query and returns the rows of SQL
+`EXPLAIN ANALYZE`: DataFusion's plan with each operator's metrics, then
+each model region's measured plan.
+
+Use `query.explain(verbose=True)` or `EXPLAIN VERBOSE` when you need
+DataFusion's logical plan, each optimizer pass, operator IDs, node
 connections, or KV settings.
 
 ## Handle a refusal

@@ -1,4 +1,4 @@
-DataFusion:
+physical_plan:
 SortExec: TopK(fetch=25), expr=[commit_score@1 DESC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
   CooperativeExec
     ModelRegionExec: hint=[DynamicFilter [ empty ]], calls=[ai_score], tables=[sales_calls@c]
@@ -7,7 +7,7 @@ SortExec: TopK(fetch=25), expr=[commit_score@1 DESC NULLS LAST, id@0 ASC NULLS L
           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
             DataSourceExec: file_groups={1 group: [[<data>/sales_calls.parquet]]}, projection=[id, deal_stage, transcript], file_type=parquet, predicate=deal_stage@5 = Negotiation, pruning_predicate=deal_stage_null_count@2 != row_count@3 AND deal_stage_min@0 <= Negotiation AND Negotiation <= deal_stage_max@1, required_guarantees=[deal_stage in (Negotiation)]
 
-model region:
+model_region_1:
 logical:
   Projection: c.id, commit_score
     AiNode: commit_score = ai_score(prompt(Utf8("Judge strictly from the sales call above whether the customer commits to buying, such as accepting the terms, agreeing to sign, or asking for the contract or paperwork. Interest, questions, or agreeing to another meeting do not count.\n\n{0}\n\nInstruction: answer TRUE if the customer commits to buying, FALSE otherwise."), c.transcript))

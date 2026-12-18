@@ -267,6 +267,13 @@ impl Executor {
         )?;
         let root = graph.root.node_id.clone();
         measured["node_metrics"][&root]["output_rows"] = json!(region.rows.num_rows());
+        for node in &graph.nodes {
+            if matches!(node, quail_planner::physical::PhysicalNode::Limit(_)) {
+                let limit = &mut measured["node_metrics"][node.id()];
+                limit["output_rows"] = json!(region.rows.num_rows());
+                limit["wall_s"] = json!(0.0);
+            }
+        }
         let seconds = |boot: &Value| boot["boot_s"].as_f64().unwrap_or(0.0);
         let slowest =
             (region.boots.iter()).max_by(|one, two| seconds(one).total_cmp(&seconds(two)));
@@ -275,21 +282,39 @@ impl Executor {
             measured["boot_kind"] = boot["kind"].clone();
             measured["boot"] = boot.clone();
         }
-        let report = crate::results::execution_report(
+        let mut report = crate::results::execution_report(
             envelope["backend"].as_str().unwrap_or_default(),
             planned["estimated_seconds"].as_f64().unwrap_or(0.0),
             envelope["settings"]["order_rule"].as_str(),
             measured.as_object().expect("a report"),
             region.total_seconds,
         );
+        report["stages"] = json!(stages(&planned, region, &tables)?);
         Ok((report, tables))
     }
 
-    pub(crate) fn analyzed_request(
-        &self,
-        region: &RegionRan,
-        verbose: bool,
-    ) -> Result<serde_json::Value> {
+    pub(crate) fn analyzed_regions(&self, verbose: bool) -> Result<Option<HashMap<u64, String>>> {
+        if matches!(self.runs, Runs::Engine(_)) {
+            return Ok(None);
+        }
+        let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
+        let regions = self.regions.lock().expect("the regions lock");
+        let mut explained = HashMap::new();
+        for region in regions.iter() {
+            let planned: serde_json::Value = serde_json::from_str(&region.planned).map_err(read)?;
+            let Some(id) = planned["region_id"].as_u64() else {
+                continue;
+            };
+            let request = self.analyzed_request(region, verbose)?;
+            let request = serde_json::from_value(request).map_err(read)?;
+            let text = quail_planner::plan::explain::explain_text(&request)
+                .map_err(DataFusionError::Execution)?;
+            explained.insert(id, text);
+        }
+        Ok(Some(explained))
+    }
+
+    fn analyzed_request(&self, region: &RegionRan, verbose: bool) -> Result<serde_json::Value> {
         use serde_json::{Value, json};
         let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
         let planned: Value = serde_json::from_str(&region.planned).map_err(read)?;
@@ -733,6 +758,46 @@ impl Executor {
         }
         Ok(())
     }
+}
+
+fn stages(
+    planned: &serde_json::Value,
+    region: &RegionRan,
+    tables: &[crate::shared::Table],
+) -> Result<Vec<serde_json::Value>> {
+    let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
+    let operators_json = planned["operators"].as_str().unwrap_or_default();
+    let operators: Operators = serde_json::from_str(operators_json).map_err(read)?;
+    let scanned: Vec<crate::request::Scanned> = (region.scans.iter())
+        .map(|scan| {
+            (
+                scan.alias.clone(),
+                scan.tokens.to_table(),
+                scan.columns.clone(),
+            )
+        })
+        .collect();
+    let request = crate::region_run::Planned {
+        envelope: &planned["envelope"],
+        operators: &operators,
+        operators_json,
+        scans: &scanned,
+        source_rows: &BTreeMap::new(),
+    }
+    .answer_request()?;
+    let mut outputs = HashMap::new();
+    for (schema, batches) in tables {
+        let metadata = schema.metadata();
+        if let (Some(node), Some(port)) = (metadata.get("quail.node"), metadata.get("quail.port")) {
+            outputs.insert(
+                (node.clone(), port.clone()),
+                concat_batches(schema, batches)?,
+            );
+        }
+    }
+    let answers =
+        crate::results::collect_answers(&request, &outputs).map_err(DataFusionError::Execution)?;
+    Ok(answers.stages)
 }
 
 fn boot_setup(envelope: &serde_json::Value, planning: &Settings) -> Result<serde_json::Value> {

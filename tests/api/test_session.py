@@ -82,6 +82,14 @@ def test_explain_analyze_shows_measured_rows_beside_estimates(
     text = query.explain(analyze=True)
 
     assert len(execution_calls) == 1
+    # explain(analyze=True) prints the rows of SQL EXPLAIN ANALYZE
+    rows = sess.sql(f"EXPLAIN ANALYZE {FILTER_SQL} LIMIT 1").collect()
+    assert rows.column("plan_type").to_pylist() == ["Plan with Metrics",
+                                                    "model_region_1"]
+    metrics, region = rows.column("plan").to_pylist()
+    assert "ModelRegionExec" in metrics and "output_rows=1" in metrics
+    assert text.startswith("Plan with Metrics:\n")
+    assert "\n\nmodel_region_1:\n" in text and "run:" in region
     assert "   rows   " not in planned and "run:" not in planned
     header = next(line for line in text.splitlines() if "est. rows" in line)
     assert header.split() == ["est.", "rows", "rows", "est.", "pass", "pass",

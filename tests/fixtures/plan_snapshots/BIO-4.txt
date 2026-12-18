@@ -1,3 +1,8 @@
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_filter, ai_filter, ai_filter, ai_filter, ai_filter], tables=[reports, terms, terms]
+
+model_region_1:
 logical:
   Projection: r.id, n.id, c.id
     AiNode: __quail_answer_2 = ai_filter(prompt(Utf8("Does the medical report in DOCUMENT {0} describe the reaction in DOCUMENT {1} as something the patient experienced?"), r.report, c.term), named_struct(Utf8("selectivity"), Float64(0.03397338065661047))), inline_predicate: __quail_answer_2, returns: []
@@ -16,7 +21,7 @@ logical:
             TableScan: terms projection=[id, term]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

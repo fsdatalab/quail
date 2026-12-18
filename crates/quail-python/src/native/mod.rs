@@ -233,38 +233,6 @@ impl NativeSession {
         Ok(Self { session })
     }
 
-    #[pyo3(signature = (query, dialect=None, verbose=false))]
-    fn explain_regions(
-        &self,
-        py: Python<'_>,
-        query: &str,
-        dialect: Option<String>,
-        verbose: bool,
-    ) -> PyResult<Vec<String>> {
-        py.detach(|| {
-            self.session
-                .explain_regions(query, dialect.as_deref(), verbose)
-        })
-        .map_err(python_error)
-    }
-
-    #[pyo3(signature = (query, dialect=None, verbose=false))]
-    fn explain_analyze<'py>(
-        &self,
-        py: Python<'py>,
-        query: &str,
-        dialect: Option<String>,
-        verbose: bool,
-    ) -> PyResult<(Bound<'py, PyAny>, Vec<String>)> {
-        let (schema, batches, explained) = py
-            .detach(|| {
-                self.session
-                    .explain_analyze(query, dialect.as_deref(), verbose)
-            })
-            .map_err(python_error)?;
-        Ok((to_pyarrow(py, schema, batches)?, explained))
-    }
-
     #[pyo3(signature = (ready=None))]
     fn when_ready(&self, ready: Option<Py<PyAny>>) {
         let observer = ready.map(|ready| {
@@ -365,6 +333,9 @@ impl NativeSession {
             let plan = self.session.optimized_plan(query, dialect.as_deref())?;
             let whole = matches!(&plan, LogicalPlan::Extension(_));
             let mut derived = Vec::new();
+            if matches!(&plan, LogicalPlan::Explain(_)) {
+                return Ok((derived, whole));
+            }
             for region in self.session.regions(query, dialect.as_deref())? {
                 derived.push(match derive::derive_region(&region, &turn, layout) {
                     Ok((operators, plan)) => {
@@ -427,9 +398,32 @@ impl NativeSession {
     }
 
     #[pyo3(signature = (query, dialect=None))]
-    fn explain(&self, py: Python<'_>, query: &str, dialect: Option<String>) -> PyResult<String> {
-        py.detach(|| self.session.explain(query, dialect.as_deref()))
+    fn explain_statement(
+        &self,
+        query: &str,
+        dialect: Option<String>,
+    ) -> PyResult<Option<(bool, bool)>> {
+        self.session
+            .explain_statement(query, dialect.as_deref())
             .map_err(python_error)
+    }
+
+    #[pyo3(signature = (query, dialect=None, verbose=false, regions=true))]
+    fn explain(
+        &self,
+        py: Python<'_>,
+        query: &str,
+        dialect: Option<String>,
+        verbose: bool,
+        regions: bool,
+    ) -> PyResult<Vec<(String, String)>> {
+        py.detach(|| match regions {
+            true => self.session.explain(query, dialect.as_deref(), verbose),
+            false => self
+                .session
+                .explain_plan(query, dialect.as_deref(), verbose),
+        })
+        .map_err(python_error)
     }
 }
 

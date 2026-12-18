@@ -370,7 +370,7 @@ class RemoteQuery:
         return pa.RecordBatchReader.from_batches(reader.schema, batches())
 
     def explain(self, **_options) -> str:
-        """Return the server's plan, each model region as one operator."""
+        """Return the server's plan, then each model region's plan."""
         return self.session._remote.client.explain(self.text, self.dialect)
 
     def plan(self):

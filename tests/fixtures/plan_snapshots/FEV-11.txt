@@ -1,3 +1,8 @@
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_classify], tables=[claims]
+
+model_region_1:
 logical:
   Projection: c.id, topic
     AiNode: topic = ai_classify(prompt(Utf8("Judge strictly from the claim above which topic it is about.\n\n{0}"), c.claim), make_array(Utf8("politics"), Utf8("sports"), Utf8("film and television"), Utf8("music"), Utf8("literature"), Utf8("science"), Utf8("history"), Utf8("geography"), Utf8("business"), Utf8("religion"), Utf8("other"))), inline_predicate: hint(topic = Utf8("politics") OR topic = Utf8("history"), named_struct(Utf8("selectivity"), Float64(0.092)))
@@ -5,7 +10,7 @@ logical:
         TableScan: claims projection=[id, claim]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
