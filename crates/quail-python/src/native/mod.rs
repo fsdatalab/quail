@@ -415,6 +415,17 @@ impl NativeSession {
             .collect()
     }
 
+    #[pyo3(signature = (query, dialect=None))]
+    fn explain_statement(
+        &self,
+        query: &str,
+        dialect: Option<String>,
+    ) -> PyResult<Option<(bool, bool)>> {
+        self.session
+            .explain_statement(query, dialect.as_deref())
+            .map_err(python_error)
+    }
+
     #[pyo3(signature = (query, dialect=None, verbose=false, regions=true))]
     fn explain(
         &self,

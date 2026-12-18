@@ -334,11 +334,23 @@ impl Session {
         Ok((verbose, rows))
     }
 
-    fn explained(&self, query: &str, dialect: Option<&str>) -> Result<Option<RecordBatch>> {
+    pub fn explain_statement(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+    ) -> Result<Option<(bool, bool)>> {
         let (_, statement) = parsed(&self.context, query, dialect)?;
-        match statement {
-            datafusion::sql::parser::Statement::Explain(explain) if !explain.options.analyze => {}
-            _ => return Ok(None),
+        Ok(match statement {
+            datafusion::sql::parser::Statement::Explain(explain) => {
+                Some((explain.options.analyze, explain.options.verbose))
+            }
+            _ => None,
+        })
+    }
+
+    fn explained(&self, query: &str, dialect: Option<&str>) -> Result<Option<RecordBatch>> {
+        if !matches!(self.explain_statement(query, dialect)?, Some((false, _))) {
+            return Ok(None);
         }
         let (kinds, plans): (Vec<String>, Vec<String>) =
             self.explain(query, dialect, false)?.into_iter().unzip();

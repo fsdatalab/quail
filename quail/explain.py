@@ -50,7 +50,7 @@ def plan_sections(rows) -> str:
         rows: (plan type, plan) pairs, such as ``("physical_plan", ...)``
             and ``("model_region_1", ...)``.
     """
-    return "\n\n".join(f"{kind}:\n{plan}" for kind, plan in rows)
+    return "\n\n".join(f"{kind}:\n{plan.rstrip()}" for kind, plan in rows)
 
 
 def explain(logical, operators, physical, *, verbose: bool = False, result=None,

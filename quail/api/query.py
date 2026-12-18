@@ -120,6 +120,7 @@ class Query:
         self._regions = None
         self._whole = None
         self._bound = None
+        self._analyzes = None
 
     def _native(self, run_query=None, physical_executor=None):
         from quail.api.context import SessionContext
@@ -144,6 +145,7 @@ class Query:
             try:
                 bound, self._whole = native.region_plans(
                     self.text, tuple(model.turn), model.prompt_layout, self._dialect())
+                self._analyzes = native.explain_statement(self.text, self._dialect())
             except RuntimeError as error:
                 from quail.api.compile import compile_message
 
@@ -155,6 +157,13 @@ class Query:
                     warnings.warn(warning, SimilarCallWarning, stacklevel=3)
             self._bound = bound
         return self._whole
+
+    @property
+    def analyzes(self) -> bool | None:
+        """Whether EXPLAIN ANALYZE is VERBOSE, or None for another statement."""
+        self.bound_whole()
+        analyze, verbose = self._analyzes or (False, False)
+        return verbose if analyze else None
 
     @property
     def whole(self) -> bool:
@@ -248,33 +257,52 @@ class Query:
         Args:
             verbose: Add what EXPLAIN VERBOSE adds: the logical plan, each
                 optimizer pass, runtime settings, and internal node fields.
-            analyze: Run the query first and show each region's measured
-                rows, time, and tokens beside the planner's estimates.
-                Regions SQL did not read are labeled not executed and
-                show estimates only.
+            analyze: Run ``EXPLAIN ANALYZE <query>`` instead: the query
+                runs, the plan shows DataFusion's metrics, and each region
+                shows its measured rows, time, and tokens beside the
+                planner's estimates. Regions SQL did not read are labeled
+                not executed and show estimates only.
         """
         from quail.api.context import SessionContext
 
-        context = SessionContext(self.session, order=self.order)
         if not analyze:
+            context = SessionContext(self.session, order=self.order)
             return plan_sections(context.explain(
                 self.text, self.dialect, verbose=verbose))
+        statement = "EXPLAIN ANALYZE VERBOSE" if verbose else "EXPLAIN ANALYZE"
+        analyzed = Query(self.session, f"{statement} {self.text}", self.dialect,
+                         order=self.order)
+        table = analyzed.run().collect()
+        return plan_sections(zip(*(column.to_pylist() for column in table.columns)))
+
+    def measured_regions(self, region_results: dict) -> list[tuple[str, str]]:
+        """Return each model region's plan as an EXPLAIN ANALYZE row, in plan order.
+
+        Args:
+            region_results: The QueryResult of each region that ran, by
+                region id.
+
+        Returns:
+            (plan type, plan) pairs, ``model_region_1`` first. A region
+            that ran shows its measurements; another is labeled not
+            executed and shows estimates only.
+
+        Raises:
+            RuntimeError: A result names a region the query does not have.
+        """
         regions = self.regions()
-        result = self.run()
-        unexpected = (set(result.region_results)
-                      - {region.region_id for region in regions})
+        unexpected = set(region_results) - {region.region_id for region in regions}
         if unexpected:
             raise RuntimeError(
                 f"executed model regions do not match the query: {unexpected}")
-        rows = context.explain(self.text, self.dialect, verbose=verbose,
-                               regions=False)
+        rows = []
         for index, region in enumerate(regions):
-            executed = result.region_results.get(region.region_id)
-            text = region._explain(executed, verbose)
+            executed = region_results.get(region.region_id)
+            text = region._explain(executed, bool(self.analyzes))
             if executed is None:
                 text = "not executed (estimated plan):\n" + text
             rows.append((f"model_region_{index + 1}", text))
-        return plan_sections(rows)
+        return rows
 
     def run(self, *, physical_executor=None) -> QueryResult:
         """Execute the query in the current process.
@@ -317,7 +345,7 @@ class Query:
             raise ValueError("batch_rows must be positive")
         if limit is not None and limit < 0:
             raise ValueError("limit must be nonnegative")
-        if not streams(self, physical_executor):
+        if self.analyzes is not None or not streams(self, physical_executor):
             return self.run(physical_executor=physical_executor).execute_stream(
                 batch_rows=batch_rows, limit=limit)
         return stream_query(self, physical_executor, batch_rows, limit)

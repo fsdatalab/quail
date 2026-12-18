@@ -179,6 +179,10 @@ More passing rows give later operations more work. `result.report` holds
 the totals for the same run. [Metrics](/docs/user-guide/metrics) explains
 each total and the GPU cost.
 
+`query.explain(analyze=True)` runs the query and returns the rows of SQL
+`EXPLAIN ANALYZE`: DataFusion's plan with each operator's metrics, then
+each model region's measured plan.
+
 Use `query.explain(verbose=True)` or `EXPLAIN VERBOSE` when you need
 DataFusion's logical plan, each optimizer pass, operator IDs, node
 connections, or KV settings.

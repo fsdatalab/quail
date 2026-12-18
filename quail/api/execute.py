@@ -334,6 +334,11 @@ def stream_query(query, physical_executor=None, batch_rows: int = 65_536,
 def _query_result(query, context, table, whole, started, results, region_tables,
                   region_s, region_results):
     """Return a query's result from its rows and its regions' results."""
+    if query.analyzes is not None:
+        measured = query.measured_regions(region_results)
+        columns = [pa.array([row[column] for row in measured], pa.string())
+                   for column in range(2)]
+        table = pa.concat_tables([table, pa.table(columns, schema=table.schema)])
     if len(results) != 1:
         result = QueryResult.from_table(table, report={
             "regions": [region_results[key].report for key in sorted(region_results)]
@@ -354,7 +359,7 @@ def _query_result(query, context, table, whole, started, results, region_tables,
     result.survivor_indices = region.survivor_indices
     result.true_join_tables = region.true_join_tables
     result.region_rows = region_tables[0].num_rows
-    if not whole:
+    if not whole and query.analyzes is None:
         result.datafusion_plan = dict(context.explain(
             query.text, query.dialect, regions=False)).get("physical_plan")
     return result
