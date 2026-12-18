@@ -78,30 +78,21 @@ shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
 
 ## Quail Server
 
-`session.attach` also works when your session connects to
-[Quail Server](/docs/user-guide/server). Add `endpoint` to the session and
-keep the rest of your code the same: table names such as `shop.reviews` do
-not change, and each query still reads the database's current rows.
+`session.attach` also works with [Quail Server](/docs/user-guide/server). Add
+`endpoint` to the session:
 
 ```python
 with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
     session.attach("shop", shop)
 ```
 
-The server machine connects to the database, not the machine that runs your
-Python code. As a result:
+The server machine connects to the database, not your machine:
 
 - Install the driver on the server machine.
-- `uri` resolves on the server. `localhost` means the server machine, and a
-  profile path is relative to the server's working directory.
+- In `uri`, `localhost` means the server machine.
 - Quail Server does not encrypt network traffic. Keep the password in a
-  profile on the server and pass `uri="profile://shop.toml"`, so the client
-  sends only the profile's name.
-- Every client of the server can query an attached database. Attach each
-  database again after a server restart.
-
-If the server machine cannot connect to your database (for example, the
-database runs on your laptop), `session.attach` fails.
+  profile in the server's working directory and pass
+  `uri="profile://shop.toml"`.
 
 ## Known issues/caveats with specific drivers
 
