@@ -78,15 +78,18 @@ shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
 
 ## Quail Server
 
-`session.attach` also works with [Quail Server](/docs/user-guide/server). The
-server opens the database, so the SQL names and the live reads stay the same:
+`session.attach` also works when your session connects to
+[Quail Server](/docs/user-guide/server). Add `endpoint` to the session and
+keep the rest of your code the same: table names such as `shop.reviews` do
+not change, and each query still reads the database's current rows.
 
 ```python
 with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
     session.attach("shop", shop)
 ```
 
-Because the server opens the database:
+The server machine connects to the database, not the machine that runs your
+Python code. As a result:
 
 - Install the driver on the server machine.
 - `uri` resolves on the server. `localhost` means the server machine, and a
@@ -97,10 +100,11 @@ Because the server opens the database:
 - Every client of the server can query an attached database. Attach each
   database again after a server restart.
 
-To query a database that only the client can reach, read the rows on the
-client and call `session.register`.
+If the server machine cannot connect to your database (for example, the
+database runs on your laptop), `session.attach` fails. Then read the rows in
+your Python code and upload a copy to the server with `session.register`.
 
-## Driver caveats
+## Known issues/caveats with specific drivers
 
 - **SQLite (ADBC):** Omit the schema prefix (`shop.reviews`, not `shop.main.reviews`).
 - **SQLite (ODBC):** Include `BigInt=1` in the connection string for 64-bit integers.
