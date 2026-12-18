@@ -16,9 +16,10 @@ Use Quail to run AI functions in SQL when any of the following is true:
 
 ## Start with a database
 
-Connect to PostgreSQL, SQLite, ClickHouse, or any database with an ADBC or
-ODBC driver using `session.attach`, then query its tables directly in SQL.
-See [Querying databases](/docs/user-guide/databases) for setup and examples.
+Attach an external database to a local session with `session.attach` to run
+SQL and AI functions directly on live tables over ADBC or ODBC, without
+exporting files. See [Querying databases](/docs/user-guide/databases) for
+examples and pushdown rules.
 
 ## Start with an Iceberg table
 
