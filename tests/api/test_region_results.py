@@ -9,6 +9,7 @@ from helpers.sessions import CONFIG, TOKENIZER
 
 import quail
 from quail.api.query import RegionQuery
+from quail.explain import plan_sections
 
 SINGLE = ("SELECT r.id FROM reviews r "
           "WHERE AI_FILTER(PROMPT('q1: {0}', r.body))")
@@ -50,9 +51,8 @@ def _analyze(query, result, monkeypatch):
         seen.append((region.region_id, executed))
         return original(region, executed, verbose)
 
-    monkeypatch.setattr(query, "run", lambda: result)
     monkeypatch.setattr(RegionQuery, "_explain", explain)
-    return query.explain(analyze=True), seen
+    return plan_sections(query.measured_regions(result.region_results)), seen
 
 
 def test_analyze_matches_reverse_execution_order_and_uses_downstream_actual_plan(
@@ -70,7 +70,7 @@ def test_analyze_matches_reverse_execution_order_and_uses_downstream_actual_plan
     assert len(requests) == 2
     assert result.to_rows() == [("r0",), ("r1",)]
     assert list(result.region_results) == list(reversed(logical_order))
-    assert result.explain().count("model region") == 2
+    assert result.explain().count("model_region_") == 2
     assert [report["region_id"] for report in result.report["regions"]] == logical_order
     executed = result.region_results[downstream.region_id]
     assert executed.physical_plan is not placeholder
@@ -142,6 +142,5 @@ def test_analyze_labels_an_unexecuted_region_and_refuses_an_unknown_one(
     query = session.sql(SINGLE)
     result, _ = _run(query)
     result.region_results[999] = next(iter(result.region_results.values()))
-    monkeypatch.setattr(query, "run", lambda: result)
     with pytest.raises(RuntimeError, match="do not match the query"):
-        query.explain(analyze=True)
+        query.measured_regions(result.region_results)

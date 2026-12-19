@@ -1,4 +1,14 @@
-DataFusion:
+logical_plan:
+Sort: contracts DESC NULLS LAST, governing_law_state ASC NULLS LAST
+  Projection: AI.CLASSIFY(prompt(Utf8("Judge strictly from the contract above which state's or country's law governs its interpretation.
+
+{0}"), c.text),make_array(struct(Utf8("New York"), Utf8("")), struct(Utf8("California"), Utf8("")), struct(Utf8("Delaware"), Utf8("")), struct(Utf8("Texas"), Utf8("")), struct(Utf8("Florida"), Utf8("")), struct(Utf8("another state or country"), Utf8("a governing law other than those five")), struct(Utf8("not stated"), Utf8("the contract names no governing law")))) AS governing_law_state, count(Int64(1)) AS count(*) AS contracts
+    Aggregate: groupBy=[[governing_law_state AS AI.CLASSIFY(prompt(Utf8("Judge strictly from the contract above which state's or country's law governs its interpretation.
+
+{0}"), c.text),make_array(struct(Utf8("New York"), Utf8("")), struct(Utf8("California"), Utf8("")), struct(Utf8("Delaware"), Utf8("")), struct(Utf8("Texas"), Utf8("")), struct(Utf8("Florida"), Utf8("")), struct(Utf8("another state or country"), Utf8("a governing law other than those five")), struct(Utf8("not stated"), Utf8("the contract names no governing law"))))]], aggr=[[count(Int64(1))]]
+      ModelRegion: calls=[ai_classify], tables=[contracts]
+
+physical_plan:
 SortPreservingMergeExec: [contracts@1 DESC NULLS LAST, governing_law_state@0 ASC NULLS LAST]
   ProjectionExec: expr=[AI.CLASSIFY(prompt(Utf8("Judge strictly from the contract above which state's or country's law governs its interpretation.
 
@@ -19,7 +29,7 @@ SortPreservingMergeExec: [contracts@1 DESC NULLS LAST, governing_law_state@0 ASC
 {0}"), c.text),make_array(struct(Utf8("New York"), Utf8("")), struct(Utf8("California"), Utf8("")), struct(Utf8("Delaware"), Utf8("")), struct(Utf8("Texas"), Utf8("")), struct(Utf8("Florida"), Utf8("")), struct(Utf8("another state or country"), Utf8("a governing law other than those five")), struct(Utf8("not stated"), Utf8("the contract names no governing law"))))], aggr=[count(Int64(1))]
             ModelRegionExec: calls=[ai_classify], tables=[contracts]
 
-model region:
+model_region_1:
 logical:
   Projection: governing_law_state
     AiNode: governing_law_state = ai_classify(prompt(Utf8("Judge strictly from the contract above which state's or country's law governs its interpretation.\n\n{0}"), c.text), make_array(struct(Utf8("New York"), Utf8("")), struct(Utf8("California"), Utf8("")), struct(Utf8("Delaware"), Utf8("")), struct(Utf8("Texas"), Utf8("")), struct(Utf8("Florida"), Utf8("")), struct(Utf8("another state or country"), Utf8("a governing law other than those five")), struct(Utf8("not stated"), Utf8("the contract names no governing law"))))
@@ -27,7 +37,7 @@ logical:
         TableScan: contracts projection=[text]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

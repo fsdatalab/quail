@@ -117,6 +117,12 @@ def test_a_client_uploads_a_table_and_reads_the_rows_of_an_ai_query(tmp_path):
         plan, = client.do_action(
             flight.Action("explain", json.dumps({"sql": QUERY}).encode()))
         assert "ModelRegionExec" in plan.body.to_pybytes().decode()
+        # EXPLAIN ANALYZE runs the query and adds the measured model region
+        analyzed = _rows(client, f"EXPLAIN ANALYZE {QUERY}")
+        assert analyzed["plan_type"] == ["Plan with Metrics", "model_region_1"]
+        predicate = next(line for line in analyzed["plan"][1].splitlines()
+                         if "predicate 1" in line)
+        assert predicate.split()[-4:] == ["6", "6", "20%*", "50%"]
         # a query that does not plan is the client's error, and the next runs
         with pytest.raises(pa.ArrowInvalid, match="missing"):
             _rows(client, "SELECT * FROM missing")
@@ -131,7 +137,10 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
             REVIEWS, id_col="id"))
         query = session.sql(QUERY.replace("reviews", "notes"))
         assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
-        assert "ModelRegionExec" in query.explain()
+        explained = query.explain()
+        assert explained.startswith("logical_plan:\n")
+        assert "\n\nphysical_plan:\n" in explained
+        assert "ModelRegionExec" in explained and "\n\nmodel_region_1:\n" in explained
         run = query.submit(query_id="named")
         assert run.wait(wait_s=0.05).num_rows == 3
         assert session.get_run("named").result().count() == 3

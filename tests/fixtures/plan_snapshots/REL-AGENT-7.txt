@@ -1,4 +1,19 @@
-DataFusion:
+logical_plan:
+Sort: mean_fix_score DESC NULLS LAST, t.trajectory_id ASC NULLS LAST, fetch=10
+  Projection: t.trajectory_id, avg(AI.SCORE(prompt(Utf8("Judge strictly from the agent trace above whether, by the end of the trace, the agent has implemented a plausible fix that directly addresses the reported issue. A fix must include a code or configuration change whose purpose is to correct the issue. Inspection, reproduction, tests without a fix, and unrelated edits do not count.
+
+{0}
+
+Instruction: answer TRUE if the agent has implemented a plausible fix that directly addresses the reported issue. Answer FALSE otherwise."), t.trace))) AS mean_fix_score, count(Int64(1)) AS count(*) AS n
+    Filter: count(Int64(1)) >= Int64(5)
+      Aggregate: groupBy=[[t.trajectory_id]], aggr=[[avg(__quail_call_1 AS AI.SCORE(prompt(Utf8("Judge strictly from the agent trace above whether, by the end of the trace, the agent has implemented a plausible fix that directly addresses the reported issue. A fix must include a code or configuration change whose purpose is to correct the issue. Inspection, reproduction, tests without a fix, and unrelated edits do not count.
+
+{0}
+
+Instruction: answer TRUE if the agent has implemented a plausible fix that directly addresses the reported issue. Answer FALSE otherwise."), t.trace))), count(Int64(1))]]
+        ModelRegion: calls=[ai_score], tables=[agent_traces]
+
+physical_plan:
 SortPreservingMergeExec: [mean_fix_score@1 DESC NULLS LAST, trajectory_id@0 ASC NULLS LAST], fetch=10
   ProjectionExec: expr=[trajectory_id@0 as trajectory_id, avg(AI.SCORE(prompt(Utf8("Judge strictly from the agent trace above whether, by the end of the trace, the agent has implemented a plausible fix that directly addresses the reported issue. A fix must include a code or configuration change whose purpose is to correct the issue. Inspection, reproduction, tests without a fix, and unrelated edits do not count.
 
@@ -24,7 +39,7 @@ Instruction: answer TRUE if the agent has implemented a plausible fix that direc
 Instruction: answer TRUE if the agent has implemented a plausible fix that directly addresses the reported issue. Answer FALSE otherwise."), t.trace))), count(Int64(1))]
               ModelRegionExec: calls=[ai_score], tables=[agent_traces]
 
-model region:
+model_region_1:
 logical:
   Projection: t.trajectory_id, __quail_call_1
     AiNode: __quail_call_1 = ai_score(prompt(Utf8("Judge strictly from the agent trace above whether, by the end of the trace, the agent has implemented a plausible fix that directly addresses the reported issue. A fix must include a code or configuration change whose purpose is to correct the issue. Inspection, reproduction, tests without a fix, and unrelated edits do not count.\n\n{0}\n\nInstruction: answer TRUE if the agent has implemented a plausible fix that directly addresses the reported issue. Answer FALSE otherwise."), t.trace))
@@ -32,7 +47,7 @@ logical:
         TableScan: agent_traces projection=[trace, trajectory_id]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

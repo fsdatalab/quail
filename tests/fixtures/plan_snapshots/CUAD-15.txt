@@ -1,9 +1,13 @@
-DataFusion:
+logical_plan:
+Sort: c.id ASC NULLS LAST, fetch=20
+  ModelRegion: calls=[ai_extract, ai_filter], tables=[contracts]
+
+physical_plan:
 SortExec: TopK(fetch=20), expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
   CooperativeExec
     ModelRegionExec: hint=[DynamicFilter [ empty ]], calls=[ai_extract, ai_filter], tables=[contracts]
 
-model region:
+model_region_1:
 logical:
   Projection: c.id, contract
     AiNode: contract = ai_extract(c.text, named_struct(Utf8("expiration_date"), Utf8("On what date will the contract's initial term expire?"))), returns: [contract]

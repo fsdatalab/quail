@@ -122,9 +122,9 @@ impl UserDefinedLogicalNodeCore for SharedInput {
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "SharedInput: {}", self.key)?;
+        write!(f, "SharedInput")?;
         if self.numbered {
-            write!(f, ", numbered")?;
+            write!(f, ": numbered")?;
         }
         Ok(())
     }

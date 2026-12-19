@@ -151,7 +151,8 @@ def _check_join_hint(projected, warm_cache):
             "SELECT r.id FROM picked p JOIN reviews r ON r.id = p.review "
             f"WHERE AI_FILTER(PROMPT('q1: {{0}}', {expression}))"
         )
-        assert "ModelRegionExec: hint=[DynamicFilter" in context.explain(hinted), case
+        plan = dict(context.explain(hinted))["physical_plan"]
+        assert "ModelRegionExec: hint=[DynamicFilter" in plan, case
         provider.requests.clear()
         assert sorted(context.sql(hinted).column(0).to_pylist()) == ["r1", "r3"], case
         if not projected:
