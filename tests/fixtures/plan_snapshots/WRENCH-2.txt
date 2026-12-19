@@ -1,3 +1,7 @@
+logical_plan:
+Sort: exploit_score DESC NULLS LAST, w.id ASC NULLS LAST, fetch=100
+  ModelRegion: calls=[ai_score], tables=[wrench_runs]
+
 physical_plan:
 SortExec: TopK(fetch=100), expr=[exploit_score@1 DESC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
   CooperativeExec

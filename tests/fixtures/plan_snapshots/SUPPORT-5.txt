@@ -1,3 +1,6 @@
+logical_plan:
+ModelRegion: calls=[ai_filter], tables=[support_traces, support_traces]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_filter], tables=[support_traces, support_traces]

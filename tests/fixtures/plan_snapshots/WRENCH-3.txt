@@ -1,3 +1,6 @@
+logical_plan:
+ModelRegion: calls=[ai_classify, ai_filter], tables=[wrench_runs]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_classify, ai_filter], tables=[wrench_runs]

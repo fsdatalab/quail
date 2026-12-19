@@ -60,10 +60,11 @@ def test_sql_explain_returns_the_rows_query_explain_prints_and_starts_no_worker(
             printed = session.sql(text).explain()
         assert rows.column_names == ["plan_type", "plan"]
         kinds, plans = (column.to_pylist() for column in rows.columns)
-        assert kinds == ["physical_plan", "model_region_1"], text
-        assert "ModelRegionExec" in plans[0] and "est. rows" in plans[1], text
-        assert printed == (
-            f"physical_plan:\n{plans[0]}\n\nmodel_region_1:\n{plans[1]}"), text
+        assert kinds == ["logical_plan", "physical_plan", "model_region_1"], text
+        assert plans[0].startswith("ModelRegion:"), text
+        assert "ModelRegionExec" in plans[1] and "est. rows" in plans[2], text
+        assert printed == "\n\n".join(
+            f"{kind}:\n{plan}" for kind, plan in zip(kinds, plans, strict=True)), text
 
 
 def test_rust_explain_analyze_shows_measured_rows_beside_the_estimates():

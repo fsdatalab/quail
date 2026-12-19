@@ -1,3 +1,10 @@
+logical_plan:
+ModelRegion: calls=[ai_filter], tables=[agent_traces@t]
+  SubqueryAlias: t
+    Projection: agent_traces.id, agent_traces.trace
+      Filter: agent_traces.turn_index >= Int64(10) AND agent_traces.token_count <= Int64(6000)
+        TableScan: agent_traces projection=[id, trace, turn_index, token_count], partial_filters=[agent_traces.turn_index >= Int64(10), agent_traces.token_count <= Int64(6000)]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_filter], tables=[agent_traces@t]

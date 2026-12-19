@@ -364,9 +364,7 @@ impl Session {
                 .zip(plans.as_string::<i32>())
             {
                 let (kind, plan) = (kind.unwrap_or_default(), plan.unwrap_or_default());
-                if verbose || kind != "logical_plan" {
-                    rows.push((kind.to_string(), plan.trim_end().to_string()));
-                }
+                rows.push((kind.to_string(), plan.trim_end().to_string()));
             }
         }
         Ok((verbose, rows))

@@ -99,6 +99,9 @@ print(query.explain())
 ```
 
 ```text title="Output"
+logical_plan:
+ModelRegion: calls=[ai_filter], tables=[reviews]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_filter], tables=[reviews]

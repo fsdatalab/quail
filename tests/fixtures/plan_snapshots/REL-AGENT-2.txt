@@ -1,3 +1,8 @@
+logical_plan:
+Limit: skip=10, fetch=10
+  Sort: t.token_count ASC NULLS LAST, t.id ASC NULLS LAST, fetch=20
+    ModelRegion: calls=[ai_filter], tables=[agent_traces]
+
 physical_plan:
 GlobalLimitExec: skip=10, fetch=10
   SortExec: TopK(fetch=20), expr=[token_count@1 ASC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]

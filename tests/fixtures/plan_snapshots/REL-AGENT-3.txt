@@ -1,3 +1,7 @@
+logical_plan:
+Aggregate: groupBy=[[t.trajectory_id]], aggr=[[]]
+  ModelRegion: calls=[ai_filter], tables=[agent_traces]
+
 physical_plan:
 AggregateExec: mode=FinalPartitioned, gby=[trajectory_id@0 as trajectory_id], aggr=[]
   RepartitionExec: partitioning=Hash([trajectory_id@0], 4), input_partitions=1

@@ -251,12 +251,12 @@ class Query:
         """Return what SQL EXPLAIN returns: the plan, then each model region's plan.
 
         Each row of ``EXPLAIN <query>`` is printed under its plan type:
-        ``physical_plan``, then ``model_region_1`` and so on. Planning a
-        region reads its input rows; no model runs.
+        ``logical_plan``, ``physical_plan``, then ``model_region_1`` and
+        so on. Planning a region reads its input rows; no model runs.
 
         Args:
-            verbose: Add what EXPLAIN VERBOSE adds: the logical plan, each
-                optimizer pass, runtime settings, and internal node fields.
+            verbose: Add what EXPLAIN VERBOSE adds: each optimizer pass,
+                runtime settings, and internal node fields.
             analyze: Run ``EXPLAIN ANALYZE <query>`` instead: the query
                 runs, the plan shows DataFusion's metrics, and each region
                 shows its measured rows, time, and tokens beside the

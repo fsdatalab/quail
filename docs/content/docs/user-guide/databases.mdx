@@ -76,10 +76,16 @@ shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
 </Tab>
 </Tabs>
 
-## Check what runs in the database
+## Querying large tables
 
-Quail sends one `SELECT` per table to the database. `query.explain()` prints
-the `SELECT` on the `DatabaseScanExec` line:
+Quail does not copy whole tables over the network. Quail reads only referenced
+columns, pushes down simple filters (integer comparisons, string `=`, and `IN`
+lists) and unfiltered `LIMIT` clauses where supported, and runs remaining
+operations and AI functions in Quail. Create a database view and query the view
+when you want heavier work like joins or aggregations to run in your database.
+
+Call [`query.explain()`](/docs/user-guide/results#preview-the-plan) before
+running a query on a large table to check what Quail pushes down:
 
 ```python
 query = session.sql("""
@@ -91,19 +97,25 @@ print(query.explain())
 ```
 
 ```text title="Output"
+logical_plan:
+SubqueryAlias: r
+  Projection: shop.reviews.id
+    Filter: shop.reviews.rating <= Int64(2) AND shop.reviews.body LIKE Utf8("%refund%")
+      TableScan: shop.reviews projection=[id, rating, body], partial_filters=[shop.reviews.rating <= Int64(2)]
+
 physical_plan:
 FilterExec: rating@1 <= 2 AND body@2 LIKE %refund%, projection=[id@0]
   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
     DatabaseScanExec: sql=SELECT reviews.id, reviews.rating, reviews.body FROM reviews WHERE (reviews.rating <= 2)
 ```
 
-The `SELECT` reads three columns and filters on `rating`, so the database
-runs both. `LIKE` is absent from the `SELECT`, so Quail runs it in
-`FilterExec`. `FilterExec` also repeats `rating <= 2`, because Quail
-re-checks each pushed filter. A pushed `LIMIT` appears in the `SELECT` or
-as `fetch=` on the same line.
+Look at the `DatabaseScanExec` line. It shows the `SELECT` Quail sends to the
+database: the columns Quail reads and the filters Quail pushes down. `LIKE`
+is absent from the `SELECT`, so Quail runs it in `FilterExec`. `FilterExec`
+also repeats `rating <= 2`, because Quail re-checks each pushed filter. A
+pushed `LIMIT` appears in the `SELECT` or as `fetch=` on the same line.
 
-`session.sql("EXPLAIN ...").collect()` returns the same plan as a table.
+`session.sql("EXPLAIN ...").collect()` returns the same plans as a table.
 A query with AI functions adds one `model_region` plan for each group of AI
 calls; [Query results and plans](/docs/user-guide/results) explains them.
 

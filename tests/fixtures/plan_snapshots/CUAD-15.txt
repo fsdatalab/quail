@@ -1,3 +1,7 @@
+logical_plan:
+Sort: c.id ASC NULLS LAST, fetch=20
+  ModelRegion: calls=[ai_extract, ai_filter], tables=[contracts]
+
 physical_plan:
 SortExec: TopK(fetch=20), expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
   CooperativeExec

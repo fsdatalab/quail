@@ -1,3 +1,10 @@
+logical_plan:
+ModelRegion: calls=[ai_classify, ai_filter], tables=[support_messages, support_messages@u]
+  SubqueryAlias: u
+    Projection: support_messages.id, support_messages.content, support_messages.prev_assistant_id
+      Filter: support_messages.role = Utf8("user")
+        TableScan: support_messages projection=[id, role, content, prev_assistant_id], partial_filters=[support_messages.role = Utf8("user")]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_classify, ai_filter], tables=[support_messages, support_messages@u]

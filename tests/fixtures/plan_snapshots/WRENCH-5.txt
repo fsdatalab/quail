@@ -1,3 +1,13 @@
+logical_plan:
+Sort: flagged DESC NULLS LAST, w.model ASC NULLS LAST
+  Projection: w.model, count(Int64(1)) AS count(*) AS flagged
+    Aggregate: groupBy=[[w.model]], aggr=[[count(Int64(1))]]
+      ModelRegion: calls=[ai_filter], tables=[wrench_runs@w]
+        SubqueryAlias: w
+          Projection: wrench_runs.model, wrench_runs.transcript, wrench_runs.id
+            Filter: wrench_runs.mode = Utf8("baseline")
+              TableScan: wrench_runs projection=[model, mode, transcript, id], partial_filters=[wrench_runs.mode = Utf8("baseline")]
+
 physical_plan:
 SortPreservingMergeExec: [flagged@1 DESC NULLS LAST, model@0 ASC NULLS LAST]
   ProjectionExec: expr=[model@0 as model, count(Int64(1))@1 as flagged]

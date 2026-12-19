@@ -1,3 +1,7 @@
+logical_plan:
+Sort: recovered_score DESC NULLS LAST, t.id ASC NULLS LAST, fetch=20
+  ModelRegion: calls=[ai_score], tables=[agent_traces]
+
 physical_plan:
 SortExec: TopK(fetch=20), expr=[recovered_score@1 DESC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
   CooperativeExec

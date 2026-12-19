@@ -1,3 +1,6 @@
+logical_plan:
+ModelRegion: calls=[ai_filter, ai_filter, ai_filter, ai_filter], tables=[reviews, aspects, reviews, aspects]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_filter, ai_filter, ai_filter, ai_filter], tables=[reviews, aspects, reviews, aspects]

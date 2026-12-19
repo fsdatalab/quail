@@ -1,3 +1,6 @@
+logical_plan:
+ModelRegion: calls=[ai_filter, ai_filter], tables=[citation_contexts, citation_passages]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_filter, ai_filter], tables=[citation_contexts, citation_passages]

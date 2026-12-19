@@ -1,3 +1,6 @@
+logical_plan:
+ModelRegion: calls=[ai_filter], tables=[contracts, clause_types]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_filter], tables=[contracts, clause_types]

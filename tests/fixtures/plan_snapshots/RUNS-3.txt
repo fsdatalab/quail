@@ -1,3 +1,14 @@
+logical_plan:
+ModelRegion: calls=[ai_filter], tables=[issue_runs@s, issue_runs@f]
+  SubqueryAlias: s
+    Projection: issue_runs.id, issue_runs.patch, issue_runs.instance_id
+      Filter: issue_runs.resolved = Int32(1)
+        TableScan: issue_runs projection=[id, patch, instance_id, resolved], partial_filters=[issue_runs.resolved = Int32(1)]
+  SubqueryAlias: f
+    Projection: issue_runs.id, issue_runs.patch, issue_runs.instance_id
+      Filter: issue_runs.resolved = Int32(0)
+        TableScan: issue_runs projection=[id, patch, instance_id, resolved], partial_filters=[issue_runs.resolved = Int32(0)]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_filter], tables=[issue_runs@s, issue_runs@f]

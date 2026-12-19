@@ -31,6 +31,9 @@ print(query.explain())
 ```
 
 ```text title="Output"
+logical_plan:
+ModelRegion: calls=[ai_filter], tables=[reviews]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_filter], tables=[reviews]
@@ -58,7 +61,8 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   because chunk packing shares forward passes across nodes
 ```
 
-`physical_plan` is the plan DataFusion runs. Each `ModelRegionExec` line is
+`logical_plan` and `physical_plan` are DataFusion's plans of the whole
+query, as DataFusion's `EXPLAIN` prints them. Each `ModelRegionExec` line is
 one model region: a group of AI calls that run together on the GPU.
 `model_region_1` is the plan of the first model region, in two parts.
 
@@ -88,7 +92,7 @@ print(plans.column("plan_type").to_pylist())
 ```
 
 ```text title="Output"
-['physical_plan', 'model_region_1']
+['logical_plan', 'physical_plan', 'model_region_1']
 ```
 
 Neither call starts the model. Both read the input rows of each model
@@ -183,9 +187,8 @@ each total and the GPU cost.
 `EXPLAIN ANALYZE`: DataFusion's plan with each operator's metrics, then
 each model region's measured plan.
 
-Use `query.explain(verbose=True)` or `EXPLAIN VERBOSE` when you need
-DataFusion's logical plan, each optimizer pass, operator IDs, node
-connections, or KV settings.
+Use `query.explain(verbose=True)` or `EXPLAIN VERBOSE` when you need each
+optimizer pass, operator IDs, node connections, or KV settings.
 
 ## Handle a refusal
 

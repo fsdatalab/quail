@@ -164,7 +164,7 @@ def context():
 
 
 def test_a_filter_on_another_column_runs_before_the_parse(context):
-    plans = context.sql("EXPLAIN VERBOSE SELECT f.id, AI.PARSE_DOCUMENT(f.pdf) AS text "
+    plans = context.sql("EXPLAIN SELECT f.id, AI.PARSE_DOCUMENT(f.pdf) AS text "
                         "FROM files f WHERE f.year = 2025")
     logical = plans.column("plan").to_pylist()[
         plans.column("plan_type").to_pylist().index("logical_plan")]

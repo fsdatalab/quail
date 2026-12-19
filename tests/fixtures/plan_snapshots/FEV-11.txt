@@ -1,3 +1,6 @@
+logical_plan:
+ModelRegion: calls=[ai_classify], tables=[claims]
+
 physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_classify], tables=[claims]

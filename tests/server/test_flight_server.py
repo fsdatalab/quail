@@ -137,7 +137,8 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
         query = session.sql(QUERY.replace("reviews", "notes"))
         assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
         explained = query.explain()
-        assert explained.startswith("physical_plan:\n")
+        assert explained.startswith("logical_plan:\n")
+        assert "\n\nphysical_plan:\n" in explained
         assert "ModelRegionExec" in explained and "\n\nmodel_region_1:\n" in explained
         run = query.submit(query_id="named")
         assert run.wait(wait_s=0.05).num_rows == 3

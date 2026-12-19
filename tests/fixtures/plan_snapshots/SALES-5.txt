@@ -1,3 +1,11 @@
+logical_plan:
+Sort: commit_score DESC NULLS LAST, c.id ASC NULLS LAST, fetch=25
+  ModelRegion: calls=[ai_score], tables=[sales_calls@c]
+    SubqueryAlias: c
+      Projection: sales_calls.id, sales_calls.transcript
+        Filter: sales_calls.deal_stage = Utf8("Negotiation")
+          TableScan: sales_calls projection=[id, deal_stage, transcript], partial_filters=[sales_calls.deal_stage = Utf8("Negotiation")]
+
 physical_plan:
 SortExec: TopK(fetch=25), expr=[commit_score@1 DESC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
   CooperativeExec
