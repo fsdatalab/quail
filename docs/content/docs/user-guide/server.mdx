@@ -74,6 +74,43 @@ The server uses the model, device, GPU count, and backend from its startup
 command. The client still passes `EngineConfig` because local and remote
 sessions share one API.
 
+## Connect with ADBC
+
+Any [ADBC](https://arrow.apache.org/adbc/current/) client can query the
+server with the stock
+[Flight SQL driver](https://arrow.apache.org/adbc/current/driver/flight_sql.html).
+The client needs no Quail package:
+
+```bash
+uv pip install adbc-driver-flightsql
+```
+
+```python
+from adbc_driver_flightsql import dbapi
+
+with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
+    with conn.cursor() as cursor:
+        ending = cursor.execute("""
+            SELECT r.id
+            FROM reviews r
+            WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
+        """)
+        rows = ending.fetch_arrow_table()
+```
+
+`execute` checks the SQL and returns the cursor, so bad SQL raises at
+`execute`. Read the rows with any cursor method, such as
+`fetch_arrow_table()`, `fetch_df()`, `fetch_polars()`, or `fetchall()`.
+
+- The SQL uses the Snowflake dialect.
+- The server stops the query when you close the cursor.
+- The server saves no query ID and no rows. Use `query.submit()` in the
+  Python client for a query that must keep running after you disconnect.
+- Register tables and attach databases with the Python client. Every
+  client of the server can query them.
+- The server answers a statement only. Prepared statements, parameters,
+  and table listings are not supported.
+
 ## Submit a query without waiting
 
 `query.submit()` saves the query and returns a `QueryRun`, a handle for the
@@ -164,6 +201,14 @@ with a new ID.
 
 Set `QUAIL_SERVER_TOKEN` on the server to require a token. Set the same
 environment variable on each client so `Session` sends the token.
+An ADBC client sends the token as a header:
+
+```python
+from adbc_driver_flightsql import DatabaseOptions, dbapi
+
+token = {DatabaseOptions.AUTHORIZATION_HEADER.value: "Bearer <token>"}
+conn = dbapi.connect("grpc://127.0.0.1:50051", db_kwargs=token, autocommit=True)
+```
 
 A client that may call the server may also
 [attach a database](/docs/user-guide/databases#quail-server), which the

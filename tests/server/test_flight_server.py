@@ -15,6 +15,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.flight as flight
 import pytest
+from adbc_driver_flightsql import DatabaseOptions, dbapi
 from helpers.databases import SQLITE_ADBC, sqlite_adbc, sqlite_odbc
 from helpers.sessions import CONFIG
 
@@ -216,6 +217,37 @@ def test_a_run_shows_its_plan_its_answers_its_report_and_its_port_tables(
     with serving(tmp_path) as client:
         assert _act(client, "answers", {"id": "shown"})["next"] == 1
         assert _act(client, "report", "shown")["regions"][0]["fresh_tokens"] > 0
+
+
+def test_an_adbc_client_runs_an_ai_query_and_reads_its_rows(tmp_path):
+    token = {DatabaseOptions.AUTHORIZATION_HEADER.value: "Bearer secret"}
+    with (serving(tmp_path, token="secret") as client,
+          dbapi.connect(client.endpoint, db_kwargs=token,
+                        autocommit=True) as connection,
+          connection.cursor() as cursor):
+        kept = cursor.execute(QUERY)
+        assert [column[0] for column in kept.description] == ["r.id"]
+        assert kept.fetch_arrow_table().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+        with pytest.raises(dbapi.ProgrammingError, match="missing"):
+            cursor.execute("SELECT * FROM missing")
+        saved = quail.remote.client.ServerClient(client.endpoint, token="secret")
+        with closing(saved):
+            assert saved.submissions() == []
+
+
+def test_an_adbc_client_that_closes_its_cursor_stops_the_query(tmp_path):
+    with (serving(tmp_path, delay=0.5, chunk_tokens=128) as client,
+          dbapi.connect(client.endpoint, autocommit=True) as connection):
+        with connection.cursor() as cursor:
+            cursor.execute(QUERY)
+        began = time.monotonic()
+        with connection.cursor() as cursor:
+            counted = cursor.execute("SELECT count(*) AS n FROM reviews")
+            assert counted.fetch_arrow_table().to_pydict() == {"n": [6]}
+            # the whole AI query takes 3 seconds of oracle answers
+            assert time.monotonic() - began < 1.5
+            kept = cursor.execute(QUERY).fetch_arrow_table()
+            assert kept.to_pydict() == {"r.id": ["r0", "r2", "r4"]}
 
 
 def test_a_server_with_a_token_refuses_a_call_without_it(tmp_path):

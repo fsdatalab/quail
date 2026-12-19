@@ -293,6 +293,13 @@ impl Session {
         }
     }
 
+    pub fn schema(&self, query: &str, dialect: Option<&str>) -> Result<SchemaRef> {
+        self.runtime().block_on(async {
+            let frame = frame(&self.context, query, dialect).await?;
+            Ok(quail_schema(frame.logical_plan()))
+        })
+    }
+
     pub fn explain(&self, query: &str, dialect: Option<&str>) -> Result<String> {
         self.runtime().block_on(async {
             let plan = frame(&self.context, query, dialect)

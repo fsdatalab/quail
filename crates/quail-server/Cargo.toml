@@ -8,9 +8,12 @@ publish = false
 
 [dependencies]
 arrow = { version = "59.3.2", default-features = false, features = ["ffi", "ipc"] }
-arrow-flight = "59.3.2"
+# flight-sql: the messages of a Flight SQL statement, which an ADBC client sends
+arrow-flight = { version = "59.3.2", features = ["flight-sql"] }
 datafusion = { version = "55.2.0", default-features = false, features = ["sql", "nested_expressions"] }
 futures = "0.3"
+# decodes a Flight SQL message
+prost = "0.14"
 quail = { package = "quail-engine", path = "../quail" }
 quail-database = { path = "../quail-database" }
 serde = { version = "1", features = ["derive"] }

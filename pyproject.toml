@@ -30,6 +30,8 @@ Issues = "https://github.com/fsdatalab/quail/issues"
 
 [dependency-groups]
 dev = [
+    # the stock driver an ADBC client connects to Quail Server with
+    "adbc-driver-flightsql==1.13.0",
     # the drivers the tests read a database table through
     "adbc-driver-postgresql==1.13.0",
     "adbc-driver-sqlite==1.13.0",
