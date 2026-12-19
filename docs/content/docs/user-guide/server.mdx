@@ -66,9 +66,10 @@ with quail.Session(
     rows = query.collect()
 ```
 
-`query.collect()` submits the query, waits for completion, and returns a
-PyArrow table. Use the returned `rows` as you would use rows from a local
-session.
+`session.sql()` asks the server to plan the SQL, so bad SQL raises at
+`sql()`, as in a local session. `query.collect()` submits the query, waits
+for completion, and returns a PyArrow table. Use the returned `rows` as you
+would use rows from a local session.
 
 The server uses the model, device, GPU count, and backend from its startup
 command. The client still passes `EngineConfig` because local and remote
@@ -102,14 +103,22 @@ with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
 `execute`. Read the rows with any cursor method, such as
 `fetch_arrow_table()`, `fetch_df()`, `fetch_polars()`, or `fetchall()`.
 
+An ADBC client can also list the tables and upload a table:
+
+```python
+conn.adbc_get_objects(depth="tables").read_all()
+conn.adbc_get_table_schema("reviews")
+cursor.adbc_ingest("notes", notes, mode="create")
+```
+
 - The SQL uses the Snowflake dialect.
 - The server stops the query when you close the cursor.
 - The server saves no query ID and no rows. Use `query.submit()` in the
   Python client for a query that must keep running after you disconnect.
-- Register tables and attach databases with the Python client. Every
-  client of the server can query them.
-- The server answers a statement only. Prepared statements, parameters,
-  and table listings are not supported.
+- `adbc_ingest` takes `mode="create"` or `mode="replace"`, and Quail numbers
+  the rows. Register a table with the Python client to name an id column.
+- The table listing leaves out the tables of an attached database.
+- Bound parameters and transactions are not supported.
 
 ## Submit a query without waiting
 

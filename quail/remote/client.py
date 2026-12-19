@@ -185,6 +185,16 @@ class ServerClient:
         return [_status(json.dumps(found))
                 for found in json.loads(self._act("list", ""))]
 
+    def schema(self, sql: str, dialect: str | None = None) -> pa.Schema:
+        """Return the row schema of a query, which the server plans and does not run.
+
+        Raises:
+            pyarrow.ArrowInvalid: The SQL does not plan.
+        """
+        asked = {"sql": sql} if dialect is None else {
+            "sql": sql, "dialect": dialect}
+        return pa.ipc.read_schema(pa.py_buffer(self._act("schema", asked)))
+
     def explain(self, sql: str, dialect: str | None = None) -> str:
         """Return the server's plan of a query."""
         asked = {"sql": sql} if dialect is None else {

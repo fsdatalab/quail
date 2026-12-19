@@ -20,9 +20,9 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Constraint, Constraints, DataFusionError, Result};
+use datafusion::common::{Constraint, Constraints, DataFusionError, Result, TableReference};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{LogicalPlan, Statement};
+use datafusion::logical_expr::{LogicalPlan, Statement, TableType};
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
 use quail_datafusion::{
@@ -223,6 +223,11 @@ impl Session {
         attach_database(&self.context, name, tables, schemas)
     }
 
+    pub fn deregister_table(&self, name: &str) -> Result<()> {
+        self.context.deregister_table(name)?;
+        Ok(())
+    }
+
     pub fn register_scanned_table(
         &self,
         name: &str,
@@ -315,6 +320,37 @@ impl Session {
             runtime: self.runtime().handle().clone(),
             runner: Arc::clone(&self.runner),
         }
+    }
+
+    pub fn tables(&self) -> Result<Vec<(TableReference, TableType, SchemaRef)>> {
+        let separator = quail_planner::operators::INPUT_SEPARATOR;
+        self.runtime().block_on(async {
+            let mut found = Vec::new();
+            for catalog_name in self.context.catalog_names() {
+                let Some(catalog) = self.context.catalog(&catalog_name) else {
+                    continue;
+                };
+                for schema_name in catalog.schema_names() {
+                    let Some(schema) = catalog.schema(&schema_name) else {
+                        continue;
+                    };
+                    for name in schema.table_names() {
+                        if name.contains(separator) {
+                            continue;
+                        }
+                        if let Some(table) = schema.table(&name).await? {
+                            let reference = TableReference::full(
+                                catalog_name.as_str(),
+                                schema_name.as_str(),
+                                name.as_str(),
+                            );
+                            found.push((reference, table.table_type(), table.schema()));
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        })
     }
 
     pub fn schema(&self, query: &str, dialect: Option<&str>) -> Result<SchemaRef> {

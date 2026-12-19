@@ -21,6 +21,7 @@ from helpers.sessions import CONFIG
 
 import quail
 import quail.remote.client
+from quail.common.expressions import CompileError
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 SERVER = Path(sys.executable).parent / "quail-server"
@@ -144,8 +145,10 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
         run = query.submit(query_id="named")
         assert run.wait(wait_s=0.05).num_rows == 3
         assert session.get_run("named").result().count() == 3
-        failed = session.sql("SELECT * FROM missing").submit()
-        with pytest.raises(quail.QueryFailedError, match="missing"):
+        with pytest.raises(CompileError, match="missing"):
+            session.sql("SELECT * FROM missing")
+        failed = session.sql("SELECT CAST(r.body AS INT) FROM notes r").submit()
+        with pytest.raises(quail.QueryFailedError, match="(?i)cast"):
             failed.result(wait_s=0.05)
 
 
@@ -234,6 +237,7 @@ def test_an_adbc_client_runs_an_ai_query_and_reads_its_rows(tmp_path):
           dbapi.connect(client.endpoint, db_kwargs=token,
                         autocommit=True) as connection,
           connection.cursor() as cursor):
+        assert cursor.adbc_execute_schema(QUERY).names == ["r.id"]
         kept = cursor.execute(QUERY)
         assert [column[0] for column in kept.description] == ["r.id"]
         assert kept.fetch_arrow_table().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
@@ -242,6 +246,31 @@ def test_an_adbc_client_runs_an_ai_query_and_reads_its_rows(tmp_path):
         saved = quail.remote.client.ServerClient(client.endpoint, token="secret")
         with closing(saved):
             assert saved.submissions() == []
+
+
+def test_an_adbc_client_lists_the_tables_and_their_columns(tmp_path):
+    with (serving(tmp_path) as client,
+          dbapi.connect(client.endpoint, autocommit=True) as connection):
+        assert connection.adbc_get_info()["vendor_name"] == "Quail Server"
+        assert connection.adbc_get_table_schema("reviews").names == ["id", "body"]
+        catalogs = connection.adbc_get_objects(depth="tables").read_all().to_pylist()
+        assert [table["table_name"] for catalog in catalogs
+                for schema in catalog["catalog_db_schemas"]
+                for table in schema["db_schema_tables"]] == ["reviews"]
+
+
+def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
+    with (serving(tmp_path) as client,
+          dbapi.connect(client.endpoint, autocommit=True) as connection,
+          connection.cursor() as cursor):
+        assert cursor.adbc_ingest("notes", REVIEWS, mode="create") == 6
+        kept = cursor.execute(QUERY.replace("reviews", "notes"))
+        assert kept.fetch_arrow_table().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+        with pytest.raises(dbapi.ProgrammingError, match="already exists"):
+            cursor.adbc_ingest("notes", REVIEWS, mode="create")
+        assert cursor.adbc_ingest("notes", REVIEWS.slice(0, 2), mode="replace") == 2
+        counted = cursor.execute("SELECT count(*) AS n FROM notes")
+        assert counted.fetch_arrow_table().to_pydict() == {"n": [2]}
 
 
 def test_an_adbc_client_that_closes_its_cursor_stops_the_query(tmp_path):
@@ -265,7 +294,7 @@ def test_a_server_with_a_token_refuses_a_call_without_it(tmp_path):
             _act(client, "list", "")
         with quail.Session(CONFIG, endpoint=client.endpoint) as session:
             with pytest.raises(flight.FlightUnauthenticatedError):
-                session.sql("SELECT 1").submit()
+                session.sql("SELECT 1")
         found = quail.remote.client.ServerClient(client.endpoint, token="secret")
         assert found.submissions() == []
 
@@ -329,8 +358,9 @@ def test_a_remote_stream_hands_out_kept_rows_while_the_query_runs(tmp_path):
         assert ["r0", *rest] == ["r0", "r2", "r4"]
         assert _finished(client, run["id"])["state"] == "succeeded"
         # a stream of a query that fails raises its error
-        with pytest.raises(pa.ArrowException, match="missing"):
-            session.sql("SELECT * FROM missing").execute_stream().read_all()
+        failing = session.sql("SELECT CAST(r.body AS INT) FROM notes r")
+        with pytest.raises(pa.ArrowException, match="(?i)cast"):
+            failing.execute_stream().read_all()
 
 
 def test_a_submission_and_direct_queries_keep_out_of_each_others_runs(tmp_path):
