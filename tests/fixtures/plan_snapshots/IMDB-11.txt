@@ -1,3 +1,11 @@
+logical_plan:
+ModelRegion: calls=[ai_classify], tables=[reviews]
+
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_classify], tables=[reviews]
+
+model_region_1:
 logical:
   Projection: r.id, sentiment
     AiNode: sentiment = ai_classify(prompt(Utf8("Judge strictly from the review above which category best describes the overall sentiment it expresses about the movie.\n\n{0}"), r.body), make_array(Utf8("positive"), Utf8("negative"), Utf8("neutral"), Utf8("mixed")))
@@ -5,7 +13,7 @@ logical:
         TableScan: reviews projection=[id, body]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 

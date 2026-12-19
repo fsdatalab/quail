@@ -208,9 +208,19 @@ class SessionContext:
             regions.append(json.loads(found))
         return regions
 
-    def explain(self, text: str, dialect: str = "snowflake") -> str:
-        """Return DataFusion's optimized logical plan for a query."""
+    def explain(self, text: str, dialect: str = "snowflake", *,
+                verbose: bool = False, regions: bool = True) -> list[tuple[str, str]]:
+        """Return the rows of SQL EXPLAIN for a query, as (plan type, plan).
+
+        Args:
+            text: The SQL statement, with or without EXPLAIN before it.
+            dialect: The SQL dialect.
+            verbose: Add what EXPLAIN VERBOSE adds.
+            regions: Plan each model region and add its plan as a row,
+                which reads the region's input rows.
+        """
         try:
-            return self._native.explain(text, DATAFUSION_DIALECTS[dialect])
+            return self._native.explain(
+                text, DATAFUSION_DIALECTS[dialect], verbose, regions)
         except RuntimeError as error:
             raise RuntimeError(compile_message(error, text)) from None

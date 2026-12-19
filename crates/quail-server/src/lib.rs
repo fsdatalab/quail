@@ -309,8 +309,14 @@ impl FlightService for QuailService {
             }
             "explain" => {
                 let (sql, dialect) = asked_query(&body)?;
-                self.blocking(move |session| session.explain(&sql, dialect.as_deref()))
-                    .await?
+                self.blocking(move |session| {
+                    let rows = session.explain(&sql, dialect.as_deref(), false)?;
+                    let sections: Vec<String> = (rows.iter())
+                        .map(|(kind, plan)| format!("{kind}:\n{plan}"))
+                        .collect();
+                    Ok(sections.join("\n\n"))
+                })
+                .await?
             }
             "submit" => {
                 let (sql, dialect) = asked_query(&body)?;

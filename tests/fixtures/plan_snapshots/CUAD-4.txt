@@ -1,3 +1,11 @@
+logical_plan:
+ModelRegion: calls=[ai_extract], tables=[contracts]
+
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_extract], tables=[contracts]
+
+model_region_1:
 logical:
   Projection: c.id, contract
     AiNode: contract = ai_extract(c.text, named_struct(Utf8("parties"), Utf8("The two or more parties who signed the contract"))), returns: [contract]

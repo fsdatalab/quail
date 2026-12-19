@@ -1,4 +1,11 @@
-DataFusion:
+logical_plan:
+ModelRegion: calls=[ai_filter], tables=[agent_traces@t]
+  SubqueryAlias: t
+    Projection: agent_traces.id, agent_traces.trace
+      Filter: agent_traces.turn_index >= Int64(10) AND agent_traces.token_count <= Int64(6000)
+        TableScan: agent_traces projection=[id, trace, turn_index, token_count], partial_filters=[agent_traces.turn_index >= Int64(10), agent_traces.token_count <= Int64(6000)]
+
+physical_plan:
 CooperativeExec
   ModelRegionExec: calls=[ai_filter], tables=[agent_traces@t]
     CoalescePartitionsExec
@@ -6,7 +13,7 @@ CooperativeExec
         RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
           DataSourceExec: file_groups={1 group: [[<data>/agent_traces.parquet]]}, projection=[id, trace, turn_index, token_count], file_type=parquet, predicate=turn_index@3 >= 10 AND token_count@4 <= 6000, pruning_predicate=turn_index_null_count@1 != row_count@2 AND turn_index_max@0 >= 10 AND token_count_null_count@4 != row_count@2 AND token_count_min@3 <= 6000, required_guarantees=[]
 
-model region:
+model_region_1:
 logical:
   Projection: t.id
     AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("Judge strictly from the agent trace above whether the agent recovered after pursuing an approach that did not work. Recovery means the agent recognized or moved past the unsuccessful approach and then made useful progress with a different or corrected approach.\n\n{0}\n\nInstruction: answer TRUE if the trace shows the agent recovering after an unsuccessful approach, FALSE otherwise."), t.trace), named_struct(Utf8("selectivity"), Float64(0.3216704288939052))), inline_predicate: __quail_answer_1, returns: []

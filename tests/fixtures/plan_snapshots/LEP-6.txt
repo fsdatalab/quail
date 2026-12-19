@@ -1,3 +1,11 @@
+logical_plan:
+ModelRegion: calls=[ai_filter, ai_classify], tables=[citation_contexts, citation_passages]
+
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_filter, ai_classify], tables=[citation_contexts, citation_passages]
+
+model_region_1:
 logical:
   Projection: d.id, area, s.id
     AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("Is the passage in DOCUMENT {1} cited by the legal excerpt in DOCUMENT {0}?"), d.destination_context, s.passage_text), named_struct(Utf8("selectivity"), Float64(0.0023094688221709007))), inline_predicate: __quail_answer_1, returns: []
@@ -9,7 +17,7 @@ logical:
           TableScan: citation_passages projection=[id, passage_text]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
