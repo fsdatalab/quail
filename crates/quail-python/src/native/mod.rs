@@ -44,7 +44,7 @@ impl DataFusionContext {
         })
     }
 
-    #[pyo3(signature = (name, schema, scan, id_column=None, identity=""))]
+    #[pyo3(signature = (name, schema, scan, id_column=None, identity="", num_rows=None))]
     fn register(
         &self,
         name: &str,
@@ -52,6 +52,7 @@ impl DataFusionContext {
         scan: Py<PyAny>,
         id_column: Option<&str>,
         identity: &str,
+        num_rows: Option<usize>,
     ) -> PyResult<()> {
         let reader = StreamReader::try_new(Cursor::new(schema), None)
             .map_err(|error| python_error(error.into()))?;
@@ -62,6 +63,7 @@ impl DataFusionContext {
             scan,
             id_column,
             identity,
+            num_rows,
         )
         .map_err(python_error)
     }
