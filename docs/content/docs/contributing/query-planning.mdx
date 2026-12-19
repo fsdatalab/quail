@@ -79,6 +79,14 @@ the join holds the other side in memory. When both sides hold a
 model region, Quail builds the hash table from the side whose join key is
 unique, such as a primary key, and the other side receives the filter.
 
+A join drops a row whose join key the other table lacks. The rule
+`semi_join_reduction` removes such rows before any model call. The rule puts
+a semi join under the AI operators of a join input; a semi join keeps the
+rows of one table with a match in another table. The semi join matches
+against the other input's join keys, read without that input's AI operators.
+The rule skips a join under an AI call that reads both tables, so the calls
+stay in one model region, and skips the input an outer join keeps in full.
+
 <PlannerAlgorithm name="execute" />
 
 ### Preserve the query result

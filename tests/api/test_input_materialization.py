@@ -9,6 +9,7 @@ from helpers.sessions import CONFIG, TOKENIZER, encoder
 
 import quail
 from quail.api.context import SessionContext
+from quail.builtins import built_in_registry, logical_rules_without
 
 REVIEWS = pa.table({
     # Put unused columns before required ones to exercise projected hint indices.
@@ -21,8 +22,8 @@ REVIEWS = pa.table({
 
 
 @contextmanager
-def input_context():
-    session = quail.Session(CONFIG, tokenizer=TOKENIZER)
+def input_context(registry=None):
+    session = quail.Session(CONFIG, tokenizer=TOKENIZER, registry=registry)
     recorder = RecordingRegions()
     context = SessionContext(session, run_query=recorder)
     provider = CountingProvider(quail.DocumentProvider.from_table(REVIEWS, id_col="id"))
@@ -134,7 +135,11 @@ def test_named_tables_materialize_only_required_columns_once():
 def _check_join_hint(projected, warm_cache):
     """Check a hinted read, then a whole read, of the reviews."""
     case = f"projected={projected}, warm_cache={warm_cache}"
-    with input_context() as (_, context, recorder, provider):
+    # semi_join_reduction would trim the reviews before the region, and the
+    # join's hint reaches a region only where the rule leaves the join alone
+    registry = built_in_registry(
+        logical_rules=logical_rules_without("semi_join_reduction"))
+    with input_context(registry) as (_, context, recorder, provider):
         context.register("picked", quail.DocumentProvider.from_table(
             pa.table({"id": ["p0", "p1"], "review": ["r1", "r3"]}), id_col="id"))
         expression = "LOWER(r.body)" if projected else "r.body"
