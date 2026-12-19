@@ -185,7 +185,7 @@ class HuggingFaceProvider:
             self.dataset_name, self.config or None,
             revision=self.revision or None,
         )
-        split = builder.info.splits.get(self.split)
+        split = (builder.info.splits or {}).get(self.split)
         count = None if split is None else int(split.num_examples)
         num_bytes = None if split is None else int(split.num_bytes)
         return TableStatistics(count, num_bytes)

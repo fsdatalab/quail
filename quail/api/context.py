@@ -105,7 +105,8 @@ def register_provider(datafusion, name: str, provider: TableProvider) -> None:
     DataFusion holds an in-memory table's batches without a copy, and
     reads the local files of ``DocumentProvider.from_parquet`` and
     ``from_ipc`` itself. It streams any other provider's batches,
-    asking only for the columns a query reads.
+    asking only for the columns a query reads, and takes the row count
+    from the provider's statistics.
     """
     id_column = getattr(provider, "id_col", None) or None
     identity = provider.content_identity()
@@ -122,7 +123,9 @@ def register_provider(datafusion, name: str, provider: TableProvider) -> None:
     def scan(columns: list[str]) -> pa.RecordBatchReader:
         return provider.scan(ScanRequest(columns=tuple(columns)))
 
-    datafusion.register(name, schema, scan, id_column, identity)
+    statistics = getattr(provider, "statistics", None)
+    num_rows = statistics().num_rows if statistics else None
+    datafusion.register(name, schema, scan, id_column, identity, num_rows)
 
 
 class SessionContext:

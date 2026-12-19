@@ -265,7 +265,8 @@ def test_from_dataset_and_from_hf_validate_and_scan_through_session(
     assert [batch.num_rows for batch in batches] == [2, 1]
 
     class Builder:
-        info = SimpleNamespace(features={"id": object(), "body": object()})
+        info = SimpleNamespace(features={"id": object(), "body": object()},
+                               splits=None)
 
     monkeypatch.setattr(
         "datasets.load_dataset_builder", lambda *args, **kwargs: Builder())

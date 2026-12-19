@@ -3,7 +3,9 @@ use std::sync::Arc;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::TableProvider;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{DataFusionError, Result, Statistics};
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::file_format::arrow::ArrowFormat;
 use datafusion::datasource::file_format::csv::CsvFormat;
@@ -15,10 +17,11 @@ use datafusion::datasource::listing::{
 use datafusion::datasource::{MemTable, TableType};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
-use datafusion::physical_expr::LexOrdering;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::prelude::SessionContext;
 use pyo3::exceptions::{PyAttributeError, PyRuntimeError};
 use pyo3::prelude::*;
@@ -206,10 +209,12 @@ pub fn register_python_table(
     scan: Py<PyAny>,
     id_column: Option<&str>,
     identity: &str,
+    num_rows: Option<usize>,
 ) -> Result<()> {
     let table = PythonTable {
         schema,
         scan: Arc::new(scan),
+        num_rows,
     };
     quail::register_scanned_table(context, name, Arc::new(table), id_column, identity)
 }
@@ -218,6 +223,7 @@ pub fn register_python_table(
 struct PythonTable {
     schema: SchemaRef,
     scan: Arc<Py<PyAny>>,
+    num_rows: Option<usize>,
 }
 
 #[async_trait::async_trait]
@@ -245,14 +251,80 @@ impl TableProvider for PythonTable {
             schema: Arc::clone(&schema),
             scan: Arc::clone(&self.scan),
         };
-        Ok(Arc::new(StreamingTableExec::try_new(
+        let scan = Arc::new(StreamingTableExec::try_new(
             schema,
             vec![Arc::new(partition)],
             None,
             Vec::<LexOrdering>::new(),
             false,
             limit,
-        )?))
+        )?);
+        Ok(match self.num_rows {
+            Some(num_rows) => Arc::new(CountedExec {
+                scan,
+                num_rows: limit.map_or(num_rows, |limit| limit.min(num_rows)),
+            }),
+            None => scan,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct CountedExec {
+    scan: Arc<StreamingTableExec>,
+    num_rows: usize,
+}
+
+impl DisplayAs for CountedExec {
+    fn fmt_as(&self, format: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.scan.fmt_as(format, f)
+    }
+}
+
+impl ExecutionPlan for CountedExec {
+    fn name(&self) -> &str {
+        self.scan.name()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.scan.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        self.scan.execute(partition, context)
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let statistics = Statistics::new_unknown(&self.schema());
+        Ok(Arc::new(
+            statistics.with_num_rows(Precision::Inexact(self.num_rows)),
+        ))
     }
 }
 

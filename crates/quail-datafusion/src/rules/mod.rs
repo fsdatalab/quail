@@ -5,6 +5,7 @@ pub(crate) mod lower;
 pub(crate) mod placement;
 pub(crate) mod preconditions;
 pub(crate) mod repeated;
+pub(crate) mod semi_join;
 pub(crate) mod substring;
 
 use std::sync::Arc;
@@ -14,7 +15,12 @@ use datafusion::common::{Result, plan_err};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::optimizer::{ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
 
-pub const QUAIL_RULES: [&str; 3] = ["merge_repeated_ai_calls", "derive", "place_ai_nodes"];
+pub const QUAIL_RULES: [&str; 4] = [
+    "merge_repeated_ai_calls",
+    "derive",
+    "place_ai_nodes",
+    "semi_join_reduction",
+];
 
 const QUAIL_RULES_BEFORE: &str = "replace_distinct_aggregate";
 
@@ -61,6 +67,7 @@ fn quail_rule(name: &str) -> Option<Arc<dyn OptimizerRule + Send + Sync>> {
 fn unchecked_rule(name: &str) -> Option<Arc<dyn OptimizerRule + Send + Sync>> {
     Some(match name {
         "place_ai_nodes" => Arc::new(crate::rules::placement::PlaceAiNodes),
+        "semi_join_reduction" => Arc::new(crate::rules::semi_join::SemiJoinReduction),
         name if name.starts_with("derive") => Arc::new(crate::rules::derive::Derive::named(name)?),
         "merge_repeated_ai_calls" => Arc::new(crate::rules::repeated::MergeRepeatedAiCalls),
         LOWERING_RULE => Arc::new(crate::rules::lower::LowerAiCalls),
