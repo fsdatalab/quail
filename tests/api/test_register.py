@@ -88,7 +88,9 @@ def test_an_attached_database_answers_queries_over_any_of_its_tables(
          for index, row in enumerate(REVIEWS.to_pylist())])
     database.execute("CREATE TABLE products (id INTEGER, name TEXT)")
     database.execute("INSERT INTO products VALUES (0, 'film'), (1, 'book')")
-    oracle = Oracle(filters={"r": {"q1:": [1, 0, 1, 1]}})
+    # the join's semi join hands the region its rows in any order, so the
+    # oracle answers from each review's text, not from its position
+    oracle = Oracle(truth=lambda kind, question, texts: texts[0] != "slow pacing")
     kept = session.sql(
         'SELECT r.id, p.name FROM shop."Feedback" r '
         "JOIN shop.products p ON r.product = p.id "
