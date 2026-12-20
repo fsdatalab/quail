@@ -208,7 +208,7 @@ class Session:
                 raise ValueError("a remote session does not take order")
             query = RemoteQuery(self, text, dialect=SQLDialect(dialect).value)
             try:
-                self._remote.client.schema(query.text, query.dialect)
+                _ = query.schema
             except pa.ArrowInvalid as error:
                 message = str(error).split("with message: ", 1)[-1]
                 message = message.split(". gRPC client debug context", 1)[0]

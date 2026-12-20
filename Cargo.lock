@@ -4850,6 +4850,7 @@ version = "0.2.0"
 dependencies = [
  "arrow 59.3.2",
  "arrow-flight",
+ "base64 0.22.1",
  "datafusion",
  "futures",
  "prost",

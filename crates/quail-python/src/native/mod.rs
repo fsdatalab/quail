@@ -410,6 +410,19 @@ impl NativeSession {
             .map_err(python_error)
     }
 
+    #[pyo3(signature = (query, dialect=None))]
+    fn schema<'py>(
+        &self,
+        py: Python<'py>,
+        query: &str,
+        dialect: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let schema = py
+            .detach(|| self.session.schema(query, dialect.as_deref()))
+            .map_err(python_error)?;
+        to_pyarrow(py, schema, Vec::new())
+    }
+
     #[pyo3(signature = (query, dialect=None, verbose=false, regions=true))]
     fn explain(
         &self,

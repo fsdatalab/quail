@@ -39,6 +39,7 @@ def _kept(session, table: str = "reviews") -> list[str]:
     oracle = Oracle(filters={"r": {"q1:": [1, 0, 1, 1]}})
     oracle.catalog = session.catalog
     query = session.sql(QUERY.replace("reviews", table))
+    assert query.schema.names == ["r.id"]
     result = query.run(physical_executor=oracle_executor(oracle))
     return result.collect().column(0).to_pylist()
 

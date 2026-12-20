@@ -111,6 +111,25 @@ def _rows(client, ticket) -> dict:
     return client.do_get(flight.Ticket(ticket.encode())).read_all().to_pydict()
 
 
+def _field(number: int, value: bytes) -> bytes:
+    """A length-delimited protobuf field."""
+    def varint(value: int) -> bytes:
+        return bytes([value & 0x7F | 0x80]) + varint(value >> 7) if value > 0x7F \
+            else bytes([value])
+    return varint(number << 3 | 2) + varint(len(value)) + value
+
+
+def _command(name: str, value: bytes = b"") -> flight.FlightDescriptor:
+    """The descriptor of a Flight SQL command, as a driver encodes it."""
+    url = f"type.googleapis.com/arrow.flight.protocol.sql.{name}".encode()
+    return flight.FlightDescriptor.for_command(_field(1, url) + _field(2, value))
+
+
+def _adbc(client, **options):
+    """An ADBC connection to the server, through the stock Flight SQL driver."""
+    return dbapi.connect(client.endpoint, db_kwargs=options, autocommit=True)
+
+
 def test_a_client_uploads_a_table_and_reads_the_rows_of_an_ai_query(tmp_path):
     with serving(tmp_path) as client:
         # the oracle keeps the documents at even positions
@@ -145,8 +164,13 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
         run = query.submit(query_id="named")
         assert run.wait(wait_s=0.05).num_rows == 3
         assert session.get_run("named").result().count() == 3
+        assert query.schema.names == ["r.id"]
         with pytest.raises(CompileError, match="missing"):
             session.sql("SELECT * FROM missing")
+        nulls = "SELECT x FROM (VALUES (1), (NULL)) AS t(x) ORDER BY x"
+        assert session.sql(nulls).collect().to_pydict() == {"t.x": [1, None]}
+        ordered = session.sql(nulls, dialect="bq").collect()
+        assert ordered.to_pydict() == {"t.x": [None, 1]}
         failed = session.sql("SELECT CAST(r.body AS INT) FROM notes r").submit()
         with pytest.raises(quail.QueryFailedError, match="(?i)cast"):
             failed.result(wait_s=0.05)
@@ -170,6 +194,10 @@ def test_a_session_with_an_endpoint_attaches_a_database_the_server_reads(
         assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
         with pytest.raises(pa.ArrowInvalid, match="already attached"):
             session.attach("shop", shop)
+        with _adbc(client) as connection:
+            listed = connection.adbc_get_table_schema(
+                "feedback", db_schema_filter="shop")
+            assert listed.names == ["id", "body"]
 
 
 def test_a_server_that_cannot_open_a_database_hides_its_password(tmp_path):
@@ -249,21 +277,31 @@ def test_an_adbc_client_runs_an_ai_query_and_reads_its_rows(tmp_path):
 
 
 def test_an_adbc_client_lists_the_tables_and_their_columns(tmp_path):
-    with (serving(tmp_path) as client,
-          dbapi.connect(client.endpoint, autocommit=True) as connection):
+    with serving(tmp_path) as client, _adbc(client) as connection:
         assert connection.adbc_get_info()["vendor_name"] == "Quail Server"
+        assert connection.adbc_get_table_types() == ["TABLE", "VIEW"]
         assert connection.adbc_get_table_schema("reviews").names == ["id", "body"]
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE VIEW long AS SELECT * FROM reviews WHERE id > 'r3'")
         catalogs = connection.adbc_get_objects(depth="tables").read_all().to_pylist()
-        assert [table["table_name"] for catalog in catalogs
+        assert [(table["table_name"], table["table_type"]) for catalog in catalogs
                 for schema in catalog["catalog_db_schemas"]
-                for table in schema["db_schema_tables"]] == ["reviews"]
+                for table in schema["db_schema_tables"]] == [
+                    ("long", "VIEW"), ("reviews", "TABLE")]
+        # the id column of an uploaded table is its primary key
+        asked = _command("CommandGetPrimaryKeys", _field(3, b"reviews"))
+        keys = client.do_get(client.get_flight_info(asked).endpoints[0].ticket)
+        assert keys.read_all().select(["table_name", "column_name"]).to_pylist() == [
+            {"table_name": "reviews", "column_name": "id"}]
+        for name in ("CommandGetImportedKeys", "CommandGetXdbcTypeInfo"):
+            assert client.get_flight_info(_command(name)).schema.names
 
 
 def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
-    with (serving(tmp_path) as client,
-          dbapi.connect(client.endpoint, autocommit=True) as connection,
+    with (serving(tmp_path) as client, _adbc(client) as connection,
           connection.cursor() as cursor):
-        assert cursor.adbc_ingest("notes", REVIEWS, mode="create") == 6
+        assert cursor.adbc_ingest("notes", REVIEWS.slice(0, 4), mode="create") == 4
+        assert cursor.adbc_ingest("notes", REVIEWS.slice(4), mode="append") == 2
         kept = cursor.execute(QUERY.replace("reviews", "notes"))
         assert kept.fetch_arrow_table().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
         with pytest.raises(dbapi.ProgrammingError, match="already exists"):
@@ -273,9 +311,67 @@ def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
         assert counted.fetch_arrow_table().to_pydict() == {"n": [2]}
 
 
+def test_an_adbc_client_binds_parameters_and_runs_statements_without_rows(tmp_path):
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        chosen = QUERY.replace("ORDER BY", "AND r.id <> ? ORDER BY")
+        assert cursor.execute(chosen, ("r0",)).fetchall() == [("r2",), ("r4",)]
+        longer = "SELECT r.id FROM reviews r WHERE length(r.body) > $1 AND r.id <> $2"
+        assert cursor.execute(longer, (21, "it's")).fetchall() == [("r4",), ("r5",)]
+        assert cursor.execute("SELECT ? AS a, ? AS b", (None, 1.5)).fetchall() == [
+            (None, 1.5)]
+        with pytest.raises(dbapi.Error, match="not provided a value"):
+            cursor.execute("SELECT r.id FROM reviews r WHERE r.id = ?").fetchall()
+        # a statement that returns no rows runs at execute, with no fetch
+        cursor.execute("CREATE VIEW ends AS SELECT * FROM reviews WHERE id > 'r3'")
+        cursor.executemany("CREATE VIEW starts AS SELECT * FROM reviews WHERE id < ?",
+                           [("r2",)])
+        counted = cursor.execute("SELECT (SELECT count(*) FROM ends) AS e, "
+                                 "(SELECT count(*) FROM starts) AS s")
+        assert counted.fetchall() == [(2, 2)]
+
+
+def test_an_adbc_client_logs_in_with_a_password_and_chooses_a_dialect(tmp_path):
+    nulls = "SELECT x FROM (VALUES (1), (NULL)) AS t(x) ORDER BY x"
+    header = "adbc.flight.sql.rpc.call_header.x-quail-dialect"
+    with serving(tmp_path, token="secret") as client:
+        login = {"username": "quail", "password": "secret"}
+        with _adbc(client, **login) as connection, connection.cursor() as cursor:
+            assert cursor.execute(nulls).fetchall() == [(1,), (None,)]
+        with (_adbc(client, **login, **{header: "bq"}) as connection,
+              connection.cursor() as cursor):
+            assert cursor.execute(nulls).fetchall() == [(None,), (1,)]
+        with (_adbc(client, **login, **{header: "klingon"}) as connection,
+              connection.cursor() as cursor):
+            with pytest.raises(dbapi.Error, match="(?i)dialect"):
+                cursor.execute(nulls)
+        with pytest.raises(dbapi.Error, match="(?i)unauthenticated"):
+            _adbc(client, username="quail", password="wrong")
+
+
+def test_a_cancel_action_stops_a_flight_sql_statement(tmp_path):
+    with serving(tmp_path, delay=0.5, chunk_tokens=128) as client, \
+            concurrent.futures.ThreadPoolExecutor() as pool:
+        asked = _command("CommandStatementQuery", _field(1, QUERY.encode()))
+        info = client.get_flight_info(asked)
+        ticket = info.endpoints[0].ticket
+        reading = pool.submit(lambda: client.do_get(ticket).read_all())
+        time.sleep(0.5)
+        began = time.monotonic()
+        answer, = client.do_action(
+            flight.Action("CancelFlightInfo", _field(1, info.serialize())))
+        # the answer is a CancelFlightInfoResult whose status is CANCELLING
+        assert answer.body.to_pybytes() == b"\x08\x02"
+        with pytest.raises(pa.ArrowException, match="stopped"):
+            reading.result()
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+        # the whole AI query takes 3 seconds of oracle answers
+        assert time.monotonic() - began < 1.5
+
+
 def test_an_adbc_client_that_closes_its_cursor_stops_the_query(tmp_path):
     with (serving(tmp_path, delay=0.5, chunk_tokens=128) as client,
-          dbapi.connect(client.endpoint, autocommit=True) as connection):
+          _adbc(client) as connection):
         with connection.cursor() as cursor:
             cursor.execute(QUERY)
         began = time.monotonic()

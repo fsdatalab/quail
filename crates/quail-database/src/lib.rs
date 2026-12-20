@@ -105,6 +105,31 @@ impl Database {
         };
         Ok(DatabaseTable { provider, schema })
     }
+
+    fn names(&self) -> Result<Vec<(String, String)>> {
+        match self {
+            Self::Adbc(pool) => {
+                let connection = (Arc::clone(pool).connect_sync()).map_err(to_execution_error)?;
+                let connection = connection.as_sync().ok_or_else(|| {
+                    internal_datafusion_err!("Expected a blocking ADBC connection")
+                })?;
+                let mut names = Vec::new();
+                for schema in connection.schemas().map_err(to_execution_error)? {
+                    for table in connection.tables(&schema).map_err(to_execution_error)? {
+                        names.push((schema.clone(), table));
+                    }
+                }
+                Ok(names)
+            }
+            Self::Odbc(pool, secrets) => std::thread::scope(|scope| {
+                let listing = scope.spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+                    runtime.block_on(odbc_names(pool, secrets))
+                });
+                (listing.join()).map_err(|_| exec_datafusion_err!("Cannot list the ODBC tables"))?
+            }),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -112,7 +137,12 @@ struct DatabaseCatalog(Arc<Database>);
 
 impl CatalogProvider for DatabaseCatalog {
     fn schema_names(&self) -> Vec<String> {
-        Vec::new()
+        let names = self.0.names().unwrap_or_default();
+        let schemas: std::collections::BTreeSet<String> = (names.into_iter())
+            .map(|(schema, _)| schema)
+            .filter(|schema| !schema.is_empty())
+            .collect();
+        schemas.into_iter().collect()
     }
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
@@ -132,7 +162,12 @@ struct DatabaseSchema {
 #[async_trait]
 impl SchemaProvider for DatabaseSchema {
     fn table_names(&self) -> Vec<String> {
-        Vec::new()
+        let wanted = self.name.as_deref().unwrap_or_default();
+        let names = self.database.names().unwrap_or_default();
+        (names.into_iter())
+            .filter(|(schema, _)| schema == wanted)
+            .map(|(_, table)| table)
+            .collect()
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
@@ -288,6 +323,23 @@ async fn odbc_connection(
         .downcast_ref::<ODBCConnection>()
         .ok_or_else(|| internal_datafusion_err!("Expected an ODBC connection"))?;
     Ok(Arc::clone(&connection.conn).lock_owned().await)
+}
+
+async fn odbc_names(pool: &Arc<OdbcPool>, secrets: &[String]) -> Result<Vec<(String, String)>> {
+    let connection = odbc_connection(pool, Some(secrets)).await?;
+    tokio::task::spawn_blocking(move || {
+        let text = |found: std::result::Result<Option<&str>, std::str::Utf8Error>| {
+            found.ok().flatten().unwrap_or_default().to_string()
+        };
+        let rows = (connection.tables("", "", "", "")).map_err(to_execution_error)?;
+        rows.map(|row| {
+            let row = row.map_err(to_execution_error)?;
+            Ok((text(row.schema.as_str()), text(row.table.as_str())))
+        })
+        .collect()
+    })
+    .await
+    .map_err(to_execution_error)?
 }
 
 fn odbc_schema(cursor: &mut impl ResultSetMetadata) -> Result<SchemaRef> {

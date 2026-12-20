@@ -20,9 +20,11 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Constraint, Constraints, DataFusionError, Result, TableReference};
+use datafusion::common::{
+    Constraint, Constraints, DataFusionError, Result, ScalarValue, TableReference,
+};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{LogicalPlan, Statement, TableType};
+use datafusion::logical_expr::{LogicalPlan, Statement};
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
 use quail_datafusion::{
@@ -322,7 +324,7 @@ impl Session {
         }
     }
 
-    pub fn tables(&self) -> Result<Vec<(TableReference, TableType, SchemaRef)>> {
+    pub fn tables(&self) -> Result<Vec<(TableReference, Arc<dyn TableProvider>)>> {
         let separator = quail_planner::operators::INPUT_SEPARATOR;
         self.runtime().block_on(async {
             let mut found = Vec::new();
@@ -338,13 +340,13 @@ impl Session {
                         if name.contains(separator) {
                             continue;
                         }
-                        if let Some(table) = schema.table(&name).await? {
+                        if let Ok(Some(table)) = schema.table(&name).await {
                             let reference = TableReference::full(
                                 catalog_name.as_str(),
                                 schema_name.as_str(),
                                 name.as_str(),
                             );
-                            found.push((reference, table.table_type(), table.schema()));
+                            found.push((reference, table));
                         }
                     }
                 }
@@ -353,10 +355,104 @@ impl Session {
         })
     }
 
+    pub fn parameter_types(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+    ) -> Result<Vec<Option<DataType>>> {
+        let types = self.runtime().block_on(async {
+            let frame = frame(&self.context, query, dialect).await?;
+            frame.logical_plan().get_parameter_types()
+        })?;
+        let mut found = vec![None; types.len()];
+        for (name, kind) in types {
+            let position = name.trim_start_matches('$').parse::<usize>().ok();
+            if let Some(slot) = position.and_then(|position| found.get_mut(position - 1)) {
+                *slot = kind;
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn bind(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        parameters: &[ScalarValue],
+    ) -> Result<String> {
+        let unparser = datafusion::sql::unparser::Unparser::default();
+        self.with_parameters(query, dialect, |position| {
+            let value = (position.checked_sub(1))
+                .and_then(|index| parameters.get(index))
+                .ok_or_else(|| {
+                    datafusion::common::plan_datafusion_err!(
+                        "the query has no value for its parameter {position}"
+                    )
+                })?;
+            unparser.expr_to_sql(&datafusion::logical_expr::lit(value.clone()))
+        })
+    }
+
+    pub fn number_parameters(&self, query: &str, dialect: Option<&str>) -> Result<String> {
+        use datafusion::sql::sqlparser::ast;
+
+        self.with_parameters(query, dialect, |position| {
+            let numbered = ast::Value::Placeholder(format!("${position}"));
+            Ok(ast::Expr::Value(numbered.with_empty_span()))
+        })
+    }
+
+    fn with_parameters(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        mut replaced: impl FnMut(usize) -> Result<datafusion::sql::sqlparser::ast::Expr>,
+    ) -> Result<String> {
+        use datafusion::sql::sqlparser::ast;
+        use std::ops::ControlFlow;
+
+        let (_, statement) = parsed(&self.context, query, dialect)?;
+        let datafusion::sql::parser::Statement::Statement(mut statement) = statement else {
+            return Ok(query.to_string());
+        };
+        let (mut next, mut found) = (0, false);
+        let visited = ast::visit_expressions_mut(&mut statement, |expr: &mut ast::Expr| {
+            let ast::Expr::Value(value) = &*expr else {
+                return ControlFlow::Continue(());
+            };
+            let ast::Value::Placeholder(name) = &value.value else {
+                return ControlFlow::Continue(());
+            };
+            let position = match name.trim_start_matches('$').parse::<usize>() {
+                Ok(position) => position,
+                Err(_) => {
+                    next += 1;
+                    next
+                }
+            };
+            found = true;
+            match replaced(position) {
+                Ok(replaced) => {
+                    *expr = replaced;
+                    ControlFlow::Continue(())
+                }
+                Err(error) => ControlFlow::Break(error),
+            }
+        });
+        match (visited, found) {
+            (ControlFlow::Break(error), _) => Err(error),
+            (ControlFlow::Continue(()), true) => Ok(statement.to_string()),
+            (ControlFlow::Continue(()), false) => Ok(query.to_string()),
+        }
+    }
+
     pub fn schema(&self, query: &str, dialect: Option<&str>) -> Result<SchemaRef> {
         self.runtime().block_on(async {
             let frame = frame(&self.context, query, dialect).await?;
-            Ok(quail_schema(frame.logical_plan()))
+            Ok(match frame.logical_plan() {
+                LogicalPlan::Ddl(_) | LogicalPlan::Statement(_) => Arc::new(Schema::empty()),
+                plan => quail_schema(plan),
+            })
         })
     }
 
@@ -774,7 +870,10 @@ fn parsed(
 ) -> Result<(SessionState, datafusion::sql::parser::Statement)> {
     let mut state = context.state();
     if let Some(name) = dialect {
-        let dialect: datafusion::config::Dialect = name.parse()?;
+        let dialect: datafusion::config::Dialect = match name {
+            "bq" => datafusion::config::Dialect::BigQuery,
+            name => name.parse()?,
+        };
         let options = state.config_mut().options_mut();
         options.sql_parser.dialect = dialect;
         if matches!(dialect, datafusion::config::Dialect::BigQuery) {

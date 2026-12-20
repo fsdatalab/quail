@@ -318,6 +318,19 @@ class RemoteQuery:
         self.session = session
         self.text = sql
         self.dialect = dialect
+        self._schema = None
+
+    @property
+    def schema(self) -> pa.Schema:
+        """The names and types of the columns the query returns; no model runs.
+
+        Raises:
+            pyarrow.ArrowInvalid: The SQL does not plan.
+        """
+        if self._schema is None:
+            client = self.session._remote.client
+            self._schema = client.schema(self.text, self.dialect)
+        return self._schema
 
     def submit(self, *, query_id: str | None = None,
                timeout_s: float | None = None) -> QueryRun:

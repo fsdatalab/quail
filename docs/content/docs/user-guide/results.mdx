@@ -24,6 +24,9 @@ query = session.sql("""
 
 ## Preview the plan
 
+`query.schema` returns the names and types of the columns the query returns,
+without running the model.
+
 `query.explain()` returns the estimated plan without running the model:
 
 ```python

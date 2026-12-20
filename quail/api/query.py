@@ -95,6 +95,9 @@ class QueryLike(Protocol):
 
     def plan(self): ...
 
+    @property
+    def schema(self) -> pa.Schema: ...
+
 
 class Query:
     """A SQL query that DataFusion plans and runs, with Quail running its model regions.
@@ -246,6 +249,11 @@ class Query:
         """
         plans = tuple(region.plan() for region in self.regions())
         return plans[0] if len(plans) == 1 else plans
+
+    @property
+    def schema(self) -> pa.Schema:
+        """The names and types of the columns the query returns; no model runs."""
+        return self._native().schema(self.text, self._dialect()).schema
 
     def explain(self, *, verbose: bool = False, analyze: bool = False) -> str:
         """Return what SQL EXPLAIN returns: the plan, then each model region's plan.
