@@ -42,13 +42,13 @@ pytestmark = pytest.mark.skipif(
 class _Client(flight.FlightClient):
     """A Flight client that remembers the address it called."""
 
-    def __init__(self, endpoint):
-        super().__init__(endpoint)
+    def __init__(self, endpoint, **options):
+        super().__init__(endpoint, **options)
         self.endpoint = endpoint
 
 
 @contextlib.contextmanager
-def serving(data, delay=0.0, token="", chunk_tokens=0):
+def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None):
     """A Flight client of a server on `data` whose workers answer from an oracle.
 
     Args:
@@ -56,7 +56,18 @@ def serving(data, delay=0.0, token="", chunk_tokens=0):
         delay: Seconds each filter answer takes.
         token: The server's token; without one it takes every call.
         chunk_tokens: The workers' forward pass size; the plan's when 0.
+        certificate: A folder to write a certificate in; the server then
+            serves over TLS, and the client trusts ``cert.pem`` there.
     """
+    encrypted = []
+    if certificate is not None:
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-subj", "/CN=quail", "-addext", "subjectAltName=IP:127.0.0.1",
+             "-keyout", "key.pem", "-out", "cert.pem"],
+            cwd=certificate, check=True, capture_output=True)
+        encrypted = ["--tls-cert", str(Path(certificate) / "cert.pem"),
+                     "--tls-key", str(Path(certificate) / "key.pem")]
     options = flight.FlightCallOptions(headers=[] if not token else [
         (b"authorization", f"Bearer {token}".encode())])
     with socket.socket() as found:
@@ -64,13 +75,15 @@ def serving(data, delay=0.0, token="", chunk_tokens=0):
         port = found.getsockname()[1]
     server = subprocess.Popen(
         [str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
-         "--listen", f"127.0.0.1:{port}", "--data", str(data)],
+         "--listen", f"127.0.0.1:{port}", "--data", str(data), *encrypted],
         env={**os.environ, "QUAIL_WORKER": f"{sys.executable} {WORKER}",
              "QUAIL_ORACLE_DELAY": str(delay),
              "QUAIL_ORACLE_CHUNK_TOKENS": str(chunk_tokens),
              "QUAIL_SERVER_TOKEN": token})
     try:
-        client = _Client(f"grpc://127.0.0.1:{port}")
+        client = _Client(f"grpc://127.0.0.1:{port}") if not encrypted else _Client(
+            f"grpc+tls://127.0.0.1:{port}",
+            tls_root_certs=(Path(certificate) / "cert.pem").read_bytes())
         deadline = time.monotonic() + 60
         while True:
             try:
@@ -347,6 +360,21 @@ def test_an_adbc_client_logs_in_with_a_password_and_chooses_a_dialect(tmp_path):
                 cursor.execute(nulls)
         with pytest.raises(dbapi.Error, match="(?i)unauthenticated"):
             _adbc(client, username="quail", password="wrong")
+
+
+def test_a_server_with_a_certificate_serves_its_clients_over_tls(tmp_path, monkeypatch):
+    with serving(tmp_path, certificate=tmp_path) as client:
+        trusted = tmp_path / "cert.pem"
+        monkeypatch.setenv("QUAIL_SERVER_CA", str(trusted))
+        with quail.Session(CONFIG, endpoint=client.endpoint) as session:
+            assert session.sql(QUERY).collect().to_pydict() == {
+                "r.id": ["r0", "r2", "r4"]}
+        roots = {DatabaseOptions.TLS_ROOT_CERTS.value: trusted.read_text()}
+        with _adbc(client, **roots) as connection, connection.cursor() as cursor:
+            assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
+        plain = flight.FlightClient(client.endpoint.replace("grpc+tls", "grpc"))
+        with closing(plain), pytest.raises(pa.ArrowException):
+            list(plain.list_actions())
 
 
 def test_a_cancel_action_stops_a_flight_sql_statement(tmp_path):

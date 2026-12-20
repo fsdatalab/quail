@@ -32,6 +32,7 @@ startup line when the tokenizer cache is empty.
 | `--backend` | Execution backend. | `quail` |
 | `--listen` | Address used by the gRPC server. | `127.0.0.1:50051` |
 | `--data` | Directory for query records and finished rows. | `quail-server-data` |
+| `--tls-cert`, `--tls-key` | PEM files of the server's certificate and private key. The server then encrypts every connection. | No TLS |
 
 The server starts one worker per GPU. The first query loads the model.
 Later queries reuse the loaded model.
@@ -241,9 +242,9 @@ with a new ID.
 
 ## Secure the connection
 
-Set `QUAIL_SERVER_TOKEN` on the server to require a token. Set the same
-environment variable on each client so `Session` sends the token.
-An ADBC or JDBC client sends the token as the password, with any user name:
+**Token.** Set `QUAIL_SERVER_TOKEN` on the server to require a token. Set the
+same environment variable on each client so `Session` sends the token. An
+ADBC or JDBC client sends the token as the password, with any user name:
 
 ```python
 from adbc_driver_flightsql import dbapi
@@ -252,10 +253,27 @@ login = {"username": "quail", "password": "<token>"}
 conn = dbapi.connect("grpc://127.0.0.1:50051", db_kwargs=login, autocommit=True)
 ```
 
+**TLS.** Start the server with a certificate to encrypt every connection:
+
+```bash
+quail-server --model qwen3-4b-fp8 --device h100-sxm \
+  --tls-cert server.pem --tls-key server-key.pem
+```
+
+A client then connects to `grpc+tls://` in place of `grpc://`. For a
+certificate the system does not trust, name the PEM file of its issuer:
+
+| Client | Setting |
+| --- | --- |
+| `quail.Session` | the environment variable `QUAIL_SERVER_CA` |
+| ADBC | the option `adbc.flight.sql.client_option.tls_root_certs` |
+| JDBC | `useEncryption=true` and `trustStore` in the URL |
+
+Without a certificate, the server does not encrypt network traffic. The
+default address accepts connections only from the same machine. Use another
+address, such as `--listen 0.0.0.0:50051`, only with TLS or on a trusted
+private network.
+
 A client that may call the server may also
 [attach a database](/docs/user-guide/databases#quail-server), which the
 server opens with the server's drivers, files, and network.
-
-Quail Server does not encrypt network traffic. The default address accepts
-connections only from the same machine. Use another address, such as
-`--listen 0.0.0.0:50051`, only on a trusted private network.

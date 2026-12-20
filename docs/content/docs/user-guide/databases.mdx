@@ -133,8 +133,9 @@ The server machine connects to the database, not your machine.
 
 - Make sure to install the driver on the server machine.
 - In `uri`, `localhost` means the server machine.
-- Quail Server does not encrypt network traffic. You can instead keep the
-  password in a profile in the server's working directory and pass
+- Without [TLS](/docs/user-guide/server#secure-the-connection), Quail Server
+  does not encrypt network traffic. You can instead keep the password in a
+  profile in the server's working directory and pass
   `uri="profile://shop.toml"`.
 
 ## Known issues/caveats with specific drivers

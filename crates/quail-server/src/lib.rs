@@ -676,7 +676,8 @@ impl FlightService for QuailService {
 const MAX_UPLOAD_MESSAGE_BYTES: usize = 1 << 30;
 
 pub const USAGE: &str = "usage: quail-server --model <model> --device <device> \
-[--gpus <n>] [--backend <backend>] [--listen <address>] [--data <directory>]";
+[--gpus <n>] [--backend <backend>] [--listen <address>] [--data <directory>] \
+[--tls-cert <file> --tls-key <file>]";
 
 pub fn run(
     arguments: impl IntoIterator<Item = String>,
@@ -698,6 +699,14 @@ pub fn run(
     }
     let listen = take("listen").unwrap_or_else(|| "127.0.0.1:50051".to_string());
     let data = take("data").unwrap_or_else(|| "quail-server-data".to_string());
+    let identity = match (take("tls-cert"), take("tls-key")) {
+        (Some(certificate), Some(key)) => Some(tonic::transport::Identity::from_pem(
+            std::fs::read(certificate)?,
+            std::fs::read(key)?,
+        )),
+        (None, None) => None,
+        _ => return Err(USAGE.into()),
+    };
     if !options.is_empty() {
         return Err(USAGE.into());
     }
@@ -708,12 +717,19 @@ pub fn run(
     let session = Arc::new(Session::new(&config)?);
     let queue = queue::Queue::open(std::path::Path::new(&data), Arc::clone(&session))?;
     let service = QuailService::new(session, Arc::clone(&queue));
+    let mut server = tonic::transport::Server::builder();
+    let encrypted = identity.is_some();
+    if let Some(identity) = identity {
+        server = server.tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))?;
+    }
     println!(
-        "Quail Server: {} on {}, at {listen}",
-        config.model, config.device
+        "Quail Server: {} on {}, at {listen}{}",
+        config.model,
+        config.device,
+        if encrypted { ", with TLS" } else { "" }
     );
     quail::runtime()?.block_on(
-        tonic::transport::Server::builder()
+        server
             .add_service(tonic::service::interceptor::InterceptedService::new(
                 arrow_flight::flight_service_server::FlightServiceServer::new(service)
                     .max_decoding_message_size(MAX_UPLOAD_MESSAGE_BYTES),

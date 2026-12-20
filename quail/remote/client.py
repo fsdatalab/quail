@@ -12,6 +12,7 @@ import json
 import os
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, fields
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.flight as flight
@@ -21,6 +22,7 @@ from quail.execution.result import QueryResult, limited_batches
 
 DEFAULT_WAIT_S = 1.0
 TOKEN_VARIABLE = "QUAIL_SERVER_TOKEN"
+ROOTS_VARIABLE = "QUAIL_SERVER_CA"
 FINISHED_STATES = frozenset({"succeeded", "failed", "cancelled"})
 
 
@@ -92,13 +94,19 @@ class ServerClient:
     """Arrow Flight calls to one Quail Server.
 
     Args:
-        endpoint: The server's address, such as ``grpc://127.0.0.1:50051``.
+        endpoint: The server's address, such as ``grpc://127.0.0.1:50051``,
+            or ``grpc+tls://`` for a server with a certificate.
         token: The server's token; ``QUAIL_SERVER_TOKEN`` when omitted.
+
+    ``QUAIL_SERVER_CA`` names a PEM file of the certificates to trust, for a
+    server whose certificate the system does not trust.
     """
 
     def __init__(self, endpoint: str, token: str | None = None):
         self.endpoint = endpoint
-        self._flight = flight.FlightClient(endpoint)
+        roots = os.environ.get(ROOTS_VARIABLE)
+        self._flight = flight.FlightClient(
+            endpoint, tls_root_certs=Path(roots).read_bytes() if roots else None)
         token = token if token is not None else os.environ.get(TOKEN_VARIABLE)
         self._options = flight.FlightCallOptions(headers=[] if not token else [
             (b"authorization", f"Bearer {token}".encode())])
