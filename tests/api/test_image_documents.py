@@ -58,6 +58,30 @@ rows 2
 """)
 
 
+def test_a_prompt_reads_text_and_an_image_from_the_same_row():
+    image = png(64, 64)
+    pages = pa.table({
+        "id": ["p1", "p2"],
+        "name": ["lease", "invoice"],
+        "image": [image, image],
+        "parts": [[b"\n\nDOCUMENT 0:\n", name, b"\n\nDOCUMENT 1:\n", image]
+                  for name in (b"lease", b"invoice")],
+    })
+    with Transcripts({"pages": pages}, _answer, config=VISION) as runs:
+        assert_transcript(runs.query(
+            "SELECT p.id FROM pages p "
+            "WHERE AI.IF(PROMPT('Is {0} in {1}?', p.name, p.image))",
+            dialect="bq"), """\
+--- SELECT p.id FROM pages p WHERE AI.IF(PROMPT('Is {0} in {1}?', p.name, p.image)) ---
+plan
+  __quail_answer_1 = ai_filter('{0}\\n\\nIs DOCUMENT 0 in DOCUMENT 1?', p.column_3)
+asked 2 of 2
+  'Is {0} in {1}?': p1 TRUE, p2 FALSE
+rows 1
+  p1
+""")
+
+
 def test_a_classification_reads_page_images_that_pass_a_filter():
     assert_transcript(_transcript(
         "SELECT p.id, AI.CLASSIFY(p.image, ['lease', 'invoice']) AS kind "

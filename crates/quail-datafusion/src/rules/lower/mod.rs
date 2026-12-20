@@ -654,8 +654,9 @@ fn lower_join(join: &Join, columns: &mut Columns) -> Result<Transformed<LogicalP
 
 fn combine_prompt_documents(
     prompt: &mut datafusion::logical_expr::expr::ScalarFunction,
+    schema: &datafusion::common::DFSchema,
 ) -> Result<()> {
-    use datafusion::logical_expr::lit;
+    use datafusion::logical_expr::{lit, when};
     if prompt.args.len() <= 2 {
         return Ok(());
     }
@@ -667,25 +668,43 @@ fn combine_prompt_documents(
     };
     quail_planner::prompts::check_placeholders(template, prompt.args.len() - 1)
         .map_err(|error| datafusion::common::DataFusionError::Plan(error.to_string()))?;
+    let arguments = &prompt.args[1..];
+    let types = arguments
+        .iter()
+        .map(|argument| argument.get_type(schema))
+        .collect::<Result<Vec<_>>>()?;
+    let images = types.iter().any(|kind| {
+        matches!(
+            kind,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        )
+    });
     let mut question = template.to_string();
     let mut documents = Vec::new();
-    for (index, document) in prompt.args.iter().skip(1).enumerate() {
+    for (index, (document, kind)) in arguments.iter().zip(types).enumerate() {
         question = question.replace(&format!("{{{index}}}"), &format!("DOCUMENT {index}"));
-        documents.push(lit(format!("\n\nDOCUMENT {index}:\n")));
-        documents.push(document.clone());
+        let label = format!("\n\nDOCUMENT {index}:\n");
+        if images {
+            let part = if kind.is_binary() {
+                document.clone()
+            } else {
+                document.clone().cast_to(&DataType::Utf8, schema)?
+            };
+            documents.push(lit(label.as_bytes()));
+            documents.push(part.cast_to(&DataType::Binary, schema)?);
+        } else {
+            documents.push(lit(label));
+            documents.push(document.clone());
+        }
     }
-    let absent = prompt
-        .args
-        .iter()
-        .skip(1)
-        .cloned()
-        .map(Expr::is_null)
-        .reduce(Expr::or)
-        .unwrap_or(datafusion::logical_expr::lit(false));
-    let combined = datafusion::functions::string::expr_fn::concat(documents);
-    let document =
-        datafusion::logical_expr::when(absent, lit(datafusion::common::ScalarValue::Utf8(None)))
-            .otherwise(combined)?;
+    let combined = if images {
+        datafusion::functions_nested::expr_fn::make_array(documents)
+    } else {
+        datafusion::functions::string::expr_fn::concat(documents)
+    };
+    let present =
+        conjunction(arguments.iter().cloned().map(Expr::is_not_null)).unwrap_or(lit(true));
+    let document = when(present, combined).end()?;
     prompt.args = vec![lit(format!("{{0}}\n\n{question}")), document];
     Ok(())
 }
@@ -743,7 +762,7 @@ pub(crate) fn precompute_prompt_arguments(projection: Projection) -> Result<Proj
                         if let Expr::ScalarFunction(prompt) = argument
                             && prompt.name() == "prompt"
                         {
-                            combine_prompt_documents(prompt)?;
+                            combine_prompt_documents(prompt, projection.input.schema())?;
                             for document in prompt.args.iter_mut().skip(1) {
                                 compute(document);
                             }
