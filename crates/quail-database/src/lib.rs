@@ -106,28 +106,34 @@ impl Database {
         Ok(DatabaseTable { provider, schema })
     }
 
-    fn names(&self) -> Result<Vec<(String, String)>> {
+    fn names(&self, schema: Option<&str>) -> Result<Vec<String>> {
         match self {
             Self::Adbc(pool) => {
                 let connection = (Arc::clone(pool).connect_sync()).map_err(to_execution_error)?;
                 let connection = connection.as_sync().ok_or_else(|| {
                     internal_datafusion_err!("Expected a blocking ADBC connection")
                 })?;
-                let mut names = Vec::new();
-                for schema in connection.schemas().map_err(to_execution_error)? {
-                    for table in connection.tables(&schema).map_err(to_execution_error)? {
-                        names.push((schema.clone(), table));
-                    }
+                match schema {
+                    Some(schema) => connection.tables(schema),
+                    None => connection.schemas(),
                 }
-                Ok(names)
+                .map_err(to_execution_error)
             }
-            Self::Odbc(pool, secrets) => std::thread::scope(|scope| {
-                let listing = scope.spawn(|| {
-                    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-                    runtime.block_on(odbc_names(pool, secrets))
-                });
-                (listing.join()).map_err(|_| exec_datafusion_err!("Cannot list the ODBC tables"))?
-            }),
+            Self::Odbc(pool, secrets) => {
+                let names = std::thread::scope(|scope| {
+                    let listing = scope.spawn(|| {
+                        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+                        runtime.block_on(odbc_names(pool, secrets))
+                    });
+                    (listing.join())
+                        .map_err(|_| exec_datafusion_err!("Cannot list the ODBC tables"))?
+                })?;
+                let found: std::collections::BTreeSet<String> = (names.into_iter())
+                    .filter(|(found, _)| schema.is_none_or(|schema| schema == found))
+                    .map(|(found, table)| if schema.is_some() { table } else { found })
+                    .collect();
+                Ok(found.into_iter().collect())
+            }
         }
     }
 }
@@ -137,12 +143,10 @@ struct DatabaseCatalog(Arc<Database>);
 
 impl CatalogProvider for DatabaseCatalog {
     fn schema_names(&self) -> Vec<String> {
-        let names = self.0.names().unwrap_or_default();
-        let schemas: std::collections::BTreeSet<String> = (names.into_iter())
-            .map(|(schema, _)| schema)
+        let schemas = self.0.names(None).unwrap_or_default();
+        (schemas.into_iter())
             .filter(|schema| !schema.is_empty())
-            .collect();
-        schemas.into_iter().collect()
+            .collect()
     }
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
@@ -162,12 +166,12 @@ struct DatabaseSchema {
 #[async_trait]
 impl SchemaProvider for DatabaseSchema {
     fn table_names(&self) -> Vec<String> {
-        let wanted = self.name.as_deref().unwrap_or_default();
-        let names = self.database.names().unwrap_or_default();
-        (names.into_iter())
-            .filter(|(schema, _)| schema == wanted)
-            .map(|(_, table)| table)
-            .collect()
+        let schema = self.name.as_deref().unwrap_or_default();
+        self.database.names(Some(schema)).unwrap_or_default()
+    }
+
+    async fn table_type(&self, _name: &str) -> Result<Option<TableType>> {
+        Ok(Some(TableType::Base))
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {

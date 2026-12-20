@@ -298,7 +298,7 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (schema, batches) = py
-            .detach(|| self.session.sql_in_dialect(query, dialect.as_deref()))
+            .detach(|| self.session.sql_in_dialect(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         to_pyarrow(py, schema, batches)
     }
@@ -313,7 +313,7 @@ impl NativeSession {
         let session = slf.borrow(py);
         let inner = &session.session;
         let rows = py
-            .detach(|| inner.sql_stream(query, dialect.as_deref()))
+            .detach(|| inner.sql_stream(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         drop(session);
         Ok(RowStream {
@@ -418,7 +418,7 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let schema = py
-            .detach(|| self.session.schema(query, dialect.as_deref()))
+            .detach(|| self.session.schema(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         to_pyarrow(py, schema, Vec::new())
     }

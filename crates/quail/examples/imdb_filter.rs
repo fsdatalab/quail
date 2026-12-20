@@ -28,7 +28,7 @@ fn main() -> Result<()> {
     let config = EngineConfig::new("qwen3-4b-fp8", "h100-sxm");
     let session = Session::new(&config)?;
     session.register_table("reviews", Arc::new(reviews))?;
-    let (_, batches) = session.sql_in_dialect(SQL, Some("BigQuery"))?;
+    let (_, batches) = session.sql_in_dialect(SQL, Some("BigQuery"), &[])?;
 
     let num_reviews: usize = batches.iter().map(|batch| batch.num_rows()).sum();
     println!("Matching reviews: {num_reviews}");

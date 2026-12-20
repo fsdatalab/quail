@@ -390,7 +390,7 @@ impl Queue {
         sql: &str,
         dialect: Option<&str>,
     ) -> datafusion::common::Result<Table> {
-        let rows = self.session.sql_stream(sql, dialect)?;
+        let rows = self.session.sql_stream(sql, dialect, &[])?;
         let mut state = self.state.lock().expect("the queue lock");
         state
             .streaming

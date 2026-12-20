@@ -377,24 +377,48 @@ def test_a_server_with_a_certificate_serves_its_clients_over_tls(tmp_path, monke
             list(plain.list_actions())
 
 
-def test_a_cancel_action_stops_a_flight_sql_statement(tmp_path):
+def test_a_cancel_action_stops_a_statement_that_runs_and_one_that_waits(tmp_path):
     with serving(tmp_path, delay=0.5, chunk_tokens=128) as client, \
             concurrent.futures.ThreadPoolExecutor() as pool:
         asked = _command("CommandStatementQuery", _field(1, QUERY.encode()))
-        info = client.get_flight_info(asked)
-        ticket = info.endpoints[0].ticket
-        reading = pool.submit(lambda: client.do_get(ticket).read_all())
+        running, waiting = client.get_flight_info(asked), client.get_flight_info(asked)
+
+        def read(info):
+            ticket = info.endpoints[0].ticket
+            return pool.submit(lambda: client.do_get(ticket).read_all())
+
+        def cancel(info) -> bytes:
+            answer, = client.do_action(
+                flight.Action("CancelFlightInfo", _field(1, info.serialize())))
+            return answer.body.to_pybytes()
+
+        first = read(running)
         time.sleep(0.5)
         began = time.monotonic()
-        answer, = client.do_action(
-            flight.Action("CancelFlightInfo", _field(1, info.serialize())))
-        # the answer is a CancelFlightInfoResult whose status is CANCELLING
-        assert answer.body.to_pybytes() == b"\x08\x02"
-        with pytest.raises(pa.ArrowException, match="stopped"):
-            reading.result()
+        # a CancelFlightInfoResult: CANCELLED for the statement that waits its
+        # turn, CANCELLING for the one that runs
+        assert cancel(waiting) == b"\x08\x01"
+        second = read(waiting)
+        assert cancel(running) == b"\x08\x02"
+        for reading in (first, second):
+            with pytest.raises(pa.ArrowException, match="stopped"):
+                reading.result()
         assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
         # the whole AI query takes 3 seconds of oracle answers
         assert time.monotonic() - began < 1.5
+
+
+def test_a_client_that_leaves_during_a_statement_without_rows_stops_it(tmp_path):
+    slow = "CREATE TABLE kept AS " + QUERY.replace(" ORDER BY r.id", "")
+    asked = _command("CommandStatementQuery", _field(1, slow.encode()))
+    with serving(tmp_path, delay=0.5, chunk_tokens=128) as client:
+        # the client names its own timeout either way
+        with pytest.raises((flight.FlightTimedOutError, flight.FlightCancelledError)):
+            client.get_flight_info(asked, flight.FlightCallOptions(timeout=0.5))
+        # the next query waits for the turn, and the table was never made
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+        with pytest.raises(pa.ArrowInvalid, match="kept"):
+            _rows(client, "SELECT count(*) AS n FROM kept")
 
 
 def test_an_adbc_client_that_closes_its_cursor_stops_the_query(tmp_path):

@@ -1,8 +1,9 @@
 mod flight_sql;
 pub mod queue;
+mod runs;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use arrow::array::RecordBatch;
 use arrow_flight::decode::FlightRecordBatchStream;
@@ -21,6 +22,8 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
 use quail::Session;
+
+use crate::runs::{Rows, Runs, produced};
 use tonic::{Request, Response, Status, Streaming};
 
 pub struct QuailService {
@@ -28,17 +31,17 @@ pub struct QuailService {
     queue: Arc<queue::Queue>,
     num_uploads: AtomicUsize,
     num_statements: AtomicUsize,
-    reading: Mutex<Option<Statement>>,
+    runs: Runs,
 }
 
 impl QuailService {
     pub fn new(session: Arc<Session>, queue: Arc<queue::Queue>) -> Self {
         QuailService {
+            runs: Runs::new(Arc::clone(&session), Arc::clone(&queue)),
             session,
             queue,
             num_uploads: AtomicUsize::new(0),
             num_statements: AtomicUsize::new(0),
-            reading: Mutex::new(None),
         }
     }
 
@@ -73,15 +76,9 @@ impl QuailService {
         let asked = info
             .and_then(|info| info.endpoint.into_iter().next())
             .and_then(|endpoint| endpoint.ticket);
-        let reading = self.reading.lock().expect("the reading lock");
-        match (asked, reading.as_ref()) {
-            (Some(asked), Some(statement)) if asked.ticket == statement.ticket.as_slice() => {
-                match stop(&self.session, &statement.stage) {
-                    true => CancelStatus::Cancelling,
-                    false => CancelStatus::Cancelled,
-                }
-            }
-            _ => CancelStatus::NotCancellable,
+        match asked {
+            Some(asked) => self.runs.cancel(&asked.ticket),
+            None => CancelStatus::NotCancellable,
         }
     }
 
@@ -130,55 +127,9 @@ impl QuailService {
     }
 }
 
-type Rows = BoxStream<'static, Result<RecordBatch, FlightError>>;
-
-enum Stage {
-    Running,
-    Stopped,
-    Ended,
-}
-
-struct Statement {
-    ticket: Vec<u8>,
-    stage: Arc<Mutex<Stage>>,
-}
-
-struct Reading {
-    session: Arc<Session>,
-    stage: Arc<Mutex<Stage>>,
-}
-
-fn stop(session: &Session, stage: &Mutex<Stage>) -> bool {
-    let mut stage = stage.lock().expect("the stage lock");
-    let running = matches!(*stage, Stage::Running);
-    if running {
-        session.interrupt();
-        *stage = Stage::Stopped;
-    }
-    running
-}
-
-impl Drop for Reading {
-    fn drop(&mut self) {
-        stop(&self.session, &self.stage);
-    }
-}
-
 const STREAM_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-fn produced(
-    produce: impl FnOnce(&mut dyn FnMut(Result<RecordBatch, FlightError>) -> bool) + Send + 'static,
-) -> Rows {
-    let (mut sender, received) = futures::channel::mpsc::channel(2);
-    tokio::task::spawn_blocking(move || {
-        produce(&mut |batch| {
-            futures::executor::block_on(futures::SinkExt::send(&mut sender, batch)).is_ok()
-        });
-    });
-    received.boxed()
-}
-
-fn query_status(error: DataFusionError) -> Status {
+pub(crate) fn query_status(error: DataFusionError) -> Status {
     match error.find_root() {
         DataFusionError::Plan(_)
         | DataFusionError::SQL(_, _)
@@ -295,13 +246,7 @@ impl FlightService for QuailService {
             let streams = ticket["stream"].as_bool() == Some(true);
             (id.to_string(), ticket["table"].as_u64(), streams)
         });
-        let (query, dialect) = match ticket["sql"].as_str() {
-            Some(sql) => (
-                sql.to_string(),
-                ticket["dialect"].as_str().map(str::to_string),
-            ),
-            None => (query, None),
-        };
+        let statement = ticket["sql"].is_string().then(|| asked.to_vec());
         if ticket["ran"].as_bool() == Some(true) {
             let rows = FlightDataEncoderBuilder::new()
                 .with_schema(Arc::new(arrow::datatypes::Schema::empty()))
@@ -322,40 +267,13 @@ impl FlightService for QuailService {
                 (schema, stream::iter(batches.into_iter().map(Ok)).boxed())
             }
             None => {
-                let turn = self.queue.turn().await;
-                let rows = self
-                    .blocking(move |session| session.sql_stream(&query, dialect.as_deref()))
-                    .await?;
-                let schema = rows.schema();
-                let stage = Arc::new(Mutex::new(Stage::Running));
-                *self.reading.lock().expect("the reading lock") = Some(Statement {
-                    ticket: asked.to_vec(),
-                    stage: Arc::clone(&stage),
-                });
-                let reading = Reading {
-                    session: Arc::clone(&self.session),
-                    stage: Arc::clone(&stage),
-                };
-                let session = Arc::clone(&self.session);
-                let batches = produced(move |send| {
-                    let _turn = turn;
-                    let mut read = true;
-                    for batch in rows {
-                        let batch =
-                            batch.map_err(|error| FlightError::ExternalError(Box::new(error)));
-                        read = read && send(batch);
-                    }
-                    let mut stage = stage.lock().expect("the stage lock");
-                    if matches!(*stage, Stage::Stopped) {
-                        session.resume();
-                    }
-                    *stage = Stage::Ended;
-                });
-                let batches = batches.map(move |batch| {
-                    let _reading = &reading;
-                    batch
-                });
-                (schema, batches.boxed())
+                let ticket = asked.to_vec();
+                self.runs
+                    .read(ticket, move |session| match &statement {
+                        Some(statement) => flight_sql::rows(session, statement),
+                        None => session.sql_stream(&query, None, &[]),
+                    })
+                    .await?
             }
         };
         let rows = FlightDataEncoderBuilder::new()
@@ -392,14 +310,14 @@ impl FlightService for QuailService {
         );
         let app_metadata = match flight_sql::command(&descriptor.cmd) {
             Some(command) => {
-                let _turn = match flight_sql::runs_a_query(&command) {
-                    true => Some(self.queue.turn().await),
-                    false => None,
-                };
-                self.blocking(move |session| {
+                let runs = flight_sql::runs_a_query(&command);
+                let put = move |session: &Session| {
                     flight_sql::put(session, command, &dialect, uploaded, &identity)
-                })
-                .await?
+                };
+                match runs {
+                    true => self.runs.alone(put).await?,
+                    false => self.blocking(put).await?,
+                }
             }
             None => {
                 let [name, id_column @ ..] = descriptor.path.as_slice() else {
@@ -503,7 +421,8 @@ impl FlightService for QuailService {
                 let (sql, dialect) = asked_query(&body)?;
                 let schema = self
                     .blocking(move |session| {
-                        flight_sql::schema_message(&session.schema(&sql, dialect.as_deref())?)
+                        let schema = session.schema(&sql, dialect.as_deref(), &[])?;
+                        flight_sql::schema_message(&schema)
                     })
                     .await?;
                 let found = arrow_flight::Result {
@@ -627,9 +546,9 @@ impl FlightService for QuailService {
         let ticket = match serde_json::from_slice::<serde_json::Value>(&ticket) {
             Ok(mut statement) if statement.is_object() => {
                 if schema.fields().is_empty() {
-                    let (sql, dialect) = asked_query(&statement.to_string())?;
-                    let _turn = self.queue.turn().await;
-                    self.blocking(move |session| session.sql_in_dialect(&sql, dialect.as_deref()))
+                    let held = ticket.clone();
+                    self.runs
+                        .alone(move |session| flight_sql::ran(session, &held))
                         .await?;
                     statement["ran"] = serde_json::json!(true);
                 }

@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray, UInt8Array};
+use arrow::array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use arrow::ipc::writer::IpcWriteOptions;
+use arrow::ipc::reader::StreamReader;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::metadata::{SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder};
 use arrow_flight::sql::{
@@ -12,6 +13,7 @@ use arrow_flight::sql::{
     ProstMessageExt, Searchable, SqlInfo, SqlSupportedTransaction, XdbcDataType,
 };
 use arrow_flight::{IpcMessage, SchemaAsIpc};
+use base64::Engine;
 use datafusion::catalog::TableProvider;
 use datafusion::common::{
     Constraint, DataFusionError, Result, ScalarValue, TableReference, not_impl_err,
@@ -38,27 +40,44 @@ pub(crate) fn command(bytes: &[u8]) -> Option<Command> {
 struct Statement {
     sql: String,
     dialect: String,
+    parameters: Option<RecordBatch>,
 }
 
 impl Statement {
-    fn held(handle: &[u8]) -> Result<Self> {
-        let held: serde_json::Value = serde_json::from_slice(handle)
-            .map_err(|_| plan_datafusion_err!("the handle names no prepared statement"))?;
-        match (held["sql"].as_str(), held["dialect"].as_str()) {
-            (Some(sql), Some(dialect)) => Ok(Self {
-                sql: sql.to_string(),
-                dialect: dialect.to_string(),
-            }),
-            _ => plan_err!("the handle names no prepared statement"),
+    fn new(sql: String, dialect: &str) -> Self {
+        Self {
+            sql,
+            dialect: dialect.to_string(),
+            parameters: None,
         }
+    }
+
+    fn held(handle: &[u8]) -> Result<Self> {
+        let unknown = || plan_datafusion_err!("the handle names no prepared statement");
+        let held: serde_json::Value = serde_json::from_slice(handle).map_err(|_| unknown())?;
+        let (Some(sql), Some(dialect)) = (held["sql"].as_str(), held["dialect"].as_str()) else {
+            return Err(unknown());
+        };
+        let parameters = match held["parameters"].as_str() {
+            Some(encoded) => {
+                let stream = (base64::engine::general_purpose::STANDARD.decode(encoded))
+                    .map_err(|_| unknown())?;
+                let mut rows = StreamReader::try_new(stream.as_slice(), None)?;
+                Some(rows.next().ok_or_else(unknown)??)
+            }
+            None => None,
+        };
+        Ok(Self {
+            parameters,
+            ..Self::new(sql.to_string(), dialect)
+        })
     }
 
     fn asked(command: &Command, dialect: &str) -> Result<Option<Self>> {
         match command {
-            Command::CommandStatementQuery(asked) => Ok(Some(Self {
-                sql: asked.query.clone(),
-                dialect: dialect.to_string(),
-            })),
+            Command::CommandStatementQuery(asked) => {
+                Ok(Some(Self::new(asked.query.clone(), dialect)))
+            }
             Command::CommandPreparedStatementQuery(asked) => {
                 Self::held(&asked.prepared_statement_handle).map(Some)
             }
@@ -66,30 +85,46 @@ impl Statement {
         }
     }
 
-    fn handle(&self) -> Vec<u8> {
-        serde_json::json!({"sql": self.sql, "dialect": self.dialect})
-            .to_string()
-            .into_bytes()
+    fn handle(&self) -> Result<Vec<u8>> {
+        let mut held = serde_json::json!({"sql": self.sql, "dialect": self.dialect});
+        if let Some(parameters) = &self.parameters {
+            let mut stream = StreamWriter::try_new(Vec::new(), &parameters.schema())?;
+            stream.write(parameters)?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(stream.into_inner()?);
+            held["parameters"] = serde_json::json!(encoded);
+        }
+        Ok(held.to_string().into_bytes())
+    }
+
+    fn values(&self) -> Result<Vec<ScalarValue>> {
+        let columns = self.parameters.iter().flat_map(|row| row.columns());
+        columns
+            .map(|column| ScalarValue::try_from_array(column, 0))
+            .collect()
     }
 
     fn schema(&self, session: &Session) -> Result<SchemaRef> {
-        session.schema(&self.sql, Some(&self.dialect))
-    }
-
-    fn bound(&self, session: &Session, parameters: &RecordBatch, row: usize) -> Result<Self> {
-        let values = (parameters.columns().iter())
-            .map(|column| ScalarValue::try_from_array(column, row))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            sql: session.bind(&self.sql, Some(&self.dialect), &values)?,
-            dialect: self.dialect.clone(),
-        })
+        session.schema(&self.sql, Some(&self.dialect), &self.values()?)
     }
 
     fn run(&self, session: &Session) -> Result<i64> {
-        let (_, batches) = session.sql_in_dialect(&self.sql, Some(&self.dialect))?;
+        let (_, batches) =
+            session.sql_in_dialect(&self.sql, Some(&self.dialect), &self.values()?)?;
         Ok(batches.iter().map(|batch| batch.num_rows() as i64).sum())
     }
+}
+
+pub(crate) fn rows(session: &Session, ticket: &[u8]) -> Result<quail::RowStream> {
+    let statement = Statement::held(ticket)?;
+    session.sql_stream(
+        &statement.sql,
+        Some(&statement.dialect),
+        &statement.values()?,
+    )
+}
+
+pub(crate) fn ran(session: &Session, ticket: &[u8]) -> Result<()> {
+    Statement::held(ticket)?.run(session).map(|_| ())
 }
 
 pub(crate) fn schema_message(schema: &SchemaRef) -> Result<Vec<u8>> {
@@ -106,9 +141,9 @@ pub(crate) fn planned(
         return Ok(None);
     };
     if let Some(statement) = Statement::asked(&command, dialect)? {
-        return Ok(Some((statement.schema(session)?, statement.handle())));
+        return Ok(Some((statement.schema(session)?, statement.handle()?)));
     }
-    Ok(metadata(session, command)?.map(|batch| (batch.schema(), asked.to_vec())))
+    Ok(metadata_schema(command)?.map(|schema| (schema, asked.to_vec())))
 }
 
 pub(crate) fn prepared(session: &Session, body: &[u8], dialect: &str) -> Result<Vec<u8>> {
@@ -116,10 +151,10 @@ pub(crate) fn prepared(session: &Session, body: &[u8], dialect: &str) -> Result<
         .ok()
         .and_then(|asked| asked.unpack().ok().flatten())
         .ok_or_else(|| plan_datafusion_err!("the body is no statement to prepare"))?;
-    let statement = Statement {
-        sql: session.number_parameters(&asked.query, Some(dialect))?,
-        dialect: dialect.to_string(),
-    };
+    let statement = Statement::new(
+        session.number_parameters(&asked.query, Some(dialect))?,
+        dialect,
+    );
     let parameters = session.parameter_types(&statement.sql, Some(dialect))?;
     let parameters: Vec<Field> = (parameters.into_iter().enumerate())
         .map(|(index, kind)| {
@@ -128,7 +163,7 @@ pub(crate) fn prepared(session: &Session, body: &[u8], dialect: &str) -> Result<
         })
         .collect();
     let found = ActionCreatePreparedStatementResult {
-        prepared_statement_handle: statement.handle().into(),
+        prepared_statement_handle: statement.handle()?.into(),
         dataset_schema: schema_message(&statement.schema(session)?)?.into(),
         parameter_schema: schema_message(&Arc::new(Schema::new(parameters)))?.into(),
     };
@@ -136,12 +171,10 @@ pub(crate) fn prepared(session: &Session, body: &[u8], dialect: &str) -> Result<
 }
 
 pub(crate) fn runs_a_query(command: &Command) -> bool {
-    match command {
-        Command::CommandStatementUpdate(_) | Command::CommandPreparedStatementUpdate(_) => true,
-        Command::CommandStatementIngest(asked) => (asked.table_definition_options)
-            .is_some_and(|found| found.if_exists == IF_EXISTS_APPEND),
-        _ => false,
-    }
+    matches!(
+        command,
+        Command::CommandStatementUpdate(_) | Command::CommandPreparedStatementUpdate(_)
+    )
 }
 
 pub(crate) fn put(
@@ -162,32 +195,27 @@ pub(crate) fn put(
                 uploaded.ok_or_else(|| plan_datafusion_err!("the ingest sent no table"))?;
             ingest(session, &asked, schema, batches, identity).map(counted)
         }
-        Command::CommandStatementUpdate(asked) => {
-            let statement = Statement {
-                sql: asked.query,
-                dialect: dialect.to_string(),
-            };
-            statement.run(session).map(counted)
-        }
+        Command::CommandStatementUpdate(asked) => Statement::new(asked.query, dialect)
+            .run(session)
+            .map(counted),
         Command::CommandPreparedStatementUpdate(asked) => {
-            let statement = Statement::held(&asked.prepared_statement_handle)?;
+            let mut statement = Statement::held(&asked.prepared_statement_handle)?;
             if rows.is_empty() {
                 return statement.run(session).map(counted);
             }
             let mut record_count = 0;
             for (parameters, row) in &rows {
-                record_count += statement.bound(session, parameters, *row)?.run(session)?;
+                statement.parameters = Some(parameters.slice(*row, 1));
+                record_count += statement.run(session)?;
             }
             Ok(counted(record_count))
         }
         Command::CommandPreparedStatementQuery(asked) => {
-            let statement = Statement::held(&asked.prepared_statement_handle)?;
-            let statement = match rows.first() {
-                Some((parameters, row)) => statement.bound(session, parameters, *row)?,
-                None => statement,
-            };
+            let mut statement = Statement::held(&asked.prepared_statement_handle)?;
+            statement.parameters =
+                (rows.first()).map(|(parameters, row)| parameters.slice(*row, 1));
             let found = DoPutPreparedStatementResult {
-                prepared_statement_handle: Some(statement.handle().into()),
+                prepared_statement_handle: Some(statement.handle()?.into()),
             };
             Ok(found.encode_to_vec())
         }
@@ -216,21 +244,19 @@ fn ingest(
         return plan_err!("Quail Server ingests the table {name} into its default schema only");
     }
     let record_count = batches.iter().map(|batch| batch.num_rows() as i64).sum();
-    let tables = session.tables()?;
-    let existing = (tables.iter()).find(|(table, _)| table.table() == name);
+    let table = TableReference::bare(name.as_str());
+    let existing = session.table(&table)?;
     let (if_exists, if_not_exist) = (asked.table_definition_options)
         .map(|options| (options.if_exists, options.if_not_exist))
         .unwrap_or_default();
     let mut id = None;
-    match (existing, if_exists, if_not_exist) {
+    match (&existing, if_exists, if_not_exist) {
         (Some(_), IF_EXISTS_REPLACE, _) => {}
-        (Some((table, held)), IF_EXISTS_APPEND, _) => {
+        (Some(held), IF_EXISTS_APPEND, _) => {
             if held.schema().fields() != schema.fields() {
-                return plan_err!("the rows differ from the columns of the table {table}");
+                return plan_err!("the rows differ from the columns of the table {name}");
             }
-            let quoted = TableReference::bare(name.as_str()).to_quoted_string();
-            let (_, rows) = session.sql_in_dialect(&format!("SELECT * FROM {quoted}"), None)?;
-            let rows = (rows.into_iter())
+            let rows = (session.rows(&table)?.into_iter())
                 .map(|batch| RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()))
                 .collect::<Result<Vec<_>, _>>()?;
             id = id_column(held);
@@ -256,14 +282,15 @@ fn texts(values: Vec<Option<String>>) -> ArrayRef {
     Arc::new(StringArray::from(values))
 }
 
-fn keys(names: &[(&str, DataType, bool)], columns: Vec<ArrayRef>) -> Result<RecordBatch> {
+fn keys(names: &[(&str, DataType, bool)], columns: Option<Vec<ArrayRef>>) -> Result<RecordBatch> {
     let fields: Vec<Field> = (names.iter())
         .map(|(name, kind, nullable)| Field::new(*name, kind.clone(), *nullable))
         .collect();
-    Ok(RecordBatch::try_new(
-        Arc::new(Schema::new(fields)),
-        columns,
-    )?)
+    let schema = Arc::new(Schema::new(fields));
+    match columns {
+        Some(columns) => Ok(RecordBatch::try_new(schema, columns)?),
+        None => Ok(RecordBatch::new_empty(schema)),
+    }
 }
 
 fn foreign_keys() -> Result<RecordBatch> {
@@ -283,14 +310,7 @@ fn foreign_keys() -> Result<RecordBatch> {
         ("update_rule", DataType::UInt8, false),
         ("delete_rule", DataType::UInt8, false),
     ];
-    let columns = (names.iter())
-        .map(|(_, kind, _)| match kind {
-            DataType::Int32 => Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
-            DataType::UInt8 => Arc::new(UInt8Array::from(Vec::<u8>::new())),
-            _ => texts(Vec::new()),
-        })
-        .collect();
-    keys(&names, columns)
+    keys(&names, None)
 }
 
 fn type_info() -> Result<arrow_flight::sql::metadata::XdbcTypeInfoData> {
@@ -322,29 +342,72 @@ fn type_info() -> Result<arrow_flight::sql::metadata::XdbcTypeInfoData> {
     found.build().map_err(external)
 }
 
-pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<RecordBatch>> {
-    let kind = |table: &Arc<dyn TableProvider>| match table.table_type() {
+fn liked<'a>(pattern: &Option<String>, names: impl Iterator<Item = &'a str>) -> Result<Vec<bool>> {
+    let names = StringArray::from_iter_values(names);
+    let Some(pattern) = pattern else {
+        return Ok(vec![true; names.len()]);
+    };
+    let liked = arrow::compute::like(&names, &StringArray::new_scalar(pattern.as_str()))?;
+    Ok(liked.iter().map(|liked| liked == Some(true)).collect())
+}
+
+fn kind(kind: TableType) -> &'static str {
+    match kind {
         TableType::Base => "TABLE",
         TableType::View => "VIEW",
         TableType::Temporary => "LOCAL TEMPORARY",
+    }
+}
+
+const PRIMARY_KEYS: [(&str, DataType, bool); 6] = [
+    ("catalog_name", DataType::Utf8, true),
+    ("db_schema_name", DataType::Utf8, true),
+    ("table_name", DataType::Utf8, false),
+    ("column_name", DataType::Utf8, false),
+    ("key_name", DataType::Utf8, true),
+    ("key_sequence", DataType::Int32, false),
+];
+
+fn server_info() -> Result<arrow_flight::sql::metadata::SqlInfoData> {
+    let mut infos = SqlInfoDataBuilder::new();
+    infos.append(SqlInfo::FlightSqlServerName, "Quail Server");
+    infos.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
+    infos.append(SqlInfo::FlightSqlServerArrowVersion, "1.3");
+    infos.append(SqlInfo::FlightSqlServerReadOnly, false);
+    infos.append(SqlInfo::FlightSqlServerSql, true);
+    infos.append(SqlInfo::FlightSqlServerSubstrait, false);
+    infos.append(
+        SqlInfo::FlightSqlServerTransaction,
+        SqlSupportedTransaction::None as i32,
+    );
+    infos.append(SqlInfo::FlightSqlServerCancel, true);
+    infos.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
+    infos.build().map_err(external)
+}
+
+fn metadata_schema(command: Command) -> Result<Option<SchemaRef>> {
+    Ok(Some(match command {
+        Command::CommandGetSqlInfo(asked) => asked.into_builder(&server_info()?).schema(),
+        Command::CommandGetXdbcTypeInfo(asked) => asked.into_builder(&type_info()?).schema(),
+        Command::CommandGetTableTypes(asked) => asked.into_builder().schema(),
+        Command::CommandGetCatalogs(asked) => asked.into_builder().schema(),
+        Command::CommandGetDbSchemas(asked) => asked.into_builder().schema(),
+        Command::CommandGetTables(asked) => asked.into_builder().schema(),
+        Command::CommandGetPrimaryKeys(_) => keys(&PRIMARY_KEYS, None)?.schema(),
+        Command::CommandGetExportedKeys(_)
+        | Command::CommandGetImportedKeys(_)
+        | Command::CommandGetCrossReference(_) => foreign_keys()?.schema(),
+        _ => return Ok(None),
+    }))
+}
+
+pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<RecordBatch>> {
+    let wanted = |part: &Option<String>, found: Option<&str>| {
+        part.as_deref().is_none_or(|part| Some(part) == found)
     };
     let batch = match command {
         Command::CommandGetSqlInfo(asked) => {
-            let mut infos = SqlInfoDataBuilder::new();
-            infos.append(SqlInfo::FlightSqlServerName, "Quail Server");
-            infos.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
-            infos.append(SqlInfo::FlightSqlServerArrowVersion, "1.3");
-            infos.append(SqlInfo::FlightSqlServerReadOnly, false);
-            infos.append(SqlInfo::FlightSqlServerSql, true);
-            infos.append(SqlInfo::FlightSqlServerSubstrait, false);
-            infos.append(
-                SqlInfo::FlightSqlServerTransaction,
-                SqlSupportedTransaction::None as i32,
-            );
-            infos.append(SqlInfo::FlightSqlServerCancel, true);
-            infos.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
-            let infos = infos.build().map_err(external)?;
-            asked.into_builder(&infos).build().map_err(external)?
+            (asked.into_builder(&server_info()?).build()).map_err(external)?
         }
         Command::CommandGetXdbcTypeInfo(asked) => {
             (asked.into_builder(&type_info()?).build()).map_err(external)?
@@ -378,16 +441,32 @@ pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<Rec
             found.build().map_err(external)?
         }
         Command::CommandGetTables(asked) => {
+            let tables = session.tables()?;
+            let schemas = (tables.iter()).map(|(table, _)| table.schema().unwrap_or_default());
+            let in_schema = liked(&asked.db_schema_filter_pattern, schemas)?;
+            let names = tables.iter().map(|(table, _)| table.table());
+            let named = liked(&asked.table_name_filter_pattern, names)?;
+            let (catalog, with_columns) = (asked.catalog.clone(), asked.include_schema);
             let mut found = asked.into_builder();
-            for (table, held) in session.tables()? {
-                let (catalog, schema) = (table.catalog(), table.schema());
+            let empty = Arc::new(Schema::empty());
+            for (index, (table, held)) in tables.iter().enumerate() {
+                if !(in_schema[index] && named[index] && wanted(&catalog, table.catalog())) {
+                    continue;
+                }
+                let columns = match with_columns {
+                    true => match session.table(table) {
+                        Ok(Some(held)) => held.schema(),
+                        _ => continue,
+                    },
+                    false => Arc::clone(&empty),
+                };
                 found
                     .append(
-                        catalog.unwrap_or_default(),
-                        schema.unwrap_or_default(),
+                        table.catalog().unwrap_or_default(),
+                        table.schema().unwrap_or_default(),
                         table.table(),
-                        kind(&held),
-                        &held.schema(),
+                        kind(*held),
+                        &columns,
                     )
                     .map_err(external)?;
             }
@@ -395,17 +474,15 @@ pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<Rec
         }
         Command::CommandGetPrimaryKeys(asked) => {
             let tables = session.tables()?;
-            let wanted = |part: &Option<String>, found: Option<&str>| {
-                part.as_deref().is_none_or(|part| Some(part) == found)
-            };
-            let found: Vec<(&TableReference, String)> = (tables.iter())
-                .filter(|(table, _)| {
-                    table.table() == asked.table
-                        && wanted(&asked.catalog, table.catalog())
-                        && wanted(&asked.db_schema, table.schema())
-                })
-                .filter_map(|(table, held)| Some((table, id_column(held)?)))
-                .collect();
+            let mut found: Vec<(&TableReference, String)> = Vec::new();
+            for (table, _) in &tables {
+                let asked_for = table.table() == asked.table
+                    && wanted(&asked.catalog, table.catalog())
+                    && wanted(&asked.db_schema, table.schema());
+                if asked_for && let Some(id) = session.table(table)?.as_ref().and_then(id_column) {
+                    found.push((table, id));
+                }
+            }
             let part = |part: fn(&TableReference) -> Option<&str>| {
                 texts(
                     (found
@@ -414,23 +491,15 @@ pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<Rec
                     .collect(),
                 )
             };
-            let names = [
-                ("catalog_name", DataType::Utf8, true),
-                ("db_schema_name", DataType::Utf8, true),
-                ("table_name", DataType::Utf8, false),
-                ("column_name", DataType::Utf8, false),
-                ("key_name", DataType::Utf8, true),
-                ("key_sequence", DataType::Int32, false),
-            ];
             let columns = vec![
                 part(|table| table.catalog()),
                 part(|table| table.schema()),
                 part(|table| Some(table.table())),
                 texts((found.iter().map(|(_, column)| Some(column.clone()))).collect()),
                 texts(vec![None; found.len()]),
-                Arc::new(Int32Array::from(vec![1; found.len()])),
+                Arc::new(Int32Array::from(vec![1; found.len()])) as ArrayRef,
             ];
-            keys(&names, columns)?
+            keys(&PRIMARY_KEYS, Some(columns))?
         }
         Command::CommandGetExportedKeys(_)
         | Command::CommandGetImportedKeys(_)
