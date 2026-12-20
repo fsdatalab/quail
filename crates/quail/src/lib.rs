@@ -332,6 +332,19 @@ impl Session {
         }
     }
 
+    pub fn schemas(&self) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for catalog_name in self.context.catalog_names() {
+            let Some(catalog) = self.context.catalog(&catalog_name) else {
+                continue;
+            };
+            for schema_name in catalog.schema_names() {
+                found.push((catalog_name.clone(), schema_name));
+            }
+        }
+        found
+    }
+
     pub fn tables(&self) -> Result<Vec<(TableReference, TableType)>> {
         let separator = quail_planner::operators::INPUT_SEPARATOR;
         self.runtime().block_on(async {

@@ -184,10 +184,12 @@ pub(crate) fn put(
     uploaded: Option<(SchemaRef, Vec<RecordBatch>)>,
     identity: &str,
 ) -> Result<Vec<u8>> {
-    let rows: Vec<(RecordBatch, usize)> = (uploaded.iter())
-        .flat_map(|(_, batches)| batches)
-        .flat_map(|batch| (0..batch.num_rows()).map(move |row| (batch.clone(), row)))
-        .collect();
+    let rows = |uploaded: &Option<(SchemaRef, Vec<RecordBatch>)>| -> Vec<RecordBatch> {
+        let batches = uploaded.iter().flat_map(|(_, batches)| batches);
+        batches
+            .flat_map(|batch| (0..batch.num_rows()).map(|row| batch.slice(row, 1)))
+            .collect()
+    };
     let counted = |record_count: i64| DoPutUpdateResult { record_count }.encode_to_vec();
     match command {
         Command::CommandStatementIngest(asked) => {
@@ -200,20 +202,23 @@ pub(crate) fn put(
             .map(counted),
         Command::CommandPreparedStatementUpdate(asked) => {
             let mut statement = Statement::held(&asked.prepared_statement_handle)?;
+            let rows = rows(&uploaded);
             if rows.is_empty() {
                 return statement.run(session).map(counted);
             }
             let mut record_count = 0;
-            for (parameters, row) in &rows {
-                statement.parameters = Some(parameters.slice(*row, 1));
+            for parameters in rows {
+                statement.parameters = Some(parameters);
                 record_count += statement.run(session)?;
             }
             Ok(counted(record_count))
         }
         Command::CommandPreparedStatementQuery(asked) => {
             let mut statement = Statement::held(&asked.prepared_statement_handle)?;
-            statement.parameters =
-                (rows.first()).map(|(parameters, row)| parameters.slice(*row, 1));
+            statement.parameters = (uploaded.iter())
+                .flat_map(|(_, batches)| batches)
+                .find(|batch| batch.num_rows() > 0)
+                .map(|batch| batch.slice(0, 1));
             let found = DoPutPreparedStatementResult {
                 prepared_statement_handle: Some(statement.handle()?.into()),
             };
@@ -420,10 +425,9 @@ pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<Rec
         }
         Command::CommandGetCatalogs(asked) => {
             let mut found = asked.into_builder();
-            let tables = session.tables()?;
-            let catalogs: BTreeSet<&str> = (tables.iter())
-                .filter_map(|(table, _)| table.catalog())
-                .collect();
+            let schemas = session.schemas();
+            let catalogs: BTreeSet<&str> =
+                (schemas.iter().map(|(catalog, _)| catalog.as_str())).collect();
             for catalog in catalogs {
                 found.append(catalog);
             }
@@ -431,11 +435,7 @@ pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<Rec
         }
         Command::CommandGetDbSchemas(asked) => {
             let mut found = asked.into_builder();
-            let tables = session.tables()?;
-            let schemas: BTreeSet<(&str, &str)> = (tables.iter())
-                .filter_map(|(table, _)| Some((table.catalog()?, table.schema()?)))
-                .collect();
-            for (catalog, schema) in schemas {
+            for (catalog, schema) in session.schemas() {
                 found.append(catalog, schema);
             }
             found.build().map_err(external)?
