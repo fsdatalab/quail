@@ -22,13 +22,16 @@ const IF_EXISTS_REPLACE: i32 = 3;
 
 pub(crate) type Uploaded = (SchemaRef, Vec<RecordBatch>);
 
-pub(crate) fn id_column(table: &Arc<dyn TableProvider>) -> Option<String> {
+pub(crate) fn key_columns(table: &Arc<dyn TableProvider>) -> Vec<String> {
     let schema = table.schema();
-    let keys = table.constraints()?.iter().find_map(|found| match found {
-        Constraint::PrimaryKey(keys) => Some(keys.clone()),
-        Constraint::Unique(_) => None,
-    })?;
-    Some(schema.field(*keys.first()?).name().clone())
+    let keys = table.constraints().and_then(|constraints| {
+        constraints.iter().find_map(|found| match found {
+            Constraint::PrimaryKey(keys) => Some(keys.clone()),
+            Constraint::Unique(_) => None,
+        })
+    });
+    let keys = keys.unwrap_or_default();
+    (keys.iter().map(|index| schema.field(*index).name().clone())).collect()
 }
 
 fn kept(column: &ArrayRef, field: &FieldRef) -> Result<ArrayRef> {
@@ -89,7 +92,17 @@ impl Ingest {
                 );
             }
             (Some(_), _, _) => return exec_err!("the table {table} already exists"),
-            (None, _, IF_NOT_EXIST_CREATE) => None,
+            (None, _, IF_NOT_EXIST_CREATE) => {
+                let defaults = CatalogOptions::default();
+                let resolved =
+                    (table.clone()).resolve(&defaults.default_catalog, &defaults.default_schema);
+                let named = (resolved.catalog.to_string(), resolved.schema.to_string());
+                if !session.schemas().contains(&named) {
+                    let (catalog, schema) = named;
+                    return exec_err!("the schema {catalog}.{schema} doesn't exist");
+                }
+                None
+            }
             (None, _, _) => return exec_err!("the table {table} doesn't exist"),
         };
         Ok(Self { table, held })
@@ -98,17 +111,17 @@ impl Ingest {
     fn run(self, session: &Session, (sent, batches): Uploaded) -> Result<i64> {
         let Self { table, held } = self;
         let record_count = batches.iter().map(|batch| batch.num_rows() as i64).sum();
+        let mut names = HashSet::new();
+        let mut sent_names = sent.fields().iter().map(|field| field.name());
+        if let Some(name) = sent_names.find(|name| !names.insert(*name)) {
+            return plan_err!("the rows have two columns {name}");
+        }
         let Some(held) = held else {
             let rows = MemTable::try_new(sent, vec![batches])?;
             session.replace_table(table, Arc::new(rows))?;
             return Ok(record_count);
         };
         let schema = held.schema();
-        let mut names = HashSet::new();
-        let mut sent_names = sent.fields().iter().map(|field| field.name());
-        if let Some(name) = sent_names.find(|name| !names.insert(*name)) {
-            return plan_err!("the rows have two columns {name}");
-        }
         let mut extra = sent.fields().iter().map(|field| field.name());
         if let Some(name) = extra.find(|name| schema.index_of(name).is_err()) {
             return plan_err!("the table {table} has no column {name}");

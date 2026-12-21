@@ -319,6 +319,13 @@ def test_an_adbc_client_lists_the_tables_and_their_columns(tmp_path):
         keys = client.do_get(client.get_flight_info(asked).endpoints[0].ticket)
         assert keys.read_all().select(["table_name", "column_name"]).to_pylist() == [
             {"table_name": "reviews", "column_name": "id"}]
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE pairs (a INT, b INT, PRIMARY KEY (a, b))")
+        asked = _command("CommandGetPrimaryKeys", _field(3, b"pairs"))
+        keys = client.do_get(client.get_flight_info(asked).endpoints[0].ticket)
+        assert keys.read_all().select(["column_name", "key_sequence"]).to_pylist() == [
+            {"column_name": "a", "key_sequence": 1},
+            {"column_name": "b", "key_sequence": 2}]
         for name in ("CommandGetImportedKeys", "CommandGetXdbcTypeInfo"):
             assert client.get_flight_info(_command(name)).schema.names
 
@@ -351,6 +358,9 @@ def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
         assert cursor.adbc_ingest("notes", REVIEWS.slice(0, 2), mode="replace") == 2
         counted = cursor.execute("SELECT count(*) AS n FROM notes")
         assert counted.fetch_arrow_table().to_pydict() == {"n": [2]}
+        with pytest.raises(dbapi.ProgrammingError, match="doesn't exist") as refused:
+            cursor.adbc_ingest("new", REVIEWS, mode="create", db_schema_name="missing")
+        assert refused.value.status_code == AdbcStatusCode.NOT_FOUND
 
 
 def test_an_adbc_client_reads_a_dictionary_a_large_list_and_a_union_column(tmp_path):
@@ -591,12 +601,20 @@ def test_ingests_at_once_keep_every_row_and_a_replace_hides_no_table(tmp_path):
                 counted = 'SELECT count(*) FROM "Many.Rows"'
                 return {cursor.execute(counted).fetchall()[0][0] for _ in range(times)}
 
+        def listed(times) -> set:
+            asked = _command("CommandGetTables")
+            return {"Many.Rows" in client.do_get(client.get_flight_info(asked)
+                    .endpoints[0].ticket).read_all()["table_name"].to_pylist()
+                    for _ in range(times)}
+
         ingest("create", 1)
         for appended in [pool.submit(ingest, "append", 10) for _ in range(6)]:
             appended.result()
         assert count(1) == {610}
         replacing = [pool.submit(ingest, "replace", 40) for _ in range(2)]
+        listing = pool.submit(listed, 400)
         assert pool.submit(count, 200).result() <= {10, 610}
+        assert listing.result() == {True}
         for replaced in replacing:
             replaced.result()
         assert count(1) == {10}
@@ -855,6 +873,22 @@ def test_an_append_matches_columns_by_name_and_casts_what_keeps_every_value(tmp_
                 cursor.adbc_ingest("notes", sent, mode="append")
         read = cursor.execute("SELECT x, y FROM notes ORDER BY x").fetchall()
         assert read == [(1, "a"), (2, "b"), (3, "c")]
+
+
+def test_a_refused_ingest_create_or_replace_changes_no_table(tmp_path):
+    doubled = pa.table([["r9"], ["r9"]], names=["id", "id"])
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.execute('CREATE TABLE "kept@rows" AS SELECT * FROM reviews')
+        for table, sent, mode, refused in [
+                ("notes", doubled, "create", "two columns id"),
+                ("reviews", doubled, "replace", "two columns id"),
+                ("kept@rows", REVIEWS, "replace", "keeps for the inputs")]:
+            with pytest.raises(dbapi.ProgrammingError, match=refused):
+                cursor.adbc_ingest(table, sent, mode=mode)
+        assert cursor.adbc_ingest("notes", REVIEWS, mode="create") == 6
+        assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
+        assert cursor.execute('SELECT count(*) FROM "kept@rows"').fetchall() == [(6,)]
 
 
 def test_an_ingest_append_reaches_a_view_an_insert_and_the_next_ai_query(tmp_path):

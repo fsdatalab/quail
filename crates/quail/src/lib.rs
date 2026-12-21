@@ -250,8 +250,12 @@ impl Session {
     ) -> Result<()> {
         let name = name.into();
         let _replacing = self.runtime().block_on(self.replacing.write());
-        self.context.deregister_table(name.clone())?;
-        register_table(&self.context, name, table)
+        let previous = self.context.deregister_table(name.clone())?;
+        let registered = register_table(&self.context, name.clone(), table);
+        if let (Err(_), Some(previous)) = (&registered, previous) {
+            self.context.register_table(name, previous)?;
+        }
+        registered
     }
 
     pub fn sql(&self, query: &str) -> Result<Vec<RecordBatch>> {
@@ -363,6 +367,7 @@ impl Session {
     pub fn tables(&self) -> Result<Vec<(TableReference, TableType)>> {
         let separator = quail_planner::operators::INPUT_SEPARATOR;
         self.runtime().block_on(async {
+            let _replacing = self.replacing.read().await;
             let mut found = Vec::new();
             for catalog_name in self.context.catalog_names() {
                 let Some(catalog) = self.context.catalog(&catalog_name) else {

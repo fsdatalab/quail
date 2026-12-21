@@ -21,7 +21,7 @@ use prost::Message;
 use quail::Session;
 
 use crate::statement::{Statement, plain_schema};
-use crate::uploads::id_column;
+use crate::uploads::key_columns;
 
 pub(crate) const DIALECT_HEADER: &str = "x-quail-dialect";
 pub(crate) const DIALECT: &str = "snowflake";
@@ -524,30 +524,33 @@ pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<Rec
         }
         Command::CommandGetPrimaryKeys(asked) => {
             let tables = session.tables()?;
-            let mut found: Vec<(&TableReference, String)> = Vec::new();
+            let mut found: Vec<(&TableReference, String, i32)> = Vec::new();
             for (table, _) in &tables {
                 let asked_for = table.table() == asked.table
                     && wanted(&asked.catalog, table.catalog())
                     && wanted(&asked.db_schema, table.schema());
-                if asked_for && let Some(id) = session.table(table)?.as_ref().and_then(id_column) {
-                    found.push((table, id));
+                if asked_for && let Some(held) = session.table(table)? {
+                    for (sequence, column) in (1..).zip(key_columns(&held)) {
+                        found.push((table, column, sequence));
+                    }
                 }
             }
             let part = |part: fn(&TableReference) -> Option<&str>| {
                 texts(
                     (found
                         .iter()
-                        .map(|(table, _)| part(table).map(str::to_string)))
+                        .map(|(table, _, _)| part(table).map(str::to_string)))
                     .collect(),
                 )
             };
+            let sequences: Vec<i32> = found.iter().map(|(_, _, sequence)| *sequence).collect();
             let columns = vec![
                 part(|table| table.catalog()),
                 part(|table| table.schema()),
                 part(|table| Some(table.table())),
-                texts((found.iter().map(|(_, column)| Some(column.clone()))).collect()),
+                texts((found.iter().map(|(_, column, _)| Some(column.clone()))).collect()),
                 texts(vec![None; found.len()]),
-                Arc::new(Int32Array::from(vec![1; found.len()])) as ArrayRef,
+                Arc::new(Int32Array::from(sequences)) as ArrayRef,
             ];
             keys(&PRIMARY_KEYS, Some(columns))?
         }
