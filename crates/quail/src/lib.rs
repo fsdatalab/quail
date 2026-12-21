@@ -139,8 +139,7 @@ pub fn attach_database(
         let _reserving = RESERVING.lock().expect("the attach lock");
         let free = context.catalog(name).is_none() && default.schema(name).is_none();
         if free {
-            let placeholder = datafusion::catalog::MemorySchemaProvider::new();
-            default.register_schema(name, Arc::new(placeholder))?;
+            default.register_schema(name, Arc::new(Opening(name.to_string())))?;
         }
         free
     };
@@ -154,9 +153,38 @@ pub fn attach_database(
             Ok(())
         }
         Err(error) => {
-            default.deregister_schema(name, false)?;
+            let _ = default.deregister_schema(name, false);
             Err(error)
         }
+    }
+}
+
+#[derive(Debug)]
+struct Opening(String);
+
+#[async_trait::async_trait]
+impl SchemaProvider for Opening {
+    fn table_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    async fn table(&self, _name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        Ok(None)
+    }
+
+    fn register_table(
+        &self,
+        _name: String,
+        _table: Arc<dyn TableProvider>,
+    ) -> Result<Option<Arc<dyn TableProvider>>> {
+        datafusion::common::plan_err!(
+            "The database {} is still opening; it takes no table",
+            self.0
+        )
+    }
+
+    fn table_exist(&self, _name: &str) -> bool {
+        false
     }
 }
 

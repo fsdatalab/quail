@@ -10,10 +10,9 @@ publish = false
 async-trait = "0.1"
 futures = "0.3"
 datafusion = { version = "55.2.0", default-features = false, features = ["sql", "nested_expressions"] }
-# the SQL and the connections of a table DataFusion reads from another
-# database
-datafusion-table-providers-adbc = { version = "0.15.1", default-features = false }
-datafusion-table-providers-common = "0.15.1"
+# converts the Arrow version of the ADBC driver manager, and opens ODBC
+# connections
+datafusion-table-providers-common = { version = "0.15.1", features = ["arrow60"] }
 datafusion-table-providers-odbc = { version = "0.15.1", default-features = false }
 # loads the driver a quail.ADBC names
 adbc_core = "0.25"

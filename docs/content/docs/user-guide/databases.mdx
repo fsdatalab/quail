@@ -50,8 +50,10 @@ uv tool install dbc
 dbc install --level user postgresql
 ```
 
-`quail.ADBC` takes `driver`, `uri`, and `db_kwargs` (same as
+`quail.ADBC` takes `driver`, `uri`, `entrypoint`, and `db_kwargs` (same as
 [`adbc_driver_manager`](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html)).
+Pass `entrypoint` for a driver library that exports another init function
+than `AdbcDriverInit`, such as `entrypoint="duckdb_adbc_init"` for DuckDB.
 To keep credentials out of code, put options in a TOML profile and pass
 `uri="profile://shop.toml"` (relative to the working directory):
 
@@ -85,10 +87,16 @@ operations and AI functions in Quail. Create a database view and query the view
 when you want heavier work like joins or aggregations to run in your database.
 
 Quail runs a filter itself when the database could answer differently: a
-string filter on SQLite, a string that holds `''`, a backslash, or a NUL
+string filter on SQLite, a string filter on a PostgreSQL column of a type the
+driver cannot decode, a string that holds `''`, a backslash, or a NUL
 character, and a filter with more than 1,000 terms. Quail also runs a filter
-itself after the database rejects the pushed form. A timeout, a cancel, or a
-lost connection fails the query.
+itself after the database rejects the pushed form with SQLSTATE class 22 or
+42. A timeout, a cancel, or a lost connection fails the query.
+
+Quail opens one connection for each scan of a table and closes it when the
+scan ends. A query that stops reading early, such as a query with `LIMIT`,
+cancels the statement in the database. One attached database runs at most 16
+scans at once; a further scan waits for a running scan to end.
 
 Call [`query.explain()`](/docs/user-guide/results#preview-the-plan) before
 running a query on a large table to check what Quail pushes down:
@@ -156,20 +164,25 @@ The server machine connects to the database, not your machine.
   - A `DOUBLE` keeps 15 digits.
   - Text ends at a NUL character (`'a\0b'` reads `'a'`).
 - **SQLite (ODBC):** A value outside the declared type fails the query: `300` in a `TINYINT` column, `2` in a `BOOLEAN` column, or text in a `DATE` column.
-- **SQLite (ODBC):** A `BLOB` of 256 bytes or more fails the query, because the driver declares 255 bytes.
+- **SQLite (ODBC):** The driver reports a column named `a.b` as `b`, so Quail cannot read the column. Rename the column in a database view.
+- **ADBC and ODBC (all drivers):** Text outside UTF-8 fails the query, and the error names the column. Select the other columns, or convert the column in a database view.
+- **ADBC and ODBC (all drivers):** A `TIME` column reads at nanoseconds, the unit of a `TIME` literal.
 - **ODBC (all drivers):** Quail reads at most 1 MiB for one text or binary value. A longer value fails the query.
+- **ODBC (all drivers):** When a query stops reading early, Quail sends `SQLCancel` for the statement the database still runs. A driver that ignores `SQLCancel` runs the statement to its end.
 - **ODBC (all drivers):** Quail sends `LIMIT` to MariaDB, MySQL, PostgreSQL, and SQLite only. For another database, Quail stops reading after the limit, and the driver may still fetch the whole table.
-- **ODBC (all drivers):** A `REAL` or `FLOAT` column reads as a double. A `TIME` or `TIMESTAMP` column reads at microseconds, or at nanoseconds when the driver declares more than 6 digits.
+- **ODBC (all drivers):** A `REAL` or `FLOAT` column reads as a double. A `TIMESTAMP` column reads at microseconds, or at nanoseconds when the driver declares more than 6 digits.
 - **ODBC (all drivers):** A date, time, or timestamp outside the range of Arrow fails the query, and the error shows the value. Select the other columns, or cast the column to text in a database view.
 - **MariaDB and MySQL (ODBC):** A `TIME` outside `00:00:00` to `23:59:59.999999` fails the query, and so does a date with a zero month or day, such as `0000-00-00`.
 - **MariaDB and MySQL (ODBC):** A `DECIMAL` with more than 38 digits reads as text.
 - **MariaDB and MySQL (ODBC):** Quail runs a filter on a `YEAR` or `SMALLINT UNSIGNED` column itself, because the database reads a two-digit number as a year.
-- **PostgreSQL (ADBC):** A `NUMERIC(p, s)` column reads as a decimal. A `NUMERIC` with no precision, a negative scale, or more than 76 digits reads as text; write `CAST(price AS DOUBLE)` to compare or sort its values as numbers. The value `NaN` in a `NUMERIC(p, s)` column fails the query.
-- **PostgreSQL (ADBC):** The date and timestamp `infinity` read as the latest value Arrow holds, and `-infinity` as the earliest. Filters, `ORDER BY`, `MIN`, and `MAX` treat them as PostgreSQL does. Python cannot print either value; filter the rows out before `to_pylist()`.
-- **PostgreSQL (ADBC):** A timestamp after the year 294246 fails the query.
+- **MariaDB and MySQL (ODBC):** The driver holds the whole result of a scan in memory: a scan of a 384 MB table adds 421 MiB. Select fewer columns, or filter the rows in a database view.
+- **PostgreSQL (ADBC):** A `NUMERIC(p, s)` column reads as a decimal, and so does a column of a domain over `NUMERIC(p, s)`. A `NUMERIC` with no precision, a negative scale, or more than 76 digits reads as text; write `CAST(price AS DOUBLE)` to compare or sort its values as numbers. The value `NaN` in a `NUMERIC(p, s)` column fails the query.
+- **PostgreSQL (ADBC):** The date and timestamp `infinity` read as the latest value Arrow holds, and `-infinity` as the earliest, in a column, an array, or a composite. Filters, `ORDER BY`, `MIN`, and `MAX` treat them as PostgreSQL does. Python cannot print either value; filter the rows out before `to_pylist()`.
+- **PostgreSQL (ADBC):** A timestamp after the year 294246 fails the query, and so does the `TIME` value `24:00:00`.
 - **PostgreSQL (ADBC):** A `money` column reads as a decimal with the scale of `lc_monetary` at the time of `session.attach`.
-- **PostgreSQL (ADBC):** A column of a type created after you attach the database, such as a new `ENUM`, reads as binary. Attach the database again under another name.
-- **ADBC (all drivers):** One attached database runs at most 1,024 scans at once.
+- **PostgreSQL (ADBC):** A `char(n)` column reads without trailing spaces, because PostgreSQL ignores them in a comparison.
+- **PostgreSQL (ADBC):** A column of a type the driver cannot decode reads as the text `CAST(column AS text)` returns, and Quail compares the text byte for byte. The types are `inet`, `cidr`, `macaddr`, `bit`, `varbit`, `timetz`, `xid`, `xid8`, `regclass`, `point`, `tsvector`, `xml`, `citext`, `hstore`, `ltree`, each range type, and an array or a composite that holds one of them. An `inet` host reads without `/32`. A `citext` value matches text of the same case only.
+- **PostgreSQL (ADBC):** A column of a type created after you attach the database, such as a new `ENUM` or composite, also reads as text. Attach the database again under another name to read a new composite as a struct.
 - **Other databases:** Quail quotes every table and column name for PostgreSQL, MySQL, MariaDB, and SQLite. For another database, Quail quotes a mixed-case name or a common SQL keyword only, so Quail cannot read a table named with a word only the database reserves.
 - **Table listing on Quail Server:** A view of an attached database is listed as a table. An ODBC database lists the tables of each named schema only.
 - **ClickHouse (ADBC `0.1.2`):** Omit `Date` and `DateTime64` columns ([`Date`](https://github.com/ClickHouse/adbc_clickhouse/issues/123), [`DateTime64`](https://github.com/ClickHouse/adbc_clickhouse/issues/115)).

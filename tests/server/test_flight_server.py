@@ -233,6 +233,20 @@ def test_a_session_with_an_endpoint_attaches_a_database_the_server_reads(
             assert listed.names == ["id", "body"]
 
 
+def test_a_server_fails_a_query_on_text_outside_utf8_in_an_attached_database(tmp_path):
+    path = tmp_path / "shop.db"
+    with (closing(sqlite3.connect(path, autocommit=True)) as database,
+          serving(tmp_path) as client,
+          quail.Session(CONFIG, endpoint=client.endpoint) as session):
+        database.execute("CREATE TABLE feedback (id INTEGER, body TEXT)")
+        database.execute("INSERT INTO feedback VALUES (1, CAST(x'4a6f73e9' AS TEXT))")
+        session.attach("shop", sqlite_adbc(path))
+        with pytest.raises(quail.QueryFailedError, match="Column body"):
+            session.sql("SELECT upper(body) FROM shop.feedback").collect()
+        ids = session.sql("SELECT id FROM shop.feedback").collect()
+        assert ids.column(0).to_pylist() == [1]
+
+
 def test_a_server_that_cannot_open_a_database_hides_its_password(tmp_path):
     with serving(tmp_path) as client, quail.Session(
             CONFIG, endpoint=client.endpoint) as session:

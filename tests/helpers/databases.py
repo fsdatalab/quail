@@ -12,6 +12,8 @@ import quail
 SQLITE_ADBC = str(files("adbc_driver_sqlite") / "libadbc_driver_sqlite.so")
 POSTGRESQL_ADBC = str(
     files("adbc_driver_postgresql") / "libadbc_driver_postgresql.so")
+FLIGHT_SQL_ADBC = str(
+    files("adbc_driver_flightsql") / "libadbc_driver_flightsql.so")
 # the URI of a PostgreSQL database the tests may write to, with its
 # password, such as postgresql://postgres:postgres@localhost:5432/postgres
 POSTGRESQL_URI = os.environ.get("QUAIL_TEST_POSTGRESQL", "")
@@ -38,11 +40,29 @@ def sqlite_odbc(path) -> quail.ODBC:
     return quail.ODBC(f"Driver={libraries[0]};Database={path};BigInt=1")
 
 
-def mariadb(statements: str) -> None:
-    """Run ``statements`` in the ``MARIADB_ODBC`` database, with the mariadb program."""
+def postgresql_adbc(application_name: str) -> quail.ADBC:
+    """Return the ``POSTGRESQL_URI`` database, through ADBC.
+
+    PostgreSQL lists each connection of the database under
+    ``application_name`` in ``pg_stat_activity``.
+    """
+    separator = "&" if "?" in POSTGRESQL_URI else "?"
+    return quail.ADBC(
+        driver=POSTGRESQL_ADBC,
+        uri=f"{POSTGRESQL_URI}{separator}application_name={application_name}")
+
+
+def mariadb(statements: str) -> str:
+    """Run ``statements`` in the ``MARIADB_ODBC`` database, with the mariadb program.
+
+    Returns:
+        The rows the statements print, without column names.
+    """
     settings = dict(setting.split("=", 1)
                     for setting in MARIADB_ODBC.strip(";").split(";"))
-    subprocess.run(
+    ran = subprocess.run(
         ["mariadb", f"--host={settings['Server']}", f"--user={settings['UID']}",
-         f"--password={settings['PWD']}", settings["Database"], "-e", statements],
-        check=True)
+         f"--password={settings['PWD']}", settings["Database"], "-N", "-B",
+         "-e", statements],
+        check=True, capture_output=True, text=True)
+    return ran.stdout
