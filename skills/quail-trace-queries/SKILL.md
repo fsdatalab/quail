@@ -42,6 +42,12 @@ question needs:
 - `tool_results`: one row per result (`tool_call_id`, `exit_code`, `output`), joined to `tool_calls` by `tool_call_id`.
 - `sessions`: one row per session (`session_id`, `agent`, `outcome`, and metadata such as git attribution).
 
+For traces in the ATIF format, `quail.atif.import_atif("traces/", "tables/")`
+writes Parquet tables: `trajectories`, `steps` (`content_text`,
+`content_reasoning`), `actions` (each tool call with its `output_text`), and
+`fields`, which holds each tool argument as a row (`path` =
+`'/arguments/command'`).
+
 ## 2. Build context views once, with plain SQL
 
 Most judgments need one message and the message before it. Build a view with one

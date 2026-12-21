@@ -1,0 +1,24 @@
+{
+  "schema_version": "ATIF-v1.6",
+  "session_id": "fix-login",
+  "agent": {"name": "terminus-2", "version": "2.0.0", "model_name": "gpt-5.3-codex"},
+  "steps": [
+    {"step_id": 1, "timestamp": "2026-02-06T00:14:34.976278Z", "source": "user", "message": "Fix the login test."},
+    {
+      "step_id": 2,
+      "source": "agent",
+      "message": "",
+      "reasoning_content": "The test may already fail.",
+      "tool_calls": [
+        {"tool_call_id": "call-1", "function_name": "Bash", "arguments": {"command": "pytest test_login.py", "timeout": 60}},
+        {"tool_call_id": "call-2", "function_name": "TodoWrite", "arguments": {"todos": [{"status": "done"}, {"status": "open"}], "labels": {"0": "a"}, "tags": []}}
+      ],
+      "observation": {"results": [
+        {"source_call_id": "call-1", "content": "2 failed in 0.40s"},
+        {"source_call_id": "call-2", "content": "saved"}
+      ]},
+      "metrics": {"prompt_tokens": 50, "completion_tokens": 7, "logprobs": [-0.5, -0.25]},
+      "extra": {"a/b~c": null}
+    }
+  ]
+}

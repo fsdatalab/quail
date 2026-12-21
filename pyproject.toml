@@ -20,6 +20,10 @@ dependencies = [
     "vllm==0.29.0; sys_platform == 'linux'",
 ]
 
+[project.optional-dependencies]
+# reads, upgrades, and combines agent traces for quail.atif
+atif = ["atif[pydantic]==2.0.0"]
+
 [project.scripts]
 quail-server = "quail.remote.server:main"
 
@@ -33,6 +37,7 @@ dev = [
     # the drivers the tests read a database table through
     "adbc-driver-postgresql==1.13.0",
     "adbc-driver-sqlite==1.13.0",
+    "atif[pydantic]==2.0.0",
     # Modal demos and experiments need proxy support behind HTTPS proxies.
     "modal[api-proxy-support]==1.5.4",
     # uploads a finished labeling pass to the public bucket
