@@ -321,11 +321,18 @@ def test_an_adbc_client_lists_the_tables_and_their_columns(tmp_path):
             {"table_name": "reviews", "column_name": "id"}]
         with connection.cursor() as cursor:
             cursor.execute("CREATE TABLE pairs (a INT, b INT, PRIMARY KEY (a, b))")
+            for schema in ("zeta", "alpha", "mid"):
+                cursor.execute(f"CREATE SCHEMA {schema}")
+                cursor.execute(
+                    f"CREATE TABLE {schema}.pairs (a INT, b INT, PRIMARY KEY (b, a))")
+        # the rows come by catalog, schema, table, and key sequence
         asked = _command("CommandGetPrimaryKeys", _field(3, b"pairs"))
         keys = client.do_get(client.get_flight_info(asked).endpoints[0].ticket)
-        assert keys.read_all().select(["column_name", "key_sequence"]).to_pylist() == [
-            {"column_name": "a", "key_sequence": 1},
-            {"column_name": "b", "key_sequence": 2}]
+        columns = ["db_schema_name", "column_name", "key_sequence"]
+        rows = keys.read_all().select(columns).to_pylist()
+        assert [tuple(row.values()) for row in rows] == [
+            ("alpha", "b", 1), ("alpha", "a", 2), ("mid", "b", 1), ("mid", "a", 2),
+            ("public", "a", 1), ("public", "b", 2), ("zeta", "b", 1), ("zeta", "a", 2)]
         for name in ("CommandGetImportedKeys", "CommandGetXdbcTypeInfo"):
             assert client.get_flight_info(_command(name)).schema.names
 
@@ -352,9 +359,11 @@ def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
         with pytest.raises(dbapi.ProgrammingError, match="already exists") as refused:
             cursor.adbc_ingest("notes", REVIEWS, mode="create")
         assert refused.value.status_code == AdbcStatusCode.ALREADY_EXISTS
-        with pytest.raises(dbapi.ProgrammingError, match="doesn't exist") as refused:
-            cursor.adbc_ingest("missing", REVIEWS, mode="append")
-        assert refused.value.status_code == AdbcStatusCode.NOT_FOUND
+        for missing in ("missing", "x already exists"):
+            with pytest.raises(
+                    dbapi.ProgrammingError, match="doesn't exist") as refused:
+                cursor.adbc_ingest(missing, REVIEWS, mode="append")
+            assert refused.value.status_code == AdbcStatusCode.NOT_FOUND
         assert cursor.adbc_ingest("notes", REVIEWS.slice(0, 2), mode="replace") == 2
         counted = cursor.execute("SELECT count(*) AS n FROM notes")
         assert counted.fetch_arrow_table().to_pydict() == {"n": [2]}
@@ -886,6 +895,12 @@ def test_a_refused_ingest_create_or_replace_changes_no_table(tmp_path):
                 ("kept@rows", REVIEWS, "replace", "keeps for the inputs")]:
             with pytest.raises(dbapi.ProgrammingError, match=refused):
                 cursor.adbc_ingest(table, sent, mode=mode)
+        # an upload by path that the name refuses keeps the table too
+        writer, _ = client.do_put(
+            flight.FlightDescriptor.for_path("kept@rows"), REVIEWS.schema)
+        with pytest.raises(pa.ArrowException, match="keeps for the inputs"):
+            writer.write_table(REVIEWS)
+            writer.close()
         assert cursor.adbc_ingest("notes", REVIEWS, mode="create") == 6
         assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
         assert cursor.execute('SELECT count(*) FROM "kept@rows"').fetchall() == [(6,)]

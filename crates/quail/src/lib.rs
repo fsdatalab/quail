@@ -237,10 +237,9 @@ impl Session {
         id_column: Option<&str>,
         identity: &str,
     ) -> Result<()> {
-        let name = name.into();
-        let _replacing = self.runtime().block_on(self.replacing.write());
-        self.context.deregister_table(name.clone())?;
-        register_scanned_table(&self.context, name, table, id_column, identity)
+        self.swapped(name.into(), |context, name| {
+            register_scanned_table(context, name, table, id_column, identity)
+        })
     }
 
     pub fn replace_table(
@@ -248,10 +247,19 @@ impl Session {
         name: impl Into<TableReference>,
         table: Arc<dyn TableProvider>,
     ) -> Result<()> {
-        let name = name.into();
+        self.swapped(name.into(), |context, name| {
+            register_table(context, name, table)
+        })
+    }
+
+    fn swapped(
+        &self,
+        name: TableReference,
+        register: impl FnOnce(&SessionContext, TableReference) -> Result<()>,
+    ) -> Result<()> {
         let _replacing = self.runtime().block_on(self.replacing.write());
         let previous = self.context.deregister_table(name.clone())?;
-        let registered = register_table(&self.context, name.clone(), table);
+        let registered = register(&self.context, name.clone());
         if let (Err(_), Some(previous)) = (&registered, previous) {
             self.context.register_table(name, previous)?;
         }

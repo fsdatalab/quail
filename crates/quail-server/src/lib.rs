@@ -130,19 +130,26 @@ impl QuailService {
     }
 }
 
-const CLIENT_ERRORS: [(&str, tonic::Code); 3] = [
-    ("already exists", tonic::Code::AlreadyExists),
-    ("doesn't exist", tonic::Code::NotFound),
-    ("does not support", tonic::Code::InvalidArgument),
-];
+fn client_code(message: &str) -> Option<tonic::Code> {
+    let message = message.trim_end_matches('.');
+    if message.ends_with("already exists") {
+        return Some(tonic::Code::AlreadyExists);
+    }
+    if message.ends_with("doesn't exist") {
+        return Some(tonic::Code::NotFound);
+    }
+    message
+        .contains("does not support")
+        .then_some(tonic::Code::InvalidArgument)
+}
 
 pub(crate) fn query_status(error: DataFusionError) -> Status {
     let text = error.to_string();
     let root = error.find_root();
     if let DataFusionError::Execution(message) = root
-        && let Some((_, code)) = (CLIENT_ERRORS.iter()).find(|(said, _)| message.contains(said))
+        && let Some(code) = client_code(message)
     {
-        return Status::new(*code, text);
+        return Status::new(code, text);
     }
     match root {
         DataFusionError::Plan(_)

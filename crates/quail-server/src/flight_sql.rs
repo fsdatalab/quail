@@ -535,6 +535,15 @@ pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<Rec
                     }
                 }
             }
+            found.sort_by(|(left, _, first), (right, _, second)| {
+                let named = |table: &TableReference| {
+                    (
+                        table.catalog().map(str::to_string),
+                        table.schema().map(str::to_string),
+                    )
+                };
+                (named(left), left.table(), first).cmp(&(named(right), right.table(), second))
+            });
             let part = |part: fn(&TableReference) -> Option<&str>| {
                 texts(
                     (found
