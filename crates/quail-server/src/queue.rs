@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow::array::RecordBatch;
@@ -78,11 +78,13 @@ pub struct Queue {
     directory: PathBuf,
     session: Arc<Session>,
     state: Mutex<State>,
-    changed: Condvar,
+    changed: tokio::sync::watch::Sender<u64>,
     num_submitted: AtomicUsize,
     runner: Mutex<Option<std::thread::JoinHandle<()>>>,
-    turn: Arc<tokio::sync::Mutex<()>>,
+    turn: Arc<tokio::sync::Semaphore>,
 }
+
+pub type Turn = tokio::sync::OwnedSemaphorePermit;
 
 impl Queue {
     pub fn open(directory: &Path, session: Arc<Session>) -> std::io::Result<Arc<Self>> {
@@ -108,10 +110,10 @@ impl Queue {
             directory: directory.to_path_buf(),
             session,
             state: Mutex::new(state),
-            changed: Condvar::new(),
+            changed: tokio::sync::watch::Sender::new(0),
             num_submitted: AtomicUsize::new(0),
             runner: Mutex::new(None),
-            turn: Arc::new(tokio::sync::Mutex::new(())),
+            turn: Arc::new(tokio::sync::Semaphore::new(1)),
         });
         let runner = Arc::clone(&queue);
         let thread = std::thread::spawn(move || runner.run());
@@ -161,12 +163,20 @@ impl Queue {
         save(&self.directory, &mut found).map_err(|error| error.to_string())?;
         state.submissions.insert(id.clone(), found.clone());
         state.waiting.push_back(id);
-        self.changed.notify_all();
+        self.notify();
         Ok(found)
     }
 
-    pub async fn turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.turn).lock_owned().await
+    fn notify(&self) {
+        self.changed.send_modify(|revision| *revision += 1);
+    }
+
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    pub async fn turn(&self) -> Option<Turn> {
+        Arc::clone(&self.turn).acquire_owned().await.ok()
     }
 
     pub fn status(&self, id: &str) -> Option<Value> {
@@ -179,20 +189,24 @@ impl Queue {
         Some(status)
     }
 
-    pub fn status_after(&self, id: &str, after: u64, wait: Duration) -> Option<Value> {
-        let deadline = std::time::Instant::now() + wait;
-        let mut state = self.state.lock().expect("the queue lock");
+    pub async fn status_after(&self, id: &str, after: u64, wait: Duration) -> Option<Value> {
+        let mut changed = self.changes();
+        let deadline = tokio::time::Instant::now() + wait;
         loop {
-            let found = state.submissions.get(id)?;
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if found.revision > after || found.finished() || left.is_zero() {
+            {
+                let state = self.state.lock().expect("the queue lock");
+                let found = state.submissions.get(id)?;
+                if found.revision > after || found.finished() {
+                    break;
+                }
+            }
+            if !matches!(
+                tokio::time::timeout_at(deadline, changed.changed()).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
-            state = (self.changed.wait_timeout(state, left))
-                .expect("the queue lock")
-                .0;
         }
-        drop(state);
         self.status(id)
     }
 
@@ -272,7 +286,7 @@ impl Queue {
                 found.revision += 1;
             }
         }
-        self.changed.notify_all();
+        self.notify();
     }
 
     fn save_regions(&self, id: &str) -> datafusion::common::Result<Vec<SavedTable>> {
@@ -323,11 +337,11 @@ impl Queue {
             found.finished_at = Some(now());
             let _ = save(&self.directory, found);
         }
-        self.stop(&mut state, id, "cancelled");
+        self.stop_running(&mut state, id, "cancelled");
         state.submissions.get(id).cloned().ok_or_else(unknown)
     }
 
-    fn stop(&self, state: &mut State, id: &str, reason: &str) {
+    fn stop_running(&self, state: &mut State, id: &str, reason: &str) {
         if let Some((running, stopped)) = &mut state.running
             && running == id
             && stopped.is_none()
@@ -349,35 +363,22 @@ impl Queue {
         read_table(&path, false).map_err(|error| error.to_string())
     }
 
-    pub fn rows_after(
+    pub fn rows_past(
         &self,
         id: &str,
         after: usize,
-        wait: Duration,
     ) -> Result<(Option<arrow::datatypes::SchemaRef>, Vec<RecordBatch>, bool), String> {
-        let deadline = std::time::Instant::now() + wait;
-        let mut state = self.state.lock().expect("the queue lock");
-        loop {
-            let found = (state.submissions.get(id)).ok_or_else(|| format!("no submission {id}"))?;
-            if let Some((schema, batches)) = state.streaming.get(id) {
-                let rows = rows_past(batches, after);
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if !rows.is_empty() || left.is_zero() {
-                    return Ok((Some(Arc::clone(schema)), rows, false));
-                }
-            } else if found.state == "succeeded" {
-                break;
-            } else if found.finished() {
-                let error = found.error.clone().unwrap_or_default();
-                return Err(format!("the submission {id} is {}: {error}", found.state));
-            }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return Ok((None, Vec::new(), false));
-            }
-            state = (self.changed.wait_timeout(state, left))
-                .expect("the queue lock")
-                .0;
+        let state = self.state.lock().expect("the queue lock");
+        let found = (state.submissions.get(id)).ok_or_else(|| format!("no submission {id}"))?;
+        if let Some((schema, batches)) = state.streaming.get(id) {
+            return Ok((Some(Arc::clone(schema)), rows_past(batches, after), false));
+        }
+        if found.state != "succeeded" {
+            let error = found.error.clone().unwrap_or_default();
+            return match found.finished() {
+                true => Err(format!("the submission {id} is {}: {error}", found.state)),
+                false => Ok((None, Vec::new(), false)),
+            };
         }
         drop(state);
         let (schema, batches) = self.rows(id)?;
@@ -396,7 +397,7 @@ impl Queue {
             .streaming
             .insert(id.to_string(), (rows.schema(), Vec::new()));
         drop(state);
-        self.changed.notify_all();
+        self.notify();
         for batch in rows {
             let batch = batch?;
             let mut state = self.state.lock().expect("the queue lock");
@@ -404,7 +405,7 @@ impl Queue {
                 batches.push(batch);
             }
             drop(state);
-            self.changed.notify_all();
+            self.notify();
         }
         let state = self.state.lock().expect("the queue lock");
         (state.streaming.get(id).cloned()).ok_or_else(|| {
@@ -412,32 +413,46 @@ impl Queue {
         })
     }
 
-    pub fn close(&self) {
-        {
-            let mut state = self.state.lock().expect("the queue lock");
-            state.closed = true;
-            if let Some(id) = state.running.as_ref().map(|(id, _)| id.clone()) {
-                self.stop(&mut state, &id, STOPPED);
-            }
+    pub fn stop(&self) {
+        self.turn.close();
+        let mut state = self.state.lock().expect("the queue lock");
+        state.closed = true;
+        if let Some(id) = state.running.as_ref().map(|(id, _)| id.clone()) {
+            self.stop_running(&mut state, &id, STOPPED);
         }
-        self.changed.notify_all();
-        if let Some(thread) = self.runner.lock().expect("the runner lock").take() {
+        drop(state);
+        self.notify();
+    }
+
+    pub fn close(&self, wait: Duration) {
+        self.stop();
+        let deadline = std::time::Instant::now() + wait;
+        let Some(thread) = self.runner.lock().expect("the runner lock").take() else {
+            return;
+        };
+        while !thread.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if thread.is_finished() {
             let _ = thread.join();
         }
     }
 
-    fn next(&self) -> Option<(Submission, tokio::sync::OwnedMutexGuard<()>)> {
+    fn next(&self) -> Option<(Submission, Turn)> {
+        let mut changed = self.changes();
         loop {
-            {
-                let mut state = self.state.lock().expect("the queue lock");
-                while !state.closed && state.waiting.is_empty() {
-                    state = self.changed.wait(state).expect("the queue lock");
-                }
+            let waits = {
+                let state = self.state.lock().expect("the queue lock");
                 if state.closed {
                     return None;
                 }
+                state.waiting.is_empty()
+            };
+            if waits {
+                futures::executor::block_on(changed.changed()).ok()?;
+                continue;
             }
-            let turn = Arc::clone(&self.turn).blocking_lock_owned();
+            let turn = futures::executor::block_on(self.turn())?;
             let mut state = self.state.lock().expect("the queue lock");
             if state.closed {
                 return None;
@@ -467,7 +482,7 @@ impl Queue {
                     if finished.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
                         let mut state = queue.state.lock().expect("the queue lock");
                         let reason = format!("timed out after {seconds} s");
-                        queue.stop(&mut state, &id, &reason);
+                        queue.stop_running(&mut state, &id, &reason);
                     }
                 })
             });
@@ -525,7 +540,7 @@ impl Queue {
                 }
             }
             let _ = save(&self.directory, found);
-            self.changed.notify_all();
+            self.notify();
         }
     }
 }

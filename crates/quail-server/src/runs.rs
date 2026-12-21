@@ -1,7 +1,6 @@
-use std::collections::BTreeMap;
-use std::hash::{BuildHasher, Hasher};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
@@ -9,9 +8,10 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow_flight::CancelStatus;
 use arrow_flight::error::FlightError;
 use datafusion::common::{DataFusionError, Result};
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use quail::Session;
+use tokio::sync::Semaphore;
 use tonic::Status;
 
 use crate::queue::Queue;
@@ -21,6 +21,26 @@ pub(crate) type Rows = BoxStream<'static, Result<RecordBatch, FlightError>>;
 
 const MAX_HELD: usize = 1024;
 const SUBMISSION_WAIT: Duration = Duration::from_secs(1);
+
+static PLANNERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    Arc::new(Semaphore::new((cores / 2).max(1)))
+});
+
+pub(crate) async fn planned<T: Send + 'static>(
+    session: &Arc<Session>,
+    plan: impl FnOnce(&Session) -> Result<T> + Send + 'static,
+) -> Result<T, Status> {
+    let planner = Arc::clone(&PLANNERS).acquire_owned().await;
+    let session = Arc::clone(session);
+    tokio::task::spawn_blocking(move || {
+        let _planner = planner;
+        plan(&session)
+    })
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?
+    .map_err(crate::query_status)
+}
 
 #[derive(Clone, Copy)]
 enum Stop {
@@ -34,31 +54,57 @@ enum Stage {
     Ended,
 }
 
-enum Held {
+enum Ticket {
     Waiting(Statement),
     Ran,
     Cancelled,
 }
 
+struct Held<T>(VecDeque<(u128, T)>);
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+fn key(handle: &[u8]) -> Option<u128> {
+    Some(u128::from_be_bytes(handle.try_into().ok()?))
+}
+
+impl<T> Held<T> {
+    fn hold(&mut self, value: T) -> Vec<u8> {
+        let mut handle = [0; 16];
+        getrandom::fill(&mut handle).expect("random bytes of the system");
+        self.0.push_back((u128::from_be_bytes(handle), value));
+        if self.0.len() > MAX_HELD {
+            self.0.pop_front();
+        }
+        handle.to_vec()
+    }
+
+    fn get_mut(&mut self, handle: &[u8]) -> Option<&mut T> {
+        let key = key(handle)?;
+        let held = self.0.iter_mut().find(|(held, _)| *held == key);
+        held.map(|(_, value)| value)
+    }
+
+    fn remove(&mut self, handle: &[u8]) {
+        let key = key(handle);
+        self.0.retain(|(held, _)| Some(*held) != key);
+    }
+}
+
 #[derive(Default)]
 struct State {
-    num_held: u64,
-    statements: BTreeMap<u64, Statement>,
-    results: BTreeMap<u64, Held>,
-    running: Option<(Option<u64>, Arc<Mutex<Stage>>)>,
+    statements: Held<Statement>,
+    tickets: Held<Ticket>,
+    running: Option<(Option<u128>, Arc<Mutex<Stage>>)>,
+    shutdown: bool,
 }
 
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn hold<T>(num_held: &mut u64, held: &mut BTreeMap<u64, T>, value: T) -> u64 {
-    *num_held += 1;
-    held.insert(*num_held, value);
-    if held.len() > MAX_HELD {
-        held.pop_first();
-    }
-    *num_held
 }
 
 fn stop(session: &Session, stage: &Mutex<Stage>, stop: Stop) -> bool {
@@ -69,6 +115,10 @@ fn stop(session: &Session, stage: &Mutex<Stage>, stop: Stop) -> bool {
         *stage = Stage::Stopped(stop);
     }
     running
+}
+
+fn shutting_down() -> Status {
+    Status::unavailable("the query was stopped: the server is shutting down")
 }
 
 fn empty() -> (SchemaRef, Rows) {
@@ -90,16 +140,14 @@ struct Turn {
     session: Arc<Session>,
     state: Arc<Mutex<State>>,
     stage: Arc<Mutex<Stage>>,
-    _turn: tokio::sync::OwnedMutexGuard<()>,
+    _turn: crate::queue::Turn,
 }
 
 impl Turn {
     fn status(&self, error: DataFusionError) -> Status {
         match *locked(&self.stage) {
             Stage::Stopped(Stop::Cancelled) => Status::cancelled("the query was stopped"),
-            Stage::Stopped(Stop::Shutdown) => {
-                Status::unavailable("the query was stopped: the server is shutting down")
-            }
+            Stage::Stopped(Stop::Shutdown) => shutting_down(),
             _ => crate::query_status(error),
         }
     }
@@ -115,7 +163,7 @@ impl Drop for Turn {
             *stage = Stage::Ended;
         }
         let mut state = locked(&self.state);
-        let ours = |(_, stage): &(Option<u64>, Arc<Mutex<Stage>>)| Arc::ptr_eq(stage, &self.stage);
+        let ours = |(_, stage): &(Option<u128>, Arc<Mutex<Stage>>)| Arc::ptr_eq(stage, &self.stage);
         if state.running.as_ref().is_some_and(ours) {
             state.running = None;
         }
@@ -151,7 +199,6 @@ pub(crate) struct Runs {
     session: Arc<Session>,
     queue: Arc<Queue>,
     state: Arc<Mutex<State>>,
-    salt: u64,
     idle: Duration,
 }
 
@@ -161,34 +208,17 @@ impl Runs {
             session,
             queue,
             state: Arc::default(),
-            salt: std::hash::RandomState::new().build_hasher().finish(),
             idle,
         }
     }
 
-    fn handle(&self, id: u64) -> Vec<u8> {
-        [self.salt.to_be_bytes(), id.to_be_bytes()].concat()
-    }
-
-    fn id(&self, handle: &[u8]) -> Option<u64> {
-        let (salt, id) = handle.split_first_chunk::<8>()?;
-        let id = <[u8; 8]>::try_from(id).ok()?;
-        (*salt == self.salt.to_be_bytes()).then(|| u64::from_be_bytes(id))
-    }
-
     pub(crate) fn prepare(&self, statement: Statement) -> Vec<u8> {
-        let mut state = locked(&self.state);
-        let State {
-            num_held,
-            statements,
-            ..
-        } = &mut *state;
-        self.handle(hold(num_held, statements, statement))
+        locked(&self.state).statements.hold(statement)
     }
 
     pub(crate) fn prepared(&self, handle: &[u8]) -> Result<Statement, Status> {
-        let held = self.id(handle);
-        let held = held.and_then(|id| locked(&self.state).statements.get(&id).cloned());
+        let mut state = locked(&self.state);
+        let held = state.statements.get_mut(handle).map(|held| held.clone());
         held.ok_or_else(|| Status::not_found("the handle names no prepared statement"))
     }
 
@@ -197,28 +227,26 @@ impl Runs {
         handle: &[u8],
         parameters: Option<(SchemaRef, Vec<RecordBatch>)>,
     ) -> Result<(), Status> {
-        let bound = self.prepared(handle)?.bound(parameters);
-        let id = self.id(handle).expect("the handle of a prepared statement");
-        if let Some(held) = locked(&self.state).statements.get_mut(&id) {
-            *held = bound;
-        }
+        let mut state = locked(&self.state);
+        let held = state.statements.get_mut(handle);
+        let held =
+            held.ok_or_else(|| Status::not_found("the handle names no prepared statement"))?;
+        *held = held.clone().bound(parameters);
         Ok(())
     }
 
     pub(crate) fn close(&self, handle: &[u8]) {
-        if let Some(id) = self.id(handle) {
-            locked(&self.state).statements.remove(&id);
-        }
+        locked(&self.state).statements.remove(handle);
     }
 
-    fn running(
-        &self,
-        state: &mut State,
-        id: Option<u64>,
-        turn: tokio::sync::OwnedMutexGuard<()>,
-    ) -> (Turn, Reading) {
+    async fn turn(&self, ticket: Option<u128>) -> Result<(Turn, Reading), Status> {
+        let turn = self.queue.turn().await.ok_or_else(shutting_down)?;
+        let mut state = locked(&self.state);
+        if state.shutdown {
+            return Err(shutting_down());
+        }
         let stage = Arc::new(Mutex::new(Stage::Running));
-        state.running = Some((id, Arc::clone(&stage)));
+        state.running = Some((ticket, Arc::clone(&stage)));
         let turn = Turn {
             session: Arc::clone(&self.session),
             state: Arc::clone(&self.state),
@@ -229,15 +257,14 @@ impl Runs {
             session: Arc::clone(&self.session),
             stage,
         };
-        (turn, reading)
+        Ok((turn, reading))
     }
 
     pub(crate) async fn alone<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Session) -> Result<T> + Send + 'static,
     ) -> Result<T, Status> {
-        let turn = self.queue.turn().await;
-        let (turn, _reading) = self.running(&mut locked(&self.state), None, turn);
+        let (turn, _reading) = self.turn(None).await?;
         let session = Arc::clone(&self.session);
         tokio::task::spawn_blocking(move || {
             let turn = turn;
@@ -248,53 +275,40 @@ impl Runs {
     }
 
     pub(crate) async fn open(&self, statement: Statement) -> Result<(SchemaRef, Vec<u8>), Status> {
-        let (session, planned) = (Arc::clone(&self.session), statement.clone());
-        let schema = tokio::task::spawn_blocking(move || planned.schema(&session))
-            .await
-            .map_err(|error| Status::internal(error.to_string()))?
-            .map_err(crate::query_status)?;
-        let held = match schema {
-            Some(_) => Held::Waiting(statement),
+        let executed = statement.clone();
+        let schema = planned(&self.session, move |session| executed.schema(session, true)).await?;
+        let ticket = match schema {
+            Some(_) => Ticket::Waiting(statement),
             None => {
                 self.alone(move |session| statement.count(session)).await?;
-                Held::Ran
+                Ticket::Ran
             }
         };
-        let mut state = locked(&self.state);
-        let State {
-            num_held, results, ..
-        } = &mut *state;
-        let handle = self.handle(hold(num_held, results, held));
+        let handle = locked(&self.state).tickets.hold(ticket);
         Ok((schema.unwrap_or_else(|| empty().0), handle))
     }
 
     pub(crate) async fn read(&self, handle: &[u8]) -> Result<(SchemaRef, Rows), Status> {
-        let id = self.id(handle);
-        let waiting = |state: &State| match id.and_then(|id| state.results.get(&id)) {
+        let waiting = |state: &mut State| match state.tickets.get_mut(handle) {
             None => Err(Status::not_found(
                 "the ticket names no statement the server holds",
             )),
-            Some(Held::Cancelled) => Err(Status::cancelled("the query was stopped")),
-            Some(Held::Ran) => Ok(None),
-            Some(Held::Waiting(statement)) => Ok(Some(statement.clone())),
+            Some(Ticket::Cancelled) => Err(Status::cancelled("the query was stopped")),
+            Some(Ticket::Ran) => Ok(None),
+            Some(Ticket::Waiting(statement)) => Ok(Some(statement.clone())),
         };
-        if waiting(&locked(&self.state))?.is_none() {
+        if waiting(&mut locked(&self.state))?.is_none() {
             return Ok(empty());
         }
-        let turn = self.queue.turn().await;
-        let (statement, running) = {
-            let mut state = locked(&self.state);
-            let Some(statement) = waiting(&state)? else {
-                return Ok(empty());
-            };
-            (statement, self.running(&mut state, id, turn))
+        let running = self.turn(key(handle)).await?;
+        let Some(statement) = waiting(&mut locked(&self.state))? else {
+            return Ok(empty());
         };
         self.streamed(statement, running).await
     }
 
     pub(crate) async fn stream(&self, statement: Statement) -> Result<(SchemaRef, Rows), Status> {
-        let turn = self.queue.turn().await;
-        let running = self.running(&mut locked(&self.state), None, turn);
+        let running = self.turn(None).await?;
         self.streamed(statement, running).await
     }
 
@@ -344,62 +358,71 @@ impl Runs {
         if self.queue.status(&id).is_none() {
             return Err(Status::not_found(format!("no submission {id}")));
         }
-        let (queue, asked) = (Arc::clone(&self.queue), id.clone());
-        let schema = tokio::task::spawn_blocking(move || {
-            loop {
-                if let (Some(schema), _, _) = queue.rows_after(&asked, 0, SUBMISSION_WAIT)? {
-                    return Ok::<_, String>(schema);
+        let num_rows = |batches: &[RecordBatch]| batches.iter().map(RecordBatch::num_rows).sum();
+        let sent = |batches: Vec<RecordBatch>| futures::stream::iter(batches.into_iter().map(Ok));
+        let mut changed = self.queue.changes();
+        let mut patience = None;
+        let (schema, first, done) = loop {
+            let now = tokio::time::Instant::now();
+            match self.queue.rows_past(&id, 0).map_err(Status::aborted)? {
+                (Some(schema), batches, done)
+                    if done || !batches.is_empty() || patience.is_some_and(|end| now >= end) =>
+                {
+                    break (schema, batches, done);
+                }
+                (Some(_), _, _) => {
+                    let end = *patience.get_or_insert(now + SUBMISSION_WAIT);
+                    let _ = tokio::time::timeout_at(end, changed.changed()).await;
+                }
+                _ => changed.changed().await.map_err(|_| shutting_down())?,
+            }
+        };
+        let read = (Arc::clone(&self.queue), changed, id, num_rows(&first), done);
+        let rest = futures::stream::try_unfold(read, move |read| async move {
+            let (queue, mut changed, id, after, mut done) = read;
+            while !done {
+                let (_, batches, ended) = (queue.rows_past(&id, after))
+                    .map_err(|error| FlightError::Tonic(Box::new(Status::aborted(error))))?;
+                done = ended;
+                if !batches.is_empty() || done {
+                    let after = after + num_rows(&batches);
+                    let read = (queue, changed, id, after, done);
+                    return Ok::<_, FlightError>(Some((sent(batches), read)));
+                }
+                if changed.changed().await.is_err() {
+                    break;
                 }
             }
-        })
-        .await
-        .map_err(|error| Status::internal(error.to_string()))?
-        .map_err(Status::aborted)?;
-        let queue = Arc::clone(&self.queue);
-        let rows = produced(self.idle, move |send| {
-            let mut sent = 0;
-            loop {
-                let (batches, done) = match queue.rows_after(&id, sent, SUBMISSION_WAIT) {
-                    Ok((_, batches, done)) => (batches, done),
-                    Err(error) => {
-                        send(Err(FlightError::ExternalError(error.into())));
-                        return;
-                    }
-                };
-                for batch in batches {
-                    sent += batch.num_rows();
-                    if !send(Ok(batch)) {
-                        return;
-                    }
-                }
-                if done {
-                    return;
-                }
-            }
+            Ok(None)
         });
-        Ok((schema, rows))
+        Ok((schema, sent(first).chain(rest.try_flatten()).boxed()))
     }
 
-    pub(crate) fn cancel(&self, handle: &[u8]) -> CancelStatus {
-        let Some(id) = self.id(handle) else {
-            return CancelStatus::NotCancellable;
-        };
+    pub(crate) fn cancel(&self, handle: &[u8]) -> Result<CancelStatus, Status> {
         let mut state = locked(&self.state);
-        if let Some(held @ Held::Waiting(_)) = state.results.get_mut(&id) {
-            *held = Held::Cancelled;
+        match state.tickets.get_mut(handle) {
+            None => {
+                return Err(Status::not_found(
+                    "the ticket names no statement the server holds",
+                ));
+            }
+            Some(ticket @ Ticket::Waiting(_)) => *ticket = Ticket::Cancelled,
+            Some(_) => {}
         }
-        match &state.running {
+        Ok(match &state.running {
             Some((running, stage))
-                if *running == Some(id) && stop(&self.session, stage, Stop::Cancelled) =>
+                if *running == key(handle) && stop(&self.session, stage, Stop::Cancelled) =>
             {
                 CancelStatus::Cancelling
             }
             _ => CancelStatus::Cancelled,
-        }
+        })
     }
 
     pub(crate) fn stop(&self) {
-        if let Some((_, stage)) = &locked(&self.state).running {
+        let mut state = locked(&self.state);
+        state.shutdown = true;
+        if let Some((_, stage)) = &state.running {
             stop(&self.session, stage, Stop::Shutdown);
         }
     }

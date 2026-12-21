@@ -7,9 +7,10 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{Constraint, Constraints, DataFusionError, Result};
+use datafusion::common::{Constraint, Constraints, DataFusionError, Result, not_impl_err};
 use datafusion::datasource::TableType;
 use datafusion::execution::SessionState;
+use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{Expr, LogicalPlan, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use std::collections::{BTreeMap, HashMap};
@@ -24,6 +25,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::EngineConfig;
 use crate::planning::{PlannedRegion, Planner, ScanInputs, Settings, TableRows, outcome_json};
+use crate::uploaded::UploadedTable;
 use crate::workers::Workers;
 
 pub struct EngineRegion<'a> {
@@ -1258,11 +1260,12 @@ fn planning_tables(
                 _ => None,
             })
             .collect();
+        let identity = scanned.versioned(table.identity());
         let (schema, batches) = scanned.rows_with_keys(names, &positions)?;
         tables.insert(
             name,
             TableRows {
-                identity: Some(table.identity().to_string()),
+                identity: (scanned.versioned(table.identity()) == identity).then_some(identity),
                 schema,
                 batches,
             },
@@ -1299,7 +1302,7 @@ fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option
                     let ordered = scanned
                         .id_column()
                         .is_some_and(|key| input.schema().as_arrow().index_of(key).is_ok());
-                    ordered.then(|| table.identity().to_string())
+                    ordered.then(|| scanned.versioned(table.identity()))
                 });
             }
             LogicalPlan::SubqueryAlias(_) => {}
@@ -1378,6 +1381,40 @@ impl ScannedTable {
         }
     }
 
+    pub(crate) fn replace_rows(
+        &self,
+        schema: &SchemaRef,
+        id_column: Option<&str>,
+        batches: &[RecordBatch],
+    ) -> Result<bool> {
+        let same = self.schema.fields() == schema.fields() && self.id_column() == id_column;
+        match self.uploaded() {
+            Some(uploaded) if same => uploaded.replace(batches.to_vec()).map(|()| true),
+            _ => Ok(false),
+        }
+    }
+
+    fn uploaded(&self) -> Option<&UploadedTable> {
+        self.inner.downcast_ref::<UploadedTable>()
+    }
+
+    async fn scanned(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.inner.scan(state, projection, filters, limit).await
+    }
+
+    fn versioned(&self, identity: &str) -> String {
+        match self.uploaded().map_or(0, UploadedTable::version) {
+            0 => identity.to_string(),
+            version => format!("{identity}@{version}"),
+        }
+    }
+
     fn id_column(&self) -> Option<&str> {
         self.constraints
             .iter()
@@ -1422,10 +1459,8 @@ impl ScannedTable {
             .map(|column| self.schema.index_of(column))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let read = async {
-            let plan = self
-                .inner
-                .scan(&self.state, Some(&projection), &[], None)
-                .await?;
+            let plan = self.scanned(&self.state, Some(&projection), &[], None);
+            let plan = plan.await?;
             let context = self.state.task_ctx();
             let mut batches = Vec::new();
             let num_partitions = plan.properties().output_partitioning().partition_count();
@@ -1473,6 +1508,18 @@ impl TableProvider for ScannedTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.inner.scan(state, projection, filters, limit).await
+        self.scanned(state, projection, filters, limit).await
+    }
+
+    async fn insert_into(
+        &self,
+        state: &dyn Session,
+        input: Arc<dyn ExecutionPlan>,
+        insert_op: InsertOp,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        match self.uploaded() {
+            Some(uploaded) => uploaded.insert_into(state, input, insert_op).await,
+            None => not_impl_err!("the table takes no INSERT"),
+        }
     }
 }

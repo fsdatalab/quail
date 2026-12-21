@@ -4,6 +4,7 @@ import concurrent.futures
 import contextlib
 import json
 import os
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -46,15 +47,17 @@ pytestmark = pytest.mark.skipif(
 
 
 class _Client(flight.FlightClient):
-    """A Flight client that remembers the address it called."""
+    """A Flight client that remembers the address it called and the server's process."""
 
     def __init__(self, endpoint, **options):
         super().__init__(endpoint, **options)
         self.endpoint = endpoint
+        self.server = None
 
 
 @contextlib.contextmanager
-def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=None):
+def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=None,
+            options=()):
     """A Flight client of a server on `data` whose workers answer from an oracle.
 
     Args:
@@ -65,8 +68,9 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
         certificate: A folder to write a certificate in; the server then
             serves over TLS, and the client trusts ``cert.pem`` there.
         idle: Seconds the server waits for a client to read a batch.
+        options: More options of the server's command line.
     """
-    patience = [] if idle is None else ["--idle-timeout", str(idle)]
+    patience = [*options] if idle is None else ["--idle-timeout", str(idle), *options]
     encrypted = []
     if certificate is not None:
         subprocess.run(
@@ -93,6 +97,7 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
         client = _Client(f"grpc://127.0.0.1:{port}") if not encrypted else _Client(
             f"grpc+tls://127.0.0.1:{port}",
             tls_root_certs=(Path(certificate) / "cert.pem").read_bytes())
+        client.server = server
         deadline = time.monotonic() + 60
         while True:
             try:
@@ -379,8 +384,9 @@ def test_an_adbc_client_binds_parameters_and_runs_statements_without_rows(tmp_pa
         assert cursor.execute(longer, (21, "it's")).fetchall() == [("r4",), ("r5",)]
         assert cursor.execute("SELECT ? AS a, ? AS b", (None, 1.5)).fetchall() == [
             (None, 1.5)]
-        with pytest.raises(dbapi.Error, match="not provided a value"):
-            cursor.execute("SELECT r.id FROM reviews r WHERE r.id = ?").fetchall()
+        # a statement fails at execute when it has no value for a parameter
+        with pytest.raises(dbapi.ProgrammingError, match="takes 1 parameters, and 0"):
+            cursor.execute("SELECT r.id FROM reviews r WHERE r.id = ?")
         # a statement that returns no rows runs at execute, with no fetch
         cursor.execute("CREATE VIEW ends AS SELECT * FROM reviews WHERE id > 'r3'")
         cursor.executemany("CREATE VIEW starts AS SELECT * FROM reviews WHERE id < ?",
@@ -470,10 +476,18 @@ def test_a_ticket_or_a_handle_the_server_did_not_make_names_no_statement(tmp_pat
         asked = _command("CommandPreparedStatementQuery", _field(1, b"\x00" * 16))
         with pytest.raises(pa.ArrowKeyError, match="names no prepared statement"):
             client.get_flight_info(asked)
-        info = flight.FlightInfo(
-            pa.schema([]), asked, [flight.FlightEndpoint(forged, [])])
+        # Flight answers NOT_FOUND to a cancel of a query the server does not know
+        unknown = _message("TicketStatementQuery", _field(1, b"\x00" * 16))
+        for ticket in (forged, unknown):
+            info = flight.FlightInfo(
+                pa.schema([]), asked, [flight.FlightEndpoint(ticket, [])])
+            with pytest.raises(pa.ArrowKeyError, match="names no statement"):
+                list(client.do_action(
+                    flight.Action("CancelFlightInfo", _field(1, info.serialize()))))
+        # a ticket of the metadata is a query no client cancels: NOT_CANCELLABLE
+        tables = client.get_flight_info(_command("CommandGetTableTypes"))
         answer, = client.do_action(
-            flight.Action("CancelFlightInfo", _field(1, info.serialize())))
+            flight.Action("CancelFlightInfo", _field(1, tables.serialize())))
         assert answer.body.to_pybytes() == b"\x08\x03"
         assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
 
@@ -499,10 +513,12 @@ def test_a_statement_that_changes_rows_runs_once_and_counts_them(tmp_path):
         assert len(copied.read_text().splitlines()) == 6
         cursor.execute("PREPARE later AS SELECT a FROM made WHERE a > $1 ORDER BY a")
         assert cursor.execute("EXECUTE later(3)").fetchall() == [(4,), (5,)]
-        # a query bound to many rows returns the rows of each
+        # a query bound to many rows returns the rows of each, a NULL too
         chosen = cursor.execute(
             "SELECT b FROM made WHERE a = ?", pa.table({"a": [5, 1]}))
         assert chosen.fetchall() == [("v",), ("x",)]
+        echoed = cursor.execute("SELECT ? AS a", pa.table({"a": [1, None, 3]}))
+        assert echoed.fetchall() == [(1,), (None,), (3,)]
 
 
 def test_a_bound_value_keeps_its_type_and_fills_each_parameter(tmp_path):
@@ -724,3 +740,295 @@ def test_a_stopped_submission_keeps_its_answers_after_a_restart(tmp_path):
     with serving(tmp_path) as client:
         found = _act(client, "answers", {"id": "stopped"})
     assert found["next"] == status["num_answers"]
+
+
+def _cancel(client, info) -> bytes:
+    answer, = client.do_action(
+        flight.Action("CancelFlightInfo", _field(1, info.serialize())))
+    return answer.body.to_pybytes()
+
+
+def _statement(sql: str) -> flight.FlightDescriptor:
+    return _command("CommandStatementQuery", _field(1, sql.encode()))
+
+
+def _metadata(client, asked) -> pa.Table:
+    return client.do_get(client.get_flight_info(asked).endpoints[0].ticket).read_all()
+
+
+def test_a_statement_nested_too_deep_gets_an_error_and_the_server_runs_on(tmp_path):
+    deep = {
+        "operators": "SELECT " + "+".join(["1"] * 60_000) + " AS a",
+        "terms": "SELECT count(*) FROM reviews WHERE " + " OR ".join(
+            f"id = 'x{number}'" for number in range(40_000)),
+        "queries": "WITH c0 AS (SELECT id FROM reviews)" + "".join(
+            f", c{number} AS (SELECT id FROM c{number - 1})"
+            for number in range(1, 2_500)) + " SELECT count(*) FROM c2499",
+        "tables": "SELECT count(*) FROM " + ", ".join(
+            f"reviews t{number}" for number in range(2_000)),
+        "parentheses": "SELECT " + "(" * 200 + "1" + ")" * 200,
+    }
+    with serving(tmp_path) as client:
+        for sql in deep.values():
+            with pytest.raises(pa.ArrowInvalid, match="(?i)more than|recursion"):
+                client.get_flight_info(_statement(sql))
+        # a statement at the limit plans and runs: 1,990 terms, and a list of any length
+        chain = "SELECT " + "+".join(["1"] * 1990) + " AS a"
+        assert _rows(client, chain) == {"a": [1990]}
+        listed = ", ".join(f"'r{number}'" for number in range(20_000))
+        counted = f"SELECT count(*) AS n FROM reviews WHERE id IN ({listed})"
+        assert _rows(client, counted) == {"n": [6]}
+        with pytest.raises(pa.ArrowInvalid, match="--max-statement-bytes"):
+            client.get_flight_info(_statement("SELECT '" + "x" * (1 << 20) + "'"))
+    with serving(tmp_path, options=["--max-statement-bytes", "64"]) as client:
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+        with pytest.raises(pa.ArrowInvalid, match="takes 64 at most"):
+            _rows(client, "SELECT count(*) AS n FROM reviews "
+                          "WHERE id NOT IN ('r7', 'r8', 'r9')")
+
+
+def test_a_delete_or_an_update_changes_only_the_rows_its_where_keeps(tmp_path):
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.execute("CREATE TABLE made (id BIGINT, body TEXT)")
+        cursor.execute("INSERT INTO made VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')")
+
+        def held() -> list:
+            return cursor.execute("SELECT id, body FROM made ORDER BY id").fetchall()
+
+        def changed(sql, values=None) -> int:
+            cursor.executemany(sql, [values] if values is not None else [()])
+            return cursor.rowcount
+
+        assert changed("DELETE FROM made WHERE id = 4") == 1
+        assert changed("UPDATE made SET body = 'B' WHERE id = ?", (2,)) == 1
+        # a predicate that is false or NULL for every row changes none
+        for where, values in (("1 = 0", None), ("NULL", None), ("id = ?", (None,))):
+            assert changed(f"DELETE FROM made WHERE {where}", values) == 0
+            assert changed(f"UPDATE made SET body = 'x' WHERE {where}", values) == 0
+        # DataFusion drops a predicate it plans as a join or a model region
+        for where in ("id IN (SELECT 2)",
+                      "EXISTS (SELECT 1 FROM reviews r WHERE r.id = body)",
+                      "AI_FILTER(PROMPT('q1: {0}', body))"):
+            for sql in (f"DELETE FROM made WHERE {where}",
+                        f"UPDATE made SET body = 'x' WHERE {where}"):
+                with pytest.raises(dbapi.ProgrammingError, match="tests the columns"):
+                    cursor.execute(sql)
+        # DataFusion changes the rows when it plans the statement
+        with pytest.raises(dbapi.ProgrammingError, match="explains no DELETE"):
+            cursor.execute("EXPLAIN DELETE FROM made WHERE id = 1").fetchall()
+        assert held() == [(1, "a"), (2, "B"), (3, "c")]
+        assert changed("DELETE FROM made") == 3
+
+
+def test_an_upload_keeps_its_table_for_views_inserts_and_appends(tmp_path):
+    more = pa.table({"id": ["r6", "r7"], "body": ["review 6", "review 7"]})
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor,
+          concurrent.futures.ThreadPoolExecutor() as pool):
+        def count(name) -> int:
+            return cursor.execute(f"SELECT count(*) FROM {name}").fetchall()[0][0]
+
+        cursor.execute("CREATE VIEW seen AS SELECT * FROM reviews")
+        cursor.execute("PREPARE counted AS SELECT count(*) FROM reviews")
+        assert cursor.adbc_ingest("reviews", more, mode="append") == 2
+        cursor.execute("INSERT INTO reviews VALUES ('r8', 'review 8')")
+        assert (count("reviews"), count("seen")) == (9, 9)
+        assert cursor.execute("EXECUTE counted").fetchall() == [(9,)]
+        # the new rows reach the model, and the id column stays the primary key
+        kept = cursor.execute(QUERY).fetch_arrow_table().to_pydict()
+        assert kept == {"r.id": ["r0", "r2", "r4", "r6", "r8"]}
+        # a replace with the same columns swaps the rows of the same table
+        assert cursor.adbc_ingest("reviews", more, mode="replace") == 2
+        assert (count("reviews"), count("seen")) == (2, 2)
+        kept = cursor.execute(QUERY).fetch_arrow_table().to_pydict()
+        assert kept == {"r.id": ["r6"]}
+        # a replace with other columns makes a new table, as DROP and CREATE do
+        cursor.adbc_ingest("reviews", pa.table({"n": [1, 2, 3]}), mode="replace")
+        assert (count("reviews"), count("seen")) == (3, 2)
+        # an append casts its rows to the column types of a table SQL made
+        cursor.execute("CREATE TABLE notes (id BIGINT, note TEXT)")
+        for kind in (pa.string(), pa.large_string(), pa.string_view()):
+            sent = pa.table({"id": pa.array([1], pa.int32()),
+                             "note": pa.array(["x"], kind)})
+            assert cursor.adbc_ingest("notes", sent, mode="append") == 1
+        with pytest.raises(dbapi.ProgrammingError, match="is a view"):
+            cursor.adbc_ingest("seen", more, mode="append")
+        assert count("seen") == 2
+
+        def insert(number):
+            with _adbc(client) as other, other.cursor() as inserting:
+                inserting.execute(f"INSERT INTO notes VALUES ({number}, 'i')")
+
+        def append(number):
+            sent = pa.table({"id": [number], "note": ["a"]})
+            with _adbc(client) as other, other.cursor() as appending:
+                appending.adbc_ingest("notes", sent, mode="append")
+
+        writes = [pool.submit(insert if number % 2 else append, number)
+                  for number in range(40)]
+        for write in writes:
+            write.result()
+        assert count("notes") == 43
+
+
+def test_a_result_schema_is_the_schema_of_the_rows(tmp_path):
+    shapes = ["SELECT i FROM n UNION ALL SELECT b FROM n",
+              "SELECT 1 AS a UNION ALL SELECT 2.5",
+              "SELECT NULL AS a UNION ALL SELECT 1",
+              "SELECT CASE WHEN i = 1 THEN i ELSE 2.5 END AS a FROM n",
+              "SELECT (SELECT max(i) FROM n WHERE i = 99) AS a"]
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.execute("CREATE TABLE n (i INT NOT NULL, b BIGINT)")
+        cursor.execute("INSERT INTO n VALUES (1, 10000000000)")
+        for sql in shapes:
+            info = client.get_flight_info(_statement(sql))
+            read = client.do_get(info.endpoints[0].ticket).read_all()
+            described = client.get_schema(_statement(sql)).schema
+            assert read.schema == info.schema == described
+            assert read.num_rows == cursor.execute(sql).fetch_arrow_table().num_rows > 0
+        # a query with no columns returns its rows
+        assert client.do_get(flight.Ticket(b"SELECT FROM n")).read_all().num_rows == 1
+
+
+def test_a_client_reads_a_dictionary_a_large_list_and_the_columns_of_a_text_table(
+        tmp_path):
+    parts = pa.array([["x"], [], ["y", "z"]], pa.large_list(pa.string()))
+    kinds = pa.table({"kind": pa.array(["a", "b", "a"]).dictionary_encode(),
+                      "parts": parts})
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.adbc_ingest("kinds", kinds, mode="create")
+        read = cursor.execute("SELECT * FROM kinds").fetch_arrow_table()
+        assert read.schema.types == [pa.string(), pa.list_(pa.string())]
+        assert read.rename_columns(kinds.schema.names).to_pydict() == kinds.to_pydict()
+        # a JDBC driver reads the columns of every table from GetTables
+        cursor.execute("CREATE TABLE notes (id BIGINT, note TEXT)")
+        asked = _command("CommandGetTables", b"\x28\x01")
+        tables = _metadata(client, asked).to_pydict()
+        columns = {name: pa.ipc.read_schema(pa.py_buffer(schema)).types for name, schema
+                   in zip(tables["table_name"], tables["table_schema"])}
+        assert columns["notes"] == [pa.int64(), pa.string()]
+        assert columns["kinds"] == read.schema.types
+
+
+def test_the_server_names_what_it_supports_to_a_jdbc_driver(tmp_path):
+    with serving(tmp_path) as client:
+        asked = _command("CommandGetSqlInfo")
+        infos = _metadata(client, asked)
+        held = dict(zip(infos["info_name"].to_pylist(), infos["value"].to_pylist()))
+        # each value the Arrow JDBC driver reads: 0 to 11, 500 to 576
+        assert set(held) >= {*range(0, 6), *range(8, 12), *range(500, 577)}
+        transactions, statement_bytes, batches, ingest = (
+            held[563], held[557], held[572], held[10])
+        assert (transactions, statement_bytes, batches, ingest) == (
+            False, 1 << 20, True, True)
+
+
+def test_a_cancel_or_a_client_that_leaves_stops_an_explain(tmp_path):
+    # the input of the model region counts 30 billion rows before its first row
+    slow = ("SELECT r.id FROM (SELECT r.id, r.body FROM reviews r, "
+            "(SELECT count(*) AS c FROM generate_series(1, 30000000000)) g "
+            "WHERE g.c > 0) r WHERE AI_FILTER(PROMPT('q1: {0}', r.body))")
+    with serving(tmp_path) as client, concurrent.futures.ThreadPoolExecutor() as pool:
+        explained = client.get_flight_info(_statement(f"EXPLAIN {slow}"))
+        ticket = explained.endpoints[0].ticket
+        reading = pool.submit(lambda: client.do_get(ticket).to_reader().read_all())
+        time.sleep(0.5)
+        began = time.monotonic()
+        assert _cancel(client, explained) == b"\x08\x02"
+        with pytest.raises(pa.ArrowCancelled, match="stopped"):
+            reading.result()
+        # the explain action stops when its client leaves
+        left = (flight.FlightTimedOutError, flight.FlightCancelledError)
+        with pytest.raises(left):
+            list(client.do_action(
+                flight.Action("explain", json.dumps({"sql": slow}).encode()),
+                flight.FlightCallOptions(timeout=0.5)))
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+        assert time.monotonic() - began < 3
+
+
+def test_a_server_told_to_stop_starts_no_waiting_statement_and_exits(tmp_path):
+    slow = "SELECT count(*) FROM generate_series(1, 100000000000)"
+    with serving(tmp_path) as client, concurrent.futures.ThreadPoolExecutor() as pool:
+        running = pool.submit(_rows, client, slow)
+        time.sleep(0.3)
+        waiting = pool.submit(_rows, client, "CREATE TABLE late AS SELECT 1 AS a")
+        _act(client, "submit", {"sql": QUERY, "id": "queued"})
+        time.sleep(0.3)
+        began = time.monotonic()
+        client.server.send_signal(signal.SIGTERM)
+        for stopped in (running, waiting):
+            with pytest.raises((pa.ArrowException, OSError), match="shutting down"):
+                stopped.result()
+        client.server.wait(timeout=10)
+        assert time.monotonic() - began < 3
+    with serving(tmp_path) as client:
+        assert _act(client, "status", "queued")["state"] == "failed"
+
+
+def test_an_abandoned_read_of_a_queued_submission_holds_no_thread(tmp_path):
+    slow = "SELECT count(*) FROM generate_series(1, 100000000000)"
+
+    def threads(client) -> int:
+        status = Path(f"/proc/{client.server.pid}/status").read_text()
+        return int(status.split("Threads:")[1].split()[0])
+
+    with serving(tmp_path) as client, concurrent.futures.ThreadPoolExecutor() as pool:
+        holding = client.get_flight_info(_statement(slow))
+        held = pool.submit(
+            lambda: client.do_get(holding.endpoints[0].ticket).to_reader().read_all())
+        time.sleep(0.3)
+        _act(client, "submit", {"sql": "SELECT 1 AS a", "id": "queued"})
+        before = threads(client)
+        ticket = flight.Ticket(b'{"query_id": "queued", "stream": true}')
+        left = (flight.FlightTimedOutError, flight.FlightCancelledError)
+        for _ in range(60):
+            with pytest.raises(left):
+                client.do_get(ticket, flight.FlightCallOptions(timeout=0.02)).read_all()
+        assert threads(client) - before < 8
+        assert _cancel(client, holding) == b"\x08\x02"
+        with pytest.raises(pa.ArrowCancelled):
+            held.result()
+        assert _rows(client, '{"query_id": "queued", "stream": true}') == {"a": [1]}
+
+
+def test_a_handle_is_random_and_the_server_keeps_the_last_1024(tmp_path):
+    def prepare(sql) -> bytes:
+        body = _message("ActionCreatePreparedStatementRequest", _field(1, sql.encode()))
+        answer, = client.do_action(flight.Action("CreatePreparedStatement", body))
+        # the result's first field: a tag, the length 16, and the handle
+        result = answer.body.to_pybytes().split(b"Result", 1)[1]
+        return result.split(b"\x0a\x10", 1)[1][:16]
+
+    def info(handle):
+        return client.get_flight_info(
+            _command("CommandPreparedStatementQuery", _field(1, handle)))
+
+    with serving(tmp_path) as client:
+        first, second = prepare("SELECT 1 AS a"), prepare("SELECT 2 AS a")
+        assert info(first).schema.names == ["a"]
+        # no client finds the handle of another by counting from its handle
+        for byte in (7, 15):
+            near = bytearray(second)
+            near[byte] = (near[byte] - 1) % 256
+            if bytes(near) != first:
+                with pytest.raises(pa.ArrowKeyError, match="names no prepared"):
+                    info(bytes(near))
+        assert sum(one != other for one, other in zip(first, second)) > 4
+        for _ in range(1024):
+            last = prepare("SELECT 3 AS a")
+        with pytest.raises(pa.ArrowKeyError, match="names no prepared"):
+            info(first)
+        assert info(last).schema.names == ["a"]
+
+
+def test_a_server_refuses_an_idle_timeout_that_is_not_positive(tmp_path):
+    started = subprocess.run(
+        [str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
+         "--data", str(tmp_path), "--idle-timeout", "0"],
+        capture_output=True, text=True, timeout=60)
+    assert started.returncode != 0
+    assert "--idle-timeout takes a positive number of seconds" in started.stderr

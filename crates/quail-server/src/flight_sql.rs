@@ -1,15 +1,17 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::error::FlightError;
-use arrow_flight::sql::metadata::{SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder};
+use arrow_flight::sql::metadata::{
+    SqlInfoData, SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder,
+};
 use arrow_flight::sql::{
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
     ActionCreatePreparedStatementResult, Any, Command, Nullable, ProstMessageExt, Searchable,
-    SqlInfo, SqlSupportedTransaction, TicketStatementQuery, XdbcDataType,
+    SqlInfo, SqlSupportedCaseSensitivity, TicketStatementQuery, XdbcDataType,
 };
 use arrow_flight::{IpcMessage, SchemaAsIpc};
 use datafusion::common::{DataFusionError, Result, TableReference, plan_datafusion_err};
@@ -17,7 +19,7 @@ use datafusion::logical_expr::TableType;
 use prost::Message;
 use quail::Session;
 
-use crate::statement::Statement;
+use crate::statement::{Statement, plain_schema};
 use crate::uploads::id_column;
 
 pub(crate) const DIALECT_HEADER: &str = "x-quail-dialect";
@@ -37,8 +39,9 @@ pub(crate) fn ticket(handle: Vec<u8>) -> Vec<u8> {
     ticket.as_any().encode_to_vec()
 }
 
-pub(crate) fn schema_message(schema: &SchemaRef) -> Result<Vec<u8>> {
-    let IpcMessage(message) = SchemaAsIpc::new(schema, &IpcWriteOptions::default()).try_into()?;
+pub(crate) fn schema_message(schema: &Schema) -> Result<Vec<u8>> {
+    let schema = plain_schema(schema);
+    let IpcMessage(message) = SchemaAsIpc::new(&schema, &IpcWriteOptions::default()).try_into()?;
     Ok(message.to_vec())
 }
 
@@ -49,20 +52,24 @@ fn asked<T: ProstMessageExt>(body: &[u8]) -> Result<T> {
         .ok_or_else(|| plan_datafusion_err!("the action's body is no such request"))
 }
 
+pub(crate) fn prepare(body: &[u8]) -> Result<String> {
+    let asked: ActionCreatePreparedStatementRequest = asked(body)?;
+    Ok(asked.query)
+}
+
 pub(crate) fn prepared(
     session: &Session,
-    body: &[u8],
+    query: &str,
     dialect: &str,
     hold: impl FnOnce(Statement) -> Vec<u8>,
 ) -> Result<Vec<u8>> {
-    let asked: ActionCreatePreparedStatementRequest = asked(body)?;
-    let (statement, parameters) = Statement::prepared(session, &asked.query, dialect)?;
-    let rows = statement.schema(session)?;
+    let (statement, parameters) = Statement::prepared(session, query, dialect)?;
+    let rows = statement.schema(session, false)?;
     let rows = rows.unwrap_or_else(|| Arc::new(Schema::empty()));
     let found = ActionCreatePreparedStatementResult {
         prepared_statement_handle: hold(statement).into(),
         dataset_schema: schema_message(&rows)?.into(),
-        parameter_schema: schema_message(&Arc::new(parameters))?.into(),
+        parameter_schema: schema_message(&parameters)?.into(),
     };
     Ok(found.as_any().encode_to_vec())
 }
@@ -166,26 +173,153 @@ const PRIMARY_KEYS: [(&str, DataType, bool); 6] = [
     ("key_sequence", DataType::Int32, false),
 ];
 
-fn server_info() -> Result<arrow_flight::sql::metadata::SqlInfoData> {
+const NUMERIC_FUNCTIONS: [&str; 12] = [
+    "abs", "ceil", "exp", "floor", "ln", "log", "pi", "power", "random", "round", "sqrt", "trunc",
+];
+const STRING_FUNCTIONS: [&str; 12] = [
+    "concat",
+    "length",
+    "lower",
+    "ltrim",
+    "regexp_replace",
+    "replace",
+    "rtrim",
+    "split_part",
+    "strpos",
+    "substr",
+    "trim",
+    "upper",
+];
+const SYSTEM_FUNCTIONS: [&str; 4] = ["arrow_typeof", "coalesce", "nullif", "version"];
+const DATETIME_FUNCTIONS: [&str; 6] = [
+    "current_date",
+    "date_part",
+    "date_trunc",
+    "now",
+    "to_date",
+    "to_timestamp",
+];
+
+fn server_info(session: &Session, max_statement_bytes: usize) -> Result<SqlInfoData> {
+    use SqlInfo::*;
+
+    let held = |names: &[&str]| -> Vec<String> {
+        let names = names.iter().filter(|name| session.has_function(name));
+        names.map(|name| name.to_string()).collect()
+    };
     let mut infos = SqlInfoDataBuilder::new();
-    infos.append(SqlInfo::FlightSqlServerName, "Quail Server");
-    infos.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
-    infos.append(SqlInfo::FlightSqlServerArrowVersion, "1.3");
-    infos.append(SqlInfo::FlightSqlServerReadOnly, false);
-    infos.append(SqlInfo::FlightSqlServerSql, true);
-    infos.append(SqlInfo::FlightSqlServerSubstrait, false);
-    infos.append(
-        SqlInfo::FlightSqlServerTransaction,
-        SqlSupportedTransaction::None as i32,
-    );
-    infos.append(SqlInfo::FlightSqlServerCancel, true);
-    infos.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
+    infos.append(FlightSqlServerName, "Quail Server");
+    infos.append(FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
+    infos.append(FlightSqlServerArrowVersion, "1.3");
+    infos.append(SqlIdentifierQuoteChar, "\"");
+    infos.append(SqlSearchStringEscape, "\\");
+    infos.append(SqlExtraNameCharacters, "");
+    infos.append(SqlSchemaTerm, "schema");
+    infos.append(SqlProcedureTerm, "procedure");
+    infos.append(SqlCatalogTerm, "catalog");
+    infos.append(SqlKeywords, Vec::<String>::new());
+    infos.append(SqlNumericFunctions, held(&NUMERIC_FUNCTIONS));
+    infos.append(SqlStringFunctions, held(&STRING_FUNCTIONS));
+    infos.append(SqlSystemFunctions, held(&SYSTEM_FUNCTIONS));
+    infos.append(SqlDatetimeFunctions, held(&DATETIME_FUNCTIONS));
+    infos.append(SqlSupportsConvert, HashMap::<i32, Vec<i32>>::new());
+    for (info, held) in [
+        (FlightSqlServerReadOnly, false),
+        (FlightSqlServerSql, true),
+        (FlightSqlServerSubstrait, false),
+        (FlightSqlServerCancel, true),
+        (FlightSqlServerBulkIngestion, true),
+        (FlightSqlServerIngestTransactionsSupported, false),
+        (SqlDdlCatalog, false),
+        (SqlDdlSchema, true),
+        (SqlDdlTable, true),
+        (SqlAllTablesAreSelectable, true),
+        (SqlSupportsColumnAliasing, true),
+        (SqlNullPlusNullIsNull, true),
+        (SqlSupportsTableCorrelationNames, true),
+        (SqlSupportsDifferentTableCorrelationNames, false),
+        (SqlSupportsExpressionsInOrderBy, true),
+        (SqlSupportsOrderByUnrelated, true),
+        (SqlSupportsLikeEscapeClause, true),
+        (SqlSupportsNonNullableColumns, true),
+        (SqlSupportsIntegrityEnhancementFacility, false),
+        (SqlCatalogAtStart, true),
+        (SqlSelectForUpdateSupported, false),
+        (SqlStoredProceduresSupported, false),
+        (SqlCorrelatedSubqueriesSupported, true),
+        (SqlMaxRowSizeIncludesBlobs, true),
+        (SqlTransactionsSupported, false),
+        (SqlDataDefinitionCausesTransactionCommit, false),
+        (SqlDataDefinitionsInTransactionsIgnored, false),
+        (SqlBatchUpdatesSupported, true),
+        (SqlSavepointsSupported, false),
+        (SqlNamedParametersSupported, false),
+        (SqlLocatorsUpdateCopy, false),
+        (SqlStoredFunctionsUsingCallSyntaxSupported, false),
+    ] {
+        infos.append(info, held);
+    }
+    let lowercase = SqlSupportedCaseSensitivity::SqlCaseSensitivityLowercase as i32;
+    let unknown = SqlSupportedCaseSensitivity::SqlCaseSensitivityUnknown as i32;
+    for (info, held) in [
+        (FlightSqlServerTransaction, 0),
+        (FlightSqlServerStatementTimeout, 0),
+        (FlightSqlServerTransactionTimeout, 0),
+        (SqlIdentifierCase, lowercase),
+        (SqlQuotedIdentifierCase, unknown),
+        (
+            SqlNullOrdering,
+            arrow_flight::sql::SqlNullOrdering::SqlNullsSortedHigh as i32,
+        ),
+        (SqlSupportedGroupBy, 0b11),
+        (SqlSupportedGrammar, 0b11),
+        (SqlAnsi92SupportedLevel, 0b1),
+        (SqlOuterJoinsSupportLevel, 0b110),
+        (SqlSchemasSupportedActions, 0),
+        (SqlCatalogsSupportedActions, 0),
+        (SqlSupportedPositionedCommands, 0),
+        (SqlSupportedSubqueries, 0b111),
+        (SqlSupportedUnions, 0b11),
+        (SqlSupportedTransactionsIsolationLevels, 0b1),
+        (SqlSupportedResultSetTypes, 0b10),
+        (SqlSupportedConcurrenciesForResultSetUnspecified, 0),
+        (SqlSupportedConcurrenciesForResultSetForwardOnly, 0b10),
+        (SqlSupportedConcurrenciesForResultSetScrollSensitive, 0),
+        (SqlSupportedConcurrenciesForResultSetScrollInsensitive, 0),
+    ] {
+        infos.append(info, held);
+    }
+    for (info, held) in [
+        (SqlMaxStatementLength, max_statement_bytes as i64),
+        (SqlDefaultTransactionIsolation, 0),
+        (SqlMaxBinaryLiteralLength, 0),
+        (SqlMaxCharLiteralLength, 0),
+        (SqlMaxColumnNameLength, 0),
+        (SqlMaxColumnsInGroupBy, 0),
+        (SqlMaxColumnsInIndex, 0),
+        (SqlMaxColumnsInOrderBy, 0),
+        (SqlMaxColumnsInSelect, 0),
+        (SqlMaxColumnsInTable, 0),
+        (SqlMaxConnections, 0),
+        (SqlMaxCursorNameLength, 0),
+        (SqlMaxIndexLength, 0),
+        (SqlDbSchemaNameLength, 0),
+        (SqlMaxProcedureNameLength, 0),
+        (SqlMaxCatalogNameLength, 0),
+        (SqlMaxRowSize, 0),
+        (SqlMaxStatements, 0),
+        (SqlMaxTableNameLength, 0),
+        (SqlMaxTablesInSelect, 0),
+        (SqlMaxUsernameLength, 0),
+    ] {
+        infos.append(info, held);
+    }
     infos.build().map_err(external)
 }
 
 pub(crate) fn metadata_schema(command: Command) -> Result<Option<SchemaRef>> {
     Ok(Some(match command {
-        Command::CommandGetSqlInfo(asked) => asked.into_builder(&server_info()?).schema(),
+        Command::CommandGetSqlInfo(_) => Arc::new(SqlInfoDataBuilder::schema().clone()),
         Command::CommandGetXdbcTypeInfo(asked) => asked.into_builder(&type_info()?).schema(),
         Command::CommandGetTableTypes(asked) => asked.into_builder().schema(),
         Command::CommandGetCatalogs(asked) => asked.into_builder().schema(),
@@ -199,13 +333,18 @@ pub(crate) fn metadata_schema(command: Command) -> Result<Option<SchemaRef>> {
     }))
 }
 
-pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<RecordBatch>> {
+pub(crate) fn metadata(
+    session: &Session,
+    command: Command,
+    max_statement_bytes: usize,
+) -> Result<Option<RecordBatch>> {
     let wanted = |part: &Option<String>, found: Option<&str>| {
         part.as_deref().is_none_or(|part| Some(part) == found)
     };
     let batch = match command {
         Command::CommandGetSqlInfo(asked) => {
-            (asked.into_builder(&server_info()?).build()).map_err(external)?
+            let infos = server_info(session, max_statement_bytes)?;
+            (asked.into_builder(&infos).build()).map_err(external)?
         }
         Command::CommandGetXdbcTypeInfo(asked) => {
             (asked.into_builder(&type_info()?).build()).map_err(external)?
@@ -248,7 +387,7 @@ pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<Rec
                 }
                 let columns = match with_columns {
                     true => match session.table(table) {
-                        Ok(Some(held)) => held.schema(),
+                        Ok(Some(held)) => plain_schema(&held.schema()),
                         _ => continue,
                     },
                     false => Arc::clone(&empty),

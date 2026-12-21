@@ -417,7 +417,7 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let schema = py
-            .detach(|| self.session.schema(query, dialect.as_deref(), &[]))
+            .detach(|| self.session.schema(query, dialect.as_deref(), None))
             .map_err(python_error)?;
         let schema = schema
             .unwrap_or_else(|| std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty()));

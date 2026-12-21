@@ -33,7 +33,8 @@ startup line when the tokenizer cache is empty.
 | `--listen` | Address used by the gRPC server. | `127.0.0.1:50051` |
 | `--data` | Directory for query records and finished rows. | `quail-server-data` |
 | `--tls-cert`, `--tls-key` | PEM files of the server's certificate and private key. The server then encrypts every connection. | No TLS |
-| `--idle-timeout` | Seconds the server waits for a client to read the next rows of a query. The server then stops the query, so the next query runs. | `300` |
+| `--idle-timeout` | Seconds the server waits for a client to read the next rows of a query, a positive number. The server then stops the query, so the next query runs. | `300` |
+| `--max-statement-bytes` | Largest SQL statement the server takes, in bytes. | `1048576` |
 
 The server starts one worker per GPU. The first query loads the model.
 Later queries reuse the loaded model.
@@ -154,6 +155,8 @@ try (Connection conn = DriverManager.getConnection(url);
 - A parameter takes its type from the SQL around it. The server reports
   a parameter with no such type as text, and JDBC then takes only
   `setString`; write `CAST(? AS BIGINT)` to bind a number.
+- A statement fails at `execute` when the number of bound values differs
+  from the number of its parameters.
 - The server keeps the last 1,024 prepared statements. Close a statement
   that you no longer use.
 - All clients share one session: a `SET` or a `CREATE VIEW` from one
@@ -164,6 +167,19 @@ try (Connection conn = DriverManager.getConnection(url);
 - `adbc_ingest` takes `mode="create"`, `"append"`, `"replace"`, or
   `"create_append"`, and Quail numbers the rows. Register a table with the
   Python client to name an id column.
+- An uploaded table stays one table. `mode="append"` and `INSERT` add
+  rows to it, and a view of the table reads the new rows. An append
+  casts its rows to the column types of the table, as `INSERT` does, and
+  the server refuses an append into a view.
+- `mode="replace"` with the same columns swaps the rows of an uploaded
+  table, and a view of the table reads the new rows. With other columns,
+  or on a table that `CREATE TABLE` made, a replace makes a new table,
+  as `DROP TABLE` and `CREATE TABLE` do: a view of the old table keeps
+  the old rows.
+- `DELETE` and `UPDATE` run on a table that `CREATE TABLE` made. The
+  `WHERE` tests the columns of the table alone: the server refuses a
+  subquery, another table, or an AI function there, and refuses
+  `EXPLAIN` of a `DELETE` or an `UPDATE`.
 - `adbc_ingest` keeps the table name as written. Quote a name with an
   upper-case letter or a dot in SQL, as in `"My.Table"`.
 - Upload many rows with `adbc_ingest`. `executemany` with an `INSERT`
@@ -245,6 +261,43 @@ no time limit when `timeout_s` is omitted. `run.result()` raises
 The server runs one query at a time. Other queries wait in submission
 order. `run.status()` returns `queued` while a query waits.
 
+The server stops a statement within about a second when a client cancels
+it, when its client leaves, or when the server shuts down. `EXPLAIN`
+computes the inputs of each AI region to estimate the plan, and stops the
+same way.
+
+## Limits of a statement
+
+The server refuses a statement outside the limits with `INVALID_ARGUMENT`,
+before it plans the statement. A local session has the same limits, apart
+from the size.
+
+| Limit | Value |
+| --- | --- |
+| Size of the SQL text | `--max-statement-bytes`, 1 MiB by default |
+| Nesting of operators and queries | 2,000 levels |
+| Tokens of one chain, with no comma between them | 8,000 |
+| Tables and queries in one statement | 1,000 |
+| Nesting of parentheses and subqueries | 50 levels |
+
+A chain such as `a OR b OR c` nests one level per term, and so does each
+CTE or view that reads the one before it. Write a long list of values
+with `IN`, which nests one level for any number of values.
+
+The server cannot interrupt DataFusion while it plans a statement. A
+client that cancels or leaves gets its answer at once, and the plan runs
+to its end on one core. Planning time grows faster than the statement:
+a chain of 1,990 additions plans in about 3 seconds, and a join of 500
+tables plans for about 1 minute. The server plans the statements of
+waiting clients on at most half of the machine's cores.
+
+## Stop the server
+
+Send `SIGTERM` or press Ctrl-C. The server stops the running statement,
+starts no waiting statement, and exits within 5 seconds. Each client with
+a running or waiting statement gets `UNAVAILABLE`. A restart marks a
+queued or running submission as failed.
+
 ## Restart the server
 
 The `--data` option chooses the directory for query records and finished
@@ -295,3 +348,9 @@ private network.
 A client that may call the server may also
 [attach a database](/docs/user-guide/databases#quail-server), which the
 server opens with the server's drivers, files, and network.
+
+A client that may call the server may also read and write the files the
+server's user may read and write: `CREATE EXTERNAL TABLE ... LOCATION`
+reads any such file as a table, and `COPY ... TO` writes one. Give the
+token only to people you trust with the server's files, and run the server
+as a user with access to no other files.
