@@ -125,6 +125,7 @@ class Tickets(RuleBasedStateMachine):
     def __init__(self):
         super().__init__()
         self.cancelled = set()
+        self.finished = set()
 
     @rule(target=tickets, number=STATEMENTS)
     def execute(self, number):
@@ -144,14 +145,19 @@ class Tickets(RuleBasedStateMachine):
                 rows()
         else:
             assert rows() == {"n": [number]}
+            self.finished.add(info.serialize())
 
     @rule(ticket=tickets)
     def cancel(self, ticket):
         _, info = ticket
         answer, = self.client.do_action(
             flight.Action("CancelFlightInfo", _field(1, info.serialize())))
-        assert answer.body.to_pybytes() == b"\x08\x01"
-        self.cancelled.add(info.serialize())
+        # a statement read to the end is NOT_CANCELLABLE, and others CANCELLED
+        if info.serialize() in self.finished:
+            assert answer.body.to_pybytes() == b"\x08\x03"
+        else:
+            assert answer.body.to_pybytes() == b"\x08\x01"
+            self.cancelled.add(info.serialize())
 
 
 def test_a_ticket_reads_its_statement_until_a_client_cancels_it(client):
@@ -210,7 +216,7 @@ class Uploads(RuleBasedStateMachine):
     @rule(name=TABLES, rows=ROWS)
     def append_other_columns(self, name, rows):
         if name in self.tables:
-            with pytest.raises(Exception, match="differ"):
+            with pytest.raises(Exception, match="has no column text"):
                 self._ingest(name, rows, "append", columns=("id", "text"))
 
     @invariant()

@@ -330,7 +330,7 @@ def test_a_jdbc_client_reads_every_server_property_it_asks_for(tmp_path):
         # the JDBC driver raises on each of the 69 SqlInfo values it reads and
         # misses, such as 563 (transactions), 572 (batch updates), and 549
         # (the most connections, 0 for no limit)
-        assert len(values) == 74
+        assert len(values) == 79
         assert (values[563], values[572], values[549]) == (False, True, 0)
 
 
@@ -788,3 +788,139 @@ def test_a_server_starts_beside_the_shared_memory_of_a_killed_process_with_its_p
     left = "mkdir -p /dev/shm/quail-$$-0/left;"
     with serving(tmp_path, before=left) as client:
         assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
+
+
+def test_an_ingest_of_a_temporary_table_or_in_a_transaction_keeps_the_shared_table(
+        tmp_path):
+    mine = pa.table({"id": ["mine"], "body": ["scratch"]})
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        with pytest.raises(dbapi.ProgrammingError, match="no temporary table"):
+            cursor.adbc_ingest("reviews", mine, mode="replace", temporary=True)
+        asked = _command(
+            "CommandStatementIngest", _field(2, b"reviews") + _field(6, b"t1"))
+        with pytest.raises(pa.ArrowInvalid, match="no transactions"):
+            writer, _ = client.do_put(asked, mine.schema)
+            writer.write_table(mine)
+            writer.close()
+        assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
+
+
+def test_a_limit_or_a_cast_parameter_takes_the_type_it_needs(tmp_path):
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        typed = cursor.adbc_prepare(
+            "SELECT CAST(? AS DATE) AS d, CAST(? AS INT) AS i, ? AS s "
+            "FROM reviews LIMIT ? OFFSET ?")
+        assert typed.types == [
+            pa.date32(), pa.int32(), pa.string(), pa.int64(), pa.int64()]
+        limited = cursor.execute("SELECT id FROM reviews ORDER BY id LIMIT ?", (2,))
+        assert limited.fetchall() == [("r0",), ("r1",)]
+
+
+def test_an_ingest_into_a_view_is_refused_and_keeps_the_view(tmp_path):
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.execute("CREATE VIEW recent AS SELECT * FROM reviews WHERE id > 'r3'")
+        for mode in ("append", "replace"):
+            with pytest.raises(dbapi.ProgrammingError, match="recent is a view"):
+                cursor.adbc_ingest("recent", REVIEWS.slice(0, 1), mode=mode)
+        assert cursor.execute("SELECT count(*) FROM recent").fetchall() == [(2,)]
+        catalogs = connection.adbc_get_objects(
+            depth="tables", table_name_filter="recent").read_all().to_pylist()
+        assert [table["table_type"] for catalog in catalogs
+                for schema in catalog["catalog_db_schemas"]
+                for table in schema["db_schema_tables"]] == ["VIEW"]
+
+
+def test_an_append_matches_columns_by_name_and_casts_what_keeps_every_value(tmp_path):
+    rows = pa.table({"x": [1, 2], "y": ["a", "b"]})
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.adbc_ingest("notes", rows, mode="create")
+        turned = pa.table({"y": pa.array(["c"], pa.large_string()),
+                           "x": pa.array([3], pa.int32())})
+        assert cursor.adbc_ingest("notes", turned, mode="append") == 1
+        for sent, refused in [
+                (pa.table({"x": [1.5], "y": ["d"]}), "x loses values"),
+                (pa.table({"x": [4]}), "lack the column y"),
+                (rows.append_column("z", pa.array([0, 0])), "has no column z")]:
+            with pytest.raises(dbapi.ProgrammingError, match=refused):
+                cursor.adbc_ingest("notes", sent, mode="append")
+        read = cursor.execute("SELECT x, y FROM notes ORDER BY x").fetchall()
+        assert read == [(1, "a"), (2, "b"), (3, "c")]
+
+
+def test_a_client_chooses_the_one_catalog_and_schema_of_the_shared_session(tmp_path):
+    with serving(tmp_path) as client, _adbc(client) as connection:
+        assert connection.adbc_current_catalog == "datafusion"
+        assert connection.adbc_current_db_schema == "public"
+        connection.adbc_current_catalog = "datafusion"
+        connection.adbc_current_db_schema = "public"
+        with pytest.raises(dbapi.Error, match="(?i)invalid"):
+            connection.adbc_current_db_schema = "other"
+        with connection.cursor() as cursor:
+            assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
+
+
+def test_a_client_error_arrives_with_the_status_of_its_cause(tmp_path):
+    def run(sql, command="CommandStatementQuery"):
+        asked = _command(command, _field(1, sql.encode()))
+        if command == "CommandStatementQuery":
+            return _rows(client, sql)
+        writer, reader = client.do_put(asked, pa.schema([]))
+        writer.done_writing()
+        reader.read()
+        writer.close()
+
+    with serving(tmp_path) as client:
+        # pyarrow names no class for ALREADY_EXISTS
+        with pytest.raises(pa.ArrowException, match="already exists error"):
+            run("CREATE VIEW reviews AS SELECT 1")
+        with pytest.raises(pa.ArrowKeyError, match="doesn't exist"):
+            run("DROP TABLE missing")
+        with pytest.raises(pa.ArrowInvalid, match="escape_char"):
+            run("SELECT 'a%' LIKE 'a!%' ESCAPE '!' AS x")
+        with pytest.raises(pa.ArrowInvalid, match="none is bound"):
+            run("CREATE VIEW v AS SELECT ? AS a", "CommandStatementUpdate")
+
+
+def test_a_ticket_read_to_the_end_is_not_cancellable_and_reads_again(tmp_path):
+    asked = _command(
+        "CommandStatementQuery", _field(1, b"SELECT count(*) AS n FROM reviews"))
+    with serving(tmp_path) as client:
+        info = client.get_flight_info(asked)
+        ticket = info.endpoints[0].ticket
+        assert client.do_get(ticket).read_all().to_pydict() == {"n": [6]}
+        answer, = client.do_action(
+            flight.Action("CancelFlightInfo", _field(1, info.serialize())))
+        assert answer.body.to_pybytes() == b"\x08\x03"
+        assert client.do_get(ticket).read_all().to_pydict() == {"n": [6]}
+        listed = {action.type for action in client.list_actions()}
+        assert {"CreatePreparedStatement", "ClosePreparedStatement", "CancelFlightInfo",
+                "CancelQuery", "SetSessionOptions", "GetSessionOptions",
+                "CloseSession"} <= listed
+
+
+def test_a_client_reads_the_name_case_the_null_order_and_the_size_of_each_type(
+        tmp_path):
+    def read(name):
+        asked = client.get_flight_info(_command(name))
+        return client.do_get(asked.endpoints[0].ticket).read_all()
+
+    with serving(tmp_path) as client:
+        found = read("CommandGetSqlInfo")
+        values = dict(zip(found["info_name"].to_pylist(), found["value"].to_pylist()))
+        # bulk ingestion, no timeout of a prepared statement, lower-case names,
+        # case-sensitive quoted names, nulls sorted high, and only \ as the
+        # LIKE escape
+        assert [values[code] for code in (10, 100, 503, 505, 507, 523)] == [
+            True, 0, 3, 0, 0, False]
+        nulls = "SELECT x FROM (VALUES (1), (NULL)) AS t(x) ORDER BY x"
+        assert _rows(client, nulls) == {"t.x": [1, None]}
+        assert _rows(client, nulls + " DESC") == {"t.x": [None, 1]}
+        types = read("CommandGetXdbcTypeInfo").to_pylist()
+        sizes = {row["type_name"]: (row["column_size"], row["num_prec_radix"])
+                 for row in types}
+        assert (sizes["BIGINT"], sizes["DECIMAL"], sizes["SMALLINT"], sizes["TINYINT"],
+                sizes["TIME"]) == ((19, 10), (38, 10), (5, 10), (3, 10), (18, None))

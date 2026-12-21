@@ -130,9 +130,21 @@ impl QuailService {
     }
 }
 
+const CLIENT_ERRORS: [(&str, tonic::Code); 3] = [
+    ("already exists", tonic::Code::AlreadyExists),
+    ("doesn't exist", tonic::Code::NotFound),
+    ("does not support", tonic::Code::InvalidArgument),
+];
+
 pub(crate) fn query_status(error: DataFusionError) -> Status {
     let text = error.to_string();
-    match error.find_root() {
+    let root = error.find_root();
+    if let DataFusionError::Execution(message) = root
+        && let Some((_, code)) = (CLIENT_ERRORS.iter()).find(|(said, _)| message.contains(said))
+    {
+        return Status::new(*code, text);
+    }
+    match root {
         DataFusionError::Plan(_)
         | DataFusionError::SQL(_, _)
         | DataFusionError::SchemaError(_, _)
@@ -188,7 +200,32 @@ fn dialect<T>(request: &Request<T>) -> String {
     sent.unwrap_or(flight_sql::DIALECT).to_string()
 }
 
-const ACTIONS: [(&str, &str); 9] = [
+const ACTIONS: [(&str, &str); 16] = [
+    (
+        "CreatePreparedStatement",
+        "Prepare a Flight SQL statement; the body is an ActionCreatePreparedStatementRequest",
+    ),
+    (
+        "ClosePreparedStatement",
+        "Close a prepared statement; the body is an ActionClosePreparedStatementRequest",
+    ),
+    (
+        "CancelFlightInfo",
+        "Stop a Flight SQL statement; the body is a CancelFlightInfoRequest",
+    ),
+    (
+        "CancelQuery",
+        "Stop a Flight SQL statement; the body is an ActionCancelQueryRequest",
+    ),
+    (
+        "SetSessionOptions",
+        "Choose the catalog datafusion and the schema public, the only ones of the shared session",
+    ),
+    (
+        "GetSessionOptions",
+        "Return the session's catalog and schema",
+    ),
+    ("CloseSession", "End a client's session"),
     (
         "schema",
         "Return a query's row schema as an Arrow IPC message; the body is JSON with sql, dialect",
@@ -332,7 +369,10 @@ impl FlightService for QuailService {
             }
             Put::Update(statement) => {
                 let statement = statement.bound(uploaded);
-                let update = move |session: &Session| statement.count(session);
+                let update = move |session: &Session| {
+                    statement.check_bound(session)?;
+                    statement.count(session)
+                };
                 counted(self.runs.alone(update).await?)
             }
             Put::Bind(handle) => {
@@ -378,6 +418,12 @@ impl FlightService for QuailService {
                 let found = CancelFlightInfoResult::new(self.cancel(asked.info)?);
                 Some(Some(found.encode_to_vec()))
             }
+            "SetSessionOptions" => {
+                let refused = flight_sql::set_session_options(&action.body);
+                Some(Some(refused.map_err(query_status)?))
+            }
+            "GetSessionOptions" => Some(Some(flight_sql::session_options())),
+            "CloseSession" => Some(Some(flight_sql::closed_session())),
             "CancelQuery" => {
                 let asked: ActionCancelQueryRequest = Any::decode(&*action.body)
                     .ok()

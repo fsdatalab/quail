@@ -143,6 +143,10 @@ try (Connection conn = DriverManager.getConnection(url);
 | Read a table's id column | | `DatabaseMetaData.getPrimaryKeys()` |
 | Upload a table | `cursor.adbc_ingest(name, table)` | |
 
+- A JDBC `PreparedStatement` binds each parameter as the type the server
+  declares: the column's type in a comparison, BIGINT in `LIMIT ?` and
+  `OFFSET ?`, and `T` in `CAST(? AS T)`. Where nothing gives the type, as in
+  `SELECT ?`, the type is VARCHAR, so bind it with `setString` or `setNull`.
 - The server stops the query when the client closes the cursor or cancels.
 - The server also stops a query when no client reads its rows for the
   time `--idle-timeout` sets.
@@ -276,13 +280,14 @@ quail-server --model qwen3-4b-fp8 --device h100-sxm \
 ```
 
 A client then connects to `grpc+tls://` in place of `grpc://`. For a
-certificate the system does not trust, name the PEM file of its issuer:
+certificate the system does not trust, give the client the PEM certificate
+of its issuer:
 
 | Client | Setting |
 | --- | --- |
-| `quail.Session` | the environment variable `QUAIL_SERVER_CA` |
-| ADBC | the option `adbc.flight.sql.client_option.tls_root_certs` |
-| JDBC | `useEncryption=true` and `trustStore` in the URL |
+| `quail.Session` | the environment variable `QUAIL_SERVER_CA`, set to the PEM file's path |
+| ADBC | the option `adbc.flight.sql.client_option.tls_root_certs`, set to the PEM text |
+| JDBC | `useEncryption=true&tlsRootCerts=<PEM file's path>` in the URL |
 
 Without a certificate, the server does not encrypt network traffic. The
 default address accepts connections only from the same machine. Use another

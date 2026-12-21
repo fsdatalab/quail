@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray};
@@ -9,9 +9,10 @@ use arrow_flight::sql::metadata::{SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfo
 use arrow_flight::sql::{
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
     ActionCreatePreparedStatementResult, Any, Command, Nullable, ProstMessageExt, Searchable,
-    SqlInfo, SqlOuterJoinsSupportLevel, SqlSupportedGroupBy, SqlSupportedResultSetType,
-    SqlSupportedSubqueries, SqlSupportedTransaction, SqlSupportedUnions,
-    SqlTransactionIsolationLevel, SupportedSqlGrammar, TicketStatementQuery, XdbcDataType,
+    SqlInfo, SqlNullOrdering, SqlOuterJoinsSupportLevel, SqlSupportedCaseSensitivity,
+    SqlSupportedGroupBy, SqlSupportedResultSetType, SqlSupportedSubqueries,
+    SqlSupportedTransaction, SqlSupportedUnions, SqlTransactionIsolationLevel, SupportedSqlGrammar,
+    TicketStatementQuery, XdbcDataType,
 };
 use arrow_flight::{IpcMessage, SchemaAsIpc};
 use datafusion::common::{DataFusionError, Result, TableReference, plan_datafusion_err};
@@ -74,6 +75,89 @@ pub(crate) fn closed(body: &[u8]) -> Result<Vec<u8>> {
     Ok(asked.prepared_statement_handle.to_vec())
 }
 
+const SESSION_OPTIONS: [(&str, &str); 2] = [("catalog", "datafusion"), ("schema", "public")];
+const INVALID_NAME: i32 = 1;
+const INVALID_VALUE: i32 = 2;
+const CLOSED: i32 = 1;
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum OptionValue {
+    #[prost(string, tag = "1")]
+    Text(String),
+    #[prost(bool, tag = "2")]
+    Bool(bool),
+    #[prost(sfixed64, tag = "3")]
+    Int64(i64),
+    #[prost(double, tag = "4")]
+    Double(f64),
+    #[prost(message, tag = "5")]
+    Texts(Texts),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Texts {
+    #[prost(string, repeated, tag = "1")]
+    values: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct SessionOptionValue {
+    #[prost(oneof = "OptionValue", tags = "1, 2, 3, 4, 5")]
+    option_value: Option<OptionValue>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct SessionOptions {
+    #[prost(map = "string, message", tag = "1")]
+    session_options: HashMap<String, SessionOptionValue>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Code {
+    #[prost(int32, tag = "1")]
+    value: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct SessionOptionErrors {
+    #[prost(map = "string, message", tag = "1")]
+    errors: HashMap<String, Code>,
+}
+
+pub(crate) fn set_session_options(body: &[u8]) -> Result<Vec<u8>> {
+    let asked = SessionOptions::decode(body)
+        .map_err(|_| plan_datafusion_err!("the action's body is no SetSessionOptionsRequest"))?;
+    let refused = (asked.session_options.into_iter()).filter_map(|(name, asked)| {
+        let held = SESSION_OPTIONS.iter().find(|(held, _)| *held == name);
+        let value = match held {
+            None => INVALID_NAME,
+            Some((_, held)) if asked.option_value == Some(OptionValue::Text(held.to_string())) => {
+                return None;
+            }
+            Some(_) => INVALID_VALUE,
+        };
+        Some((name, Code { value }))
+    });
+    let errors = refused.collect();
+    Ok(SessionOptionErrors { errors }.encode_to_vec())
+}
+
+pub(crate) fn session_options() -> Vec<u8> {
+    let held = SESSION_OPTIONS.iter().map(|(name, value)| {
+        let value = Some(OptionValue::Text(value.to_string()));
+        let value = SessionOptionValue {
+            option_value: value,
+        };
+        (name.to_string(), value)
+    });
+    let session_options = held.collect();
+    SessionOptions { session_options }.encode_to_vec()
+}
+
+pub(crate) fn closed_session() -> Vec<u8> {
+    Code { value: CLOSED }.encode_to_vec()
+}
+
 fn external(error: FlightError) -> DataFusionError {
     DataFusionError::External(Box::new(error))
 }
@@ -115,27 +199,44 @@ fn foreign_keys() -> Result<RecordBatch> {
 
 fn type_info() -> Result<arrow_flight::sql::metadata::XdbcTypeInfoData> {
     let mut found = XdbcTypeInfoDataBuilder::new();
+    let quoted = Some("'");
     let kinds = [
-        ("VARCHAR", XdbcDataType::XdbcVarchar, Some("'")),
-        ("BIGINT", XdbcDataType::XdbcBigint, None),
-        ("INTEGER", XdbcDataType::XdbcInteger, None),
-        ("DOUBLE", XdbcDataType::XdbcDouble, None),
-        ("FLOAT", XdbcDataType::XdbcFloat, None),
-        ("BOOLEAN", XdbcDataType::XdbcBit, None),
-        ("DATE", XdbcDataType::XdbcDate, Some("'")),
-        ("TIMESTAMP", XdbcDataType::XdbcTimestamp, Some("'")),
-        ("VARBINARY", XdbcDataType::XdbcVarbinary, None),
+        ("VARCHAR", XdbcDataType::XdbcVarchar, quoted, i32::MAX, None),
+        ("BIGINT", XdbcDataType::XdbcBigint, None, 19, Some(10)),
+        ("INTEGER", XdbcDataType::XdbcInteger, None, 10, Some(10)),
+        ("SMALLINT", XdbcDataType::XdbcSmallint, None, 5, Some(10)),
+        ("TINYINT", XdbcDataType::XdbcTinyint, None, 3, Some(10)),
+        ("DECIMAL", XdbcDataType::XdbcDecimal, None, 38, Some(10)),
+        ("DOUBLE", XdbcDataType::XdbcDouble, None, 53, Some(2)),
+        ("FLOAT", XdbcDataType::XdbcFloat, None, 24, Some(2)),
+        ("BOOLEAN", XdbcDataType::XdbcBit, None, 1, None),
+        ("DATE", XdbcDataType::XdbcDate, quoted, 10, None),
+        ("TIME", XdbcDataType::XdbcTime, quoted, 18, None),
+        ("TIMESTAMP", XdbcDataType::XdbcTimestamp, quoted, 29, None),
+        (
+            "VARBINARY",
+            XdbcDataType::XdbcVarbinary,
+            None,
+            i32::MAX,
+            None,
+        ),
     ];
-    for (name, kind, quote) in kinds {
+    for (name, kind, quote, column_size, num_prec_radix) in kinds {
+        let decimal = kind == XdbcDataType::XdbcDecimal;
         found.append(XdbcTypeInfo {
             type_name: name.to_string(),
             data_type: kind,
+            column_size: Some(column_size),
             literal_prefix: quote.map(str::to_string),
             literal_suffix: quote.map(str::to_string),
+            create_params: decimal.then(|| vec!["precision".into(), "scale".into()]),
             nullable: Nullable::NullabilityNullable,
-            case_sensitive: quote.is_some(),
+            case_sensitive: kind == XdbcDataType::XdbcVarchar,
             searchable: Searchable::Full,
+            minimum_scale: decimal.then_some(0),
+            maximum_scale: decimal.then_some(38),
             sql_data_type: kind,
+            num_prec_radix,
             ..Default::default()
         });
     }
@@ -181,6 +282,20 @@ fn server_info() -> Result<arrow_flight::sql::metadata::SqlInfoData> {
         SqlSupportedTransaction::None as i32,
     );
     infos.append(SqlInfo::FlightSqlServerCancel, true);
+    infos.append(SqlInfo::FlightSqlServerBulkIngestion, true);
+    infos.append(SqlInfo::FlightSqlServerStatementTimeout, 0_i32);
+    infos.append(
+        SqlInfo::SqlIdentifierCase,
+        SqlSupportedCaseSensitivity::SqlCaseSensitivityLowercase as i32,
+    );
+    infos.append(
+        SqlInfo::SqlQuotedIdentifierCase,
+        SqlSupportedCaseSensitivity::SqlCaseSensitivityUnknown as i32,
+    );
+    infos.append(
+        SqlInfo::SqlNullOrdering,
+        SqlNullOrdering::SqlNullsSortedHigh as i32,
+    );
     infos.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
     for (info, text) in [
         (SqlInfo::SqlSearchStringEscape, "\\"),
@@ -217,7 +332,7 @@ fn server_info() -> Result<arrow_flight::sql::metadata::SqlInfoData> {
         (SqlInfo::SqlSupportsDifferentTableCorrelationNames, false),
         (SqlInfo::SqlSupportsExpressionsInOrderBy, true),
         (SqlInfo::SqlSupportsOrderByUnrelated, true),
-        (SqlInfo::SqlSupportsLikeEscapeClause, true),
+        (SqlInfo::SqlSupportsLikeEscapeClause, false),
         (SqlInfo::SqlSupportsNonNullableColumns, true),
         (SqlInfo::SqlSupportsIntegrityEnhancementFacility, false),
         (SqlInfo::SqlCatalogAtStart, true),

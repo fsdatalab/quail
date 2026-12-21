@@ -35,6 +35,7 @@ enum Stage {
 
 enum Held {
     Waiting(Statement),
+    Read(Statement),
     Ran,
     Cancelled,
 }
@@ -138,17 +139,26 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        {
+        let finished = {
             let mut stage = locked(&self.stage);
             if matches!(*stage, Stage::Stopped(_)) {
                 self.session.resume();
             }
+            let finished = matches!(*stage, Stage::Running);
             *stage = Stage::Ended;
-        }
+            finished
+        };
         let mut state = locked(&self.state);
         let ours = |(_, stage): &(Option<Key>, Arc<Mutex<Stage>>)| Arc::ptr_eq(stage, &self.stage);
-        if state.running.as_ref().is_some_and(ours) {
-            state.running = None;
+        let Some((key, _)) = state.running.take_if(|running| ours(running)) else {
+            return;
+        };
+        let held = key.and_then(|key| state.results.get_mut(&key));
+        if let Some((_, held)) = held
+            && let Held::Waiting(statement) = held
+            && finished
+        {
+            *held = Held::Read(statement.clone());
         }
     }
 }
@@ -299,7 +309,9 @@ impl Runs {
             None => Err(unknown_ticket()),
             Some((_, Held::Cancelled)) => Err(Status::cancelled("the query was stopped")),
             Some((_, Held::Ran)) => Ok(None),
-            Some((_, Held::Waiting(statement))) => Ok(Some(statement.clone())),
+            Some((_, Held::Waiting(statement) | Held::Read(statement))) => {
+                Ok(Some(statement.clone()))
+            }
         };
         let reader = {
             let mut state = locked(&self.state);
@@ -419,7 +431,7 @@ impl Runs {
     pub(crate) fn cancel(&self, handle: &[u8]) -> Result<CancelStatus, Status> {
         let mut state = locked(&self.state);
         let (_, held) = state.results.get_mut(handle).ok_or_else(unknown_ticket)?;
-        if matches!(held, Held::Ran) {
+        if matches!(held, Held::Ran | Held::Read(_)) {
             return Ok(CancelStatus::NotCancellable);
         }
         *held = Held::Cancelled;

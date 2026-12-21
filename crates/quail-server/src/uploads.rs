@@ -1,12 +1,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use arrow::array::RecordBatch;
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::array::{ArrayRef, RecordBatch};
+use arrow::compute::CastOptions;
+use arrow::datatypes::{FieldRef, SchemaRef};
 use arrow_flight::sql::CommandStatementIngest;
 use datafusion::catalog::TableProvider;
 use datafusion::common::{Constraint, Result, TableReference, plan_err};
 use datafusion::datasource::MemTable;
+use datafusion::logical_expr::TableType;
 use quail::Session;
 
 const IF_NOT_EXIST_CREATE: i32 = 1;
@@ -40,6 +42,20 @@ fn merged(mut batches: Vec<RecordBatch>, added: Vec<RecordBatch>) -> Result<Vec<
     Ok(batches)
 }
 
+fn kept(column: &ArrayRef, field: &FieldRef) -> Result<ArrayRef> {
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let cast = arrow::compute::cast_with_options(column, field.data_type(), &options)?;
+    let back = arrow::compute::cast_with_options(&cast, column.data_type(), &options)?;
+    if back.as_ref() != column.as_ref() {
+        let (name, kind) = (field.name(), field.data_type());
+        return plan_err!("the column {name} loses values as the table's {kind}");
+    }
+    Ok(cast)
+}
+
 struct Ingest {
     table: TableReference,
     held: Option<Arc<dyn TableProvider>>,
@@ -48,6 +64,12 @@ struct Ingest {
 impl Ingest {
     fn new(session: &Session, asked: &CommandStatementIngest) -> Result<Self> {
         let name = asked.table.as_str();
+        if asked.temporary {
+            return plan_err!("the server shares every table, so it keeps no temporary table");
+        }
+        if asked.transaction_id.is_some() {
+            return plan_err!("the server runs no transactions");
+        }
         let table = match (&asked.catalog, &asked.schema) {
             (None, None) => TableReference::bare(name),
             (None, Some(schema)) => TableReference::partial(schema.as_str(), name),
@@ -61,6 +83,11 @@ impl Ingest {
             .map(|options| (options.if_exists, options.if_not_exist))
             .unwrap_or_default();
         let held = match (existing, if_exists, if_not_exist) {
+            (Some(view), IF_EXISTS_APPEND | IF_EXISTS_REPLACE, _)
+                if view.table_type() == TableType::View =>
+            {
+                return plan_err!("{table} is a view; ingest into a table");
+            }
             (Some(_), IF_EXISTS_REPLACE, _) => None,
             (Some(held), IF_EXISTS_APPEND, _) => Some(held),
             (Some(_), _, _) => return plan_err!("the table {table} already exists"),
@@ -80,19 +107,28 @@ impl Ingest {
         let record_count = batches.iter().map(|batch| batch.num_rows() as i64).sum();
         let (mut schema, mut id) = (schema, None);
         if let Some(held) = &held {
-            let kinds = |schema: &Schema| -> Vec<(String, DataType)> {
-                let fields = schema.fields().iter();
-                fields
-                    .map(|field| (field.name().clone(), field.data_type().clone()))
-                    .collect()
-            };
-            if kinds(&held.schema()) != kinds(&schema) {
-                return plan_err!("the rows differ from the columns of the table {table}");
-            }
+            let sent = schema;
             schema = held.schema();
+            let mut extra = sent.fields().iter().map(|field| field.name());
+            if let Some(name) = extra.find(|name| schema.index_of(name).is_err()) {
+                return plan_err!("the table {table} has no column {name}");
+            }
+            let mut indices = Vec::new();
+            for field in schema.fields() {
+                let Ok(index) = sent.index_of(field.name()) else {
+                    let name = field.name();
+                    return plan_err!("the rows lack the column {name} of the table {table}");
+                };
+                indices.push(index);
+            }
             let added = (batches.iter())
-                .map(|batch| RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|batch| {
+                    let columns = (indices.iter().zip(schema.fields()))
+                        .map(|(index, field)| kept(batch.column(*index), field))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
             batches = merged(session.rows(&table)?, added)?;
             id = id_column(held);
         }

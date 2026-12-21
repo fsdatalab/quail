@@ -410,12 +410,17 @@ impl Session {
         query: &str,
         dialect: Option<&str>,
     ) -> Result<Vec<Option<DataType>>> {
-        let types = self.runtime().block_on(async {
+        let (types, hinted) = self.runtime().block_on(async {
             let frame = self.frame(query, dialect, &[]).await?;
-            frame.logical_plan().get_parameter_types()
+            let plan = frame.logical_plan();
+            if let LogicalPlan::Statement(Statement::Prepare(_)) = plan {
+                return Ok(Default::default());
+            }
+            Ok::<_, DataFusionError>((plan.get_parameter_types()?, hinted_types(plan)?))
         })?;
         let mut found = vec![None; num_parameters(types.keys())?];
         for (name, kind) in types {
+            let kind = kind.or_else(|| hinted.get(&name).cloned());
             found[position(&name)? - 1] = kind;
         }
         Ok(found)
@@ -980,6 +985,33 @@ fn position(parameter: &str) -> Result<usize> {
             "the parameter {parameter} has a name; number a parameter, as in $1"
         )
     })
+}
+
+fn hinted_types(plan: &LogicalPlan) -> Result<std::collections::HashMap<String, DataType>> {
+    use datafusion::logical_expr::{Cast, TryCast};
+    let mut hinted = std::collections::HashMap::new();
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Limit(limit) = node {
+            for bound in limit.skip.iter().chain(&limit.fetch) {
+                if let Expr::Placeholder(placeholder) = bound.as_ref() {
+                    hinted.insert(placeholder.id.clone(), DataType::Int64);
+                }
+            }
+        }
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                if let Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) =
+                    expr
+                    && let Expr::Placeholder(placeholder) = expr.as_ref()
+                {
+                    let kind = field.data_type().clone();
+                    hinted.entry(placeholder.id.clone()).or_insert(kind);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok(hinted)
 }
 
 fn num_parameters<'a>(names: impl Iterator<Item = &'a String>) -> Result<usize> {
