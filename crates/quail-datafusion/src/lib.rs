@@ -18,6 +18,7 @@ use datafusion::execution::context::{SessionConfig, SessionContext, SessionState
 use datafusion::logical_expr::{Expr, LogicalPlan};
 
 pub use extension::QuailExtension;
+pub use functions::bounded::watch_stop;
 pub use functions::field_access::StructFieldAccess;
 pub use functions::regexps::SnowflakeRegexpLike;
 pub use functions::{AI_FUNCTION_NAMES, is_ai_call, quail_functions};

@@ -76,3 +76,22 @@ def test_a_table_and_a_setting_last_from_one_session_sql_to_the_next():
         tables = session.sql("SELECT table_name FROM information_schema.tables "
                              "WHERE table_name = 'first_review'").run()
         assert tables.collect().num_rows == 1
+
+
+def test_a_local_session_refuses_types_nested_past_62_levels(context):
+    nested = "SELECT CAST(NULL AS " + "ARRAY<" * 62 + "INT" + ">" * 62 + ") AS a"
+    assert context.sql(nested).to_pylist() == [{"a": None}]
+    for depth in [63, 64, 65, 1_000, 10_000, 100_000]:
+        deep = "SELECT CAST(NULL AS " + "ARRAY<" * depth + "INT" + ">" * depth + ")"
+        with pytest.raises(Exception, match="more than 62 deep"):
+            context.sql(deep)
+
+
+def test_a_failed_create_or_replace_keeps_the_table_and_its_rows(context):
+    context.sql("CREATE TABLE made AS SELECT value AS n FROM generate_series(0, 9)")
+    with pytest.raises(Exception, match="(?i)divide by zero"):
+        context.sql("CREATE OR REPLACE TABLE made AS SELECT 10 / n AS n FROM made")
+    with pytest.raises(Exception, match="(?i)divide by zero"):
+        context.sql("UPDATE made SET n = 10 / (n - 5)")
+    counted = context.sql("SELECT count(*) AS c, sum(n) AS s FROM made")
+    assert counted.to_pylist() == [{"c": 10, "s": 45}]

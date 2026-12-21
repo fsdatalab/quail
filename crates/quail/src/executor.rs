@@ -1391,14 +1391,31 @@ impl ScannedTable {
         id_column: Option<&str>,
         batches: &[RecordBatch],
     ) -> Result<bool> {
-        let same = self.schema.fields() == schema.fields() && self.id_column() == id_column;
-        match self.uploaded() {
-            Some(uploaded) if same => uploaded.replace(batches.to_vec()).map(|()| true),
-            _ => Ok(false),
-        }
+        let held = self.schema.fields();
+        let same = held.len() == schema.fields().len()
+            && self.id_column() == id_column
+            && (held.iter().zip(schema.fields())).all(|(held, sent)| {
+                held.name() == sent.name()
+                    && datafusion::common::DFSchema::datatype_is_logically_equal(
+                        held.data_type(),
+                        sent.data_type(),
+                    )
+            });
+        let Some(uploaded) = self.uploaded().filter(|_| same) else {
+            return Ok(false);
+        };
+        let batches = (batches.iter())
+            .map(|batch| {
+                let columns = (batch.columns().iter().zip(held))
+                    .map(|(column, field)| cast(column, field.data_type()))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                crate::uploaded::rebuilt(&self.schema, columns, batch.num_rows())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        uploaded.replace(batches).map(|()| true)
     }
 
-    fn uploaded(&self) -> Option<&UploadedTable> {
+    pub(crate) fn uploaded(&self) -> Option<&UploadedTable> {
         self.inner.downcast_ref::<UploadedTable>()
     }
 
@@ -1518,6 +1535,33 @@ impl TableProvider for ScannedTable {
         match self.uploaded() {
             Some(uploaded) => uploaded.insert_into(state, input, insert_op).await,
             None => not_impl_err!("the table takes no INSERT"),
+        }
+    }
+
+    fn get_column_default(&self, column: &str) -> Option<&Expr> {
+        self.uploaded()?.get_column_default(column)
+    }
+
+    async fn delete_from(
+        &self,
+        state: &dyn Session,
+        filters: Vec<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        match self.uploaded() {
+            Some(uploaded) => uploaded.delete_from(state, filters).await,
+            None => not_impl_err!("the table takes no DELETE"),
+        }
+    }
+
+    async fn update(
+        &self,
+        state: &dyn Session,
+        assignments: Vec<(String, Expr)>,
+        filters: Vec<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        match self.uploaded() {
+            Some(uploaded) => uploaded.update(state, assignments, filters).await,
+            None => not_impl_err!("the table takes no UPDATE"),
         }
     }
 }

@@ -63,8 +63,7 @@ pub(crate) fn prepared(
     dialect: &str,
     hold: impl FnOnce(Statement) -> Vec<u8>,
 ) -> Result<Vec<u8>> {
-    let (statement, parameters) = Statement::prepared(session, query, dialect)?;
-    let rows = statement.schema(session, false)?;
+    let (statement, parameters, rows) = Statement::prepared(session, query, dialect)?;
     let rows = rows.unwrap_or_else(|| Arc::new(Schema::empty()));
     let found = ActionCreatePreparedStatementResult {
         prepared_statement_handle: hold(statement).into(),

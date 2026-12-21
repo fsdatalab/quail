@@ -313,8 +313,8 @@ impl Runs {
     }
 
     pub(crate) async fn open(&self, statement: Statement) -> Result<(SchemaRef, Vec<u8>), Status> {
-        let executed = statement.clone();
-        let schema = planned(&self.session, move |session| executed.schema(session, true)).await?;
+        let (statement, schema) =
+            planned(&self.session, move |session| statement.planned(session)).await?;
         let ticket = match schema {
             Some(_) => Ticket::Unread(statement),
             None => {
@@ -373,17 +373,24 @@ impl Runs {
                     return;
                 }
             };
-            let mut read = true;
+            let (mut read, mut failed) = (true, None);
             for batch in rows {
-                let failed = batch.is_err();
-                let batch = batch.map_err(|error| FlightError::Tonic(Box::new(turn.status(error))));
-                if read && !send(batch) {
-                    read = false;
-                    stop(&session, &turn.stage, Stop::Cancelled);
+                match batch {
+                    Ok(batch) => {
+                        if read && !send(Ok(batch)) {
+                            read = false;
+                            stop(&session, &turn.stage, Stop::Cancelled);
+                        }
+                    }
+                    Err(error) => {
+                        failed = Some(FlightError::Tonic(Box::new(turn.status(error))));
+                        break;
+                    }
                 }
-                if failed {
-                    break;
-                }
+            }
+            drop(turn);
+            if let Some(error) = failed.filter(|_| read) {
+                send(Err(error));
             }
         });
         let schema = schema
@@ -446,10 +453,13 @@ impl Runs {
     pub(crate) fn cancel(&self, handle: &[u8]) -> Result<CancelStatus, Status> {
         let mut state = locked(&self.state);
         if let Some(ticket) = state.tickets.get_mut(handle) {
-            if matches!(ticket, Ticket::Unread(_)) {
-                *ticket = Ticket::Cancelled;
-            }
-            return Ok(CancelStatus::Cancelled);
+            return Ok(match ticket {
+                Ticket::Ran => CancelStatus::NotCancellable,
+                Ticket::Unread(_) | Ticket::Cancelled => {
+                    *ticket = Ticket::Cancelled;
+                    CancelStatus::Cancelled
+                }
+            });
         }
         match key(handle).and_then(|ticket| state.reads.get(&ticket)) {
             Some(stage) if stop(&self.session, stage, Stop::Cancelled) => {

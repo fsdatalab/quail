@@ -84,7 +84,18 @@ pub struct Queue {
     turn: Arc<tokio::sync::Semaphore>,
 }
 
-pub type Turn = tokio::sync::OwnedSemaphorePermit;
+pub struct Turn {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+}
 
 impl Queue {
     pub fn open(directory: &Path, session: Arc<Session>) -> std::io::Result<Arc<Self>> {
@@ -176,7 +187,11 @@ impl Queue {
     }
 
     pub async fn turn(&self) -> Option<Turn> {
-        Arc::clone(&self.turn).acquire_owned().await.ok()
+        Arc::clone(&self.turn)
+            .acquire_owned()
+            .await
+            .ok()
+            .map(|permit| Turn { _permit: permit })
     }
 
     pub async fn closed(&self) {

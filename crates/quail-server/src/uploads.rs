@@ -3,8 +3,8 @@ use std::sync::Arc;
 use arrow_flight::sql::CommandStatementIngest;
 use datafusion::catalog::TableProvider;
 use datafusion::common::{Constraint, Result, TableReference, plan_err};
-use quail::Session;
 use quail::shared::Table;
+use quail::{CatalogError, Session};
 
 const IF_NOT_EXIST_CREATE: i32 = 1;
 const IF_EXISTS_APPEND: i32 = 2;
@@ -54,8 +54,8 @@ pub(crate) fn ingest(
     let appends = match (&held, if_exists, if_not_exist) {
         (Some(_), IF_EXISTS_REPLACE, _) | (None, _, IF_NOT_EXIST_CREATE) => false,
         (Some(_), IF_EXISTS_APPEND, _) => true,
-        (Some(_), _, _) => return plan_err!("the table {table} already exists"),
-        (None, _, _) => return plan_err!("no table {table}"),
+        (Some(_), _, _) => return Err(CatalogError::exists(format!("the table {table}"))),
+        (None, _, _) => return Err(CatalogError::missing(format!("the table {table}"))),
     };
     let Some(uploaded) = uploaded else {
         return Ok(0);

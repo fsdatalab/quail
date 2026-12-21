@@ -16,6 +16,8 @@ base64 = "0.22"
 futures = "0.3"
 # random bytes of the system, for a handle no client guesses
 getrandom = "0.4"
+# returns the memory a statement freed to the system, with malloc_trim
+libc = "0.2"
 # decodes a Flight SQL message
 prost = "0.14"
 quail = { package = "quail-engine", path = "../quail" }

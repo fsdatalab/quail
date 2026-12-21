@@ -160,6 +160,11 @@ impl QuailService {
 pub(crate) fn query_status(error: DataFusionError) -> Status {
     let text = error.to_string();
     match error.find_root() {
+        DataFusionError::External(found) => match found.downcast_ref::<quail::CatalogError>() {
+            Some(quail::CatalogError::Exists(_)) => Status::already_exists(text),
+            Some(quail::CatalogError::Missing(_)) => Status::not_found(text),
+            None => Status::internal(text),
+        },
         DataFusionError::Plan(_)
         | DataFusionError::SQL(_, _)
         | DataFusionError::SchemaError(_, _)
@@ -635,7 +640,6 @@ impl FlightService for QuailService {
 
 const MAX_UPLOAD_MESSAGE_BYTES: usize = 1 << 30;
 const MAX_STATEMENT_BYTES: usize = 1 << 20;
-const MEMORY_LIMIT: &str = "datafusion.runtime.memory_limit";
 
 fn machine_memory_bytes() -> Option<usize> {
     let read = |file: &str| std::fs::read_to_string(file).ok();
@@ -712,9 +716,15 @@ pub fn run(
         .ok()
         .filter(|token| !token.is_empty());
     let session = Arc::new(Session::new(&config)?);
-    if let Some(bytes) = memory_limit {
-        session.sql(&format!("SET {MEMORY_LIMIT} = '{}K'", bytes.div_ceil(1024)))?;
-    }
+    let spill = std::path::Path::new(&data).join(".spill");
+    let _ = std::fs::remove_dir_all(&spill);
+    std::fs::create_dir_all(&spill)?;
+    let spill = spill
+        .to_str()
+        .ok_or("the --data directory is no UTF-8 path")?;
+    session
+        .limit_memory(memory_limit, spill)
+        .map_err(|error| format!("--memory-limit: {error}"))?;
     let queue = queue::Queue::open(std::path::Path::new(&data), Arc::clone(&session))?;
     let service = QuailService::new(session, Arc::clone(&queue), idle, max_statement_bytes);
     let (runs, stopping) = (Arc::clone(&service.runs), Arc::clone(&queue));

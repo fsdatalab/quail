@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use arrow::array::{Array, RecordBatch, UInt64Array};
+use arrow::array::{Array, RecordBatch, RecordBatchOptions, UInt64Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::{Result, ScalarValue};
-use quail::Session;
+use quail::{Planned, RowStream, Session};
 
 pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
 
@@ -12,6 +12,7 @@ pub(crate) struct Statement {
     sql: String,
     dialect: Option<String>,
     parameters: Option<(SchemaRef, Vec<RecordBatch>)>,
+    planned: Option<Planned>,
 }
 
 fn plain(kind: &DataType) -> DataType {
@@ -54,7 +55,12 @@ pub(crate) fn plain_batch(schema: &SchemaRef, batch: RecordBatch) -> Result<Reco
     let columns = (batch.columns().iter().zip(schema.fields()))
         .map(|(column, field)| arrow::compute::cast(column, field.data_type()))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
+    let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        Arc::clone(schema),
+        columns,
+        &rows,
+    )?)
 }
 
 fn affected(batch: &RecordBatch) -> i64 {
@@ -69,6 +75,7 @@ impl Statement {
             sql,
             dialect,
             parameters: None,
+            planned: None,
         }
     }
 
@@ -88,24 +95,29 @@ impl Statement {
         session: &Session,
         query: &str,
         dialect: &str,
-    ) -> Result<(Self, Schema)> {
+    ) -> Result<(Self, Schema, Option<SchemaRef>)> {
         let sql = session.number_parameters(query, Some(dialect))?;
-        let kinds = session.parameter_types(&sql, Some(dialect))?;
-        let parameters: Vec<Field> = (kinds.into_iter().enumerate())
+        let planned = session.plan(&sql, Some(dialect), None)?;
+        let parameters: Vec<Field> = (planned.parameter_types().iter().enumerate())
             .map(|(index, kind)| {
                 Field::new(
                     format!("${}", index + 1),
-                    kind.unwrap_or(DataType::Utf8),
+                    kind.clone().unwrap_or(DataType::Utf8),
                     true,
                 )
             })
             .collect();
-        let statement = Self::new(sql, Some(dialect.to_string()));
-        Ok((statement, Schema::new(parameters)))
+        let rows = planned.schema();
+        let mut statement = Self::new(sql, Some(dialect.to_string()));
+        statement.planned = planned.parameter_types().is_empty().then_some(planned);
+        Ok((statement, Schema::new(parameters), rows))
     }
 
     pub(crate) fn bound(mut self, parameters: Option<(SchemaRef, Vec<RecordBatch>)>) -> Self {
         self.parameters = parameters.filter(|(schema, _)| !schema.fields().is_empty());
+        if self.parameters.is_some() {
+            self.planned = None;
+        }
         self
     }
 
@@ -136,12 +148,35 @@ impl Statement {
     }
 
     pub(crate) fn schema(&self, session: &Session, executed: bool) -> Result<Option<SchemaRef>> {
+        let planned = match &self.planned {
+            Some(planned) => planned.schema(),
+            None => self.plan(session, executed)?.schema(),
+        };
+        Ok(planned.map(|schema| self.shown(&schema)))
+    }
+
+    fn plan(&self, session: &Session, executed: bool) -> Result<Planned> {
         let values = match executed || self.parameters.is_some() {
             true => self.values().next().transpose()?,
             false => None,
         };
-        let schema = session.schema(&self.sql, self.dialect.as_deref(), values.as_deref())?;
-        Ok(schema.map(|schema| self.shown(&schema)))
+        session.plan(&self.sql, self.dialect.as_deref(), values.as_deref())
+    }
+
+    pub(crate) fn planned(mut self, session: &Session) -> Result<(Self, Option<SchemaRef>)> {
+        self.planned = Some(match self.planned.take() {
+            Some(planned) => session.replanned(planned)?,
+            None => self.plan(session, true)?,
+        });
+        let schema = self.schema(session, true)?;
+        Ok((self, schema))
+    }
+
+    fn first(&self, session: &Session, values: &[ScalarValue]) -> Result<RowStream> {
+        match &self.planned {
+            Some(planned) => session.planned_stream(planned),
+            None => session.sql_stream(&self.sql, self.dialect.as_deref(), values),
+        }
     }
 
     pub(crate) fn rows(self, session: Arc<Session>) -> Result<(SchemaRef, Batches)> {
@@ -151,7 +186,7 @@ impl Statement {
             let schema = schema.unwrap_or_else(|| Arc::new(Schema::empty()));
             return Ok((schema, Box::new(std::iter::empty())));
         };
-        let first = session.sql_stream(&self.sql, self.dialect.as_deref(), &first?)?;
+        let first = self.first(&session, &first?)?;
         let schema = self.shown(&first.schema());
         let rest = values.flat_map(move |values| -> Batches {
             let rows = values
@@ -167,14 +202,24 @@ impl Statement {
     }
 
     pub(crate) fn count(&self, session: &Session) -> Result<i64> {
-        let mut count = 0;
-        for values in self.values() {
-            let rows = session.sql_stream(&self.sql, self.dialect.as_deref(), &values?)?;
-            let counts = !rows.returns_rows();
-            for batch in rows {
-                count += i64::from(counts) * affected(&batch?);
+        let run = || {
+            let mut count = 0;
+            for (index, values) in self.values().enumerate() {
+                let rows = match index {
+                    0 => self.first(session, &values?)?,
+                    _ => session.sql_stream(&self.sql, self.dialect.as_deref(), &values?)?,
+                };
+                let counts = !rows.returns_rows();
+                for batch in rows {
+                    count += i64::from(counts) * affected(&batch?);
+                }
             }
+            Ok(count)
+        };
+        let bound = self.parameters.iter().flat_map(|(_, batches)| batches);
+        match bound.map(RecordBatch::num_rows).sum::<usize>() > 1 {
+            true => session.as_one_change(&self.sql, self.dialect.as_deref(), run),
+            false => run(),
         }
-        Ok(count)
     }
 }

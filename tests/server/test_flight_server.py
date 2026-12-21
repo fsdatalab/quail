@@ -58,7 +58,7 @@ class _Client(flight.FlightClient):
 
 @contextlib.contextmanager
 def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=None,
-            options=()):
+            options=(), before=""):
     """A Flight client of a server on `data` whose workers answer from an oracle.
 
     Args:
@@ -70,6 +70,8 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
             serves over TLS, and the client trusts ``cert.pem`` there.
         idle: Seconds the server waits for a client to read a batch.
         options: More options of the server's command line.
+        before: A shell command to run first, in the process the server then
+            replaces, so ``$$`` is the server's process id.
     """
     patience = [*options] if idle is None else ["--idle-timeout", str(idle), *options]
     encrypted = []
@@ -86,8 +88,9 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
     with socket.socket() as found:
         found.bind(("127.0.0.1", 0))
         port = found.getsockname()[1]
+    started = ["bash", "-c", f'{before} exec "$@"', "bash"] if before else []
     server = subprocess.Popen(
-        [str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
+        [*started, str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
          "--listen", f"127.0.0.1:{port}", "--data", str(data), *encrypted,
          *patience],
         env={**os.environ, "QUAIL_WORKER": f"{sys.executable} {WORKER}",
@@ -835,8 +838,26 @@ def test_a_statement_nested_too_deep_gets_an_error_and_the_server_runs_on(tmp_pa
         "column default": ("CREATE EXTERNAL TABLE t (a INT DEFAULT "
                            + "+".join(["1"] * 500_000)
                            + ") STORED AS CSV LOCATION 'none.csv'"),
+        "nested types": "SELECT CAST(NULL AS " + "ARRAY<" * 100_000 + "INT"
+                        + ">" * 100_000 + ")",
+        "nested type names": "SELECT arrow_cast(NULL, '" + "List(" * 70 + "Int64"
+                             + ")" * 70 + "')",
+        "a table of nested types": "CREATE TABLE deep (a " + "STRUCT<a " * 63 + "INT"
+                                   + ">" * 63 + ")",
+        "doubled queries": "WITH a0 AS (SELECT 1 AS x), " + ", ".join(
+            f"a{number} AS (SELECT l.x FROM a{number - 1} l, a{number - 1} r)"
+            for number in range(1, 17)) + " SELECT count(*) FROM a16",
+        "cube": "SELECT count(*) FROM reviews GROUP BY CUBE(" + ", ".join(
+            f"length(body) + {number}" for number in range(22)) + ")",
+        "columns": "SELECT " + ", ".join(f"1 AS c{number}" for number in range(6_001)),
+        "aggregates": "SELECT " + ", ".join(
+            f"max(id || '{number}')" for number in range(1_001)) + " FROM reviews",
+        "windows": "SELECT " + ", ".join(
+            f"count(*) OVER (ORDER BY length(body) + {number})"
+            for number in range(201)) + " FROM reviews",
+        "values": "VALUES (" + ", ".join(["1"] * 2_001) + ")",
     }
-    refused = "(?i)more than|too deep|recursion|no MATCH_RECOGNIZE"
+    refused = "(?i)more than|too deep|too wide|recursion|no MATCH_RECOGNIZE|at most"
     with serving(tmp_path) as client:
         for shape, sql in deep.items():
             with pytest.raises(pa.ArrowInvalid, match=refused):
@@ -848,6 +869,21 @@ def test_a_statement_nested_too_deep_gets_an_error_and_the_server_runs_on(tmp_pa
         listed = ", ".join(f"'r{number}'" for number in range(20_000))
         counted = f"SELECT count(*) AS n FROM reviews WHERE id IN ({listed})"
         assert _rows(client, counted) == {"n": [6]}
+        # 62 nested types, 6,000 columns, and 1,024 group columns plan and run
+        nested = "SELECT CAST(NULL AS " + "ARRAY<" * 62 + "INT" + ">" * 62 + ") AS a"
+        assert _rows(client, nested) == {"a": [None]}
+        wide = "SELECT " + ", ".join(f"1 AS c{number}" for number in range(6_000))
+        assert len(_rows(client, wide)) == 6_000
+        cube = "SELECT count(*) AS n FROM reviews GROUP BY CUBE(" + ", ".join(
+            f"length(body) + {number}" for number in range(7)) + ")"
+        assert len(_rows(client, cube)["n"]) == 1 + 127 * 6
+        # each view counts the views it reads, and the server makes no view too large
+        _rows(client, "CREATE VIEW v0 AS SELECT 1 AS x")
+        for number in range(1, 14):
+            _rows(client, f"CREATE VIEW v{number} AS "
+                          f"SELECT l.x FROM v{number - 1} l, v{number - 1} r")
+        with pytest.raises(pa.ArrowInvalid, match="more than 200000 parts"):
+            _rows(client, "CREATE VIEW v14 AS SELECT l.x FROM v13 l, v13 r")
         with pytest.raises(pa.ArrowInvalid, match="--max-statement-bytes"):
             client.get_flight_info(_statement("SELECT '" + "x" * (1 << 20) + "'"))
     with serving(tmp_path, options=["--max-statement-bytes", "64"]) as client:
@@ -1278,3 +1314,164 @@ def test_a_server_told_to_stop_ends_each_idle_stream_and_each_long_poll(tmp_path
         for stopped in (streamed.result, unread.read_all):
             with pytest.raises((pa.ArrowException, OSError)):
                 stopped()
+
+
+def _update(client, sql: str) -> None:
+    writer, reader = client.do_put(
+        _command("CommandStatementUpdate", _field(1, sql.encode())), pa.schema([]))
+    writer.done_writing()
+    reader.read()
+    writer.close()
+
+
+def test_a_write_that_fails_leaves_its_table_as_it_was(tmp_path):
+    with serving(tmp_path) as client:
+        _update(client, "CREATE TABLE made AS "
+                        "SELECT value AS n FROM generate_series(0, 99999)")
+        failed = {
+            "replace": "CREATE OR REPLACE TABLE made AS SELECT 10 / n AS n FROM made",
+            "replace an upload": ("CREATE OR REPLACE TABLE reviews AS "
+                                  "SELECT CAST(body AS INT) AS n FROM reviews"),
+            "delete": "DELETE FROM made WHERE 10 / (n - 70000) >= 0",
+            "update": "UPDATE made SET n = 100 / (n - 70000)",
+        }
+        for write, sql in failed.items():
+            with pytest.raises(pa.ArrowInvalid, match="(?i)divide by zero|cast"):
+                _update(client, sql)
+            held = _rows(client, "SELECT count(*) AS n, sum(n) AS s FROM made")
+            assert write and held == {"n": [100000], "s": [4999950000]}
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+        # an upload takes a DELETE and an UPDATE too
+        _update(client, "UPDATE reviews SET body = upper(body) WHERE id = 'r1'")
+        _update(client, "DELETE FROM reviews WHERE id <> 'r1'")
+        kept = _rows(client, "SELECT body FROM reviews")
+        assert kept == {"reviews.body": ["REVIEW 1 PAD "]}
+
+
+def test_a_stopped_query_leaves_no_work_running(tmp_path):
+    long = ("SELECT sum(levenshtein(repeat('a', 3000 + CAST(value % 2 AS INT)), "
+            "repeat('b', 3000))) AS n FROM generate_series(1, 100000000)")
+
+    def seconds_of_cpu() -> float:
+        stat = Path(f"/proc/{client.server.pid}/stat").read_text()
+        fields = stat.rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+    with serving(tmp_path) as client:
+        running = client.get_flight_info(_statement(long))
+        reader = client.do_get(running.endpoints[0].ticket).to_reader()
+        time.sleep(1)
+        assert _cancel(client, running) == b"\x08\x02"
+        with pytest.raises(pa.ArrowCancelled, match="stopped"):
+            reader.read_all()
+        before = seconds_of_cpu()
+        time.sleep(1)
+        assert seconds_of_cpu() - before < 0.3
+
+
+def test_a_client_that_reads_slowly_holds_few_batches_on_the_server(tmp_path):
+    many = "SELECT value, repeat('x', 1000) AS pad FROM generate_series(1, 100000000)"
+
+    def resident_mib() -> float:
+        status = Path(f"/proc/{client.server.pid}/status").read_text()
+        line = next(line for line in status.splitlines() if line.startswith("VmRSS:"))
+        return int(line.split()[1]) / 1024
+
+    with serving(tmp_path, options=["--memory-limit", "64M"]) as client:
+        reader = client.do_get(flight.Ticket(many.encode())).to_reader()
+        reader.read_next_batch()
+        held = resident_mib()
+        time.sleep(2)
+        assert resident_mib() - held < 100
+
+
+def test_a_function_that_would_return_too_much_fails_and_the_server_runs_on(tmp_path):
+    large = {
+        "repeat": "SELECT length(repeat('x', 1500000000)) AS n",
+        "range": "SELECT cardinality(range(1, 300000000)) AS n",
+        "array_repeat": "SELECT cardinality(array_repeat(1, 300000000)) AS n",
+        "lpad": "SELECT length(lpad('x', 1000000000)) AS n",
+        "each row": ("SELECT sum(cardinality(range(value, value + 100000))) AS n "
+                     "FROM generate_series(1, 1000)"),
+        "a table": ("CREATE TABLE big AS SELECT value, repeat('x', 100) AS pad "
+                    "FROM generate_series(1, 30000000)"),
+    }
+    with serving(tmp_path, options=["--memory-limit", "256M"]) as client:
+        for name, sql in large.items():
+            with pytest.raises(pa.ArrowException, match="(?i)resources exhausted"):
+                client.do_get(flight.Ticket(sql.encode())).read_all()
+            assert name and client.server.poll() is None
+        kept = _rows(client, "SELECT length(repeat('x', 1000000)) AS n")
+        assert kept == {"n": [1000000]}
+
+
+def test_user_errors_name_what_is_missing_or_already_there(tmp_path):
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.execute("CREATE TABLE made (n INT)")
+        with pytest.raises(pa.ArrowException, match="already exists") as found:
+            _update(client, "CREATE TABLE made (n INT)")
+        assert "already exists error" in str(found.value)
+        for sql in ["DROP TABLE nothing", "DROP VIEW nothing", "DROP SCHEMA nothing"]:
+            with pytest.raises(pa.ArrowKeyError, match="does not exist"):
+                _update(client, sql)
+        # the default schema stays, so CREATE TABLE and uploads keep a place
+        with pytest.raises(pa.ArrowInvalid, match="default schema"):
+            _update(client, "DROP SCHEMA public CASCADE")
+        # a prepared UPDATE casts a bound value to its column's type
+        cursor.execute("INSERT INTO made VALUES (1), (2)")
+        cursor.execute("UPDATE made SET n = ? WHERE n = ?", (7, 1))
+        # the rows of an executemany go in together or not at all
+        with pytest.raises(dbapi.ProgrammingError, match="(?i)divide by zero"):
+            cursor.executemany("INSERT INTO made VALUES (10 / ?)", [(1,), (0,)])
+        found = cursor.execute("SELECT n FROM made ORDER BY n").fetchall()
+        assert found == [(2,), (7,)]
+        # a statement without rows ran at GetFlightInfo, and no cancel undoes it
+        ran = client.get_flight_info(_statement("INSERT INTO made VALUES (3)"))
+        assert _cancel(client, ran) == b"\x08\x03"
+
+
+def test_a_server_refuses_a_memory_limit_too_small_for_a_sort(tmp_path):
+    refused = subprocess.run(
+        [str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
+         "--data", str(tmp_path), "--memory-limit", "1M"],
+        capture_output=True, text=True, timeout=60)
+    assert refused.returncode != 0 and "takes at least" in refused.stderr
+    # the server spills to a folder under --data, which it empties when it starts
+    stale = tmp_path / ".spill" / "stale"
+    stale.mkdir(parents=True)
+    with serving(tmp_path) as client:
+        assert _rows(client, "SELECT 1 AS a") == {"a": [1]}
+        assert not stale.exists()
+
+
+def test_a_drop_of_an_attached_table_names_the_attached_database(tmp_path):
+    path = tmp_path / "shop.db"
+    with closing(sqlite3.connect(path, autocommit=True)) as database:
+        database.execute("CREATE TABLE feedback (id TEXT, body TEXT)")
+    with serving(tmp_path) as client:
+        _act(client, "attach", {"name": "shop",
+                                "database": {"driver": SQLITE_ADBC, "uri": str(path)}})
+        with pytest.raises(pa.ArrowInvalid, match="attached database, which Quail"):
+            _update(client, "DROP TABLE shop.feedback")
+        assert _rows(client, "SELECT count(*) AS n FROM shop.feedback") == {"n": [0]}
+
+
+def test_a_table_with_no_column_returns_its_rows(tmp_path):
+    empty = pa.table({"a": [1, 2]}).drop_columns(["a"])
+    with serving(tmp_path) as client:
+        named = flight.FlightDescriptor.for_path("bare")
+        writer, _ = client.do_put(named, empty.schema)
+        writer.write_table(empty)
+        writer.close()
+        read = client.do_get(flight.Ticket(b"SELECT * FROM bare")).read_all()
+        assert read.num_rows == 2
+        assert _rows(client, "SELECT count(*) AS n FROM bare") == {"n": [2]}
+
+
+def test_a_server_starts_beside_the_shared_memory_of_a_killed_process_with_its_pid(
+        tmp_path):
+    # the server takes the process id of one that died and left its folder behind
+    left = "mkdir -p /dev/shm/quail-$$-0/left;"
+    with serving(tmp_path, before=left) as client:
+        assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}

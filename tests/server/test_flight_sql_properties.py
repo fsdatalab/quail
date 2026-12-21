@@ -374,10 +374,9 @@ AI_ROWS = ("SELECT id FROM {} WHERE AI_FILTER(PROMPT('q1: {{0}}', body))")
 class Rows:
     """The rows one table provider holds, which each view of the table reads."""
 
-    def __init__(self, rows, columns=("id", "body"), uploaded=True, keyed=False):
+    def __init__(self, rows, columns=("id", "body"), keyed=False):
         self.rows = list(rows)
         self.columns = columns
-        self.uploaded = uploaded
         self.keyed = keyed
 
     def takes(self, rows) -> list:
@@ -430,7 +429,7 @@ class Uploads(RuleBasedStateMachine):
                 self.cursor.execute(create)
         else:
             self.cursor.execute(create)
-            self.tables[name] = Rows([], uploaded=False)
+            self.tables[name] = Rows([])
 
     @rule(name=TABLES, rows=ROWS)
     def upload_with_an_id_column(self, name, rows):
@@ -444,7 +443,7 @@ class Uploads(RuleBasedStateMachine):
                 writer.close()
         else:
             writer.close()
-            if held is not None and held.uploaded and held.keyed and (
+            if held is not None and held.keyed and (
                     held.columns == ("id", "body")):
                 held.rows = list(rows)
             else:
@@ -454,7 +453,7 @@ class Uploads(RuleBasedStateMachine):
     def append(self, name, rows):
         held = self.tables.get(name)
         if held is None:
-            with pytest.raises(Exception, match="no table"):
+            with pytest.raises(Exception, match="does not exist"):
                 self._ingest(name, rows, "append")
         elif held.columns != ("id", "body"):
             with pytest.raises(Exception, match="differ"):
@@ -474,13 +473,13 @@ class Uploads(RuleBasedStateMachine):
         insert = f"INSERT INTO {self.prefix + name} VALUES (?, ?)"
         taken = held.takes(rows)
         if taken != rows:
-            # the statement runs once per row, up to the row with a held id
+            # the rows of one executemany go in together or not at all
             with pytest.raises(Exception, match="holds each id once"):
                 self.cursor.executemany(insert, rows)
         else:
             self.cursor.executemany(insert, rows)
             assert self.cursor.rowcount == len(rows)
-        held.rows += taken
+            held.rows += rows
 
     @rule(name=TABLES, number=st.integers(-3, 3))
     def delete(self, name, number):
@@ -488,13 +487,24 @@ class Uploads(RuleBasedStateMachine):
         if held is None:
             return
         delete = f"DELETE FROM {self.prefix + name} WHERE id = ?"
-        if held.uploaded:
-            with pytest.raises(Exception, match="(?i)delete"):
-                self.cursor.executemany(delete, [(number,)])
+        self.cursor.executemany(delete, [(number,)])
+        assert self.cursor.rowcount == sum(row[0] == number for row in held.rows)
+        held.rows = [row for row in held.rows if row[0] != number]
+
+    @rule(name=TABLES, number=st.integers(-3, 3))
+    def delete_or_fail(self, name, number):
+        held = self.tables.get(name)
+        if held is None:
+            return
+        # the WHERE divides by zero on a row whose id is the number
+        table = self.prefix + name
+        delete = f"DELETE FROM {table} WHERE id + 0 * (1 / (id - {number})) < {number}"
+        if any(row[0] == number for row in held.rows):
+            with pytest.raises(Exception, match="(?i)divide by zero"):
+                self.cursor.execute(delete)
         else:
-            self.cursor.executemany(delete, [(number,)])
-            assert self.cursor.rowcount == sum(row[0] == number for row in held.rows)
-            held.rows = [row for row in held.rows if row[0] != number]
+            self.cursor.execute(delete)
+            held.rows = [row for row in held.rows if row[0] >= number]
 
     @rule(name=TABLES, rows=ROWS,
           columns=st.sampled_from([("id", "body"), ("id", "text")]))
@@ -506,7 +516,7 @@ class Uploads(RuleBasedStateMachine):
                 self._ingest(name, rows, "replace", columns)
             return
         assert self._ingest(name, rows, "replace", columns) == len(rows)
-        if held is not None and held.uploaded and held.columns == columns:
+        if held is not None and held.columns == columns:
             held.rows = list(rows)
         else:
             self.tables[name] = Rows(rows, columns, keyed=keyed)
@@ -530,7 +540,7 @@ class Uploads(RuleBasedStateMachine):
     @rule(name=TABLES)
     def ask_the_model(self, name):
         held = self.tables.get(name)
-        if held is not None and held.uploaded and held.columns == ("id", "body"):
+        if held is not None and held.columns == ("id", "body"):
             kept = self.cursor.execute(AI_ROWS.format(self.prefix + name)).fetchall()
             # the oracle keeps the rows at even positions of a table whose
             # documents all differ; it answers once for equal documents
@@ -542,9 +552,8 @@ class Uploads(RuleBasedStateMachine):
         named = {self.prefix + name: held for name, held in self.tables.items()}
         for name, held in {**named, **self.views}.items():
             found = self.cursor.execute(f"SELECT * FROM {name}").fetchall()
-            # an uploaded table keeps its rows in the order of the writes
-            assert found == held.rows if held.uploaded else (
-                sorted(found) == sorted(held.rows)), name
+            # a table keeps its rows in the order of the writes
+            assert found == held.rows, name
 
 
 def test_a_table_holds_the_rows_of_every_write_that_succeeded(client, cursor):
