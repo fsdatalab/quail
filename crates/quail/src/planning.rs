@@ -1,7 +1,7 @@
 use quail_planner::constants::{NULL_DOCUMENT, SAMPLE_ROWS};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::compute::cast;
@@ -18,8 +18,6 @@ use quail_planner::operators::{Scan, ScanColumn};
 use quail_planner::physical::ValueExpression;
 use quail_planner::plan::optimize::Selected;
 use quail_planner::plan::placements::{Alternative, placements};
-
-use crate::uploaded::Version;
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Settings {
@@ -39,37 +37,8 @@ pub struct Settings {
     pub request: Option<quail_planner::plan::request_plan::RequestSettings>,
 }
 
-#[derive(Debug, Clone)]
-pub struct Identity {
-    name: String,
-    version: Version,
-    alive: Weak<()>,
-}
-
-impl Identity {
-    pub(crate) fn new(name: &str, version: Version, alive: &Arc<()>) -> Self {
-        Self {
-            name: name.to_string(),
-            version,
-            alive: Arc::downgrade(alive),
-        }
-    }
-}
-
-impl PartialEq for Identity {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.version == other.version
-    }
-}
-
-struct Tokenized {
-    store: Arc<TokenStore>,
-    version: Version,
-    alive: Weak<()>,
-}
-
 pub struct TableRows {
-    pub identity: Option<Identity>,
+    pub identity: Option<String>,
     pub schema: arrow::datatypes::SchemaRef,
     pub batches: Vec<RecordBatch>,
 }
@@ -115,7 +84,7 @@ struct Measured {
 
 pub struct Planner {
     tokenizer: HfTokenizer,
-    stores: Mutex<HashMap<(String, String, bool), Tokenized>>,
+    stores: Mutex<HashMap<(String, String, bool), Arc<TokenStore>>>,
     images: Mutex<crate::images::ImageIds>,
 }
 
@@ -349,22 +318,21 @@ impl Planner {
         with_offsets: bool,
         sizing: Option<crate::images::ImageSizing>,
     ) -> Result<Arc<TokenStore>, CompileError> {
-        let column = format!("{:?}", scan.column);
-        let key = |identity: &Identity, offsets| (identity.name.clone(), column.clone(), offsets);
-        let mut prefix = None;
-        if let Some(identity) = &rows.identity {
-            let mut stores = self.stores.lock().expect("the stores lock");
-            for offsets in [true, false] {
-                let Some(held) = stores.get_mut(&key(identity, offsets)) else {
-                    continue;
-                };
-                if held.version == identity.version && offsets >= with_offsets {
-                    held.alive = identity.alive.clone();
-                    return Ok(Arc::clone(&held.store));
-                }
-                if !offsets && !with_offsets && held.version.extends_to(identity.version) {
-                    prefix = Some(Arc::clone(&held.store));
-                }
+        let key = rows
+            .identity
+            .as_ref()
+            .map(|identity| (identity.clone(), format!("{:?}", scan.column), with_offsets));
+        if let Some((identity, column, _)) = &key {
+            let stores = self.stores.lock().expect("the stores lock");
+            let found = stores
+                .get(&(identity.clone(), column.clone(), true))
+                .or_else(|| {
+                    (!with_offsets)
+                        .then(|| stores.get(&(identity.clone(), column.clone(), false)))
+                        .flatten()
+                });
+            if let Some(store) = found {
+                return Ok(Arc::clone(store));
             }
         }
         let mut writer = if with_offsets {
@@ -372,23 +340,11 @@ impl Planner {
         } else {
             TokenStoreWriter::new()
         };
-        let mut tokenized = 0;
-        for batch in prefix.iter().flat_map(|prefix| prefix.to_table().1) {
-            tokenized += batch.num_rows();
-            let tokens = batch.column(0).as_list::<i64>().clone();
-            writer.write(tokens).map_err(arrow_error)?;
-        }
         let built = match &scan.column {
             ScanColumn::Expression(expression) => Some(PhysicalValue::new(expression)?),
             ScanColumn::Unnamed(_) => None,
         };
         for batch in &rows.batches {
-            let skipped = tokenized.min(batch.num_rows());
-            tokenized -= skipped;
-            if skipped > 0 && skipped == batch.num_rows() {
-                continue;
-            }
-            let batch = &batch.slice(skipped, batch.num_rows() - skipped);
             let values = document_values(&scan.column, built.as_ref(), batch)?;
             if crate::images::holds_images(values.data_type()) {
                 let Some(sizing) = sizing else {
@@ -415,18 +371,11 @@ impl Planner {
             }
         }
         let store = Arc::new(writer.finish());
-        if let Some(identity) = &rows.identity {
-            let mut stores = self.stores.lock().expect("the stores lock");
-            stores.retain(|(name, _, _), held| {
-                let stale = *name == identity.name && held.version != identity.version;
-                !stale && held.alive.strong_count() > 0
-            });
-            let tokenized = Tokenized {
-                store: Arc::clone(&store),
-                version: identity.version,
-                alive: identity.alive.clone(),
-            };
-            stores.insert(key(identity, with_offsets), tokenized);
+        if let Some(key) = key {
+            self.stores
+                .lock()
+                .expect("the stores lock")
+                .insert(key, Arc::clone(&store));
         }
         Ok(store)
     }

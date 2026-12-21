@@ -7,10 +7,9 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{Constraint, Constraints, DataFusionError, Result, not_impl_err};
+use datafusion::common::{Constraint, Constraints, DataFusionError, Result};
 use datafusion::datasource::TableType;
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{Expr, LogicalPlan, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use std::collections::{BTreeMap, HashMap};
@@ -24,10 +23,7 @@ use quail_planner::prompts::Turn;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::EngineConfig;
-use crate::planning::{
-    Identity, PlannedRegion, Planner, ScanInputs, Settings, TableRows, outcome_json,
-};
-use crate::uploaded::UploadedTable;
+use crate::planning::{PlannedRegion, Planner, ScanInputs, Settings, TableRows, outcome_json};
 use crate::workers::Workers;
 
 pub struct EngineRegion<'a> {
@@ -1262,12 +1258,11 @@ fn planning_tables(
                 _ => None,
             })
             .collect();
-        let identity = scanned.identity(table.identity());
         let (schema, batches) = scanned.rows_with_keys(names, &positions)?;
         tables.insert(
             name,
             TableRows {
-                identity: (scanned.identity(table.identity()) == identity).then_some(identity),
+                identity: Some(table.identity().to_string()),
                 schema,
                 batches,
             },
@@ -1286,7 +1281,7 @@ fn planning_tables(
     Ok(tables)
 }
 
-fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option<Identity> {
+fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option<String> {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::datasource::source_as_provider;
     use datafusion::logical_expr::LogicalPlan;
@@ -1304,7 +1299,7 @@ fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option
                     let ordered = scanned
                         .id_column()
                         .is_some_and(|key| input.schema().as_arrow().index_of(key).is_ok());
-                    ordered.then(|| scanned.identity(table.identity()))
+                    ordered.then(|| table.identity().to_string())
                 });
             }
             LogicalPlan::SubqueryAlias(_) => {}
@@ -1358,8 +1353,7 @@ pub struct ScannedTable {
     pub(crate) schema: SchemaRef,
     pub(crate) inner: Arc<dyn TableProvider>,
     pub(crate) state: SessionState,
-    constraints: Constraints,
-    alive: Arc<()>,
+    pub(crate) constraints: Constraints,
 }
 
 impl std::fmt::Debug for ScannedTable {
@@ -1381,68 +1375,18 @@ impl ScannedTable {
             inner,
             state,
             constraints,
-            alive: Arc::default(),
         }
     }
 
-    pub(crate) fn replace_rows(
-        &self,
-        schema: &SchemaRef,
-        id_column: Option<&str>,
-        batches: &[RecordBatch],
-    ) -> Result<bool> {
-        let held = self.schema.fields();
-        let same = held.len() == schema.fields().len()
-            && self.id_column() == id_column
-            && (held.iter().zip(schema.fields())).all(|(held, sent)| {
-                held.name() == sent.name()
-                    && datafusion::common::DFSchema::datatype_is_logically_equal(
-                        held.data_type(),
-                        sent.data_type(),
-                    )
-            });
-        let Some(uploaded) = self.uploaded().filter(|_| same) else {
-            return Ok(false);
-        };
-        let batches = (batches.iter())
-            .map(|batch| {
-                let columns = (batch.columns().iter().zip(held))
-                    .map(|(column, field)| cast(column, field.data_type()))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                crate::uploaded::rebuilt(&self.schema, columns, batch.num_rows())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        uploaded.replace(batches).map(|()| true)
-    }
-
-    pub(crate) fn uploaded(&self) -> Option<&UploadedTable> {
-        self.inner.downcast_ref::<UploadedTable>()
-    }
-
-    async fn scanned(
-        &self,
-        state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.inner.scan(state, projection, filters, limit).await
-    }
-
-    fn identity(&self, name: &str) -> Identity {
-        let version = self.uploaded().map(UploadedTable::version);
-        Identity::new(name, version.unwrap_or_default(), &self.alive)
-    }
-
-    fn key(&self) -> Option<usize> {
-        (self.constraints.iter()).find_map(|constraint| match constraint {
-            Constraint::PrimaryKey(keys) if keys.len() == 1 => Some(keys[0]),
-            _ => None,
-        })
-    }
-
     fn id_column(&self) -> Option<&str> {
-        self.key().map(|key| self.schema.field(key).name().as_str())
+        self.constraints
+            .iter()
+            .find_map(|constraint| match constraint {
+                Constraint::PrimaryKey(keys) if keys.len() == 1 => {
+                    Some(self.schema.field(keys[0]).name().as_str())
+                }
+                _ => None,
+            })
     }
 
     fn rows_with_keys(
@@ -1450,11 +1394,15 @@ impl ScannedTable {
         names: &[String],
         positions: &[usize],
     ) -> Result<crate::shared::Table> {
+        let keys = (self.constraints.iter()).flat_map(|constraint| match constraint {
+            Constraint::PrimaryKey(keys) => keys.as_slice(),
+            _ => &[],
+        });
         let mut indices = names
             .iter()
             .map(|name| self.schema.index_of(name))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        indices.extend(positions.iter().chain(&self.key()));
+        indices.extend(positions.iter().chain(keys));
         indices.sort_unstable();
         indices.dedup();
         let schema = Arc::new(self.schema.project(&indices)?);
@@ -1474,8 +1422,10 @@ impl ScannedTable {
             .map(|column| self.schema.index_of(column))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let read = async {
-            let plan = self.scanned(&self.state, Some(&projection), &[], None);
-            let plan = plan.await?;
+            let plan = self
+                .inner
+                .scan(&self.state, Some(&projection), &[], None)
+                .await?;
             let context = self.state.task_ctx();
             let mut batches = Vec::new();
             let num_partitions = plan.properties().output_partitioning().partition_count();
@@ -1523,45 +1473,6 @@ impl TableProvider for ScannedTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.scanned(state, projection, filters, limit).await
-    }
-
-    async fn insert_into(
-        &self,
-        state: &dyn Session,
-        input: Arc<dyn ExecutionPlan>,
-        insert_op: InsertOp,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        match self.uploaded() {
-            Some(uploaded) => uploaded.insert_into(state, input, insert_op).await,
-            None => not_impl_err!("the table takes no INSERT"),
-        }
-    }
-
-    fn get_column_default(&self, column: &str) -> Option<&Expr> {
-        self.uploaded()?.get_column_default(column)
-    }
-
-    async fn delete_from(
-        &self,
-        state: &dyn Session,
-        filters: Vec<Expr>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        match self.uploaded() {
-            Some(uploaded) => uploaded.delete_from(state, filters).await,
-            None => not_impl_err!("the table takes no DELETE"),
-        }
-    }
-
-    async fn update(
-        &self,
-        state: &dyn Session,
-        assignments: Vec<(String, Expr)>,
-        filters: Vec<Expr>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        match self.uploaded() {
-            Some(uploaded) => uploaded.update(state, assignments, filters).await,
-            None => not_impl_err!("the table takes no UPDATE"),
-        }
+        self.inner.scan(state, projection, filters, limit).await
     }
 }

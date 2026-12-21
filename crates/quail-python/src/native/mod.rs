@@ -120,8 +120,11 @@ impl DataFusionContext {
     fn attach_database(&self, py: Python<'_>, name: &str, source: &str) -> PyResult<()> {
         let source: quail_database::Source = serde_json::from_str(source)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        py.detach(|| quail::attach_database(&self.context, name, || source.open()))
-            .map_err(python_error)
+        py.detach(|| {
+            let (tables, schemas) = source.open()?;
+            quail::attach_database(&self.context, name, tables, schemas)
+        })
+        .map_err(python_error)
     }
 
     fn register_foreign(
@@ -417,7 +420,7 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let schema = py
-            .detach(|| self.session.schema(query, dialect.as_deref(), None))
+            .detach(|| self.session.schema(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         let schema = schema
             .unwrap_or_else(|| std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty()));

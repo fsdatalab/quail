@@ -147,14 +147,9 @@ class Session:
         Args:
             name: The database's name in SQL.
             database: A ``quail.ADBC`` or ``quail.ODBC``.
-
-        Raises:
-            RuntimeError: The session is closed.
         """
         if self._remote is not None:
             self._remote.attach(name, database)
-        elif self.datafusion is None:
-            raise RuntimeError("attach needs an open session; this session is closed")
         else:
             self.datafusion.attach_database(name, json.dumps(asdict(database)))
 

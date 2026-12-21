@@ -31,11 +31,9 @@ startup line when the tokenizer cache is empty.
 | `--gpus` | Number of GPU workers and model copies. | `1` |
 | `--backend` | Execution backend. | `quail` |
 | `--listen` | Address used by the gRPC server. | `127.0.0.1:50051` |
-| `--data` | Directory for query records, finished rows, and the files a sort spills, in `.spill`. The server empties `.spill` when it starts. | `quail-server-data` |
+| `--data` | Directory for query records and finished rows. | `quail-server-data` |
 | `--tls-cert`, `--tls-key` | PEM files of the server's certificate and private key. The server then encrypts every connection. | No TLS |
-| `--idle-timeout` | Seconds the server waits for a client to read the next rows of a query, a positive number. The server then stops the query, so the next query runs. | `300` |
-| `--max-statement-bytes` | Largest SQL statement the server takes, in bytes. | `1048576` |
-| `--memory-limit` | Memory the tables and the queries may take together, in bytes or with a suffix, as in `8G`, and at least what a sort needs: 10 MiB per core and 10 MiB more. See [Limit the memory of a query](#limit-the-memory-of-a-query). | Half of the machine's memory |
+| `--idle-timeout` | Seconds the server waits for a client to read the next rows of a query. The server then stops the query, so the next query runs. | `300` |
 
 The server starts one worker per GPU. The first query loads the model.
 Later queries reuse the loaded model.
@@ -150,23 +148,9 @@ try (Connection conn = DriverManager.getConnection(url);
   time `--idle-timeout` sets.
 - The server saves no query ID and no rows. Use `query.submit()` in the
   Python client for a query that must keep running after you disconnect.
-- A client reads the rows of a statement once. `execute` returns a
-  ticket, and the server forgets the ticket when the read begins or when
-  a client cancels the statement; a second read answers `NOT_FOUND`. The
-  server keeps the last 1,024 tickets that no client has read. Run the
-  statement again to read the rows again.
 - A statement that returns no rows runs once, at `execute`, and
   `cursor.rowcount` after `executemany` counts the rows the statement
-  changed. A cancel of such a statement answers `NOT_CANCELLABLE`: the
-  statement has already run.
-- The rows of one `executemany` of an `INSERT`, a `DELETE`, or an
-  `UPDATE` on a table in the server's memory go in together: when one
-  row fails, the table keeps none of the rows.
-- A parameter takes its type from the SQL around it. The server reports
-  a parameter with no such type as text, and JDBC then takes only
-  `setString`; write `CAST(? AS BIGINT)` to bind a number.
-- A statement fails at `execute` when the number of bound values differs
-  from the number of its parameters.
+  changed.
 - The server keeps the last 1,024 prepared statements. Close a statement
   that you no longer use.
 - All clients share one session: a `SET` or a `CREATE VIEW` from one
@@ -177,42 +161,13 @@ try (Connection conn = DriverManager.getConnection(url);
 - `adbc_ingest` takes `mode="create"`, `"append"`, `"replace"`, or
   `"create_append"`, and Quail numbers the rows. Register a table with the
   Python client to name an id column.
-- An id column holds each id once and no `NULL`. The server refuses an
-  upload, an append, or an `INSERT` that would break the rule, and the
-  refused statement adds no row.
-- An uploaded table stays one table. `mode="append"` and `INSERT` add
-  rows to it, and a view of the table reads the new rows. An append
-  casts its rows to the column types of the table, as `INSERT` does, and
-  the server refuses an append into a view.
-- `mode="replace"` with the same column names and types swaps the rows
-  of the table, and a view of the table reads the new rows. With other
-  columns, a replace makes a new table, as `DROP TABLE` and
-  `CREATE TABLE` do: a view of the old table keeps the old rows.
-- `DELETE` and `UPDATE` run on each table in the server's memory: an
-  uploaded table and a table that `CREATE TABLE` made. The
-  `WHERE` and the `SET` read the columns of the table alone: the server
-  refuses a subquery, another table, or an AI function there. The server
-  also refuses `EXPLAIN` and `EXPLAIN ANALYZE` of a `DELETE` or an
-  `UPDATE`.
-- The server sends a union column as not nullable, as Arrow Flight
-  encodes it. A union value may still be null.
 - `adbc_ingest` keeps the table name as written. Quote a name with an
   upper-case letter or a dot in SQL, as in `"My.Table"`.
 - Upload many rows with `adbc_ingest`. `executemany` with an `INSERT`
   plans the statement once per row.
 - The table listing includes the tables of an
   [attached database](/docs/user-guide/databases#quail-server).
-- Transactions are not supported: every statement commits at once. A
-  statement that fails or stops changes nothing: `CREATE OR REPLACE
-  TABLE ... AS` computes the new rows before it swaps the table in one
-  step, and `DELETE` and `UPDATE` compute the rows of the whole table
-  before they swap them.
-- The server answers `ALREADY_EXISTS` when a table, a view, or a schema
-  of the statement already exists, and `NOT_FOUND` when a `DROP` finds
-  none. `DROP SCHEMA public` fails: the default schema stays, so
-  `CREATE TABLE` and uploads keep a place for their tables.
-- `DROP TABLE` of a table in an attached database fails: Quail only
-  reads an attached database.
+- Transactions are not supported: every statement commits at once.
 
 ## Submit a query without waiting
 
@@ -287,121 +242,6 @@ no time limit when `timeout_s` is omitted. `run.result()` raises
 The server runs one query at a time. Other queries wait in submission
 order. `run.status()` returns `queued` while a query waits.
 
-The server stops a statement within about a second when a client cancels
-it, when its client leaves, or when the server shuts down. `EXPLAIN`
-computes the inputs of each AI region to estimate the plan, and stops the
-same way. A statement the server reports as stopped changes nothing after
-the report, and the next statement starts only after the stopped one has
-ended. Each statement runs on threads made for it, and the next statement
-starts only once each of the threads has ended, so a stopped statement
-leaves no work running. A function checks for the stop between steps of
-at most 64 MiB of results or 2^26 compared pairs. A stop that arrives
-while a statement plans takes effect when the plan ends, before the
-statement changes any table.
-
-## Limits of a statement
-
-The server refuses a statement outside the limits with `INVALID_ARGUMENT`,
-before DataFusion optimizes the statement. A local session has the same
-limits, apart from the size.
-
-| Limit | Value |
-| --- | --- |
-| Size of the SQL text | `--max-statement-bytes`, 1 MiB by default |
-| Nesting of operators | a nesting sum of 5,000,000 |
-| Tables and queries in one statement, with each part of a `UNION` | 1,000 |
-| Subscripts in a row, as in `a[1][2]` or `INT[][]` | 64 |
-| Nesting of parentheses and subqueries | 50 levels |
-| Nesting of queries and views | 2,000 levels |
-| Nesting of data types, as in `ARRAY<ARRAY<INT>>` | 62 levels, the most pyarrow reads |
-| Copies of `WITH` queries, counted in parts of the parsed statement | 50,000 parts past the parts of the statement |
-| Parts of the plan, with each view copied where a query reads it | 200,000, counting each column of each step |
-| Width of the lists, as the square root of the sum of their squares | 6,000 |
-| Group columns: grouping sets times `GROUP BY` expressions | 1,024 |
-
-DataFusion copies a `WITH` query and a view into each place that reads
-it, so a chain of queries where each reads the one before twice doubles
-the plan with each query. The plan limits stop such a chain at 12 `WITH`
-queries or 13 views, which plan in about 1 and 2 seconds. A `CREATE VIEW`
-that would pass the plan limit fails.
-
-DataFusion plans a list in time that grows with the square of its width.
-A list counts each item once, each value of a `VALUES` row 3 times, each
-aggregate 6 times, and each window 30 times, so one statement holds a
-`SELECT` of 6,000 columns, 1,000 aggregates, 200 windows, or a `VALUES`
-row of 2,000 values. Each plans in less than a second.
-
-`CUBE` of n expressions makes 2^n grouping sets, and DataFusion computes
-each `GROUP BY` expression for each set and each row: a `CUBE` of 7
-expressions makes 896 group columns.
-
-The nesting sum bounds the time and the memory of a plan. DataFusion plans
-a chain of operators in time that grows with the square of its length, so
-Quail adds up, for each operator and each value of the statement, the
-levels of operators around it past the first 16. A chain such as
-`a OR b OR c` nests one level per term:
-
-| Statement | Nesting sum |
-| --- | --- |
-| A list of any length, as in `id IN (1, 2, 3)` | 0 |
-| One chain of 1,000 additions | about 1,000,000 |
-| One chain of 2,200 additions | about 4,800,000 |
-| 16 chains of 500 additions | about 3,800,000 |
-| 1,500 terms `id = 1 OR id = 2 OR ...` | about 4,400,000 |
-
-Write a long list of values with `IN`, which nests no level.
-
-The server cannot interrupt DataFusion while it plans a statement, so the
-limits bound the plan: a statement at the nesting limit plans for about
-5 seconds and 100 MiB, and a join of 500 tables plans for about 1 minute.
-The server plans the statements of waiting clients on at most half of the
-machine's cores.
-
-## Limit the memory of a query
-
-`--memory-limit` sets the memory that the tables and the running queries
-may take together. DataFusion counts the memory of each sort, join, and
-aggregation, and a query that needs more fails with `RESOURCE_EXHAUSTED`;
-the next query runs. The server also counts the rows of each table in its
-memory, uploaded or made by `CREATE TABLE`, and the rows it holds for a
-submitted query until the query ends. A query that reads slowly holds at
-most two batches of rows on the server. After each statement, the server
-returns the memory the statement freed to the system.
-
-A function whose result grows with an argument returns at most four times
-the bytes of its arguments and 64 MiB for one batch of rows, and fails
-with `RESOURCE_EXHAUSTED` past the bound: `repeat`, `lpad`, `rpad`,
-`replace`, `regexp_replace`, `concat`, `concat_ws`, `make_array`,
-`array_concat`, `array_repeat`, `array_resize`, `array_replace`,
-`array_replace_n`, `array_replace_all`, `array_to_string`, `range`, and
-`generate_series`. `levenshtein`, `array_has_all`, and `array_has_any`
-compare at most 2^30 pairs in one row. For a query over large values,
-`SET datafusion.execution.batch_size = 1024` makes each batch smaller.
-
-A sort, a join, and an aggregation spill to `.spill` under `--data`, up to
-DataFusion's `datafusion.runtime.max_temp_directory_size`, 100 GB by
-default.
-
-The default is half of the machine's memory, or half of the container's
-memory limit. The server sets no limit on a machine where it cannot read
-either one.
-
-The limit leaves out four kinds of memory:
-
-- the batches in flight between the steps of a query, a few per core;
-- a value that a query repeats for each row of a batch, such as a long
-  literal in the `SELECT` list, up to its size times 8,192 rows;
-- the rows a query hands to the model, and the tokens of each table;
-- the GPU workers, which run as separate processes.
-
-## Stop the server
-
-Send `SIGTERM` or press Ctrl-C. The server stops the running statement,
-starts no waiting statement, and ends each open stream and each waiting
-`status` call at once. Each client with a running or waiting statement
-gets `UNAVAILABLE`. The server exits within 5 seconds. A restart marks a
-queued or running submission as failed.
-
 ## Restart the server
 
 The `--data` option chooses the directory for query records and finished
@@ -414,10 +254,6 @@ The server keeps registered tables and
 register each table and attach each database again after a restart. A
 restart marks every unfinished query as failed. Submit a failed query again
 with a new ID.
-
-The server keeps every submitted query and its rows in the `--data`
-directory, and no call deletes one. Stop the server and delete the
-folder of a query ID to free the space.
 
 ## Secure the connection
 
@@ -456,9 +292,3 @@ private network.
 A client that may call the server may also
 [attach a database](/docs/user-guide/databases#quail-server), which the
 server opens with the server's drivers, files, and network.
-
-A client that may call the server may also read and write the files the
-server's user may read and write: `CREATE EXTERNAL TABLE ... LOCATION`
-reads any such file as a table, and `COPY ... TO` writes one. Give the
-token only to people you trust with the server's files, and run the server
-as a user with access to no other files.

@@ -22,11 +22,7 @@ class ADBC:
         uri: The database address or a connection profile such as
             ``profile://shop.toml``.
         driver: The driver's name, or the path of its shared library.
-        entrypoint: The driver's init function, for a library that exports
-            another name than ``AdbcDriverInit``, such as
-            ``duckdb_adbc_init``.
-        db_kwargs: The driver's other options, such as ``username``. Each
-            value is text.
+        db_kwargs: The driver's other options, such as ``username``.
 
     Raises:
         ValueError: Neither ``driver`` nor the scheme of ``uri`` names
@@ -35,14 +31,7 @@ class ADBC:
 
     uri: str | None = field(default=None, repr=False)
     driver: str | None = None
-    entrypoint: str | None = field(default=None, repr=False)
     db_kwargs: dict[str, str] | None = field(default=None, repr=False)
-
-    def __repr__(self) -> str:
-        driver = self.driver
-        if driver is not None and "://" in driver:
-            driver = driver.split("://")[0] + "://***"
-        return f"ADBC(driver={driver!r})"
 
     def __post_init__(self):
         if self.driver is None and ":" not in (self.uri or ""):

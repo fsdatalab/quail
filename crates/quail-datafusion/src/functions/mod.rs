@@ -1,4 +1,3 @@
-pub(crate) mod bounded;
 pub(crate) mod field_access;
 pub(crate) mod image;
 pub(crate) mod options;

@@ -108,7 +108,6 @@ impl QuailExtension {
         state.register_udf(crate::functions::image::image_function())?;
         state.register_udf(crate::functions::parse_document::parse_document_function())?;
         state.register_udf(crate::functions::pdf_pages::pdf_pages_function())?;
-        crate::functions::bounded::bound_functions(&mut state)?;
         if first {
             state.register_expr_planner(Arc::new(StructFieldAccess))?;
             state.register_function_rewrite(Arc::new(SnowflakeRegexpLike))?;
