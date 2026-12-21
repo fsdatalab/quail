@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -49,13 +49,14 @@ enum Stop {
 }
 
 enum Stage {
+    Waiting,
     Running,
     Stopped(Stop),
     Ended,
 }
 
 enum Ticket {
-    Waiting(Statement),
+    Unread(Statement),
     Ran,
     Cancelled,
 }
@@ -89,9 +90,10 @@ impl<T> Held<T> {
         held.map(|(_, value)| value)
     }
 
-    fn remove(&mut self, handle: &[u8]) {
-        let key = key(handle);
-        self.0.retain(|(held, _)| Some(*held) != key);
+    fn take(&mut self, handle: &[u8]) -> Option<T> {
+        let key = key(handle)?;
+        let position = self.0.iter().position(|(held, _)| *held == key)?;
+        self.0.remove(position).map(|(_, value)| value)
     }
 }
 
@@ -99,7 +101,8 @@ impl<T> Held<T> {
 struct State {
     statements: Held<Statement>,
     tickets: Held<Ticket>,
-    running: Option<(Option<u128>, Arc<Mutex<Stage>>)>,
+    reads: HashMap<u128, Arc<Mutex<Stage>>>,
+    running: Option<Arc<Mutex<Stage>>>,
     shutdown: bool,
 }
 
@@ -112,9 +115,15 @@ fn stop(session: &Session, stage: &Mutex<Stage>, stop: Stop) -> bool {
     let running = matches!(*stage, Stage::Running);
     if running {
         session.interrupt();
+    }
+    if running || matches!(*stage, Stage::Waiting) {
         *stage = Stage::Stopped(stop);
     }
     running
+}
+
+fn stopped() -> Status {
+    Status::cancelled("the query was stopped")
 }
 
 fn shutting_down() -> Status {
@@ -136,17 +145,29 @@ impl Drop for Reading {
     }
 }
 
+struct Read {
+    state: Arc<Mutex<State>>,
+    ticket: u128,
+}
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        locked(&self.state).reads.remove(&self.ticket);
+    }
+}
+
 struct Turn {
     session: Arc<Session>,
     state: Arc<Mutex<State>>,
     stage: Arc<Mutex<Stage>>,
     _turn: crate::queue::Turn,
+    _read: Option<Read>,
 }
 
 impl Turn {
     fn status(&self, error: DataFusionError) -> Status {
         match *locked(&self.stage) {
-            Stage::Stopped(Stop::Cancelled) => Status::cancelled("the query was stopped"),
+            Stage::Stopped(Stop::Cancelled) => stopped(),
             Stage::Stopped(Stop::Shutdown) => shutting_down(),
             _ => crate::query_status(error),
         }
@@ -163,7 +184,7 @@ impl Drop for Turn {
             *stage = Stage::Ended;
         }
         let mut state = locked(&self.state);
-        let ours = |(_, stage): &(Option<u128>, Arc<Mutex<Stage>>)| Arc::ptr_eq(stage, &self.stage);
+        let ours = |stage: &Arc<Mutex<Stage>>| Arc::ptr_eq(stage, &self.stage);
         if state.running.as_ref().is_some_and(ours) {
             state.running = None;
         }
@@ -172,6 +193,7 @@ impl Drop for Turn {
 
 fn produced(
     idle: Duration,
+    queue: Arc<Queue>,
     produce: impl FnOnce(&mut dyn FnMut(Result<RecordBatch, FlightError>) -> bool) + Send + 'static,
 ) -> Rows {
     let (mut sender, received) = futures::channel::mpsc::channel(2);
@@ -180,10 +202,15 @@ fn produced(
     let waited = Arc::clone(&unread);
     tokio::task::spawn_blocking(move || {
         produce(&mut |batch| {
-            let sent = tokio::time::timeout(idle, futures::SinkExt::send(&mut sender, batch));
-            let sent = runtime.block_on(sent);
-            waited.store(sent.is_err(), Ordering::SeqCst);
-            matches!(sent, Ok(Ok(())))
+            let sent = runtime.block_on(async {
+                let sent = tokio::time::timeout(idle, futures::SinkExt::send(&mut sender, batch));
+                tokio::select! {
+                    sent = sent => Some(sent),
+                    () = queue.closed() => None,
+                }
+            });
+            waited.store(matches!(sent, Some(Err(_))), Ordering::SeqCst);
+            matches!(sent, Some(Ok(Ok(()))))
         });
     });
     let stopped = futures::stream::once(async move {
@@ -236,26 +263,37 @@ impl Runs {
     }
 
     pub(crate) fn close(&self, handle: &[u8]) {
-        locked(&self.state).statements.remove(handle);
+        locked(&self.state).statements.take(handle);
     }
 
-    async fn turn(&self, ticket: Option<u128>) -> Result<(Turn, Reading), Status> {
+    async fn turn(
+        &self,
+        read: Option<(Read, Arc<Mutex<Stage>>)>,
+    ) -> Result<(Turn, Reading), Status> {
+        let (read, stage) = match read {
+            Some((read, stage)) => (Some(read), stage),
+            None => (None, Arc::new(Mutex::new(Stage::Waiting))),
+        };
+        let reading = Reading {
+            session: Arc::clone(&self.session),
+            stage: Arc::clone(&stage),
+        };
         let turn = self.queue.turn().await.ok_or_else(shutting_down)?;
         let mut state = locked(&self.state);
         if state.shutdown {
             return Err(shutting_down());
         }
-        let stage = Arc::new(Mutex::new(Stage::Running));
-        state.running = Some((ticket, Arc::clone(&stage)));
+        match &mut *locked(&stage) {
+            waiting @ Stage::Waiting => *waiting = Stage::Running,
+            _ => return Err(stopped()),
+        }
+        state.running = Some(Arc::clone(&stage));
         let turn = Turn {
             session: Arc::clone(&self.session),
             state: Arc::clone(&self.state),
-            stage: Arc::clone(&stage),
-            _turn: turn,
-        };
-        let reading = Reading {
-            session: Arc::clone(&self.session),
             stage,
+            _turn: turn,
+            _read: read,
         };
         Ok((turn, reading))
     }
@@ -278,7 +316,7 @@ impl Runs {
         let executed = statement.clone();
         let schema = planned(&self.session, move |session| executed.schema(session, true)).await?;
         let ticket = match schema {
-            Some(_) => Ticket::Waiting(statement),
+            Some(_) => Ticket::Unread(statement),
             None => {
                 self.alone(move |session| statement.count(session)).await?;
                 Ticket::Ran
@@ -289,21 +327,25 @@ impl Runs {
     }
 
     pub(crate) async fn read(&self, handle: &[u8]) -> Result<(SchemaRef, Rows), Status> {
-        let waiting = |state: &mut State| match state.tickets.get_mut(handle) {
-            None => Err(Status::not_found(
-                "the ticket names no statement the server holds",
-            )),
-            Some(Ticket::Cancelled) => Err(Status::cancelled("the query was stopped")),
-            Some(Ticket::Ran) => Ok(None),
-            Some(Ticket::Waiting(statement)) => Ok(Some(statement.clone())),
+        let (statement, read) = {
+            let mut state = locked(&self.state);
+            let statement = match state.tickets.take(handle) {
+                None => {
+                    return Err(Status::not_found(
+                        "the ticket names no statement the server holds; a ticket reads once",
+                    ));
+                }
+                Some(Ticket::Cancelled) => return Err(stopped()),
+                Some(Ticket::Ran) => return Ok(empty()),
+                Some(Ticket::Unread(statement)) => statement,
+            };
+            let ticket = key(handle).expect("the key of a held ticket");
+            let stage = Arc::new(Mutex::new(Stage::Waiting));
+            state.reads.insert(ticket, Arc::clone(&stage));
+            let state = Arc::clone(&self.state);
+            (statement, (Read { state, ticket }, stage))
         };
-        if waiting(&mut locked(&self.state))?.is_none() {
-            return Ok(empty());
-        }
-        let running = self.turn(key(handle)).await?;
-        let Some(statement) = waiting(&mut locked(&self.state))? else {
-            return Ok(empty());
-        };
+        let running = self.turn(Some(read)).await?;
         self.streamed(statement, running).await
     }
 
@@ -319,7 +361,7 @@ impl Runs {
     ) -> Result<(SchemaRef, Rows), Status> {
         let session = Arc::clone(&self.session);
         let (started, schema) = tokio::sync::oneshot::channel();
-        let batches = produced(self.idle, move |send| {
+        let batches = produced(self.idle, Arc::clone(&self.queue), move |send| {
             let turn = turn;
             let rows = match statement.rows(Arc::clone(&session)) {
                 Ok((schema, rows)) => {
@@ -374,7 +416,10 @@ impl Runs {
                     let end = *patience.get_or_insert(now + SUBMISSION_WAIT);
                     let _ = tokio::time::timeout_at(end, changed.changed()).await;
                 }
-                _ => changed.changed().await.map_err(|_| shutting_down())?,
+                _ => tokio::select! {
+                    changed = changed.changed() => changed.map_err(|_| shutting_down())?,
+                    () = self.queue.closed() => return Err(shutting_down()),
+                },
             }
         };
         let read = (Arc::clone(&self.queue), changed, id, num_rows(&first), done);
@@ -400,29 +445,49 @@ impl Runs {
 
     pub(crate) fn cancel(&self, handle: &[u8]) -> Result<CancelStatus, Status> {
         let mut state = locked(&self.state);
-        match state.tickets.get_mut(handle) {
-            None => {
-                return Err(Status::not_found(
-                    "the ticket names no statement the server holds",
-                ));
+        if let Some(ticket) = state.tickets.get_mut(handle) {
+            if matches!(ticket, Ticket::Unread(_)) {
+                *ticket = Ticket::Cancelled;
             }
-            Some(ticket @ Ticket::Waiting(_)) => *ticket = Ticket::Cancelled,
-            Some(_) => {}
+            return Ok(CancelStatus::Cancelled);
         }
-        Ok(match &state.running {
-            Some((running, stage))
-                if *running == key(handle) && stop(&self.session, stage, Stop::Cancelled) =>
-            {
-                CancelStatus::Cancelling
+        match key(handle).and_then(|ticket| state.reads.get(&ticket)) {
+            Some(stage) if stop(&self.session, stage, Stop::Cancelled) => {
+                Ok(CancelStatus::Cancelling)
             }
-            _ => CancelStatus::Cancelled,
-        })
+            Some(_) => Ok(CancelStatus::Cancelled),
+            None => Err(Status::not_found(
+                "the ticket names no statement the server holds",
+            )),
+        }
+    }
+
+    pub(crate) fn until_shutdown(&self, rows: Rows) -> Rows {
+        let queue = Arc::clone(&self.queue);
+        let closed = Box::pin(async move { queue.closed().await });
+        let rows = futures::stream::unfold(Some((rows, closed)), |reading| async move {
+            let (mut rows, mut closed) = reading?;
+            tokio::select! {
+                batch = rows.next() => batch.map(|batch| (batch, Some((rows, closed)))),
+                () = &mut closed => {
+                    Some((Err(FlightError::Tonic(Box::new(shutting_down()))), None))
+                }
+            }
+        });
+        rows.boxed()
+    }
+
+    pub(crate) async fn ended(&self, wait: Duration) {
+        let end = tokio::time::Instant::now() + wait;
+        while locked(&self.state).running.is_some() && tokio::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     pub(crate) fn stop(&self) {
         let mut state = locked(&self.state);
         state.shutdown = true;
-        if let Some((_, stage)) = &state.running {
+        if let Some(stage) = &state.running {
             stop(&self.session, stage, Stop::Shutdown);
         }
     }

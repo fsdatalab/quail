@@ -25,6 +25,7 @@ use arrow_flight::{
 use base64::Engine;
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
+use datafusion::prelude::SessionContext;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
@@ -315,7 +316,10 @@ impl FlightService for QuailService {
                 }
             }
         };
-        Ok(Response::new(encoded(&schema, batches)))
+        Ok(Response::new(encoded(
+            &schema,
+            self.runs.until_shutdown(batches),
+        )))
     }
 
     async fn do_put(
@@ -631,13 +635,25 @@ impl FlightService for QuailService {
 
 const MAX_UPLOAD_MESSAGE_BYTES: usize = 1 << 30;
 const MAX_STATEMENT_BYTES: usize = 1 << 20;
+const MEMORY_LIMIT: &str = "datafusion.runtime.memory_limit";
+
+fn machine_memory_bytes() -> Option<usize> {
+    let read = |file: &str| std::fs::read_to_string(file).ok();
+    let total = read("/proc/meminfo")?.lines().find_map(|line| {
+        let kilobytes = line.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?;
+        Some(kilobytes.trim().parse::<usize>().ok()? * 1024)
+    })?;
+    let granted = read("/sys/fs/cgroup/memory.max").and_then(|bytes| bytes.trim().parse().ok());
+    Some(total.min(granted.unwrap_or(total)))
+}
 const IDLE_SECONDS: f64 = 300.0;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 pub const USAGE: &str = "usage: quail-server --model <model> --device <device> \
 [--gpus <n>] [--backend <backend>] [--listen <address>] [--data <directory>] \
 [--tls-cert <file> --tls-key <file>] [--idle-timeout <seconds>] \
-[--max-statement-bytes <bytes>]";
+[--max-statement-bytes <bytes>] [--memory-limit <bytes>]";
 
 pub fn run(
     arguments: impl IntoIterator<Item = String>,
@@ -681,6 +697,13 @@ pub fn run(
         Some(bytes) => bytes.parse()?,
         None => MAX_STATEMENT_BYTES,
     };
+    let memory_limit = match take("memory-limit") {
+        Some(limit) => Some(match limit.parse() {
+            Ok(bytes) => bytes,
+            Err(_) => SessionContext::parse_capacity_limit("--memory-limit", &limit)?,
+        }),
+        None => machine_memory_bytes().map(|bytes| bytes / 2),
+    };
     if !options.is_empty() {
         return Err(USAGE.into());
     }
@@ -689,9 +712,13 @@ pub fn run(
         .ok()
         .filter(|token| !token.is_empty());
     let session = Arc::new(Session::new(&config)?);
+    if let Some(bytes) = memory_limit {
+        session.sql(&format!("SET {MEMORY_LIMIT} = '{}K'", bytes.div_ceil(1024)))?;
+    }
     let queue = queue::Queue::open(std::path::Path::new(&data), Arc::clone(&session))?;
     let service = QuailService::new(session, Arc::clone(&queue), idle, max_statement_bytes);
     let (runs, stopping) = (Arc::clone(&service.runs), Arc::clone(&queue));
+    let reading = Arc::clone(&runs);
     let mut server = tonic::transport::Server::builder();
     let encrypted = identity.is_some();
     if let Some(identity) = identity {
@@ -725,9 +752,14 @@ pub fn run(
                 runs.stop();
                 ended.notify_one();
             });
+        let stopped = async {
+            ending.notified().await;
+            reading.ended(SHUTDOWN_WAIT).await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        };
         tokio::select! {
             served = serve => served,
-            _ = async { ending.notified().await; tokio::time::sleep(SHUTDOWN_WAIT).await } => Ok(()),
+            () = stopped => Ok(()),
         }
     });
     runtime.shutdown_background();

@@ -3,17 +3,17 @@
 Each test states a rule that holds for every input, and Hypothesis looks
 for an input that breaks it: a bound value comes back unchanged, binding
 changes nothing else in a statement, a bound value acts as the literal in
-its place, a query's schema is the schema of its rows, a ticket reads the
-rows of its statement until a client cancels it, and a table holds the rows
+its place, a query's schema is the schema of its rows, a DELETE or an UPDATE
+changes the rows a SELECT with its WHERE returns, a ticket reads the rows of
+its statement once, unless a client cancels it, and a table holds the rows
 of every upload and INSERT that succeeded, as each view of the table does.
 """
 
-import concurrent.futures
 import datetime
 import math
-import time
 
 import pyarrow as pa
+import pyarrow.flight as flight
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -183,6 +183,95 @@ def test_a_query_reports_the_schema_of_its_rows_as_datafusion_types_them(
     assert sorted(repr(list(row.values())) for row in read.to_pylist()) == sorted(rows)
 
 
+MADE = [(1, 10, 1.5, "a"), (2, 20, None, "b"), (3, None, 3.5, "abc"),
+        (4, 40, 4.5, None), (5, None, None, None), (6, 60, -1.0, "A"),
+        (7, 10, 0.0, ""), (8, 20, 2.5, "b")]
+INTS = st.integers(-2, 70)
+OPERATORS = st.sampled_from(["=", "<>", "<", "<=", ">", ">="])
+NUMERIC = st.sampled_from([
+    "id", "n", "x", "id + n", "n % 3", "length(body)", "coalesce(n, 0)", "id * 10",
+    "abs(x)", "n / 10", "CAST(x AS BIGINT)", "nullif(n, 20)"])
+TEXT = st.sampled_from([
+    "body", "upper(body)", "lower(body)", "body || 'x'", "CAST(id AS TEXT)",
+    "coalesce(body, 'none')", "substr(body, 1, 1)"])
+WORDS = st.sampled_from(["'a'", "'b'", "'A'", "''", "'abc'", "'none'", "'1'", "NULL"])
+ATOMS = st.one_of(
+    st.tuples(NUMERIC, OPERATORS, INTS).map(lambda parts: "{} {} {}".format(*parts)),
+    st.tuples(NUMERIC, OPERATORS, NUMERIC).map(lambda parts: "{} {} {}".format(*parts)),
+    st.tuples(TEXT, OPERATORS, WORDS).map(lambda parts: "{} {} {}".format(*parts)),
+    # a WHERE that repeats an expression
+    st.tuples(NUMERIC, INTS, INTS).map(
+        lambda parts: "({0} > {1} AND {0} < {2})".format(*parts)),
+    st.tuples(TEXT, WORDS, WORDS).map(
+        lambda parts: "({0} = {1} OR {0} = {2})".format(*parts)),
+    st.tuples(NUMERIC, st.sampled_from(["IS NULL", "IS NOT NULL"])).map(" ".join),
+    st.tuples(TEXT, st.sampled_from([
+        "IS NULL", "IS NOT NULL", "LIKE 'a%'", "NOT LIKE '%b'",
+        "ILIKE 'A%'"])).map(" ".join),
+    st.tuples(NUMERIC, st.sampled_from(["IN", "NOT IN"]), st.lists(
+        st.one_of(INTS.map(str), st.just("NULL")), min_size=1, max_size=4)).map(
+            lambda parts: f"{parts[0]} {parts[1]} ({', '.join(parts[2])})"),
+    st.tuples(NUMERIC, INTS, INTS).map(
+        lambda parts: "{} BETWEEN {} AND {}".format(*parts)),
+    st.tuples(NUMERIC, INTS).map(lambda parts: "{} IS DISTINCT FROM {}".format(*parts)),
+    st.sampled_from(["true", "false", "NULL", "1 = 0", "id = id", "n = n",
+                     "CASE WHEN n > 15 THEN true ELSE id = 1 END",
+                     "(n > 15) IS NOT TRUE", "(body = 'b') IS UNKNOWN"]))
+PREDICATES = st.recursive(ATOMS, lambda inner: st.one_of(
+    st.tuples(inner, st.sampled_from(["AND", "OR"]), inner).map(
+        lambda parts: "({} {} {})".format(*parts)),
+    inner.map(lambda predicate: f"NOT ({predicate})")), max_leaves=4)
+ASSIGNED = st.lists(st.one_of(
+    st.tuples(st.just("n"), st.one_of(NUMERIC, INTS.map(str), st.just("NULL"))),
+    st.tuples(st.just("body"), st.one_of(TEXT, WORDS)),
+    st.tuples(st.just("x"), st.one_of(NUMERIC, st.just("1.25")))),
+    min_size=1, max_size=2, unique_by=lambda assigned: assigned[0])
+KINDS = {"n": "BIGINT", "x": "DOUBLE", "body": "TEXT"}
+
+
+@SETTINGS
+@given(predicate=PREDICATES, assigned=ASSIGNED, alias=st.booleans())
+def test_a_delete_or_an_update_changes_the_rows_a_select_with_its_where_returns(
+        cursor, predicate, assigned, alias):
+    def fill():
+        cursor.execute(
+            "CREATE OR REPLACE TABLE made (id BIGINT, n BIGINT, x DOUBLE, body TEXT)")
+        cursor.adbc_ingest("made", pa.table(
+            [pa.array(column) for column in zip(*MADE)],
+            schema=pa.schema({"id": pa.int64(), "n": pa.int64(), "x": pa.float64(),
+                              "body": pa.string()})), mode="append")
+
+    def held() -> list:
+        return cursor.execute("SELECT id, n, x, body FROM made ORDER BY id").fetchall()
+
+    def changed(sql) -> int:
+        cursor.executemany(sql, [()])
+        return cursor.rowcount
+
+    fill()
+    columns = {name: name for name in ("id", "n", "x", "body")}
+    for column, value in assigned:
+        columns[column] = (
+            f"CASE WHEN ({predicate}) THEN CAST({value} AS {KINDS[column]}) "
+            f"ELSE {column} END")
+    try:
+        kept = {row[0] for row in cursor.execute(
+            f"SELECT id FROM made WHERE {predicate}").fetchall()}
+        changed_rows = "SELECT {id}, {n}, {x}, {body} FROM made ORDER BY id"
+        updated = cursor.execute(changed_rows.format(**columns)).fetchall()
+    except Exception:  # noqa: BLE001
+        return
+    # an UPDATE may name its table by an alias, and test the alias in its WHERE
+    table, where = ("made m", f"({predicate}) AND m.id IS NOT NULL") if alias else (
+        "made", predicate)
+    sets = ", ".join(f"{column} = {value}" for column, value in assigned)
+    assert changed(f"UPDATE {table} SET {sets} WHERE {where}") == len(kept)
+    assert held() == updated
+    fill()
+    assert changed(f"DELETE FROM made WHERE {predicate}") == len(kept)
+    assert held() == [row for row in MADE if row[0] not in kept]
+
+
 STATEMENTS = st.integers(0, 10**6)
 SLOW = "SELECT count(*) AS n FROM generate_series(1, 100000000000)"
 
@@ -195,13 +284,16 @@ class Tickets(RuleBasedStateMachine):
 
     def __init__(self):
         super().__init__()
+        self.unread = set()
         self.cancelled = set()
 
     @rule(target=tickets, number=STATEMENTS)
     def execute(self, number):
         asked = _command("CommandStatementQuery", _field(
             1, f"SELECT {number} AS n".encode()))
-        return number, self.client.get_flight_info(asked)
+        info = self.client.get_flight_info(asked)
+        self.unread.add(info.serialize())
+        return number, info
 
     @rule(ticket=tickets)
     def read(self, ticket):
@@ -210,34 +302,44 @@ class Tickets(RuleBasedStateMachine):
             read = self.client.do_get(info.endpoints[0].ticket)
             return read.to_reader().read_all().to_pydict()
 
-        if info.serialize() in self.cancelled:
+        held = info.serialize()
+        if held in self.cancelled:
             with pytest.raises(pa.ArrowCancelled):
                 rows()
-        else:
+        elif held in self.unread:
             assert rows() == {"n": [number]}
+        else:
+            # a ticket reads once
+            with pytest.raises(pa.ArrowKeyError):
+                rows()
+        self.unread.discard(held)
+        self.cancelled.discard(held)
 
     @rule(ticket=tickets)
     def cancel(self, ticket):
         _, info = ticket
-        assert _cancel(self.client, info) == b"\x08\x01"
-        self.cancelled.add(info.serialize())
+        held = info.serialize()
+        if held in self.unread or held in self.cancelled:
+            assert _cancel(self.client, info) == b"\x08\x01"
+            self.unread.discard(held)
+            self.cancelled.add(held)
+        else:
+            # the server forgets a ticket once a client read it
+            with pytest.raises(pa.ArrowKeyError):
+                _cancel(self.client, info)
 
     @rule(target=tickets)
     def cancel_a_statement_that_runs(self):
         info = self.client.get_flight_info(_statement(SLOW))
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            ticket = info.endpoints[0].ticket
-            reading = pool.submit(
-                lambda: self.client.do_get(ticket).to_reader().read_all())
-            time.sleep(0.2)
-            assert _cancel(self.client, info) == b"\x08\x02"
-            with pytest.raises(pa.ArrowCancelled):
-                reading.result()
-        self.cancelled.add(info.serialize())
+        # do_get returns with the schema, which the statement sends once it runs
+        reader = self.client.do_get(info.endpoints[0].ticket).to_reader()
+        assert _cancel(self.client, info) == b"\x08\x02"
+        with pytest.raises(pa.ArrowCancelled):
+            reader.read_all()
         return None, info
 
 
-def test_a_ticket_reads_its_statement_until_a_client_cancels_it(client):
+def test_a_ticket_reads_its_statement_once_unless_a_client_cancels_it(client):
     Tickets.client = client
     machine = Tickets.TestCase
     machine.settings = settings(max_examples=25, stateful_step_count=20, deadline=None)
@@ -251,8 +353,12 @@ def test_a_cancel_stops_a_running_statement_and_later_tickets_read_their_rows(cl
     stopped = machine.cancel_a_statement_that_runs()
     machine.read(stopped)
     machine.read(before)
+    machine.read(before)
     machine.read(machine.execute(8))
     machine.cancel(stopped)
+    unread = machine.execute(9)
+    machine.cancel(unread)
+    machine.read(unread)
     machine.teardown()
 
 
@@ -262,18 +368,32 @@ ROWS = st.lists(st.tuples(st.integers(-2**31, 2**31 - 1), TEXTS),
 TABLES = st.sampled_from(["a", "b", "c"])
 
 
+AI_ROWS = ("SELECT id FROM {} WHERE AI_FILTER(PROMPT('q1: {{0}}', body))")
+
+
 class Rows:
     """The rows one table provider holds, which each view of the table reads."""
 
-    def __init__(self, rows, columns=("id", "body"), uploaded=True):
+    def __init__(self, rows, columns=("id", "body"), uploaded=True, keyed=False):
         self.rows = list(rows)
         self.columns = columns
         self.uploaded = uploaded
+        self.keyed = keyed
+
+    def takes(self, rows) -> list:
+        """The rows of `rows` before the first id the table holds or took."""
+        taken = []
+        for row in rows:
+            if self.keyed and row[0] in {held[0] for held in self.rows + taken}:
+                break
+            taken.append(row)
+        return taken
 
 
 class Uploads(RuleBasedStateMachine):
-    """Uploads, INSERTs, and views, against the rows each table and view should hold."""
+    """Uploads, writes, and views, against the rows each table and view should hold."""
 
+    client = None
     cursor = None
     runs = 0
 
@@ -284,10 +404,14 @@ class Uploads(RuleBasedStateMachine):
         self.tables = {}
         self.views = {}
 
+    @staticmethod
+    def _table(rows, columns=("id", "body")) -> pa.Table:
+        return pa.table({columns[0]: pa.array([row[0] for row in rows], pa.int64()),
+                         columns[1]: pa.array([row[1] for row in rows], pa.string())})
+
     def _ingest(self, name, rows, mode, columns=("id", "body")):
-        table = pa.table({columns[0]: pa.array([row[0] for row in rows], pa.int64()),
-                          columns[1]: pa.array([row[1] for row in rows], pa.string())})
-        return self.cursor.adbc_ingest(self.prefix + name, table, mode=mode)
+        return self.cursor.adbc_ingest(
+            self.prefix + name, self._table(rows, columns), mode=mode)
 
     @rule(name=TABLES, rows=ROWS)
     def create(self, name, rows):
@@ -309,34 +433,83 @@ class Uploads(RuleBasedStateMachine):
             self.tables[name] = Rows([], uploaded=False)
 
     @rule(name=TABLES, rows=ROWS)
+    def upload_with_an_id_column(self, name, rows):
+        table = self._table(rows)
+        descriptor = flight.FlightDescriptor.for_path(self.prefix + name, "id")
+        writer, _ = self.client.do_put(descriptor, table.schema)
+        writer.write_table(table)
+        held = self.tables.get(name)
+        if len({row[0] for row in rows}) < len(rows):
+            with pytest.raises(pa.ArrowInvalid, match="holds each id once"):
+                writer.close()
+        else:
+            writer.close()
+            if held is not None and held.uploaded and held.keyed and (
+                    held.columns == ("id", "body")):
+                held.rows = list(rows)
+            else:
+                self.tables[name] = Rows(rows, keyed=True)
+
+    @rule(name=TABLES, rows=ROWS)
     def append(self, name, rows):
-        if name not in self.tables:
+        held = self.tables.get(name)
+        if held is None:
             with pytest.raises(Exception, match="no table"):
                 self._ingest(name, rows, "append")
-        elif self.tables[name].columns != ("id", "body"):
+        elif held.columns != ("id", "body"):
             with pytest.raises(Exception, match="differ"):
+                self._ingest(name, rows, "append")
+        elif held.takes(rows) != rows:
+            with pytest.raises(Exception, match="holds each id once"):
                 self._ingest(name, rows, "append")
         else:
             assert self._ingest(name, rows, "append") == len(rows)
-            self.tables[name].rows += rows
+            held.rows += rows
 
     @rule(name=TABLES, rows=ROWS)
     def insert(self, name, rows):
-        if name in self.tables:
-            self.cursor.executemany(
-                f"INSERT INTO {self.prefix + name} VALUES (?, ?)", rows)
+        held = self.tables.get(name)
+        if held is None:
+            return
+        insert = f"INSERT INTO {self.prefix + name} VALUES (?, ?)"
+        taken = held.takes(rows)
+        if taken != rows:
+            # the statement runs once per row, up to the row with a held id
+            with pytest.raises(Exception, match="holds each id once"):
+                self.cursor.executemany(insert, rows)
+        else:
+            self.cursor.executemany(insert, rows)
             assert self.cursor.rowcount == len(rows)
-            self.tables[name].rows += rows
+        held.rows += taken
+
+    @rule(name=TABLES, number=st.integers(-3, 3))
+    def delete(self, name, number):
+        held = self.tables.get(name)
+        if held is None:
+            return
+        delete = f"DELETE FROM {self.prefix + name} WHERE id = ?"
+        if held.uploaded:
+            with pytest.raises(Exception, match="(?i)delete"):
+                self.cursor.executemany(delete, [(number,)])
+        else:
+            self.cursor.executemany(delete, [(number,)])
+            assert self.cursor.rowcount == sum(row[0] == number for row in held.rows)
+            held.rows = [row for row in held.rows if row[0] != number]
 
     @rule(name=TABLES, rows=ROWS,
           columns=st.sampled_from([("id", "body"), ("id", "text")]))
     def replace(self, name, rows, columns):
-        assert self._ingest(name, rows, "replace", columns) == len(rows)
         held = self.tables.get(name)
+        keyed = held is not None and held.keyed
+        if keyed and len({row[0] for row in rows}) < len(rows):
+            with pytest.raises(Exception, match="holds each id once"):
+                self._ingest(name, rows, "replace", columns)
+            return
+        assert self._ingest(name, rows, "replace", columns) == len(rows)
         if held is not None and held.uploaded and held.columns == columns:
             held.rows = list(rows)
         else:
-            self.tables[name] = Rows(rows, columns)
+            self.tables[name] = Rows(rows, columns, keyed=keyed)
 
     @rule(name=TABLES, rows=ROWS)
     def append_other_columns(self, name, rows):
@@ -352,20 +525,30 @@ class Uploads(RuleBasedStateMachine):
                 f"CREATE OR REPLACE VIEW {view} AS SELECT * FROM {self.prefix + name}")
             self.views[view] = self.tables[name]
             with pytest.raises(Exception, match="is a view"):
-                self.cursor.adbc_ingest(view, pa.table({
-                    "id": [row[0] for row in rows], "body": [row[1] for row in rows]}),
-                    mode="append")
+                self.cursor.adbc_ingest(view, self._table(rows), mode="append")
+
+    @rule(name=TABLES)
+    def ask_the_model(self, name):
+        held = self.tables.get(name)
+        if held is not None and held.uploaded and held.columns == ("id", "body"):
+            kept = self.cursor.execute(AI_ROWS.format(self.prefix + name)).fetchall()
+            # the oracle keeps the rows at even positions of a table whose
+            # documents all differ; it answers once for equal documents
+            if len({row[1] for row in held.rows}) == len(held.rows):
+                assert kept == [(row[0],) for row in held.rows[::2]]
 
     @invariant()
     def each_table_and_each_view_holds_the_rows_of_its_writes(self):
         named = {self.prefix + name: held for name, held in self.tables.items()}
         for name, held in {**named, **self.views}.items():
             found = self.cursor.execute(f"SELECT * FROM {name}").fetchall()
-            assert sorted(found) == sorted(held.rows), name
+            # an uploaded table keeps its rows in the order of the writes
+            assert found == held.rows if held.uploaded else (
+                sorted(found) == sorted(held.rows)), name
 
 
-def test_a_table_holds_the_rows_of_every_upload_that_succeeded(cursor):
-    Uploads.cursor = cursor
+def test_a_table_holds_the_rows_of_every_write_that_succeeded(client, cursor):
+    Uploads.client, Uploads.cursor = client, cursor
     machine = Uploads.TestCase
     machine.settings = settings(max_examples=25, stateful_step_count=12, deadline=None)
     machine().runTest()

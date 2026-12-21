@@ -1,159 +1,173 @@
 use std::ops::ControlFlow;
 
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
+use datafusion::common::tree_node::{TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 use datafusion::datasource::source_as_provider;
-use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::sql::parser::{CopyToSource, Statement};
-use datafusion::sql::sqlparser::ast::{Query, TableFactor, Visit, Visitor};
+use datafusion::sql::sqlparser::ast::{Expr, Query, SetExpr, TableFactor, Visit, Visitor};
 use datafusion::sql::sqlparser::dialect::Dialect;
-use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 
-const MAX_DEPTH: usize = 2000;
-const MAX_CHAINED_TOKENS: usize = 4 * MAX_DEPTH;
+const FREE_DEPTH: usize = 16;
+const MAX_NESTING: usize = 5_000_000;
 const MAX_SOURCES: usize = 1000;
+const MAX_PLAN_DEPTH: usize = 2000;
+const MAX_SUBSCRIPTS: usize = 64;
+const STACK_BYTES_PER_BYTE: usize = 256;
 
-fn too_deep() -> DataFusionError {
-    plan_datafusion_err!(
-        "the statement nests operators and queries more than {MAX_DEPTH} levels deep; \
-         shorten its longest chain, as with IN in place of many ORs"
-    )
+pub(crate) fn with_stack<T: Send>(
+    query: &str,
+    parse: impl FnOnce() -> Result<T> + Send,
+) -> Result<T> {
+    let stack = query.len().saturating_mul(STACK_BYTES_PER_BYTE);
+    if stack <= quail_datafusion::PLANNING_STACK_BYTES / 4 {
+        return parse();
+    }
+    std::thread::scope(|scope| {
+        let parser = std::thread::Builder::new()
+            .name("quail-parse".into())
+            .stack_size(stack)
+            .spawn_scoped(scope, parse)
+            .map_err(|error| {
+                plan_datafusion_err!(
+                    "no thread parses a statement of {} bytes: {error}",
+                    query.len()
+                )
+            })?;
+        parser
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
-pub(crate) fn check_tokens(query: &str, dialect: &dyn Dialect) -> Result<()> {
+pub(crate) fn check_subscripts(query: &str, dialect: &dyn Dialect) -> Result<()> {
     let Ok(tokens) = Tokenizer::new(dialect, query).tokenize() else {
         return Ok(());
     };
-    let mut open = vec![(false, 0)];
-    let mut chained = 0;
+    let mut run = 0;
     for token in tokens {
-        let keyword = match &token {
-            Token::Word(word) if word.quote_style.is_none() => word.keyword,
-            _ => Keyword::NoKeyword,
-        };
-        let level = open.len() - 1;
-        let (in_case, run) = open[level];
-        let opens = matches!(token, Token::LParen | Token::LBracket | Token::LBrace);
-        let separates = matches!(token, Token::Comma | Token::SemiColon)
-            || in_case && matches!(keyword, Keyword::WHEN | Keyword::THEN | Keyword::ELSE);
         match token {
-            Token::Whitespace(_) => {}
-            Token::RParen | Token::RBracket | Token::RBrace => {
-                while open.len() > 1 {
-                    let (in_case, run) = open.pop().expect("an open level");
-                    chained -= run;
-                    if !in_case {
-                        break;
-                    }
-                }
-            }
-            _ if in_case && keyword == Keyword::END => {
-                chained -= run;
-                open.pop();
-            }
-            _ if separates => {
-                chained -= run;
-                open[level].1 = 0;
-            }
-            _ => {
-                chained += 1;
-                open[level].1 += 1;
-                if opens || keyword == Keyword::CASE {
-                    open.push((!opens, 0));
-                }
-            }
+            Token::Whitespace(_) | Token::Number(_, _) | Token::RBracket => {}
+            Token::LBracket => run += 1,
+            _ => run = 0,
         }
-        if chained > MAX_CHAINED_TOKENS {
-            return plan_err!(
-                "the statement chains more than {MAX_CHAINED_TOKENS} tokens with no comma \
-                 between them; Quail plans {MAX_DEPTH} nested operators at most"
-            );
+        if run > MAX_SUBSCRIPTS {
+            return plan_err!("the statement nests more than {MAX_SUBSCRIPTS} subscripts in a row");
         }
     }
     Ok(())
 }
 
-struct Sources(usize);
+#[derive(Default)]
+struct Nesting {
+    depth: usize,
+    nesting: usize,
+    sources: usize,
+}
 
-impl Sources {
-    fn count(&mut self) -> ControlFlow<()> {
-        self.0 += 1;
-        match self.0 > MAX_SOURCES {
-            true => ControlFlow::Break(()),
+impl Nesting {
+    fn source(&mut self) -> ControlFlow<DataFusionError> {
+        self.sources += 1;
+        match self.sources > MAX_SOURCES {
+            true => ControlFlow::Break(plan_datafusion_err!(
+                "the statement reads more than {MAX_SOURCES} tables and queries; \
+                 each part of a UNION is a query"
+            )),
             false => ControlFlow::Continue(()),
         }
     }
 }
 
-impl Visitor for Sources {
-    type Break = ();
+fn levels(expr: &Expr) -> usize {
+    match expr {
+        Expr::CompoundFieldAccess { access_chain, .. } => 1 + access_chain.len(),
+        _ => 1,
+    }
+}
 
-    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        self.count()
+impl Visitor for Nesting {
+    type Break = DataFusionError;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<DataFusionError> {
+        let mut parts = vec![query.body.as_ref()];
+        while let Some(part) = parts.pop() {
+            self.source()?;
+            if let SetExpr::SetOperation { left, right, .. } = part {
+                parts.extend([left.as_ref(), right.as_ref()]);
+            }
+        }
+        ControlFlow::Continue(())
     }
 
-    fn pre_visit_table_factor(&mut self, _table: &TableFactor) -> ControlFlow<()> {
-        self.count()
+    fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<DataFusionError> {
+        if matches!(table, TableFactor::MatchRecognize { .. }) {
+            return ControlFlow::Break(plan_datafusion_err!("Quail runs no MATCH_RECOGNIZE"));
+        }
+        self.source()
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<DataFusionError> {
+        for _ in 0..levels(expr) {
+            self.depth += 1;
+            self.nesting += self.depth.saturating_sub(FREE_DEPTH);
+            if self.nesting > MAX_NESTING {
+                return ControlFlow::Break(plan_datafusion_err!(
+                    "the statement nests its operators too deep: the levels past \
+                     {FREE_DEPTH} of all operators and values sum to more than \
+                     {MAX_NESTING}; shorten its longest chains, as with IN in place \
+                     of many ORs"
+                ));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<DataFusionError> {
+        self.depth -= levels(expr);
+        ControlFlow::Continue(())
+    }
+}
+
+fn count(mut statement: &Statement, nesting: &mut Nesting) -> ControlFlow<DataFusionError> {
+    while let Statement::Explain(explain) = statement {
+        nesting.source()?;
+        statement = &explain.statement;
+    }
+    match statement {
+        Statement::Statement(statement) => statement.visit(nesting),
+        Statement::CopyTo(copy) => match &copy.source {
+            CopyToSource::Query(query) => query.visit(nesting),
+            CopyToSource::Relation(_) => ControlFlow::Continue(()),
+        },
+        Statement::CreateExternalTable(create) => {
+            create.columns.visit(nesting)?;
+            create.order_exprs.visit(nesting)?;
+            create.constraints.visit(nesting)
+        }
+        Statement::Explain(_) | Statement::Reset(_) => ControlFlow::Continue(()),
     }
 }
 
 pub(crate) fn check_statement(statement: &Statement) -> Result<()> {
-    let mut sources = Sources(0);
-    let counted = match statement {
-        Statement::Statement(statement) => statement.visit(&mut sources),
-        Statement::Explain(explain) => return check_statement(&explain.statement),
-        Statement::CopyTo(copy) => match &copy.source {
-            CopyToSource::Query(query) => query.visit(&mut sources),
-            CopyToSource::Relation(_) => ControlFlow::Continue(()),
-        },
-        Statement::CreateExternalTable(_) | Statement::Reset(_) => ControlFlow::Continue(()),
-    };
-    match counted {
+    match count(statement, &mut Nesting::default()) {
         ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(()) => Err(plan_datafusion_err!(
-            "the statement reads more than {MAX_SOURCES} tables and queries"
-        )),
+        ControlFlow::Break(error) => Err(error),
     }
 }
 
-struct Depth(usize);
+struct PlanDepth(usize);
 
-impl Depth {
-    fn enter(&mut self) -> Result<TreeNodeRecursion> {
-        self.0 += 1;
-        match self.0 > MAX_DEPTH {
-            true => Err(too_deep()),
-            false => Ok(TreeNodeRecursion::Continue),
-        }
-    }
-
-    fn leave(&mut self) -> Result<TreeNodeRecursion> {
-        self.0 -= 1;
-        Ok(TreeNodeRecursion::Continue)
-    }
-}
-
-struct ExprDepth<'a>(&'a mut Depth);
-
-impl<'n> TreeNodeVisitor<'n> for ExprDepth<'_> {
-    type Node = Expr;
-
-    fn f_down(&mut self, _expr: &'n Expr) -> Result<TreeNodeRecursion> {
-        self.0.enter()
-    }
-
-    fn f_up(&mut self, _expr: &'n Expr) -> Result<TreeNodeRecursion> {
-        self.0.leave()
-    }
-}
-
-impl<'n> TreeNodeVisitor<'n> for Depth {
+impl<'n> TreeNodeVisitor<'n> for PlanDepth {
     type Node = LogicalPlan;
 
     fn f_down(&mut self, plan: &'n LogicalPlan) -> Result<TreeNodeRecursion> {
-        self.enter()?;
-        plan.apply_expressions(|expr| expr.visit(&mut ExprDepth(self)))?;
+        self.0 += 1;
+        if self.0 > MAX_PLAN_DEPTH {
+            return plan_err!(
+                "the statement nests queries and views more than {MAX_PLAN_DEPTH} levels deep"
+            );
+        }
         if let LogicalPlan::TableScan(scan) = plan
             && let Ok(table) = source_as_provider(&scan.source)
             && let Some(view) = table.get_logical_plan()
@@ -164,10 +178,11 @@ impl<'n> TreeNodeVisitor<'n> for Depth {
     }
 
     fn f_up(&mut self, _plan: &'n LogicalPlan) -> Result<TreeNodeRecursion> {
-        self.leave()
+        self.0 -= 1;
+        Ok(TreeNodeRecursion::Continue)
     }
 }
 
 pub(crate) fn check_plan(plan: &LogicalPlan) -> Result<()> {
-    plan.visit_with_subqueries(&mut Depth(0)).map(drop)
+    plan.visit_with_subqueries(&mut PlanDepth(0)).map(drop)
 }

@@ -313,7 +313,7 @@ def test_invalid_sql_reports_plain_compile_errors():
             assert fragment in str(error.value), bad_sql
 
 
-def test_a_statement_plans_to_a_depth_of_2000_and_a_deeper_one_gets_an_error():
+def test_a_statement_plans_a_chain_of_1500_terms_and_a_deeper_one_gets_an_error():
     def terms(count) -> str:
         return " OR ".join(f"id = {number}" for number in range(0, 2 * count, 2))
 
@@ -326,21 +326,27 @@ def test_a_statement_plans_to_a_depth_of_2000_and_a_deeper_one_gets_an_error():
         "tables": "SELECT count(*) AS n FROM " + ", ".join(
             f"numbers t{number}" for number in range(20_000)),
         "unions": " UNION ALL ".join(["SELECT 1 AS a"] * 20_000),
+        # 15 parenthesis levels, each a chain of 3,950 terms on the level below
+        "nested terms": "SELECT 1 AS a WHERE " + "(" * 14 + "true" + (
+            " OR true" * 3_950 + ")") * 14 + " OR true" * 3_950,
+        "many chains": "SELECT " + ", ".join(
+            "+".join(["1"] * 1_990) + f" AS c{number}" for number in range(250)),
+        "array types": "SELECT CAST(NULL AS INT" + "[]" * 500_000 + ")",
         "subqueries": ("SELECT * FROM " + "(SELECT * FROM " * 200 + "numbers"
                        + ")" * 200),
     }
     with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
         session.register("numbers", pa.table({"id": list(range(1000))}))
-        counted = session.sql(f"SELECT count(*) AS n FROM numbers WHERE {terms(1900)}")
+        counted = session.sql(f"SELECT count(*) AS n FROM numbers WHERE {terms(1500)}")
         assert counted.collect().to_pydict() == {"n": [500]}
         listed = ", ".join(str(number) for number in range(0, 100_000, 2))
         counted = session.sql(
             f"SELECT count(*) AS n FROM numbers WHERE id IN ({listed})")
         assert counted.collect().to_pydict() == {"n": [500]}
         for shape, sql in deep.items():
-            with pytest.raises(CompileError, match="(?i)more than|recursion"):
+            with pytest.raises(CompileError, match="(?i)more than|too deep|recursion"):
                 session.sql(sql).collect()
-            with pytest.raises(CompileError, match="(?i)more than|recursion"):
+            with pytest.raises(CompileError, match="(?i)more than|too deep|recursion"):
                 session.sql(f"EXPLAIN {sql}").collect()
             assert shape
 

@@ -35,6 +35,7 @@ startup line when the tokenizer cache is empty.
 | `--tls-cert`, `--tls-key` | PEM files of the server's certificate and private key. The server then encrypts every connection. | No TLS |
 | `--idle-timeout` | Seconds the server waits for a client to read the next rows of a query, a positive number. The server then stops the query, so the next query runs. | `300` |
 | `--max-statement-bytes` | Largest SQL statement the server takes, in bytes. | `1048576` |
+| `--memory-limit` | Memory the queries may take together, in bytes or with a suffix, as in `8G`. See [Limit the memory of a query](#limit-the-memory-of-a-query). | Half of the machine's memory |
 
 The server starts one worker per GPU. The first query loads the model.
 Later queries reuse the loaded model.
@@ -149,6 +150,11 @@ try (Connection conn = DriverManager.getConnection(url);
   time `--idle-timeout` sets.
 - The server saves no query ID and no rows. Use `query.submit()` in the
   Python client for a query that must keep running after you disconnect.
+- A client reads the rows of a statement once. `execute` returns a
+  ticket, and the server forgets the ticket when the read begins or when
+  a client cancels the statement; a second read answers `NOT_FOUND`. The
+  server keeps the last 1,024 tickets that no client has read. Run the
+  statement again to read the rows again.
 - A statement that returns no rows runs once, at `execute`, and
   `cursor.rowcount` after `executemany` counts the rows the statement
   changed.
@@ -167,6 +173,9 @@ try (Connection conn = DriverManager.getConnection(url);
 - `adbc_ingest` takes `mode="create"`, `"append"`, `"replace"`, or
   `"create_append"`, and Quail numbers the rows. Register a table with the
   Python client to name an id column.
+- An id column holds each id once and no `NULL`. The server refuses an
+  upload, an append, or an `INSERT` that would break the rule, and the
+  refused statement adds no row.
 - An uploaded table stays one table. `mode="append"` and `INSERT` add
   rows to it, and a view of the table reads the new rows. An append
   casts its rows to the column types of the table, as `INSERT` does, and
@@ -177,9 +186,12 @@ try (Connection conn = DriverManager.getConnection(url);
   as `DROP TABLE` and `CREATE TABLE` do: a view of the old table keeps
   the old rows.
 - `DELETE` and `UPDATE` run on a table that `CREATE TABLE` made. The
-  `WHERE` tests the columns of the table alone: the server refuses a
-  subquery, another table, or an AI function there, and refuses
-  `EXPLAIN` of a `DELETE` or an `UPDATE`.
+  `WHERE` and the `SET` read the columns of the table alone: the server
+  refuses a subquery, another table, or an AI function there. The server
+  also refuses `EXPLAIN` and `EXPLAIN ANALYZE` of a `DELETE` or an
+  `UPDATE`.
+- The server sends a union column as not nullable, as Arrow Flight
+  encodes it. A union value may still be null.
 - `adbc_ingest` keeps the table name as written. Quote a name with an
   upper-case letter or a dot in SQL, as in `"My.Table"`.
 - Upload many rows with `adbc_ingest`. `executemany` with an `INSERT`
@@ -264,7 +276,10 @@ order. `run.status()` returns `queued` while a query waits.
 The server stops a statement within about a second when a client cancels
 it, when its client leaves, or when the server shuts down. `EXPLAIN`
 computes the inputs of each AI region to estimate the plan, and stops the
-same way.
+same way. A statement the server reports as stopped changes nothing after
+the report, and the next statement starts only after the stopped one has
+ended. A stop that arrives while a statement plans takes effect when the
+plan ends, before the statement changes any table.
 
 ## Limits of a statement
 
@@ -275,27 +290,58 @@ from the size.
 | Limit | Value |
 | --- | --- |
 | Size of the SQL text | `--max-statement-bytes`, 1 MiB by default |
-| Nesting of operators and queries | 2,000 levels |
-| Tokens of one chain, with no comma between them | 8,000 |
-| Tables and queries in one statement | 1,000 |
+| Nesting of operators | a nesting sum of 5,000,000 |
+| Tables and queries in one statement, with each part of a `UNION` | 1,000 |
+| Subscripts in a row, as in `a[1][2]` or `INT[][]` | 64 |
 | Nesting of parentheses and subqueries | 50 levels |
+| Nesting of queries and views | 2,000 levels |
 
-A chain such as `a OR b OR c` nests one level per term, and so does each
-CTE or view that reads the one before it. Write a long list of values
-with `IN`, which nests one level for any number of values.
+The nesting sum bounds the time and the memory of a plan. DataFusion plans
+a chain of operators in time that grows with the square of its length, so
+Quail adds up, for each operator and each value of the statement, the
+levels of operators around it past the first 16. A chain such as
+`a OR b OR c` nests one level per term:
 
-The server cannot interrupt DataFusion while it plans a statement. A
-client that cancels or leaves gets its answer at once, and the plan runs
-to its end on one core. Planning time grows faster than the statement:
-a chain of 1,990 additions plans in about 3 seconds, and a join of 500
-tables plans for about 1 minute. The server plans the statements of
-waiting clients on at most half of the machine's cores.
+| Statement | Nesting sum |
+| --- | --- |
+| A list of any length, as in `id IN (1, 2, 3)` | 0 |
+| One chain of 1,000 additions | about 1,000,000 |
+| One chain of 2,200 additions | about 4,800,000 |
+| 16 chains of 500 additions | about 3,800,000 |
+| 1,500 terms `id = 1 OR id = 2 OR ...` | about 4,400,000 |
+
+Write a long list of values with `IN`, which nests no level.
+
+The server cannot interrupt DataFusion while it plans a statement, so the
+limits bound the plan: a statement at the nesting limit plans for about
+5 seconds and 100 MiB, and a join of 500 tables plans for about 1 minute.
+The server plans the statements of waiting clients on at most half of the
+machine's cores.
+
+## Limit the memory of a query
+
+`--memory-limit` sets the memory that the running queries may take
+together. DataFusion counts the memory of each sort, join, and
+aggregation, and a query that needs more fails with `RESOURCE_EXHAUSTED`;
+the next query runs. The server also counts the rows it holds for a
+submitted query until the query ends.
+
+The default is half of the machine's memory, or half of the container's
+memory limit. The server sets no limit on a machine where it cannot read
+either one.
+
+The limit leaves out three kinds of memory:
+
+- the tables that clients upload, which stay in memory until a restart;
+- the rows a query hands to the model, and the tokens of each table;
+- the GPU workers, which run as separate processes.
 
 ## Stop the server
 
 Send `SIGTERM` or press Ctrl-C. The server stops the running statement,
-starts no waiting statement, and exits within 5 seconds. Each client with
-a running or waiting statement gets `UNAVAILABLE`. A restart marks a
+starts no waiting statement, and ends each open stream and each waiting
+`status` call at once. Each client with a running or waiting statement
+gets `UNAVAILABLE`. The server exits within 5 seconds. A restart marks a
 queued or running submission as failed.
 
 ## Restart the server
@@ -310,6 +356,10 @@ The server keeps registered tables and
 register each table and attach each database again after a restart. A
 restart marks every unfinished query as failed. Submit a failed query again
 with a new ID.
+
+The server keeps every submitted query and its rows in the `--data`
+directory, and no call deletes one. Stop the server and delete the
+folder of a query ID to free the space.
 
 ## Secure the connection
 

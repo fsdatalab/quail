@@ -24,7 +24,9 @@ use quail_planner::prompts::Turn;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::EngineConfig;
-use crate::planning::{PlannedRegion, Planner, ScanInputs, Settings, TableRows, outcome_json};
+use crate::planning::{
+    Identity, PlannedRegion, Planner, ScanInputs, Settings, TableRows, outcome_json,
+};
 use crate::uploaded::UploadedTable;
 use crate::workers::Workers;
 
@@ -1260,12 +1262,12 @@ fn planning_tables(
                 _ => None,
             })
             .collect();
-        let identity = scanned.versioned(table.identity());
+        let identity = scanned.identity(table.identity());
         let (schema, batches) = scanned.rows_with_keys(names, &positions)?;
         tables.insert(
             name,
             TableRows {
-                identity: (scanned.versioned(table.identity()) == identity).then_some(identity),
+                identity: (scanned.identity(table.identity()) == identity).then_some(identity),
                 schema,
                 batches,
             },
@@ -1284,7 +1286,7 @@ fn planning_tables(
     Ok(tables)
 }
 
-fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option<String> {
+fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option<Identity> {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::datasource::source_as_provider;
     use datafusion::logical_expr::LogicalPlan;
@@ -1302,7 +1304,7 @@ fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option
                     let ordered = scanned
                         .id_column()
                         .is_some_and(|key| input.schema().as_arrow().index_of(key).is_ok());
-                    ordered.then(|| scanned.versioned(table.identity()))
+                    ordered.then(|| scanned.identity(table.identity()))
                 });
             }
             LogicalPlan::SubqueryAlias(_) => {}
@@ -1356,7 +1358,8 @@ pub struct ScannedTable {
     pub(crate) schema: SchemaRef,
     pub(crate) inner: Arc<dyn TableProvider>,
     pub(crate) state: SessionState,
-    pub(crate) constraints: Constraints,
+    constraints: Constraints,
+    alive: Arc<()>,
 }
 
 impl std::fmt::Debug for ScannedTable {
@@ -1378,6 +1381,7 @@ impl ScannedTable {
             inner,
             state,
             constraints,
+            alive: Arc::default(),
         }
     }
 
@@ -1408,22 +1412,20 @@ impl ScannedTable {
         self.inner.scan(state, projection, filters, limit).await
     }
 
-    fn versioned(&self, identity: &str) -> String {
-        match self.uploaded().map_or(0, UploadedTable::version) {
-            0 => identity.to_string(),
-            version => format!("{identity}@{version}"),
-        }
+    fn identity(&self, name: &str) -> Identity {
+        let version = self.uploaded().map(UploadedTable::version);
+        Identity::new(name, version.unwrap_or_default(), &self.alive)
+    }
+
+    fn key(&self) -> Option<usize> {
+        (self.constraints.iter()).find_map(|constraint| match constraint {
+            Constraint::PrimaryKey(keys) if keys.len() == 1 => Some(keys[0]),
+            _ => None,
+        })
     }
 
     fn id_column(&self) -> Option<&str> {
-        self.constraints
-            .iter()
-            .find_map(|constraint| match constraint {
-                Constraint::PrimaryKey(keys) if keys.len() == 1 => {
-                    Some(self.schema.field(keys[0]).name().as_str())
-                }
-                _ => None,
-            })
+        self.key().map(|key| self.schema.field(key).name().as_str())
     }
 
     fn rows_with_keys(
@@ -1431,15 +1433,11 @@ impl ScannedTable {
         names: &[String],
         positions: &[usize],
     ) -> Result<crate::shared::Table> {
-        let keys = (self.constraints.iter()).flat_map(|constraint| match constraint {
-            Constraint::PrimaryKey(keys) => keys.as_slice(),
-            _ => &[],
-        });
         let mut indices = names
             .iter()
             .map(|name| self.schema.index_of(name))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        indices.extend(positions.iter().chain(keys));
+        indices.extend(positions.iter().chain(&self.key()));
         indices.sort_unstable();
         indices.dedup();
         let schema = Arc::new(self.schema.project(&indices)?);

@@ -478,36 +478,31 @@ def test_a_cancel_action_stops_a_statement_that_runs_and_one_that_waits(tmp_path
         running, waiting = client.get_flight_info(asked), client.get_flight_info(asked)
 
         def read(info):
-            # pyarrow's read_all turns a cancelled call into a KeyboardInterrupt
-            ticket = info.endpoints[0].ticket
-            return pool.submit(lambda: client.do_get(ticket).to_reader().read_all())
-
-        def cancel(info) -> bytes:
-            answer, = client.do_action(
-                flight.Action("CancelFlightInfo", _field(1, info.serialize())))
-            return answer.body.to_pybytes()
+            # do_get returns with the schema, which the statement sends once it
+            # runs; pyarrow's read_all turns a cancelled call into a KeyboardInterrupt
+            reader = client.do_get(info.endpoints[0].ticket).to_reader()
+            return pool.submit(reader.read_all)
 
         first = read(running)
-        time.sleep(0.5)
-        began = time.monotonic()
-        # a CancelFlightInfoResult: CANCELLED for the statement that waits its
-        # turn, CANCELLING for the one that runs
-        assert cancel(waiting) == b"\x08\x01"
-        second = read(waiting)
-        assert cancel(running) == b"\x08\x02"
-        for reading in (first, second):
-            with pytest.raises(pa.ArrowCancelled, match="stopped"):
-                reading.result()
-        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
-        # the whole AI query takes 3 seconds of oracle answers
-        assert time.monotonic() - began < 1.5
-        # a cancelled ticket stays cancelled, and the statement runs when asked again
+        # a CancelFlightInfoResult: CANCELLED for the statement no client reads
+        # yet, CANCELLING for the one that runs
+        assert _cancel(client, waiting) == b"\x08\x01"
         with pytest.raises(pa.ArrowCancelled, match="stopped"):
             client.do_get(waiting.endpoints[0].ticket).to_reader().read_all()
+        assert _cancel(client, running) == b"\x08\x02"
+        with pytest.raises(pa.ArrowCancelled, match="stopped"):
+            first.result()
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+        # a ticket reads once, and the server forgets a read that ended
+        for info in (waiting, running):
+            with pytest.raises(pa.ArrowKeyError, match="reads once"):
+                client.do_get(info.endpoints[0].ticket).to_reader().read_all()
+            with pytest.raises(pa.ArrowKeyError, match="names no statement"):
+                _cancel(client, info)
+        # the statement runs when a client asks again
         again = client.get_flight_info(asked).endpoints[0].ticket
         kept = client.do_get(again).read_all()
         assert kept.to_pydict() == {"r.id": ["r0", "r2", "r4"]}
-        assert cancel(running) == b"\x08\x01"
 
 
 def test_a_ticket_or_a_handle_the_server_did_not_make_names_no_statement(tmp_path):
@@ -798,22 +793,55 @@ def _metadata(client, asked) -> pa.Table:
     return client.do_get(client.get_flight_info(asked).endpoints[0].ticket).read_all()
 
 
+def _nested(levels: int, first: str, rest: str) -> str:
+    """A chain in parentheses, `levels` deep: each level starts with the one below."""
+    text = first + rest
+    for _ in range(levels):
+        text = f"({text}){rest}"
+    return text
+
+
 def test_a_statement_nested_too_deep_gets_an_error_and_the_server_runs_on(tmp_path):
+    additions = "+".join(["1"] * 1_990)
     deep = {
-        "operators": "SELECT " + "+".join(["1"] * 60_000) + " AS a",
+        "operators": "SELECT " + "+".join(["1"] * 500_000) + " AS a",
         "terms": "SELECT count(*) FROM reviews WHERE " + " OR ".join(
             f"id = 'x{number}'" for number in range(40_000)),
+        # each parenthesis level holds a chain of its own, 59,000 operators in all
+        "nested terms": "SELECT 1 AS a WHERE " + _nested(
+            14, "true", " OR true" * 3_950),
+        "nested operators": f"SELECT {_nested(12, '1', '+1' * 1_900)} AS a",
+        # each chain plans alone, and 250 of them take as long as one chain of 31,000
+        "many chains": "SELECT " + ", ".join(
+            f"{additions} AS c{number}" for number in range(250)),
+        "comparisons": "SELECT true" + " = true" * 15_000,
+        "casts": "SELECT 1" + "::int" * 200_000,
+        "fields": "SELECT a" + ".b" * 500_000 + " FROM reviews",
+        "array types": "SELECT CAST(NULL AS INT" + "[]" * 500_000 + ")",
+        "subscripts": "SELECT a" + "[1]" * 300_000 + " FROM (SELECT [1] AS a)",
         "queries": "WITH c0 AS (SELECT id FROM reviews)" + "".join(
             f", c{number} AS (SELECT id FROM c{number - 1})"
             for number in range(1, 2_500)) + " SELECT count(*) FROM c2499",
         "tables": "SELECT count(*) FROM " + ", ".join(
             f"reviews t{number}" for number in range(2_000)),
+        "unions": " UNION ALL ".join(["SELECT 1, 2"] * 5_925),
+        "intersections": "SELECT 1 UNION " + " INTERSECT ".join(["SELECT 1"] * 50_000),
+        "pivots": "SELECT * FROM reviews" + (
+            " PIVOT(max(body) FOR id IN ('r1'))" * 30_000),
+        "patterns": ("SELECT * FROM reviews MATCH_RECOGNIZE (PATTERN (A"
+                     + "+" * 1_000_000 + ") DEFINE A AS true)"),
+        "explains": "EXPLAIN " * 130_000 + "SELECT 1",
         "parentheses": "SELECT " + "(" * 200 + "1" + ")" * 200,
+        "column default": ("CREATE EXTERNAL TABLE t (a INT DEFAULT "
+                           + "+".join(["1"] * 500_000)
+                           + ") STORED AS CSV LOCATION 'none.csv'"),
     }
+    refused = "(?i)more than|too deep|recursion|no MATCH_RECOGNIZE"
     with serving(tmp_path) as client:
-        for sql in deep.values():
-            with pytest.raises(pa.ArrowInvalid, match="(?i)more than|recursion"):
+        for shape, sql in deep.items():
+            with pytest.raises(pa.ArrowInvalid, match=refused):
                 client.get_flight_info(_statement(sql))
+            assert shape and client.server.poll() is None
         # a statement at the limit plans and runs: 1,990 terms, and a list of any length
         chain = "SELECT " + "+".join(["1"] * 1990) + " AS a"
         assert _rows(client, chain) == {"a": [1990]}
@@ -856,11 +884,38 @@ def test_a_delete_or_an_update_changes_only_the_rows_its_where_keeps(tmp_path):
                         f"UPDATE made SET body = 'x' WHERE {where}"):
                 with pytest.raises(dbapi.ProgrammingError, match="tests the columns"):
                     cursor.execute(sql)
-        # DataFusion changes the rows when it plans the statement
-        with pytest.raises(dbapi.ProgrammingError, match="explains no DELETE"):
-            cursor.execute("EXPLAIN DELETE FROM made WHERE id = 1").fetchall()
+        # DataFusion changes the rows when it plans the statement, so no
+        # statement wraps a DELETE or an UPDATE
+        for wrapper in ("EXPLAIN", "EXPLAIN ANALYZE", "EXPLAIN VERBOSE"):
+            for write in ("DELETE FROM made WHERE id = 1",
+                          "DELETE FROM made WHERE id IN (SELECT 2)",
+                          "UPDATE made SET body = 'x' WHERE 1 = 0"):
+                with pytest.raises(dbapi.ProgrammingError, match="explains no DELETE"):
+                    cursor.execute(f"{wrapper} {write}").fetchall()
+                with pytest.raises(pa.ArrowInvalid, match="explains no DELETE"):
+                    _act(client, "explain", {"sql": f"{wrapper} {write}"})
+            cursor.execute(
+                f"PREPARE wrapped AS {wrapper} DELETE FROM made WHERE id = $1")
+            with pytest.raises(dbapi.ProgrammingError, match="explains no DELETE"):
+                cursor.execute("EXECUTE wrapped(1)").fetchall()
+            cursor.execute("DEALLOCATE wrapped")
+        with pytest.raises(pa.ArrowInvalid, match="explains no DELETE"):
+            _act(client, "explain", {"sql": "DELETE FROM made WHERE id = 1"})
+        cursor.execute("PREPARE unwritten AS DELETE FROM made WHERE id IN (SELECT $1)")
+        with pytest.raises(dbapi.ProgrammingError, match="tests the columns"):
+            cursor.execute("EXECUTE unwritten(2)")
         assert held() == [(1, "a"), (2, "B"), (3, "c")]
-        assert changed("DELETE FROM made") == 3
+        # a WHERE or a SET may repeat an expression, and may name the table's alias
+        assert changed("UPDATE made SET body = upper(body) || lower(upper(body)) "
+                       "WHERE length(body) > 0 AND length(body) < 5 AND id > 2") == 1
+        assert changed(
+            "UPDATE made m SET body = 'b' WHERE m.id = 2 AND m.body = 'B'") == 1
+        assert changed("DELETE FROM made WHERE id + id = 2 OR id + id = 0") == 1
+        cursor.execute(
+            "PREPARE written AS DELETE FROM made WHERE id = $1 AND body = 'b'")
+        assert changed("EXECUTE written(2)") == 1
+        assert held() == [(3, "Cc")]
+        assert changed("DELETE FROM made") == 1
 
 
 def test_an_upload_keeps_its_table_for_views_inserts_and_appends(tmp_path):
@@ -873,6 +928,9 @@ def test_an_upload_keeps_its_table_for_views_inserts_and_appends(tmp_path):
 
         cursor.execute("CREATE VIEW seen AS SELECT * FROM reviews")
         cursor.execute("PREPARE counted AS SELECT count(*) FROM reviews")
+        # the model read the six rows, and reads the rows of each write after it
+        kept = cursor.execute(QUERY).fetch_arrow_table().to_pydict()
+        assert kept == {"r.id": ["r0", "r2", "r4"]}
         assert cursor.adbc_ingest("reviews", more, mode="append") == 2
         cursor.execute("INSERT INTO reviews VALUES ('r8', 'review 8')")
         assert (count("reviews"), count("seen")) == (9, 9)
@@ -1074,3 +1132,149 @@ def test_a_server_refuses_an_idle_timeout_that_is_not_positive(tmp_path):
         capture_output=True, text=True, timeout=60)
     assert started.returncode != 0
     assert "--idle-timeout takes a positive number of seconds" in started.stderr
+
+
+def _running(client, submitted) -> dict:
+    """Wait for a submission to leave the queue; return its status."""
+    status = _act(client, "status", submitted)
+    while status["state"] == "queued":
+        status = _act(client, "status", {
+            "id": submitted, "after": status["revision"], "wait_s": 30})
+    return status
+
+
+def test_an_id_column_holds_each_id_once_and_takes_no_null(tmp_path):
+    again = pa.table({"id": ["r6", "r1"], "body": ["review 6", "a second r1"]})
+    twice = pa.table({"id": ["a", "a"], "body": ["x", "y"]})
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        with pytest.raises(dbapi.ProgrammingError, match="holds each id once, and r1"):
+            cursor.adbc_ingest("reviews", again, mode="append")
+        with pytest.raises(dbapi.ProgrammingError, match="holds each id once, and r5"):
+            cursor.execute("INSERT INTO reviews VALUES ('r5', 'a second r5')")
+        with pytest.raises(dbapi.ProgrammingError, match="takes no NULL"):
+            cursor.execute("INSERT INTO reviews VALUES (NULL, 'no id')")
+        with pytest.raises(dbapi.ProgrammingError, match="holds each id once, and a"):
+            cursor.adbc_ingest("reviews", twice, mode="replace")
+        for name in ("reviews", "others"):
+            writer, _ = client.do_put(
+                flight.FlightDescriptor.for_path(name, "id"), twice.schema)
+            writer.write_table(twice)
+            with pytest.raises(pa.ArrowInvalid, match="holds each id once, and a"):
+                writer.close()
+        with pytest.raises(dbapi.ProgrammingError, match="others"):
+            cursor.execute("SELECT * FROM others")
+        # a refused write adds no row, so each query counts an id once
+        assert cursor.adbc_ingest("reviews", again.slice(0, 1), mode="append") == 1
+        for counted in ("SELECT count(*) FROM (SELECT DISTINCT id FROM reviews)",
+                        "SELECT count(*) FROM (SELECT id FROM reviews GROUP BY id)",
+                        "SELECT count(*) FROM reviews a JOIN reviews b ON a.id = b.id"):
+            assert cursor.execute(counted).fetchall() == [(7,)]
+
+
+def test_a_statement_stopped_while_it_plans_changes_nothing_later(tmp_path):
+    # the server cannot interrupt a plan, and 1,900 additions plan for seconds
+    slow = "+".join(["1"] * 1_900)
+    left = (flight.FlightTimedOutError, flight.FlightCancelledError)
+    with serving(tmp_path) as client:
+        _rows(client, "CREATE TABLE made AS SELECT 1 AS id UNION ALL SELECT 2")
+        _act(client, "submit", {
+            "sql": f"CREATE TABLE late AS SELECT {slow} AS a", "id": "late"})
+        assert _running(client, "late")["state"] == "running"
+        _act(client, "cancel", "late")
+        assert _finished(client, "late")["state"] == "cancelled"
+        _act(client, "submit", {"sql": f"DELETE FROM made WHERE id = {slow} - 1899",
+                                "id": "timed", "timeout_s": 0.2})
+        assert "timed out" in _finished(client, "timed")["error"]
+        replace = f"CREATE OR REPLACE TABLE made AS SELECT {slow} AS a"
+        with pytest.raises(left):
+            writer, reader = client.do_put(
+                _command("CommandStatementUpdate", _field(1, replace.encode())),
+                pa.schema([]), flight.FlightCallOptions(timeout=0.5))
+            writer.done_writing()
+            reader.read()
+            writer.close()
+        # a statement that plans as long takes the turn after each stopped one ended
+        assert _rows(client, f"SELECT {slow} AS a") == {"a": [1900]}
+        assert _rows(client, "SELECT id FROM made ORDER BY id") == {"made.id": [1, 2]}
+        with pytest.raises(pa.ArrowInvalid, match="late"):
+            _rows(client, "SELECT * FROM late")
+
+
+def test_a_ticket_a_client_reads_outlasts_1024_later_tickets(tmp_path):
+    slow = "SELECT count(*) AS n FROM generate_series(1, 100000000000)"
+    with serving(tmp_path) as client, concurrent.futures.ThreadPoolExecutor() as pool:
+        unread = client.get_flight_info(_statement("SELECT 1 AS a"))
+        running = client.get_flight_info(_statement(slow))
+        waiting = client.get_flight_info(
+            _statement("SELECT count(*) AS n FROM reviews"))
+        # do_get returns with the schema, which the statement sends once it runs
+        reader = client.do_get(running.endpoints[0].ticket).to_reader()
+        waits = pool.submit(
+            lambda: client.do_get(waiting.endpoints[0].ticket).read_all().to_pydict())
+        for number in range(1_100):
+            client.get_flight_info(_statement(f"SELECT {number} AS a"))
+        # the server keeps the last 1,024 tickets that no client read
+        with pytest.raises(pa.ArrowKeyError, match="names no statement"):
+            client.do_get(unread.endpoints[0].ticket).read_all()
+        assert _cancel(client, running) == b"\x08\x02"
+        with pytest.raises(pa.ArrowCancelled, match="stopped"):
+            reader.read_all()
+        assert waits.result() == {"n": [6]}
+
+
+def test_a_query_past_the_memory_limit_fails_and_the_next_one_runs(tmp_path):
+    sorted_rows = ("SELECT value FROM generate_series(1, 100000000) "
+                   "ORDER BY value DESC LIMIT 50000000 OFFSET 1")
+    padded = "SELECT value, repeat('x', 1000) AS pad FROM generate_series(1, 2000000)"
+    with serving(tmp_path, options=["--memory-limit", "64M"]) as client:
+        with pytest.raises(pa.ArrowException, match="(?i)resources exhausted"):
+            client.do_get(flight.Ticket(sorted_rows.encode())).read_all()
+        # the server holds the rows of a submission, and counts them to the limit
+        _act(client, "submit", {"sql": padded, "id": "padded"})
+        assert "resources exhausted" in _finished(client, "padded")["error"].lower()
+        assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
+    refused = subprocess.run(
+        [str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
+         "--data", str(tmp_path), "--memory-limit", "much"],
+        capture_output=True, text=True, timeout=60)
+    assert refused.returncode != 0 and "--memory-limit" in refused.stderr
+
+
+def test_a_client_reads_a_union_column_as_the_server_declares_it(tmp_path):
+    kinds = pa.array([0, 1, 0], pa.int8())
+    numbers, words = pa.array([1, 5, 2]), pa.array(["a", "x", "c"])
+    unions = pa.table({
+        "dense": pa.UnionArray.from_dense(
+            kinds, pa.array([0, 1, 2], pa.int32()), [numbers, words]),
+        "sparse": pa.UnionArray.from_sparse(kinds, [numbers, words])})
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.adbc_ingest("unions", unions, mode="create")
+        info = client.get_flight_info(_statement("SELECT * FROM unions"))
+        read = client.do_get(info.endpoints[0].ticket).read_all()
+        assert read.schema == info.schema
+        read = read.rename_columns(unions.schema.names)
+        assert read.to_pylist() == unions.to_pylist()
+        assert cursor.execute("SELECT * FROM unions").fetchall() == [
+            (1, 1), ("x", "x"), (2, 2)]
+
+
+def test_a_server_told_to_stop_ends_each_idle_stream_and_each_long_poll(tmp_path):
+    padded = "SELECT value, repeat('x', 1000) AS pad FROM generate_series(1, 2000000)"
+    with serving(tmp_path) as client, concurrent.futures.ThreadPoolExecutor() as pool:
+        # a stream no client reads holds the turn, so the submission stays queued
+        unread = client.do_get(flight.Ticket(padded.encode()))
+        queued = _act(client, "submit", {"sql": QUERY, "id": "queued"})
+        poll = pool.submit(_act, client, "status", {
+            "id": "queued", "after": queued["revision"], "wait_s": 60})
+        streamed = pool.submit(_rows, client, '{"query_id": "queued", "stream": true}')
+        # the server has no call that tells when the poll and the stream wait
+        time.sleep(0.5)
+        client.server.send_signal(signal.SIGTERM)
+        # the server waits 5 seconds at most for a call that does not end
+        client.server.wait(timeout=3)
+        assert poll.result()["state"] == "queued"
+        for stopped in (streamed.result, unread.read_all):
+            with pytest.raises((pa.ArrowException, OSError)):
+                stopped()

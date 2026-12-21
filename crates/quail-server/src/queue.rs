@@ -179,6 +179,15 @@ impl Queue {
         Arc::clone(&self.turn).acquire_owned().await.ok()
     }
 
+    pub async fn closed(&self) {
+        let mut changed = self.changes();
+        while !self.state.lock().expect("the queue lock").closed {
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     pub fn status(&self, id: &str) -> Option<Value> {
         let state = self.state.lock().expect("the queue lock");
         let found = state.submissions.get(id)?;
@@ -196,7 +205,7 @@ impl Queue {
             {
                 let state = self.state.lock().expect("the queue lock");
                 let found = state.submissions.get(id)?;
-                if found.revision > after || found.finished() {
+                if found.revision > after || found.finished() || state.closed {
                     break;
                 }
             }
@@ -398,8 +407,10 @@ impl Queue {
             .insert(id.to_string(), (rows.schema(), Vec::new()));
         drop(state);
         self.notify();
+        let held = self.session.reserve_memory("the rows of a submission");
         for batch in rows {
             let batch = batch?;
+            held.try_grow(batch.get_array_memory_size())?;
             let mut state = self.state.lock().expect("the queue lock");
             if let Some((_, batches)) = state.streaming.get_mut(id) {
                 batches.push(batch);
@@ -468,6 +479,7 @@ impl Queue {
             found.state = "running".into();
             found.started_at = Some(now());
             let _ = save(&self.directory, found);
+            self.notify();
             return Some((found.clone(), turn));
         }
     }

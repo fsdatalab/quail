@@ -27,13 +27,19 @@ fn plain(kind: &DataType) -> DataType {
         DataType::FixedSizeList(field, size) => DataType::FixedSizeList(plain_field(field), *size),
         DataType::Map(field, sorted) => DataType::Map(plain_field(field), *sorted),
         DataType::Struct(fields) => DataType::Struct(fields.iter().map(plain_field).collect()),
+        DataType::Union(fields, mode) => {
+            let fields = fields.iter().map(|(id, field)| (id, plain_field(field)));
+            DataType::Union(fields.collect(), *mode)
+        }
         kind => kind.clone(),
     }
 }
 
 fn plain_field(field: &FieldRef) -> FieldRef {
     let kind = plain(field.data_type());
-    Arc::new(field.as_ref().clone().with_data_type(kind))
+    let nullable = field.is_nullable() && !matches!(kind, DataType::Union(_, _));
+    let field = field.as_ref().clone().with_data_type(kind);
+    Arc::new(field.with_nullable(nullable))
 }
 
 pub(crate) fn plain_schema(schema: &Schema) -> SchemaRef {

@@ -18,9 +18,7 @@ pub mod workers;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use datafusion::arrow::array::{
-    ArrayRef, AsArray, RecordBatch, RecordBatchOptions, StringArray, UInt64Array,
-};
+use datafusion::arrow::array::{ArrayRef, AsArray, RecordBatch, RecordBatchOptions, StringArray};
 use datafusion::arrow::compute::{can_cast_types, cast};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef, UInt64Type};
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
@@ -31,10 +29,14 @@ use datafusion::common::{
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::execution::SessionState;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
-    DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, Statement, TableType, WriteOp,
+    DdlStatement, DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, Statement, TableType,
+    WriteOp,
 };
+use datafusion::optimizer::Optimizer;
+use datafusion::optimizer::simplify_expressions::SimplifyExpressions;
 use datafusion::prelude::SessionContext;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -46,7 +48,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::executor::RegionCall;
-use crate::uploaded::UploadedTable;
+use crate::uploaded::{IdColumn, Tables, UploadedTable};
 
 pub fn runtime() -> std::io::Result<Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -88,7 +90,6 @@ pub struct Session {
     base: Option<SessionContext>,
     runtime: Option<Runtime>,
     runner: Arc<Executor>,
-    replacing: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -97,20 +98,25 @@ impl std::fmt::Debug for Session {
     }
 }
 
+fn check_name(name: &TableReference) -> Result<()> {
+    let separator = quail_planner::operators::INPUT_SEPARATOR;
+    match name.table().contains(separator) {
+        true => plan_err!(
+            "table name {:?} has {separator:?}, which Quail keeps for the \
+             inputs of model regions",
+            name.table()
+        ),
+        false => Ok(()),
+    }
+}
+
 pub fn register_table(
     context: &SessionContext,
     name: impl Into<TableReference>,
     table: Arc<dyn TableProvider>,
 ) -> Result<()> {
-    let separator = quail_planner::operators::INPUT_SEPARATOR;
     let name = name.into();
-    if name.table().contains(separator) {
-        return datafusion::common::plan_err!(
-            "table name {:?} has {separator:?}, which Quail keeps for the \
-             inputs of model regions",
-            name.table()
-        );
-    }
+    check_name(&name)?;
     context.register_table(name, table)?;
     Ok(())
 }
@@ -196,15 +202,28 @@ pub fn register_scanned_table(
     identity: &str,
 ) -> Result<()> {
     let schema = table.schema();
-    let keys: Vec<usize> = id_column
-        .and_then(|column| schema.index_of(column).ok())
-        .into_iter()
-        .collect();
-    let constraints = if keys.is_empty() {
-        Constraints::default()
-    } else {
-        Constraints::new_unverified(vec![Constraint::PrimaryKey(keys)])
-    };
+    let key = id_column.and_then(|column| schema.index_of(column).ok());
+    if let (Some(key), Some(memory)) = (key, table.downcast_ref::<MemTable>()) {
+        let mut batches = Vec::new();
+        for partition in &memory.batches {
+            let held = partition.try_read().map_err(|_| {
+                datafusion::common::internal_datafusion_err!("a statement writes the table")
+            })?;
+            batches.extend(held.iter().cloned());
+        }
+        IdColumn::try_new(&schema, key)?.taken(&schema, &batches, &Default::default())?;
+    }
+    register_table(context, name, identified(context, table, key, identity))
+}
+
+fn identified(
+    context: &SessionContext,
+    table: Arc<dyn TableProvider>,
+    key: Option<usize>,
+    identity: &str,
+) -> Arc<dyn TableProvider> {
+    let keys = key.map(|key| Constraint::PrimaryKey(vec![key]));
+    let constraints = Constraints::new_unverified(keys.into_iter().collect());
     let state = context.state();
     let state = datafusion::execution::SessionStateBuilder::new()
         .with_config(state.config().clone())
@@ -212,11 +231,7 @@ pub fn register_scanned_table(
         .with_default_features()
         .build();
     let table = ScannedTable::new(table, state, constraints);
-    register_table(
-        context,
-        name,
-        Arc::new(IdentifiedTable::new(Arc::new(table), identity)),
-    )
+    Arc::new(IdentifiedTable::new(Arc::new(table), identity))
 }
 
 impl Session {
@@ -229,12 +244,16 @@ impl Session {
             Arc::clone(&executor) as Arc<dyn RegionRunner>,
             executor.rules.clone(),
         )?;
+        let state = context.state();
+        let defaults = &state.config_options().catalog;
+        if let Some(catalog) = context.catalog(&defaults.default_catalog) {
+            catalog.register_schema(&defaults.default_schema, Arc::new(Tables::default()))?;
+        }
         Ok(Self {
             context,
             base: None,
             runtime: Some(runtime()?),
             runner: executor,
-            replacing: Arc::default(),
         })
     }
 
@@ -248,7 +267,6 @@ impl Session {
             base: Some(base),
             runtime: Some(runtime()?),
             runner: executor,
-            replacing: Arc::default(),
         })
     }
 
@@ -281,6 +299,10 @@ impl Session {
 
     pub fn context(&self) -> &SessionContext {
         &self.context
+    }
+
+    pub fn reserve_memory(&self, consumer: &str) -> MemoryReservation {
+        MemoryConsumer::new(consumer).register(&self.context.runtime_env().memory_pool)
     }
 
     pub fn has_function(&self, name: &str) -> bool {
@@ -316,11 +338,32 @@ impl Session {
         {
             return Ok(());
         }
-        let table = UploadedTable::try_new(schema, batches)?;
+        check_name(&name)?;
+        let key = id_column.and_then(|column| schema.index_of(column).ok());
+        let table = UploadedTable::try_new(schema, batches, key)?;
         let identity = format!("upload:{}", NUM_UPLOADS.fetch_add(1, Ordering::Relaxed));
-        let _replacing = self.runtime().block_on(self.replacing.write());
-        self.context.deregister_table(name.clone())?;
-        register_scanned_table(&self.context, name, Arc::new(table), id_column, &identity)
+        let table = identified(&self.context, Arc::new(table), key, &identity);
+        let tables = self.schema_of(&name);
+        match tables
+            .as_ref()
+            .and_then(|(tables, _)| tables.downcast_ref::<Tables>())
+        {
+            Some(tables) => tables.replace(name.table(), table),
+            None => {
+                self.context.deregister_table(name.clone())?;
+                self.context.register_table(name, table)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn schema_of(&self, table: &TableReference) -> Option<(Arc<dyn SchemaProvider>, String)> {
+        let state = self.context.state();
+        let defaults = &state.config_options().catalog;
+        let resolved = (table.clone()).resolve(&defaults.default_catalog, &defaults.default_schema);
+        let schema = (self.context.catalog(&resolved.catalog))
+            .and_then(|catalog| catalog.schema(&resolved.schema))?;
+        Some((schema, resolved.table.to_string()))
     }
 
     pub fn append_rows(&self, table: TableReference, rows: shared::Table) -> Result<u64> {
@@ -405,7 +448,6 @@ impl Session {
             base: self.base.clone(),
             runtime: self.runtime().handle().clone(),
             runner: Arc::clone(&self.runner),
-            replacing: Arc::clone(&self.replacing),
             asked,
             parameters: parameters.to_vec(),
         }
@@ -456,18 +498,10 @@ impl Session {
     }
 
     pub fn table(&self, table: &TableReference) -> Result<Option<Arc<dyn TableProvider>>> {
-        let state = self.context.state();
-        let defaults = &state.config_options().catalog;
-        let resolved = (table.clone()).resolve(&defaults.default_catalog, &defaults.default_schema);
-        let schema = (self.context.catalog(&resolved.catalog))
-            .and_then(|catalog| catalog.schema(&resolved.schema));
-        let Some(schema) = schema else {
+        let Some((schema, name)) = self.schema_of(table) else {
             return Ok(None);
         };
-        self.runtime().block_on(async {
-            let _replacing = self.replacing.read().await;
-            schema.table(&resolved.table).await
-        })
+        self.runtime().block_on(schema.table(&name))
     }
 
     pub fn parameter_types(
@@ -754,7 +788,6 @@ struct QueryRun {
     base: Option<SessionContext>,
     runtime: tokio::runtime::Handle,
     runner: Arc<Executor>,
-    replacing: Arc<tokio::sync::RwLock<()>>,
     asked: Asked,
     parameters: Vec<ScalarValue>,
 }
@@ -784,7 +817,7 @@ impl QueryRun {
                     },
                     Ok(_) = stopped.wait_for(|stopped| *stopped) => {
                         query.abort();
-                        break Err(DataFusionError::Execution("the query was stopped".into()));
+                        break (&mut query).await.unwrap_or_else(|_| Err(stopped_query()));
                     }
                 }
             }
@@ -796,6 +829,9 @@ impl QueryRun {
     async fn stream(&self, out: &std::sync::mpsc::Sender<Streamed>) -> Result<()> {
         let frame = self.frame(true).await?;
         let (state, plan, schema) = self.resolved(frame).await?;
+        if *self.runner.stopped().borrow() {
+            return Err(stopped_query());
+        }
         let mut analyzed = None;
         let (shown, mut batches) = match (plan, &schema) {
             (LogicalPlan::Statement(statement), _) => {
@@ -825,13 +861,6 @@ impl QueryRun {
                 analyzed = Some(DataFrame::new(state, plan));
                 (Arc::clone(schema), batches.boxed())
             }
-            (LogicalPlan::Dml(write), _) if changes_no_row(&write)? => {
-                let schema: SchemaRef = Arc::new(write.output_schema.as_arrow().clone());
-                let counts: ArrayRef = Arc::new(UInt64Array::from(vec![0]));
-                let batch = RecordBatch::try_new(Arc::clone(&schema), vec![counts]);
-                let batches = futures::stream::iter([batch.map_err(DataFusionError::from)]);
-                (schema, batches.boxed())
-            }
             (plan, schema) => {
                 let batches = planned_stream(&state, &plan).await?;
                 let schema = schema.clone().unwrap_or_else(|| batches.schema());
@@ -855,18 +884,15 @@ impl QueryRun {
     }
 
     async fn frame(&self, bound: bool) -> Result<DataFrame> {
-        let (state, mut plan) = {
-            let _replacing = self.replacing.read().await;
-            match &self.asked {
-                Asked::Sql(query, dialect) => {
-                    let (state, statement) = parsed(&self.context, query, dialect.as_deref())?;
-                    let plan = state.statement_to_plan(statement).await?;
-                    (state, plan)
-                }
-                Asked::Append(table, rows) => {
-                    let plan = appended(&self.context, table, rows).await?;
-                    (self.context.state(), plan)
-                }
+        let (state, mut plan) = match &self.asked {
+            Asked::Sql(query, dialect) => {
+                let (state, statement) = parsed(&self.context, query, dialect.as_deref())?;
+                let plan = state.statement_to_plan(statement).await?;
+                (state, plan)
+            }
+            Asked::Append(table, rows) => {
+                let plan = appended(&self.context, table, rows).await?;
+                (self.context.state(), plan)
             }
         };
         depth::check_plan(&plan)?;
@@ -900,12 +926,22 @@ impl QueryRun {
             plan => plan,
         };
         Ok(match plan {
+            LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(mut create)) => {
+                create.input = Arc::new(state.optimize(&create.input)?);
+                let plan = LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(create));
+                (state, plan, None)
+            }
             LogicalPlan::Ddl(_) | LogicalPlan::Statement(_) => (state, plan, None),
+            LogicalPlan::Dml(write) if matches!(write.op, WriteOp::Delete | WriteOp::Update) => {
+                let plan = exact_write(&state, write)?;
+                (state, plan, None)
+            }
             LogicalPlan::Dml(_) | LogicalPlan::Copy(_) => {
                 let plan = state.optimize(&plan)?;
                 (state, plan, None)
             }
             LogicalPlan::Explain(_) | LogicalPlan::Analyze(_) => {
+                check_explained(&plan)?;
                 let schema = quail_schema(&plan);
                 (state, plan, Some(schema))
             }
@@ -1058,47 +1094,64 @@ fn texts(schema: &SchemaRef, rows: Vec<(String, String)>) -> Result<RecordBatch>
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
-fn writes_while_planned(plan: &LogicalPlan) -> Result<bool> {
-    plan.exists(|node| {
-        Ok(matches!(node, LogicalPlan::Dml(write)
-            if !matches!(write.op, WriteOp::Insert(_) | WriteOp::Ctas)))
-    })
+fn stopped_query() -> DataFusionError {
+    DataFusionError::Execution("the query was stopped".into())
 }
 
-fn changes_no_row(write: &DmlStatement) -> Result<bool> {
-    if !matches!(write.op, WriteOp::Delete | WriteOp::Update) {
-        return Ok(false);
+fn check_explained(plan: &LogicalPlan) -> Result<()> {
+    let applied = |node: &LogicalPlan| {
+        Ok(matches!(node, LogicalPlan::Dml(write)
+            if !matches!(write.op, WriteOp::Insert(_) | WriteOp::Ctas)))
+    };
+    match plan.exists(applied)? {
+        true => plan_err!(
+            "Quail explains no DELETE and no UPDATE: DataFusion changes the rows \
+             when it plans the statement"
+        ),
+        false => Ok(()),
     }
-    let mut input = write.input.as_ref();
-    loop {
-        input = match input {
-            LogicalPlan::Projection(projection) => &projection.input,
+}
+
+fn exact_write(state: &SessionState, write: DmlStatement) -> Result<LogicalPlan> {
+    let options = state.config_options();
+    let analyzer = state.analyzer();
+    let plan = analyzer.execute_and_check(LogicalPlan::Dml(write), options, |_, _| {})?;
+    let simplify = Optimizer::with_rules(vec![Arc::new(SimplifyExpressions::new())]);
+    let plan = simplify.optimize(plan, state, |_, _| {})?;
+    let LogicalPlan::Dml(write) = &plan else {
+        return datafusion::common::internal_err!("the analyzer changed a write into {plan}");
+    };
+    let mut scalar = true;
+    let mut node = write.input.as_ref();
+    let target = loop {
+        node.apply_subqueries(|_| {
+            scalar = false;
+            Ok(TreeNodeRecursion::Stop)
+        })?;
+        node.apply_expressions(|expr| {
+            scalar &= !expr.exists(|expr| Ok(quail_datafusion::is_ai_call(expr)))?;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        node = match node {
+            LogicalPlan::Projection(set) if std::ptr::eq(node, write.input.as_ref()) => &set.input,
             LogicalPlan::Filter(filter) => &filter.input,
-            LogicalPlan::EmptyRelation(empty) if !empty.produce_one_row => return Ok(true),
-            LogicalPlan::TableScan(_) => return Ok(false),
-            LogicalPlan::SubqueryAlias(alias)
-                if matches!(*alias.input, LogicalPlan::TableScan(_)) =>
-            {
-                return Ok(false);
-            }
-            _ => {
-                return plan_err!(
-                    "the WHERE of a DELETE or an UPDATE tests the columns of {} alone: \
-                     Quail runs none with a subquery, another table, or an AI function",
-                    write.table_name
-                );
-            }
+            LogicalPlan::SubqueryAlias(alias) => &alias.input,
+            LogicalPlan::TableScan(scan) => break scan.table_name.resolved_eq(&write.table_name),
+            _ => break false,
         };
+    };
+    match scalar && target {
+        true => Ok(plan),
+        false => plan_err!(
+            "the WHERE of a DELETE or an UPDATE tests the columns of {} alone: \
+             Quail runs none with a subquery, another table, or an AI function",
+            write.table_name
+        ),
     }
 }
 
 async fn plan_rows(frame: DataFrame, verbose: bool) -> Result<(bool, Vec<(String, String)>)> {
-    if writes_while_planned(frame.logical_plan())? {
-        return plan_err!(
-            "Quail explains no DELETE and no UPDATE: DataFusion changes the rows \
-             when it plans the statement"
-        );
-    }
+    check_explained(frame.logical_plan())?;
     let (verbose, frame) = match frame.logical_plan() {
         LogicalPlan::Explain(explain) => (explain.verbose, frame),
         _ => (verbose, frame.explain(verbose, false)?),
@@ -1164,20 +1217,22 @@ fn parsed(
         }
     }
     let dialect = state.config().options().sql_parser.dialect;
-    let parse = |dialect: &Dialect| {
-        if let Some(tokens) = datafusion::sql::sqlparser::dialect::dialect_from_str(dialect) {
-            depth::check_tokens(query, tokens.as_ref())?;
+    if let Some(tokens) = datafusion::sql::sqlparser::dialect::dialect_from_str(dialect) {
+        depth::check_subscripts(query, tokens.as_ref())?;
+    }
+    let parse = |dialect: &Dialect| state.sql_to_statement(query, dialect);
+    let statement = depth::with_stack(query, || {
+        let statement = match parse(&dialect) {
+            Err(original) if matches!(dialect, Dialect::Snowflake) => {
+                parse(&Dialect::Generic).map_err(|_| original)
+            }
+            parsed => parsed,
+        };
+        if let Ok(statement) = &statement {
+            depth::check_statement(statement)?;
         }
-        let statement = state.sql_to_statement(query, dialect)?;
-        depth::check_statement(&statement)?;
-        Ok(statement)
-    };
-    let statement = match parse(&dialect) {
-        Err(original) if matches!(dialect, Dialect::Snowflake) => {
-            parse(&Dialect::Generic).map_err(|_| original)
-        }
-        parsed => parsed,
-    };
+        statement
+    });
     let statement = statement.map_err(|error| match error {
         DataFusionError::NotImplemented(_) => {
             datafusion::common::plan_datafusion_err!("Quail runs one statement in a query")
