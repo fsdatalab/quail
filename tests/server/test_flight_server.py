@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.flight as flight
 import pytest
 from adbc_driver_flightsql import DatabaseOptions, dbapi
+from adbc_driver_manager import AdbcStatusCode
 from helpers.databases import SQLITE_ADBC, sqlite_adbc, sqlite_odbc
 from helpers.sessions import CONFIG
 
@@ -330,7 +331,7 @@ def test_a_jdbc_client_reads_every_server_property_it_asks_for(tmp_path):
         # the JDBC driver raises on each of the 69 SqlInfo values it reads and
         # misses, such as 563 (transactions), 572 (batch updates), and 549
         # (the most connections, 0 for no limit)
-        assert len(values) == 79
+        assert len(values) == 80
         assert (values[563], values[572], values[549]) == (False, True, 0)
 
 
@@ -341,8 +342,12 @@ def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
         assert cursor.adbc_ingest("notes", REVIEWS.slice(4), mode="append") == 2
         kept = cursor.execute(QUERY.replace("reviews", "notes"))
         assert kept.fetch_arrow_table().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
-        with pytest.raises(dbapi.ProgrammingError, match="already exists"):
+        with pytest.raises(dbapi.ProgrammingError, match="already exists") as refused:
             cursor.adbc_ingest("notes", REVIEWS, mode="create")
+        assert refused.value.status_code == AdbcStatusCode.ALREADY_EXISTS
+        with pytest.raises(dbapi.ProgrammingError, match="doesn't exist") as refused:
+            cursor.adbc_ingest("missing", REVIEWS, mode="append")
+        assert refused.value.status_code == AdbcStatusCode.NOT_FOUND
         assert cursor.adbc_ingest("notes", REVIEWS.slice(0, 2), mode="replace") == 2
         counted = cursor.execute("SELECT count(*) AS n FROM notes")
         assert counted.fetch_arrow_table().to_pydict() == {"n": [2]}
@@ -844,11 +849,29 @@ def test_an_append_matches_columns_by_name_and_casts_what_keeps_every_value(tmp_
         for sent, refused in [
                 (pa.table({"x": [1.5], "y": ["d"]}), "x loses values"),
                 (pa.table({"x": [4]}), "lack the column y"),
-                (rows.append_column("z", pa.array([0, 0])), "has no column z")]:
+                (rows.append_column("z", pa.array([0, 0])), "has no column z"),
+                (rows.append_column("x", pa.array([0, 0])), "two columns x")]:
             with pytest.raises(dbapi.ProgrammingError, match=refused):
                 cursor.adbc_ingest("notes", sent, mode="append")
         read = cursor.execute("SELECT x, y FROM notes ORDER BY x").fetchall()
         assert read == [(1, "a"), (2, "b"), (3, "c")]
+
+
+def test_an_ingest_append_reaches_a_view_an_insert_and_the_next_ai_query(tmp_path):
+    notes = QUERY.replace("reviews", "notes")
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.adbc_ingest("notes", REVIEWS.slice(0, 2), mode="create")
+        cursor.execute("CREATE VIEW seen AS SELECT * FROM notes")
+        assert cursor.execute(notes).fetchall() == [("r0",)]
+        assert cursor.adbc_ingest("notes", REVIEWS.slice(2, 2), mode="append") == 2
+        cursor.execute("INSERT INTO notes VALUES ('r4', 'review 4'), ('r5', 'r5')")
+        assert cursor.execute("SELECT count(*) FROM seen").fetchall() == [(6,)]
+        assert cursor.execute(notes).fetchall() == [("r0",), ("r2",), ("r4",)]
+        assert cursor.execute(notes.replace("notes", "seen")).fetchall() == [
+            ("r0",), ("r2",), ("r4",)]
+        with pytest.raises(dbapi.ProgrammingError, match="takes no appended rows"):
+            cursor.adbc_ingest("reviews", REVIEWS.slice(0, 1), mode="append")
 
 
 def test_a_client_chooses_the_one_catalog_and_schema_of_the_shared_session(tmp_path):
@@ -861,6 +884,10 @@ def test_a_client_chooses_the_one_catalog_and_schema_of_the_shared_session(tmp_p
             connection.adbc_current_db_schema = "other"
         with connection.cursor() as cursor:
             assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
+            cursor.adbc_ingest(
+                "named", REVIEWS, mode="create", catalog_name="datafusion")
+            counted = "SELECT count(*) FROM datafusion.public.named"
+            assert cursor.execute(counted).fetchall() == [(6,)]
 
 
 def test_a_client_error_arrives_with_the_status_of_its_cause(tmp_path):
@@ -883,6 +910,13 @@ def test_a_client_error_arrives_with_the_status_of_its_cause(tmp_path):
             run("SELECT 'a%' LIKE 'a!%' ESCAPE '!' AS x")
         with pytest.raises(pa.ArrowInvalid, match="none is bound"):
             run("CREATE VIEW v AS SELECT ? AS a", "CommandStatementUpdate")
+        unbound = _command(
+            "CommandStatementQuery", _field(1, b"DELETE FROM reviews WHERE id = ?"))
+        with pytest.raises(pa.ArrowInvalid, match="none is bound"):
+            client.get_flight_info(unbound)
+        client.get_flight_info(_command(
+            "CommandStatementQuery", _field(1, b"PREPARE p(INT) AS SELECT $1 AS x")))
+        assert _rows(client, "EXECUTE p(4)") == {"x": [4]}
 
 
 def test_a_ticket_read_to_the_end_is_not_cancellable_and_reads_again(tmp_path):
@@ -911,11 +945,12 @@ def test_a_client_reads_the_name_case_the_null_order_and_the_size_of_each_type(
     with serving(tmp_path) as client:
         found = read("CommandGetSqlInfo")
         values = dict(zip(found["info_name"].to_pylist(), found["value"].to_pylist()))
-        # bulk ingestion, no timeout of a prepared statement, lower-case names,
-        # case-sensitive quoted names, nulls sorted high, and only \ as the
-        # LIKE escape
-        assert [values[code] for code in (10, 100, 503, 505, 507, 523)] == [
-            True, 0, 3, 0, 0, False]
+        # the arrow crate's version, bulk ingestion with no transactions, no
+        # timeout of a prepared statement, lower-case names, case-sensitive
+        # quoted names, nulls sorted high, and only \ as the LIKE escape
+        assert len(values[2].split(".")) == 3
+        assert [values[code] for code in (10, 11, 100, 503, 505, 507, 523)] == [
+            True, False, 0, 3, 0, 0, False]
         nulls = "SELECT x FROM (VALUES (1), (NULL)) AS t(x) ORDER BY x"
         assert _rows(client, nulls) == {"t.x": [1, None]}
         assert _rows(client, nulls + " DESC") == {"t.x": [None, 1]}

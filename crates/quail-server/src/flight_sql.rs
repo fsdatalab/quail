@@ -273,7 +273,7 @@ fn server_info() -> Result<arrow_flight::sql::metadata::SqlInfoData> {
     let mut infos = SqlInfoDataBuilder::new();
     infos.append(SqlInfo::FlightSqlServerName, "Quail Server");
     infos.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
-    infos.append(SqlInfo::FlightSqlServerArrowVersion, "1.3");
+    infos.append(SqlInfo::FlightSqlServerArrowVersion, arrow::ARROW_VERSION);
     infos.append(SqlInfo::FlightSqlServerReadOnly, false);
     infos.append(SqlInfo::FlightSqlServerSql, true);
     infos.append(SqlInfo::FlightSqlServerSubstrait, false);
@@ -283,6 +283,7 @@ fn server_info() -> Result<arrow_flight::sql::metadata::SqlInfoData> {
     );
     infos.append(SqlInfo::FlightSqlServerCancel, true);
     infos.append(SqlInfo::FlightSqlServerBulkIngestion, true);
+    infos.append(SqlInfo::FlightSqlServerIngestTransactionsSupported, false);
     infos.append(SqlInfo::FlightSqlServerStatementTimeout, 0_i32);
     infos.append(
         SqlInfo::SqlIdentifierCase,

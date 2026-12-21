@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -6,15 +7,18 @@ use arrow::compute::CastOptions;
 use arrow::datatypes::{FieldRef, SchemaRef};
 use arrow_flight::sql::CommandStatementIngest;
 use datafusion::catalog::TableProvider;
-use datafusion::common::{Constraint, Result, TableReference, plan_err};
+use datafusion::common::config::CatalogOptions;
+use datafusion::common::{Constraint, Result, TableReference, exec_err, plan_err};
 use datafusion::datasource::MemTable;
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::TableType;
+use datafusion::logical_expr::dml::InsertOp;
 use quail::Session;
 
 const IF_NOT_EXIST_CREATE: i32 = 1;
 const IF_EXISTS_APPEND: i32 = 2;
 const IF_EXISTS_REPLACE: i32 = 3;
-const MAX_MERGED_ROWS: usize = 1 << 16;
 
 pub(crate) type Uploaded = (SchemaRef, Vec<RecordBatch>);
 
@@ -25,21 +29,6 @@ pub(crate) fn id_column(table: &Arc<dyn TableProvider>) -> Option<String> {
         Constraint::Unique(_) => None,
     })?;
     Some(schema.field(*keys.first()?).name().clone())
-}
-
-fn merged(mut batches: Vec<RecordBatch>, added: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
-    for batch in added {
-        batches.push(batch);
-        while let [.., before, last] = batches.as_slice()
-            && before.num_rows() <= 2 * last.num_rows()
-            && before.num_rows() + last.num_rows() <= MAX_MERGED_ROWS
-        {
-            let merged = arrow::compute::concat_batches(&last.schema(), [before, last])?;
-            batches.truncate(batches.len() - 2);
-            batches.push(merged);
-        }
-    }
-    Ok(batches)
 }
 
 fn kept(column: &ArrayRef, field: &FieldRef) -> Result<ArrayRef> {
@@ -76,7 +65,10 @@ impl Ingest {
             (Some(catalog), Some(schema)) => {
                 TableReference::full(catalog.as_str(), schema.as_str(), name)
             }
-            (Some(_), None) => return plan_err!("name the schema of the table {name}"),
+            (Some(catalog), None) => {
+                let schema = CatalogOptions::default().default_schema;
+                TableReference::full(catalog.as_str(), schema.as_str(), name)
+            }
         };
         let existing = session.table(&table)?;
         let (if_exists, if_not_exist) = (asked.table_definition_options)
@@ -89,51 +81,60 @@ impl Ingest {
                 return plan_err!("{table} is a view; ingest into a table");
             }
             (Some(_), IF_EXISTS_REPLACE, _) => None,
-            (Some(held), IF_EXISTS_APPEND, _) => Some(held),
-            (Some(_), _, _) => return plan_err!("the table {table} already exists"),
+            (Some(held), IF_EXISTS_APPEND, _) if held.is::<MemTable>() => Some(held),
+            (Some(_), IF_EXISTS_APPEND, _) => {
+                return plan_err!(
+                    "{table} takes no appended rows; append to a table that CREATE TABLE \
+                     or an ingest made"
+                );
+            }
+            (Some(_), _, _) => return exec_err!("the table {table} already exists"),
             (None, _, IF_NOT_EXIST_CREATE) => None,
-            (None, _, _) => return plan_err!("no table {table}"),
+            (None, _, _) => return exec_err!("the table {table} doesn't exist"),
         };
         Ok(Self { table, held })
     }
 
-    fn run(
-        self,
-        session: &Session,
-        (schema, mut batches): Uploaded,
-        identity: &str,
-    ) -> Result<i64> {
+    fn run(self, session: &Session, (sent, batches): Uploaded) -> Result<i64> {
         let Self { table, held } = self;
         let record_count = batches.iter().map(|batch| batch.num_rows() as i64).sum();
-        let (mut schema, mut id) = (schema, None);
-        if let Some(held) = &held {
-            let sent = schema;
-            schema = held.schema();
-            let mut extra = sent.fields().iter().map(|field| field.name());
-            if let Some(name) = extra.find(|name| schema.index_of(name).is_err()) {
-                return plan_err!("the table {table} has no column {name}");
-            }
-            let mut indices = Vec::new();
-            for field in schema.fields() {
-                let Ok(index) = sent.index_of(field.name()) else {
-                    let name = field.name();
-                    return plan_err!("the rows lack the column {name} of the table {table}");
-                };
-                indices.push(index);
-            }
-            let added = (batches.iter())
-                .map(|batch| {
-                    let columns = (indices.iter().zip(schema.fields()))
-                        .map(|(index, field)| kept(batch.column(*index), field))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            batches = merged(session.rows(&table)?, added)?;
-            id = id_column(held);
+        let Some(held) = held else {
+            let rows = MemTable::try_new(sent, vec![batches])?;
+            session.replace_table(table, Arc::new(rows))?;
+            return Ok(record_count);
+        };
+        let schema = held.schema();
+        let mut names = HashSet::new();
+        let mut sent_names = sent.fields().iter().map(|field| field.name());
+        if let Some(name) = sent_names.find(|name| !names.insert(*name)) {
+            return plan_err!("the rows have two columns {name}");
         }
-        let rows = MemTable::try_new(schema, vec![batches])?;
-        session.register_scanned_table(table, Arc::new(rows), id.as_deref(), identity)?;
+        let mut extra = sent.fields().iter().map(|field| field.name());
+        if let Some(name) = extra.find(|name| schema.index_of(name).is_err()) {
+            return plan_err!("the table {table} has no column {name}");
+        }
+        let mut indices = Vec::new();
+        for field in schema.fields() {
+            let Ok(index) = sent.index_of(field.name()) else {
+                let name = field.name();
+                return plan_err!("the rows lack the column {name} of the table {table}");
+            };
+            indices.push(index);
+        }
+        let added = (batches.iter())
+            .map(|batch| {
+                let columns = (indices.iter().zip(schema.fields()))
+                    .map(|(index, field)| kept(batch.column(*index), field))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let input = MemorySourceConfig::try_new_exec(&[added], schema, None)?;
+        let state = SessionStateBuilder::new().build();
+        tokio::runtime::Handle::current().block_on(async {
+            let plan = held.insert_into(&state, input, InsertOp::Append).await?;
+            datafusion::physical_plan::collect(plan, state.task_ctx()).await
+        })?;
         Ok(record_count)
     }
 }
@@ -180,6 +181,6 @@ impl Uploads {
         uploaded: Uploaded,
     ) -> Result<i64> {
         let _ingesting = (self.ingesting.lock()).unwrap_or_else(PoisonError::into_inner);
-        Ingest::new(session, asked)?.run(session, uploaded, &self.identity())
+        Ingest::new(session, asked)?.run(session, uploaded)
     }
 }

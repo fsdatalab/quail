@@ -165,6 +165,8 @@ try (Connection conn = DriverManager.getConnection(url);
 - `adbc_ingest` takes `mode="create"`, `"append"`, `"replace"`, or
   `"create_append"`, and Quail numbers the rows. Register a table with the
   Python client to name an id column.
+- `adbc_ingest` appends only to a table that `CREATE TABLE` or an ingest
+  made. Replace a table that the Python client registered.
 - `adbc_ingest` keeps the table name as written. Quote a name with an
   upper-case letter or a dot in SQL, as in `"My.Table"`.
 - Upload many rows with `adbc_ingest`. `executemany` with an `INSERT`

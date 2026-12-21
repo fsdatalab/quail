@@ -277,9 +277,7 @@ impl Runs {
         let (session, planned) = (Arc::clone(&self.session), statement.clone());
         let schema = tokio::task::spawn_blocking(move || {
             let schema = planned.schema(&session)?;
-            if schema.is_some() {
-                planned.check_bound(&session)?;
-            }
+            planned.check_bound(&session)?;
             Ok(schema)
         })
         .await

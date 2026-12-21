@@ -243,6 +243,17 @@ impl Session {
         register_scanned_table(&self.context, name, table, id_column, identity)
     }
 
+    pub fn replace_table(
+        &self,
+        name: impl Into<TableReference>,
+        table: Arc<dyn TableProvider>,
+    ) -> Result<()> {
+        let name = name.into();
+        let _replacing = self.runtime().block_on(self.replacing.write());
+        self.context.deregister_table(name.clone())?;
+        register_table(&self.context, name, table)
+    }
+
     pub fn sql(&self, query: &str) -> Result<Vec<RecordBatch>> {
         Ok(self.sql_in_dialect(query, None, &[])?.1)
     }
@@ -392,16 +403,6 @@ impl Session {
         self.runtime().block_on(async {
             let _replacing = self.replacing.read().await;
             schema.table(&resolved.table).await
-        })
-    }
-
-    pub fn rows(&self, table: &TableReference) -> Result<Vec<RecordBatch>> {
-        self.runtime().block_on(async {
-            let held = {
-                let _replacing = self.replacing.read().await;
-                self.context.table(table.clone()).await?
-            };
-            held.collect().await
         })
     }
 

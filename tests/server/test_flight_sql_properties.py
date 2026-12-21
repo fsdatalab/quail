@@ -205,7 +205,7 @@ class Uploads(RuleBasedStateMachine):
             assert self._ingest(name, rows, "append") == len(rows)
             self.tables[name] += rows
         else:
-            with pytest.raises(Exception, match="no table"):
+            with pytest.raises(Exception, match="doesn't exist"):
                 self._ingest(name, rows, "append")
 
     @rule(name=TABLES, rows=ROWS)
