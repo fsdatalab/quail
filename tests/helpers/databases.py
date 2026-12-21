@@ -1,6 +1,7 @@
 """Database tables for the tests, read through an ADBC or an ODBC driver."""
 
 import os
+import subprocess
 from importlib.resources import files
 from pathlib import Path
 
@@ -14,6 +15,10 @@ POSTGRESQL_ADBC = str(
 # the URI of a PostgreSQL database the tests may write to, with its
 # password, such as postgresql://postgres:postgres@localhost:5432/postgres
 POSTGRESQL_URI = os.environ.get("QUAIL_TEST_POSTGRESQL", "")
+# the ODBC connection string of a MariaDB database the tests may write
+# to, with Driver, Server, Database, UID, and PWD, such as
+# Driver=/usr/lib/odbc/libmaodbc.so;Server=127.0.0.1;Database=shop;UID=u;PWD=p
+MARIADB_ODBC = os.environ.get("QUAIL_TEST_MARIADB", "")
 
 
 def sqlite_adbc(path) -> quail.ADBC:
@@ -31,3 +36,13 @@ def sqlite_odbc(path) -> quail.ODBC:
     if not libraries:
         pytest.skip("install the SQLite ODBC driver")
     return quail.ODBC(f"Driver={libraries[0]};Database={path};BigInt=1")
+
+
+def mariadb(statements: str) -> None:
+    """Run ``statements`` in the ``MARIADB_ODBC`` database, with the mariadb program."""
+    settings = dict(setting.split("=", 1)
+                    for setting in MARIADB_ODBC.strip(";").split(";"))
+    subprocess.run(
+        ["mariadb", f"--host={settings['Server']}", f"--user={settings['UID']}",
+         f"--password={settings['PWD']}", settings["Database"], "-e", statements],
+        check=True)

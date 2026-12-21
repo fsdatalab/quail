@@ -141,5 +141,14 @@ The server machine connects to the database, not your machine.
 ## Known issues/caveats with specific drivers
 
 - **SQLite (ADBC):** Omit the schema prefix (`shop.reviews`, not `shop.main.reviews`).
+- **SQLite (ADBC):** The driver takes each column's type from the first 1,024 rows of a result. A query fails when a later row holds another type.
+- **SQLite (ADBC and ODBC):** Quail runs text filters itself, because SQLite compares a number with text as unequal.
 - **SQLite (ODBC):** Include `BigInt=1` in the connection string for 64-bit integers.
+- **SQLite (ODBC):** Prefer ADBC. The ODBC driver returns wrong values with no error:
+  - A `TINYINT` or `SMALLINT` value outside the type's range wraps (`300` reads `44`, `70000` reads `4464`).
+  - Text in a `NUMERIC` or `DATE` column reads `NULL`.
+  - A `DOUBLE` keeps 15 digits.
+  - Text ends at a NUL character (`'a\0b'` reads `'a'`).
+- **SQLite (ODBC):** A `BLOB` of 256 bytes or more fails the query, because the driver declares 255 bytes.
+- **ODBC (all drivers):** Quail reads at most 1 MiB for one text or binary value. A longer value fails the query.
 - **ClickHouse (ADBC `0.1.2`):** Omit `Date` and `DateTime64` columns ([`Date`](https://github.com/ClickHouse/adbc_clickhouse/issues/123), [`DateTime64`](https://github.com/ClickHouse/adbc_clickhouse/issues/115)).

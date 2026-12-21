@@ -105,6 +105,12 @@ pub fn attach_database(
     tables: Arc<dyn SchemaProvider>,
     schemas: Arc<dyn CatalogProvider>,
 ) -> Result<()> {
+    let separator = quail_planner::operators::INPUT_SEPARATOR;
+    if name.is_empty() || name.len() > 255 || name.contains(separator) || name.contains('\0') {
+        return datafusion::common::plan_err!(
+            "An attached database's name has 1 to 255 bytes, and neither {separator:?} nor NUL"
+        );
+    }
     let state = context.state();
     let default = context
         .catalog(&state.config_options().catalog.default_catalog)
