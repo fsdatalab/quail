@@ -505,7 +505,7 @@ impl Session {
                 | LogicalPlan::Dml(_)
                 | LogicalPlan::Copy(_)
                 | LogicalPlan::Statement(_) => None,
-                plan => Some(quail_schema(plan)),
+                _ => Some(row_schema(&frame)?),
             })
         })
     }
@@ -920,7 +920,7 @@ impl QueryRun {
                     }
                     _ => datafusion::dataframe::DataFrame::new(state, plan),
                 };
-                let schema = quail_schema(frame.logical_plan());
+                let schema = row_schema(&frame)?;
                 let mut batches = frame.execute_stream().await?;
                 if out.send(Streamed::Schema(Arc::clone(&schema))).is_err() {
                     return Ok(());
@@ -955,6 +955,24 @@ impl QueryRun {
         let _ = sent.send(Streamed::Done);
         Ok(())
     }
+}
+
+fn row_schema(frame: &datafusion::dataframe::DataFrame) -> Result<SchemaRef> {
+    let (state, plan) = frame.clone().into_parts();
+    let named = quail_schema(&plan);
+    if !plan.get_parameter_names()?.is_empty() {
+        return Ok(named);
+    }
+    let options = state.config_options();
+    let analyzed = state
+        .analyzer()
+        .execute_and_check(plan, options, |_, _| {})?;
+    let fields = named.fields().iter().zip(analyzed.schema().fields());
+    let fields = fields.map(|(field, analyzed)| {
+        let kind = analyzed.data_type().clone();
+        field.as_ref().clone().with_data_type(kind)
+    });
+    Ok(Arc::new(Schema::new(fields.collect::<Vec<_>>())))
 }
 
 fn parsed(

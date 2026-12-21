@@ -939,6 +939,15 @@ def test_an_ingest_append_reaches_a_view_an_insert_and_the_next_ai_query(tmp_pat
             cursor.adbc_ingest("reviews", REVIEWS.slice(0, 1), mode="append")
 
 
+def test_a_union_of_two_integer_types_returns_the_wider_type(tmp_path):
+    union = "SELECT CAST(1 AS INT) AS a UNION ALL SELECT CAST(9000000000 AS BIGINT)"
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        found = cursor.execute(f"{union} ORDER BY a").fetch_arrow_table()
+        assert found.schema.types == [pa.int64()]
+        assert found.to_pydict() == {"a": [1, 9000000000]}
+
+
 def test_a_client_chooses_the_one_catalog_and_schema_of_the_shared_session(tmp_path):
     with serving(tmp_path) as client, _adbc(client) as connection:
         assert connection.adbc_current_catalog == "datafusion"
