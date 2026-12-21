@@ -33,6 +33,12 @@ class ADBC:
     driver: str | None = None
     db_kwargs: dict[str, str] | None = field(default=None, repr=False)
 
+    def __repr__(self) -> str:
+        driver = self.driver
+        if driver is not None and "://" in driver:
+            driver = driver.split("://")[0] + "://***"
+        return f"ADBC(driver={driver!r})"
+
     def __post_init__(self):
         if self.driver is None and ":" not in (self.uri or ""):
             raise ValueError(

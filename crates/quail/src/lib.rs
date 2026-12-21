@@ -102,11 +102,12 @@ pub fn register_table(
     Ok(())
 }
 
+pub type AttachedDatabase = (Arc<dyn SchemaProvider>, Arc<dyn CatalogProvider>);
+
 pub fn attach_database(
     context: &SessionContext,
     name: &str,
-    tables: Arc<dyn SchemaProvider>,
-    schemas: Arc<dyn CatalogProvider>,
+    open: impl FnOnce() -> Result<AttachedDatabase>,
 ) -> Result<()> {
     let separator = quail_planner::operators::INPUT_SEPARATOR;
     if name.is_empty() || name.len() > 255 || name.contains(separator) || name.contains('\0') {
@@ -123,6 +124,7 @@ pub fn attach_database(
     if context.catalog(name).is_some() || default.schema(name).is_some() {
         return datafusion::common::plan_err!("The name {name} is already attached");
     }
+    let (tables, schemas) = open()?;
     default.register_schema(name, tables)?;
     context.register_catalog(name, schemas);
     Ok(())
@@ -230,10 +232,9 @@ impl Session {
     pub fn attach_database(
         &self,
         name: &str,
-        tables: Arc<dyn SchemaProvider>,
-        schemas: Arc<dyn CatalogProvider>,
+        open: impl FnOnce() -> Result<AttachedDatabase>,
     ) -> Result<()> {
-        attach_database(&self.context, name, tables, schemas)
+        attach_database(&self.context, name, open)
     }
 
     pub fn register_scanned_table(
@@ -416,7 +417,7 @@ impl Session {
         query: &str,
         dialect: Option<&str>,
     ) -> Result<Vec<Option<DataType>>> {
-        let types = self.runtime().block_on(async {
+        let types = self.planned(async {
             let frame = self.frame(query, dialect, &[]).await?;
             frame.logical_plan().get_parameter_types()
         })?;
@@ -478,7 +479,7 @@ impl Session {
         dialect: Option<&str>,
         parameters: &[ScalarValue],
     ) -> Result<Option<SchemaRef>> {
-        self.runtime().block_on(async {
+        self.planned(async {
             let frame = self.frame(query, dialect, parameters).await?;
             let frame = match frame.logical_plan() {
                 LogicalPlan::Statement(Statement::Execute(_)) => {
@@ -528,7 +529,7 @@ impl Session {
         parameters: &[ScalarValue],
         verbose: bool,
     ) -> Result<(bool, Vec<(String, String)>)> {
-        let (verbose, batches) = self.runtime().block_on(async {
+        let (verbose, batches) = self.planned(async {
             let frame = self.frame(query, dialect, parameters).await?;
             let (verbose, frame) = match frame.logical_plan() {
                 LogicalPlan::Explain(explain) => (explain.verbose, frame),
@@ -637,7 +638,7 @@ impl Session {
         dialect: Option<&str>,
         parameters: &[ScalarValue],
     ) -> Result<LogicalPlan> {
-        let optimized = self.runtime().block_on(async {
+        let optimized = self.planned(async {
             (self.frame(query, dialect, parameters).await?).into_optimized_plan()
         })?;
         quail_datafusion::claim_model_regions(optimized, &self.context.state())
@@ -682,7 +683,7 @@ impl Session {
         parameters: &[ScalarValue],
     ) -> Result<Vec<Vec<RegionInput>>> {
         let regions = self.regions(query, dialect, parameters)?;
-        self.runtime().block_on(async {
+        self.planned(async {
             let mut found = Vec::new();
             for region in regions {
                 let mut inputs = Vec::new();
@@ -777,6 +778,18 @@ impl Session {
         self.runtime
             .as_ref()
             .expect("a session's runtime until it drops")
+    }
+
+    fn planned<T: Send>(&self, plan: impl Future<Output = Result<T>> + Send) -> Result<T> {
+        std::thread::scope(|scope| {
+            let planner = std::thread::Builder::new()
+                .name("quail-plan".into())
+                .stack_size(quail_datafusion::PLANNING_STACK_BYTES)
+                .spawn_scoped(scope, || self.runtime().block_on(plan))?;
+            planner
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     async fn frame(

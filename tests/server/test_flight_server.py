@@ -16,7 +16,13 @@ import pyarrow as pa
 import pyarrow.flight as flight
 import pytest
 from adbc_driver_flightsql import DatabaseOptions, dbapi
-from helpers.databases import SQLITE_ADBC, sqlite_adbc, sqlite_odbc
+from helpers.databases import (
+    POSTGRESQL_ADBC,
+    POSTGRESQL_URI,
+    SQLITE_ADBC,
+    sqlite_adbc,
+    sqlite_odbc,
+)
 from helpers.sessions import CONFIG
 
 import quail
@@ -229,6 +235,38 @@ def test_a_server_that_cannot_open_a_database_hides_its_password(tmp_path):
                 driver=SQLITE_ADBC,
                 uri=f"file:{tmp_path}/x?mode=bad&password=secret"))
         assert "secret" not in str(error.value)
+
+
+@pytest.mark.skipif(not POSTGRESQL_URI, reason="set QUAIL_TEST_POSTGRESQL")
+def test_an_adbc_client_lists_the_default_schema_of_an_attached_database(tmp_path):
+    from adbc_driver_postgresql import dbapi as postgresql
+
+    shop = quail.ADBC(driver=POSTGRESQL_ADBC, uri=POSTGRESQL_URI)
+    with (postgresql.connect(POSTGRESQL_URI, autocommit=True) as database,
+          database.cursor() as cursor, serving(tmp_path) as client,
+          quail.Session(CONFIG, endpoint=client.endpoint) as session,
+          _adbc(client) as connection):
+        cursor.execute("DROP TABLE IF EXISTS listed")
+        cursor.execute("CREATE TABLE listed (id TEXT, rating INTEGER)")
+        session.attach("shop", shop)
+        catalogs = connection.adbc_get_objects(depth="tables").read_all().to_pylist()
+        assert ("datafusion", "shop", "listed") in [
+            (catalog["catalog_name"], schema["db_schema_name"], table["table_name"])
+            for catalog in catalogs for schema in catalog["catalog_db_schemas"]
+            for table in schema["db_schema_tables"]]
+        listed = connection.adbc_get_table_schema("listed", db_schema_filter="shop")
+        assert listed.names == ["id", "rating"]
+        cursor.execute("DROP TABLE listed")
+
+
+def test_a_server_refuses_an_attach_that_names_no_database(tmp_path):
+    unreachable = {"uri": "postgresql://quail:hunter2secret@127.0.0.1:1/shop"}
+    with serving(tmp_path) as client:
+        with pytest.raises(pa.ArrowException, match="this one has neither"):
+            _act(client, "attach", {"name": "shop", "database": {}})
+        # the server checks the name before it opens the database
+        with pytest.raises(pa.ArrowInvalid, match="name has 1 to 255 bytes"):
+            _act(client, "attach", {"name": "", "database": unreachable})
 
 
 def test_a_session_with_an_endpoint_uploads_a_table_without_an_id_column(tmp_path):

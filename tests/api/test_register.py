@@ -361,6 +361,11 @@ def test_attach_refuses_a_name_sql_cannot_use(session, tmp_path):
     for name in ("", "shop@1", "shop\0", "s" * 256):
         with pytest.raises(RuntimeError, match="name has 1 to 255 bytes"):
             session.attach(name, sqlite_adbc(tmp_path / "reviews.db"))
+    # attach checks the name before it opens the database
+    missing = quail.ADBC(driver="postgresql://quail:hunter2secret@127.0.0.1:1/shop")
+    with pytest.raises(RuntimeError, match="name has 1 to 255 bytes"):
+        session.attach("", missing)
+    assert repr(missing) == "ADBC(driver='postgresql://***')"
 
 
 def test_attach_refuses_a_source_that_is_not_one_database(session):

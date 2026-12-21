@@ -120,11 +120,8 @@ impl DataFusionContext {
     fn attach_database(&self, py: Python<'_>, name: &str, source: &str) -> PyResult<()> {
         let source: quail_database::Source = serde_json::from_str(source)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        py.detach(|| {
-            let (tables, schemas) = source.open()?;
-            quail::attach_database(&self.context, name, tables, schemas)
-        })
-        .map_err(python_error)
+        py.detach(|| quail::attach_database(&self.context, name, || source.open()))
+            .map_err(python_error)
     }
 
     fn register_foreign(

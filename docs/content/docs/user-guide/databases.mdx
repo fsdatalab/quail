@@ -84,6 +84,11 @@ lists) and unfiltered `LIMIT` clauses where supported, and runs remaining
 operations and AI functions in Quail. Create a database view and query the view
 when you want heavier work like joins or aggregations to run in your database.
 
+Quail runs a filter itself when the database could answer differently: a
+string filter on SQLite, a string that holds `''`, a backslash, or a NUL
+character, and a filter with more than 1,000 terms. Quail also runs a filter
+itself after the database rejects the pushed form.
+
 Call [`query.explain()`](/docs/user-guide/results#preview-the-plan) before
 running a query on a large table to check what Quail pushes down:
 
@@ -151,4 +156,5 @@ The server machine connects to the database, not your machine.
   - Text ends at a NUL character (`'a\0b'` reads `'a'`).
 - **SQLite (ODBC):** A `BLOB` of 256 bytes or more fails the query, because the driver declares 255 bytes.
 - **ODBC (all drivers):** Quail reads at most 1 MiB for one text or binary value. A longer value fails the query.
+- **Table listing on Quail Server:** A view of an attached database is listed as a table. An ODBC database lists the tables of each named schema only.
 - **ClickHouse (ADBC `0.1.2`):** Omit `Date` and `DateTime64` columns ([`Date`](https://github.com/ClickHouse/adbc_clickhouse/issues/123), [`DateTime64`](https://github.com/ClickHouse/adbc_clickhouse/issues/115)).

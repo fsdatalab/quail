@@ -646,12 +646,17 @@ fn as_planned(schema: &SchemaRef, batch: RecordBatch) -> Result<RecordBatch> {
     )?)
 }
 
+fn unlisted(error: DataFusionError) -> Vec<String> {
+    eprintln!("quail: an attached database lists no names: {error}");
+    Vec::new()
+}
+
 #[derive(Debug)]
 struct DatabaseCatalog(Arc<Database>);
 
 impl CatalogProvider for DatabaseCatalog {
     fn schema_names(&self) -> Vec<String> {
-        let schemas = self.0.names(None).unwrap_or_default();
+        let schemas = self.0.names(None).unwrap_or_else(unlisted);
         (schemas.into_iter())
             .filter(|schema| !schema.is_empty())
             .collect()
@@ -675,7 +680,7 @@ struct DatabaseSchema {
 impl SchemaProvider for DatabaseSchema {
     fn table_names(&self) -> Vec<String> {
         let schema = (self.name.as_deref()).unwrap_or(&self.database.default_schema);
-        self.database.names(Some(schema)).unwrap_or_default()
+        self.database.names(Some(schema)).unwrap_or_else(unlisted)
     }
 
     async fn table_type(&self, _name: &str) -> Result<Option<TableType>> {

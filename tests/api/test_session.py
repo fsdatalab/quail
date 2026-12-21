@@ -310,3 +310,11 @@ def test_invalid_sql_reports_plain_compile_errors():
             with pytest.raises((RuntimeError, CompileError)) as error:
                 context.explain(bad_sql)
             assert fragment in str(error.value), bad_sql
+
+
+def test_a_filter_with_thousands_of_terms_plans_and_runs():
+    terms = " OR ".join(f"id = {number}" for number in range(0, 10000, 2))
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("numbers", pa.table({"id": list(range(1000))}))
+        counted = session.sql(f"SELECT count(*) AS n FROM numbers WHERE {terms}")
+        assert counted.collect().to_pydict() == {"n": [500]}

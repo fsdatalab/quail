@@ -151,6 +151,9 @@ try (Connection conn = DriverManager.getConnection(url);
 - A statement that returns no rows runs once, at `execute`, and
   `cursor.rowcount` after `executemany` counts the rows the statement
   changed.
+- A parameter takes its type from the SQL around it. The server reports
+  a parameter with no such type as text, and JDBC then takes only
+  `setString`; write `CAST(? AS BIGINT)` to bind a number.
 - The server keeps the last 1,024 prepared statements. Close a statement
   that you no longer use.
 - All clients share one session: a `SET` or a `CREATE VIEW` from one

@@ -410,8 +410,7 @@ impl FlightService for QuailService {
                 let source: quail_database::Source =
                     serde_json::from_value(asked["database"].take()).map_err(invalid)?;
                 let attached = blocking(&self.session, move |session| {
-                    let (tables, schemas) = source.open()?;
-                    session.attach_database(&name, tables, schemas)?;
+                    session.attach_database(&name, || source.open())?;
                     Ok(name)
                 })
                 .await?;
