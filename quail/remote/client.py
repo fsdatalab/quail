@@ -90,6 +90,19 @@ def _status(body: bytes) -> QueryStatus:
     return QueryStatus(**{name: found[name] for name in names if name in found})
 
 
+def _ticket(asked: dict) -> flight.Ticket:
+    """Return the ticket of a submission's rows, a protobuf ``Any`` of JSON."""
+    fields = []
+    for number, value in ((1, b"quail/submission"), (2, json.dumps(asked).encode())):
+        size = len(value)
+        length = bytearray()
+        while size > 0x7F:
+            length.append(size & 0x7F | 0x80)
+            size >>= 7
+        fields += [bytes([number << 3 | 2]), bytes([*length, size]), value]
+    return flight.Ticket(b"".join(fields))
+
+
 class ServerClient:
     """Arrow Flight calls to one Quail Server.
 
@@ -180,8 +193,7 @@ class ServerClient:
 
     def table(self, query_id: str, index: int) -> pa.Table:
         """Return the operator port table a status lists at ``index``."""
-        ticket = flight.Ticket(json.dumps({
-            "query_id": query_id, "table": index}).encode())
+        ticket = _ticket({"query_id": query_id, "table": index})
         return self._flight.do_get(ticket, self._options).read_all()
 
     def cancel(self, query_id: str) -> QueryStatus:
@@ -211,7 +223,7 @@ class ServerClient:
 
     def result_batches(self, query_id: str) -> pa.RecordBatchReader:
         """Return the saved rows of a submission that succeeded."""
-        ticket = flight.Ticket(json.dumps({"query_id": query_id}).encode())
+        ticket = _ticket({"query_id": query_id})
         return self._flight.do_get(ticket, self._options).to_reader()
 
     def stream_batches(self, query_id: str) -> pa.RecordBatchReader:
@@ -220,8 +232,7 @@ class ServerClient:
         The reader waits while the submission waits its turn, and raises
         an error if the submission fails or is cancelled.
         """
-        ticket = flight.Ticket(json.dumps({
-            "query_id": query_id, "stream": True}).encode())
+        ticket = _ticket({"query_id": query_id, "stream": True})
         return self._flight.do_get(ticket, self._options).to_reader()
 
 

@@ -338,12 +338,6 @@ impl Runs {
         Ok((schema, rows.boxed()))
     }
 
-    pub(crate) async fn stream(&self, statement: Statement) -> Result<(SchemaRef, Rows), Status> {
-        let turn = self.queue.turn().await;
-        let running = self.running(&mut locked(&self.state), None, turn);
-        self.streamed(statement, running).await
-    }
-
     async fn streamed(
         &self,
         statement: Statement,

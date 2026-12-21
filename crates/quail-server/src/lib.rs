@@ -12,15 +12,20 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
-use arrow_flight::flight_service_server::FlightService;
+use arrow_flight::sql::server::{DoPutError, FlightSqlService, PeekableFlightDataStream};
 use arrow_flight::sql::{
-    ActionCancelQueryRequest, ActionCancelQueryResult, Any, Command, CommandStatementIngest,
-    DoPutPreparedStatementResult, DoPutUpdateResult, ProstMessageExt,
+    ActionCancelQueryRequest, ActionCancelQueryResult, ActionClosePreparedStatementRequest,
+    ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult, Any, Command,
+    CommandGetCatalogs, CommandGetCrossReference, CommandGetDbSchemas, CommandGetExportedKeys,
+    CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetSqlInfo, CommandGetTableTypes,
+    CommandGetTables, CommandGetXdbcTypeInfo, CommandPreparedStatementQuery,
+    CommandPreparedStatementUpdate, CommandStatementIngest, CommandStatementQuery,
+    CommandStatementUpdate, DoPutPreparedStatementResult, SqlInfo, TicketStatementQuery,
 };
 use arrow_flight::{
-    Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, Criteria,
-    Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest,
-    HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
+    Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, FlightData,
+    FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, PutResult,
+    Ticket,
 };
 use base64::Engine;
 use datafusion::arrow::error::ArrowError;
@@ -32,25 +37,17 @@ use quail::Session;
 
 use crate::runs::{Rows, Runs};
 use crate::statement::Statement;
-use crate::uploads::Uploads;
+use crate::uploads::{Uploaded, Uploads};
 use tonic::{Request, Response, Status, Streaming};
+
+type Sent<T> = Result<Response<BoxStream<'static, Result<T, Status>>>, Status>;
+type Described = Result<Response<FlightInfo>, Status>;
 
 pub struct QuailService {
     session: Arc<Session>,
     queue: Arc<queue::Queue>,
     runs: Arc<Runs>,
     uploads: Arc<Uploads>,
-}
-
-enum Put {
-    Table(String, Option<String>),
-    Ingest(CommandStatementIngest),
-    Update(Statement),
-    Bind(Vec<u8>),
-}
-
-fn lacks() -> Status {
-    Status::unimplemented("the server lacks the Flight SQL command")
 }
 
 async fn blocking<T: Send + 'static>(
@@ -75,57 +72,39 @@ impl QuailService {
         }
     }
 
-    fn statement(&self, command: &Command, dialect: String) -> Result<Option<Statement>, Status> {
-        Ok(match command {
-            Command::CommandStatementQuery(asked) => {
-                Some(Statement::new(asked.query.clone(), Some(dialect)))
-            }
-            Command::CommandPreparedStatementQuery(asked) => {
-                Some(self.runs.prepared(&asked.prepared_statement_handle)?)
-            }
-            _ => None,
-        })
+    async fn opened(&self, statement: Statement, request: Request<FlightDescriptor>) -> Described {
+        let (schema, handle) = self.runs.open(statement).await?;
+        described(&schema, flight_sql::ticket(handle), request)
     }
 
-    async fn put(&self, descriptor: &FlightDescriptor, dialect: String) -> Result<Put, Status> {
-        Ok(match flight_sql::command(&descriptor.cmd) {
-            None => {
-                let [name, id_column @ ..] = descriptor.path.as_slice() else {
-                    return Err(Status::invalid_argument(
-                        "an upload's descriptor path names its table",
-                    ));
-                };
-                Put::Table(name.clone(), id_column.first().cloned())
-            }
-            Some(Command::CommandStatementIngest(asked)) => {
-                let checked = asked.clone();
-                let check = move |session: &Session| Uploads::check(session, &checked);
-                blocking(&self.session, check).await?;
-                Put::Ingest(asked)
-            }
-            Some(Command::CommandStatementUpdate(asked)) => {
-                Put::Update(Statement::new(asked.query, Some(dialect)))
-            }
-            Some(Command::CommandPreparedStatementUpdate(asked)) => {
-                Put::Update(self.runs.prepared(&asked.prepared_statement_handle)?)
-            }
-            Some(Command::CommandPreparedStatementQuery(asked)) => {
-                self.runs.prepared(&asked.prepared_statement_handle)?;
-                Put::Bind(asked.prepared_statement_handle.to_vec())
-            }
-            Some(_) => return Err(Status::unimplemented("Quail Server takes no such upload")),
-        })
+    fn metadata_info(&self, asked: Command, request: Request<FlightDescriptor>) -> Described {
+        let ticket = request.get_ref().cmd.to_vec();
+        let schema = flight_sql::metadata_schema(asked).map_err(query_status)?;
+        described(&schema, ticket, request)
+    }
+
+    async fn metadata(&self, asked: Command) -> Sent<FlightData> {
+        let metadata = move |session: &Session| flight_sql::metadata(session, asked);
+        let batch = blocking(&self.session, metadata).await?;
+        sent((batch.schema(), stream::once(async { Ok(batch) }).boxed()))
+    }
+
+    async fn updated(&self, statement: Statement) -> Result<i64, Status> {
+        let update = move |session: &Session| {
+            statement.check_bound(session)?;
+            statement.count(session)
+        };
+        self.runs.alone(update).await
     }
 
     fn cancel(&self, info: Option<FlightInfo>) -> Result<CancelStatus, Status> {
         let ticket = info
             .and_then(|info| info.endpoint.into_iter().next())
             .and_then(|endpoint| endpoint.ticket);
-        match ticket.and_then(|ticket| flight_sql::command(&ticket.ticket)) {
-            Some(Command::TicketStatementQuery(ticket)) => {
-                self.runs.cancel(&ticket.statement_handle)
-            }
-            _ => Ok(CancelStatus::NotCancellable),
+        let ticket = ticket.and_then(|ticket| Any::decode(&*ticket.ticket).ok());
+        match ticket.and_then(|ticket| ticket.unpack::<TicketStatementQuery>().ok().flatten()) {
+            Some(ticket) => self.runs.cancel(&ticket.statement_handle),
+            None => Ok(CancelStatus::NotCancellable),
         }
     }
 }
@@ -207,22 +186,10 @@ fn dialect<T>(request: &Request<T>) -> String {
     sent.unwrap_or(flight_sql::DIALECT).to_string()
 }
 
-const ACTIONS: [(&str, &str); 16] = [
-    (
-        "CreatePreparedStatement",
-        "Prepare a Flight SQL statement; the body is an ActionCreatePreparedStatementRequest",
-    ),
-    (
-        "ClosePreparedStatement",
-        "Close a prepared statement; the body is an ActionClosePreparedStatementRequest",
-    ),
+const ACTIONS: [(&str, &str); 13] = [
     (
         "CancelFlightInfo",
         "Stop a Flight SQL statement; the body is a CancelFlightInfoRequest",
-    ),
-    (
-        "CancelQuery",
-        "Stop a Flight SQL statement; the body is an ActionCancelQueryRequest",
     ),
     (
         "SetSessionOptions",
@@ -279,176 +246,406 @@ fn asked_query(body: &str) -> Result<(String, Option<String>), Status> {
     Ok((sql.to_string(), dialect))
 }
 
-fn encoded(schema: SchemaRef, batches: Rows) -> BoxStream<'static, Result<FlightData, Status>> {
+fn described(schema: &SchemaRef, ticket: Vec<u8>, request: Request<FlightDescriptor>) -> Described {
+    let info = FlightInfo::new()
+        .try_with_schema(schema)
+        .map_err(|error| Status::internal(error.to_string()))?
+        .with_descriptor(request.into_inner())
+        .with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(ticket)));
+    Ok(Response::new(info))
+}
+
+fn sent((schema, batches): (SchemaRef, Rows)) -> Sent<FlightData> {
     let rows = FlightDataEncoderBuilder::new()
         .with_schema(schema)
         .build(batches);
-    rows.map_err(Status::from).boxed()
+    Ok(Response::new(rows.map_err(Status::from).boxed()))
+}
+
+fn acted(body: Vec<u8>) -> Sent<arrow_flight::Result> {
+    let found = arrow_flight::Result { body: body.into() };
+    Ok(Response::new(stream::once(async { Ok(found) }).boxed()))
+}
+
+async fn uploaded(request: Request<PeekableFlightDataStream>) -> Result<Option<Uploaded>, Status> {
+    let messages = (request.into_inner())
+        .try_filter(|message| std::future::ready(!message.data_header.is_empty()))
+        .map_err(FlightError::from);
+    let mut decoded = FlightRecordBatchStream::new_from_flight_data(messages);
+    let mut batches: Vec<RecordBatch> = Vec::new();
+    while let Some(batch) = decoded.try_next().await.map_err(Status::from)? {
+        batches.push(batch);
+    }
+    Ok(decoded.schema().cloned().map(|schema| (schema, batches)))
 }
 
 #[tonic::async_trait]
-impl FlightService for QuailService {
-    type HandshakeStream = BoxStream<'static, Result<HandshakeResponse, Status>>;
-    type ListFlightsStream = BoxStream<'static, Result<FlightInfo, Status>>;
-    type DoGetStream = BoxStream<'static, Result<FlightData, Status>>;
-    type DoPutStream = BoxStream<'static, Result<PutResult, Status>>;
-    type DoActionStream = BoxStream<'static, Result<arrow_flight::Result, Status>>;
-    type ListActionsStream = BoxStream<'static, Result<ActionType, Status>>;
-    type DoExchangeStream = BoxStream<'static, Result<FlightData, Status>>;
+impl FlightSqlService for QuailService {
+    type FlightService = Self;
 
-    async fn do_get(
+    async fn do_handshake(
         &self,
-        request: Request<Ticket>,
-    ) -> Result<Response<Self::DoGetStream>, Status> {
-        let asked = request.into_inner().ticket;
-        let (schema, batches) = match flight_sql::command(&asked) {
-            Some(Command::TicketStatementQuery(ticket)) => {
-                self.runs.read(&ticket.statement_handle).await?
-            }
-            Some(command) => {
-                let metadata = move |session: &Session| flight_sql::metadata(session, command);
-                let batch = blocking(&self.session, metadata).await?;
-                let batch = batch.ok_or_else(lacks)?;
-                (batch.schema(), stream::once(async { Ok(batch) }).boxed())
-            }
-            None => {
-                let query = text(&asked, "the ticket")?;
-                let ticket = serde_json::from_str::<serde_json::Value>(&query).unwrap_or_default();
-                let streams = ticket["stream"].as_bool() == Some(true);
-                match (ticket["query_id"].as_str(), ticket["table"].as_u64()) {
-                    (Some(id), _) if streams => self.runs.submission(id.to_string()).await?,
-                    (Some(id), None) => {
-                        let (schema, batches) = self.queue.rows(id).map_err(Status::not_found)?;
-                        (schema, stream::iter(batches.into_iter().map(Ok)).boxed())
-                    }
-                    (Some(id), Some(index)) => {
-                        let (schema, batches) = (self.queue)
-                            .table(id, index as usize)
-                            .map_err(Status::not_found)?;
-                        (schema, stream::iter(batches.into_iter().map(Ok)).boxed())
-                    }
-                    (None, _) => self.runs.stream(Statement::new(query, None)).await?,
-                }
-            }
+        request: Request<Streaming<HandshakeRequest>>,
+    ) -> Sent<HandshakeResponse> {
+        let token = sent_token(&request).unwrap_or_default();
+        let bearer = (format!("Bearer {token}").parse())
+            .map_err(|_| Status::invalid_argument("the token is no header value"))?;
+        let found = HandshakeResponse {
+            protocol_version: 0,
+            payload: token.into_bytes().into(),
         };
-        Ok(Response::new(encoded(schema, batches)))
+        let mut response = Response::new(stream::once(async { Ok(found) }).boxed());
+        response.metadata_mut().insert("authorization", bearer);
+        Ok(response)
     }
 
-    async fn do_put(
+    async fn get_flight_info_statement(
         &self,
-        request: Request<Streaming<FlightData>>,
-    ) -> Result<Response<Self::DoPutStream>, Status> {
-        let dialect = dialect(&request);
-        let mut uploaded = request.into_inner();
-        let first = uploaded
-            .message()
-            .await?
-            .ok_or_else(|| Status::invalid_argument("the upload is empty"))?;
-        let descriptor = first.flight_descriptor.clone().unwrap_or_default();
-        let put = self.put(&descriptor, dialect).await?;
-        let first = (!first.data_header.is_empty()).then_some(Ok(first));
-        let messages = stream::iter(first)
-            .chain(uploaded.map_err(FlightError::from))
-            .boxed();
-        let mut decoded = FlightRecordBatchStream::new_from_flight_data(messages);
-        let mut batches: Vec<RecordBatch> = Vec::new();
-        while let Some(batch) = decoded.try_next().await.map_err(Status::from)? {
-            batches.push(batch);
+        asked: CommandStatementQuery,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        let statement = Statement::new(asked.query, Some(dialect(&request)));
+        self.opened(statement, request).await
+    }
+
+    async fn get_flight_info_prepared_statement(
+        &self,
+        asked: CommandPreparedStatementQuery,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        let statement = self.runs.prepared(&asked.prepared_statement_handle)?;
+        self.opened(statement, request).await
+    }
+
+    async fn do_get_statement(
+        &self,
+        ticket: TicketStatementQuery,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        sent(self.runs.read(&ticket.statement_handle).await?)
+    }
+
+    async fn do_get_fallback(&self, _request: Request<Ticket>, asked: Any) -> Sent<FlightData> {
+        if asked.type_url != SUBMISSION_TICKET {
+            return Err(Status::invalid_argument("the server made no such ticket"));
         }
-        let uploaded = decoded.schema().cloned().map(|schema| (schema, batches));
-        let counted = |record_count: i64| DoPutUpdateResult { record_count }.encode_to_vec();
-        let uploads = Arc::clone(&self.uploads);
-        let app_metadata = match put {
-            Put::Table(name, id_column) => {
-                let uploaded =
-                    uploaded.ok_or_else(|| Status::invalid_argument("the upload has no schema"))?;
-                let register = move |session: &Session| {
-                    uploads.register(session, &name, id_column.as_deref(), uploaded)
-                };
-                blocking(&self.session, register).await?;
-                Vec::new()
-            }
-            Put::Ingest(asked) => {
-                let uploaded =
-                    uploaded.ok_or_else(|| Status::invalid_argument("the ingest sent no table"))?;
-                let ingest = move |session: &Session| uploads.ingest(session, &asked, uploaded);
-                counted(blocking(&self.session, ingest).await?)
-            }
-            Put::Update(statement) => {
-                let statement = statement.bound(uploaded);
-                let update = move |session: &Session| {
-                    statement.check_bound(session)?;
-                    statement.count(session)
-                };
-                counted(self.runs.alone(update).await?)
-            }
-            Put::Bind(handle) => {
-                self.runs.bind(&handle, uploaded)?;
-                let found = DoPutPreparedStatementResult {
-                    prepared_statement_handle: Some(handle.into()),
-                };
-                found.encode_to_vec()
-            }
+        let ticket: serde_json::Value = serde_json::from_slice(&asked.value)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let id = ticket["query_id"].as_str().unwrap_or_default();
+        if ticket["stream"].as_bool() == Some(true) {
+            return sent(self.runs.submission(id.to_string()).await?);
+        }
+        let saved = match ticket["table"].as_u64() {
+            Some(index) => self.queue.table(id, index as usize),
+            None => self.queue.rows(id),
         };
-        let found = PutResult {
-            app_metadata: app_metadata.into(),
-        };
-        Ok(Response::new(stream::once(async { Ok(found) }).boxed()))
+        let (schema, batches) = saved.map_err(Status::not_found)?;
+        sent((schema, stream::iter(batches.into_iter().map(Ok)).boxed()))
     }
 
-    async fn do_action(
+    async fn get_flight_info_catalogs(
         &self,
-        request: Request<Action>,
-    ) -> Result<Response<Self::DoActionStream>, Status> {
-        let dialect = dialect(&request);
-        let action = request.into_inner();
-        let invalid = |_: prost::DecodeError| {
-            Status::invalid_argument("the action's body is no such request")
+        asked: CommandGetCatalogs,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        self.metadata_info(Command::CommandGetCatalogs(asked), request)
+    }
+
+    async fn do_get_catalogs(
+        &self,
+        asked: CommandGetCatalogs,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        self.metadata(Command::CommandGetCatalogs(asked)).await
+    }
+
+    async fn get_flight_info_schemas(
+        &self,
+        asked: CommandGetDbSchemas,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        self.metadata_info(Command::CommandGetDbSchemas(asked), request)
+    }
+
+    async fn do_get_schemas(
+        &self,
+        asked: CommandGetDbSchemas,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        self.metadata(Command::CommandGetDbSchemas(asked)).await
+    }
+
+    async fn get_flight_info_tables(
+        &self,
+        asked: CommandGetTables,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        self.metadata_info(Command::CommandGetTables(asked), request)
+    }
+
+    async fn do_get_tables(
+        &self,
+        asked: CommandGetTables,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        self.metadata(Command::CommandGetTables(asked)).await
+    }
+
+    async fn get_flight_info_table_types(
+        &self,
+        asked: CommandGetTableTypes,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        self.metadata_info(Command::CommandGetTableTypes(asked), request)
+    }
+
+    async fn do_get_table_types(
+        &self,
+        asked: CommandGetTableTypes,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        self.metadata(Command::CommandGetTableTypes(asked)).await
+    }
+
+    async fn get_flight_info_sql_info(
+        &self,
+        asked: CommandGetSqlInfo,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        self.metadata_info(Command::CommandGetSqlInfo(asked), request)
+    }
+
+    async fn do_get_sql_info(
+        &self,
+        asked: CommandGetSqlInfo,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        self.metadata(Command::CommandGetSqlInfo(asked)).await
+    }
+
+    async fn get_flight_info_primary_keys(
+        &self,
+        asked: CommandGetPrimaryKeys,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        self.metadata_info(Command::CommandGetPrimaryKeys(asked), request)
+    }
+
+    async fn do_get_primary_keys(
+        &self,
+        asked: CommandGetPrimaryKeys,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        self.metadata(Command::CommandGetPrimaryKeys(asked)).await
+    }
+
+    async fn get_flight_info_exported_keys(
+        &self,
+        asked: CommandGetExportedKeys,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        self.metadata_info(Command::CommandGetExportedKeys(asked), request)
+    }
+
+    async fn do_get_exported_keys(
+        &self,
+        asked: CommandGetExportedKeys,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        self.metadata(Command::CommandGetExportedKeys(asked)).await
+    }
+
+    async fn get_flight_info_imported_keys(
+        &self,
+        asked: CommandGetImportedKeys,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        self.metadata_info(Command::CommandGetImportedKeys(asked), request)
+    }
+
+    async fn do_get_imported_keys(
+        &self,
+        asked: CommandGetImportedKeys,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        self.metadata(Command::CommandGetImportedKeys(asked)).await
+    }
+
+    async fn get_flight_info_cross_reference(
+        &self,
+        asked: CommandGetCrossReference,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        self.metadata_info(Command::CommandGetCrossReference(asked), request)
+    }
+
+    async fn do_get_cross_reference(
+        &self,
+        asked: CommandGetCrossReference,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        self.metadata(Command::CommandGetCrossReference(asked))
+            .await
+    }
+
+    async fn get_flight_info_xdbc_type_info(
+        &self,
+        asked: CommandGetXdbcTypeInfo,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        self.metadata_info(Command::CommandGetXdbcTypeInfo(asked), request)
+    }
+
+    async fn do_get_xdbc_type_info(
+        &self,
+        asked: CommandGetXdbcTypeInfo,
+        _request: Request<Ticket>,
+    ) -> Sent<FlightData> {
+        self.metadata(Command::CommandGetXdbcTypeInfo(asked)).await
+    }
+
+    async fn do_put_statement_update(
+        &self,
+        asked: CommandStatementUpdate,
+        request: Request<PeekableFlightDataStream>,
+    ) -> Result<i64, Status> {
+        let statement = Statement::new(asked.query, Some(dialect(&request)));
+        self.updated(statement).await
+    }
+
+    async fn do_put_prepared_statement_update(
+        &self,
+        asked: CommandPreparedStatementUpdate,
+        request: Request<PeekableFlightDataStream>,
+    ) -> Result<i64, Status> {
+        let statement = self.runs.prepared(&asked.prepared_statement_handle)?;
+        self.updated(statement.bound(uploaded(request).await?))
+            .await
+    }
+
+    async fn do_put_prepared_statement_query(
+        &self,
+        asked: CommandPreparedStatementQuery,
+        request: Request<PeekableFlightDataStream>,
+    ) -> Result<DoPutPreparedStatementResult, Status> {
+        let handle = asked.prepared_statement_handle;
+        self.runs.bind(&handle, uploaded(request).await?)?;
+        Ok(DoPutPreparedStatementResult {
+            prepared_statement_handle: Some(handle),
+        })
+    }
+
+    async fn do_put_statement_ingest(
+        &self,
+        asked: CommandStatementIngest,
+        request: Request<PeekableFlightDataStream>,
+    ) -> Result<i64, Status> {
+        let checked = asked.clone();
+        let check = move |session: &Session| Uploads::check(session, &checked);
+        blocking(&self.session, check).await?;
+        let rows = (uploaded(request).await?)
+            .ok_or_else(|| Status::invalid_argument("the ingest sent no table"))?;
+        let uploads = Arc::clone(&self.uploads);
+        let ingest = move |session: &Session| uploads.ingest(session, &asked, rows);
+        blocking(&self.session, ingest).await
+    }
+
+    async fn do_put_fallback(
+        &self,
+        mut request: Request<PeekableFlightDataStream>,
+        _asked: Any,
+    ) -> Sent<PutResult> {
+        let first = std::pin::Pin::new(request.get_mut()).peek().await.cloned();
+        let descriptor = first.transpose()?.and_then(|first| first.flight_descriptor);
+        let path = descriptor.unwrap_or_default().path;
+        let [name, id_column @ ..] = path.as_slice() else {
+            return Err(Status::invalid_argument(
+                "an upload's descriptor path names its table",
+            ));
         };
-        let answered = match action.r#type.as_str() {
-            "CreatePreparedStatement" => {
-                let (asked, runs) = (action.body.clone(), Arc::clone(&self.runs));
-                let prepare = move |session: &Session| {
-                    let hold = |statement| runs.prepare(statement);
-                    flight_sql::prepared(session, &asked, &dialect, hold)
-                };
-                let prepared = blocking(&self.session, prepare).await?;
-                Some(Some(prepared))
-            }
-            "ClosePreparedStatement" => {
-                let handle = flight_sql::closed(&action.body).map_err(query_status)?;
-                self.runs.close(&handle);
-                Some(None)
-            }
+        let (name, id_column) = (name.clone(), id_column.first().cloned());
+        let rows = (uploaded(request).await?)
+            .ok_or_else(|| Status::invalid_argument("the upload has no schema"))?;
+        let uploads = Arc::clone(&self.uploads);
+        let register =
+            move |session: &Session| uploads.register(session, &name, id_column.as_deref(), rows);
+        blocking(&self.session, register).await?;
+        Ok(Response::new(
+            stream::once(async { Ok(PutResult::default()) }).boxed(),
+        ))
+    }
+
+    async fn do_put_error_callback(
+        &self,
+        _request: Request<PeekableFlightDataStream>,
+        error: DoPutError,
+    ) -> Sent<PutResult> {
+        Err(Status::invalid_argument(match error {
+            DoPutError::MissingCommand => "the upload is empty",
+            DoPutError::MissingFlightDescriptor => "the upload has no descriptor",
+        }))
+    }
+
+    async fn do_action_create_prepared_statement(
+        &self,
+        asked: ActionCreatePreparedStatementRequest,
+        request: Request<Action>,
+    ) -> Result<ActionCreatePreparedStatementResult, Status> {
+        let (dialect, runs) = (dialect(&request), Arc::clone(&self.runs));
+        let prepare = move |session: &Session| {
+            let hold = |statement| runs.prepare(statement);
+            flight_sql::prepared(session, &asked.query, &dialect, hold)
+        };
+        blocking(&self.session, prepare).await
+    }
+
+    async fn do_action_close_prepared_statement(
+        &self,
+        asked: ActionClosePreparedStatementRequest,
+        _request: Request<Action>,
+    ) -> Result<(), Status> {
+        self.runs.close(&asked.prepared_statement_handle);
+        Ok(())
+    }
+
+    async fn do_action_cancel_query(
+        &self,
+        asked: ActionCancelQueryRequest,
+        _request: Request<Action>,
+    ) -> Result<ActionCancelQueryResult, Status> {
+        let info = FlightInfo::decode(&*asked.info)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        Ok(ActionCancelQueryResult {
+            result: self.cancel(Some(info))? as i32,
+        })
+    }
+
+    async fn list_custom_actions(&self) -> Option<Vec<Result<ActionType, Status>>> {
+        let actions = ACTIONS.iter().map(|(name, description)| {
+            Ok(ActionType {
+                r#type: name.to_string(),
+                description: description.to_string(),
+            })
+        });
+        Some(actions.collect())
+    }
+
+    async fn do_action_fallback(&self, request: Request<Action>) -> Sent<arrow_flight::Result> {
+        let action = request.into_inner();
+        match action.r#type.as_str() {
             "CancelFlightInfo" => {
-                let asked = CancelFlightInfoRequest::decode(&*action.body).map_err(invalid)?;
+                let asked = CancelFlightInfoRequest::decode(&*action.body)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
                 let found = CancelFlightInfoResult::new(self.cancel(asked.info)?);
-                Some(Some(found.encode_to_vec()))
+                return acted(found.encode_to_vec());
             }
             "SetSessionOptions" => {
                 let refused = flight_sql::set_session_options(&action.body);
-                Some(Some(refused.map_err(query_status)?))
+                return acted(refused.map_err(query_status)?);
             }
-            "GetSessionOptions" => Some(Some(flight_sql::session_options())),
-            "CloseSession" => Some(Some(flight_sql::closed_session())),
-            "CancelQuery" => {
-                let asked: ActionCancelQueryRequest = Any::decode(&*action.body)
-                    .ok()
-                    .and_then(|asked| asked.unpack().ok().flatten())
-                    .ok_or_else(|| {
-                        Status::invalid_argument("the action's body is no such request")
-                    })?;
-                let info = FlightInfo::decode(&*asked.info).map_err(invalid)?;
-                let found = ActionCancelQueryResult {
-                    result: self.cancel(Some(info))? as i32,
-                };
-                Some(Some(found.as_any().encode_to_vec()))
-            }
-            _ => None,
-        };
-        if let Some(answered) = answered {
-            let found = answered.map(|body| Ok(arrow_flight::Result { body: body.into() }));
-            return Ok(Response::new(stream::iter(found).boxed()));
+            "GetSessionOptions" => return acted(flight_sql::session_options()),
+            "CloseSession" => return acted(flight_sql::closed_session()),
+            _ => {}
         }
         let body = text(&action.body, "the action's body")?;
         let json = |value: serde_json::Value| value.to_string();
@@ -478,10 +675,7 @@ impl FlightService for QuailService {
                     flight_sql::schema_message(&schema)
                 })
                 .await?;
-                let found = arrow_flight::Result {
-                    body: schema.into(),
-                };
-                return Ok(Response::new(stream::once(async { Ok(found) }).boxed()));
+                return acted(schema);
             }
             "explain" => {
                 let (sql, dialect) = asked_query(&body)?;
@@ -548,111 +742,13 @@ impl FlightService for QuailService {
                 )));
             }
         };
-        let found = arrow_flight::Result {
-            body: answer.into_bytes().into(),
-        };
-        Ok(Response::new(stream::once(async { Ok(found) }).boxed()))
+        acted(answer.into_bytes())
     }
 
-    async fn list_actions(
-        &self,
-        _request: Request<Empty>,
-    ) -> Result<Response<Self::ListActionsStream>, Status> {
-        let actions = ACTIONS.map(|(name, description)| {
-            Ok(ActionType {
-                r#type: name.into(),
-                description: description.into(),
-            })
-        });
-        Ok(Response::new(stream::iter(actions).boxed()))
-    }
-
-    async fn handshake(
-        &self,
-        request: Request<Streaming<HandshakeRequest>>,
-    ) -> Result<Response<Self::HandshakeStream>, Status> {
-        let token = sent_token(&request).unwrap_or_default();
-        let bearer = (format!("Bearer {token}").parse())
-            .map_err(|_| Status::invalid_argument("the token is no header value"))?;
-        let found = HandshakeResponse {
-            protocol_version: 0,
-            payload: token.into_bytes().into(),
-        };
-        let mut response: Response<Self::HandshakeStream> =
-            Response::new(stream::once(async { Ok(found) }).boxed());
-        response.metadata_mut().insert("authorization", bearer);
-        Ok(response)
-    }
-
-    async fn list_flights(
-        &self,
-        _request: Request<Criteria>,
-    ) -> Result<Response<Self::ListFlightsStream>, Status> {
-        Err(Status::unimplemented("the server lists no flights"))
-    }
-
-    async fn get_flight_info(
-        &self,
-        request: Request<FlightDescriptor>,
-    ) -> Result<Response<FlightInfo>, Status> {
-        let dialect = dialect(&request);
-        let descriptor = request.into_inner();
-        let command = flight_sql::command(&descriptor.cmd).ok_or_else(lacks)?;
-        let (schema, ticket) = match self.statement(&command, dialect)? {
-            Some(statement) => {
-                let (schema, handle) = self.runs.open(statement).await?;
-                (schema, flight_sql::ticket(handle))
-            }
-            None => {
-                let schema = flight_sql::metadata_schema(command).map_err(query_status)?;
-                (schema.ok_or_else(lacks)?, descriptor.cmd.to_vec())
-            }
-        };
-        let info = FlightInfo::new()
-            .try_with_schema(&schema)
-            .map_err(|error| Status::internal(error.to_string()))?
-            .with_descriptor(descriptor)
-            .with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(ticket)));
-        Ok(Response::new(info))
-    }
-
-    async fn poll_flight_info(
-        &self,
-        _request: Request<FlightDescriptor>,
-    ) -> Result<Response<PollInfo>, Status> {
-        Err(Status::unimplemented("run a query with DoGet"))
-    }
-
-    async fn get_schema(
-        &self,
-        request: Request<FlightDescriptor>,
-    ) -> Result<Response<SchemaResult>, Status> {
-        let dialect = dialect(&request);
-        let command = flight_sql::command(&request.into_inner().cmd).ok_or_else(lacks)?;
-        let schema = match self.statement(&command, dialect)? {
-            Some(statement) => {
-                let schema = blocking(&self.session, move |session| statement.schema(session));
-                schema.await?.unwrap_or_else(|| Arc::new(Schema::empty()))
-            }
-            None => {
-                let schema = flight_sql::metadata_schema(command).map_err(query_status)?;
-                schema.ok_or_else(lacks)?
-            }
-        };
-        let schema = flight_sql::schema_message(&schema).map_err(query_status)?;
-        Ok(Response::new(SchemaResult {
-            schema: schema.into(),
-        }))
-    }
-
-    async fn do_exchange(
-        &self,
-        _request: Request<Streaming<FlightData>>,
-    ) -> Result<Response<Self::DoExchangeStream>, Status> {
-        Err(Status::unimplemented("the server has no exchange"))
-    }
+    async fn register_sql_info(&self, _id: i32, _info: &SqlInfo) {}
 }
 
+const SUBMISSION_TICKET: &str = "quail/submission";
 const MAX_UPLOAD_MESSAGE_BYTES: usize = 1 << 30;
 const IDLE_SECONDS: f64 = 300.0;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);

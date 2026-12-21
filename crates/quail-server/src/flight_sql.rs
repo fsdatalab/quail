@@ -7,15 +7,15 @@ use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::metadata::{SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder};
 use arrow_flight::sql::{
-    ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
-    ActionCreatePreparedStatementResult, Any, Command, Nullable, ProstMessageExt, Searchable,
-    SqlInfo, SqlNullOrdering, SqlOuterJoinsSupportLevel, SqlSupportedCaseSensitivity,
-    SqlSupportedGroupBy, SqlSupportedResultSetType, SqlSupportedSubqueries,
-    SqlSupportedTransaction, SqlSupportedUnions, SqlTransactionIsolationLevel, SupportedSqlGrammar,
-    TicketStatementQuery, XdbcDataType,
+    ActionCreatePreparedStatementResult, Command, Nullable, ProstMessageExt, Searchable, SqlInfo,
+    SqlNullOrdering, SqlOuterJoinsSupportLevel, SqlSupportedCaseSensitivity, SqlSupportedGroupBy,
+    SqlSupportedResultSetType, SqlSupportedSubqueries, SqlSupportedTransaction, SqlSupportedUnions,
+    SqlTransactionIsolationLevel, SupportedSqlGrammar, TicketStatementQuery, XdbcDataType,
 };
 use arrow_flight::{IpcMessage, SchemaAsIpc};
-use datafusion::common::{DataFusionError, Result, TableReference, plan_datafusion_err};
+use datafusion::common::{
+    DataFusionError, Result, TableReference, not_impl_err, plan_datafusion_err,
+};
 use datafusion::logical_expr::TableType;
 use prost::Message;
 use quail::Session;
@@ -25,13 +25,6 @@ use crate::uploads::key_columns;
 
 pub(crate) const DIALECT_HEADER: &str = "x-quail-dialect";
 pub(crate) const DIALECT: &str = "snowflake";
-
-pub(crate) fn command(bytes: &[u8]) -> Option<Command> {
-    match Command::try_from(Any::decode(bytes).ok()?).ok()? {
-        Command::Unknown(_) => None,
-        command => Some(command),
-    }
-}
 
 pub(crate) fn ticket(handle: Vec<u8>) -> Vec<u8> {
     let ticket = TicketStatementQuery {
@@ -45,34 +38,20 @@ pub(crate) fn schema_message(schema: &SchemaRef) -> Result<Vec<u8>> {
     Ok(message.to_vec())
 }
 
-fn asked<T: ProstMessageExt>(body: &[u8]) -> Result<T> {
-    let asked = Any::decode(body).ok();
-    asked
-        .and_then(|asked| asked.unpack().ok().flatten())
-        .ok_or_else(|| plan_datafusion_err!("the action's body is no such request"))
-}
-
 pub(crate) fn prepared(
     session: &Session,
-    body: &[u8],
+    query: &str,
     dialect: &str,
     hold: impl FnOnce(Statement) -> Vec<u8>,
-) -> Result<Vec<u8>> {
-    let asked: ActionCreatePreparedStatementRequest = asked(body)?;
-    let (statement, parameters) = Statement::prepared(session, &asked.query, dialect)?;
+) -> Result<ActionCreatePreparedStatementResult> {
+    let (statement, parameters) = Statement::prepared(session, query, dialect)?;
     let rows = statement.schema(session)?;
     let rows = rows.unwrap_or_else(|| Arc::new(Schema::empty()));
-    let found = ActionCreatePreparedStatementResult {
+    Ok(ActionCreatePreparedStatementResult {
         prepared_statement_handle: hold(statement).into(),
         dataset_schema: schema_message(&rows)?.into(),
         parameter_schema: schema_message(&Arc::new(parameters))?.into(),
-    };
-    Ok(found.as_any().encode_to_vec())
-}
-
-pub(crate) fn closed(body: &[u8]) -> Result<Vec<u8>> {
-    let asked: ActionClosePreparedStatementRequest = asked(body)?;
-    Ok(asked.prepared_statement_handle.to_vec())
+    })
 }
 
 const SESSION_OPTIONS: [(&str, &str); 2] = [("catalog", "datafusion"), ("schema", "public")];
@@ -440,8 +419,8 @@ fn server_info() -> Result<arrow_flight::sql::metadata::SqlInfoData> {
     infos.build().map_err(external)
 }
 
-pub(crate) fn metadata_schema(command: Command) -> Result<Option<SchemaRef>> {
-    Ok(Some(match command {
+pub(crate) fn metadata_schema(command: Command) -> Result<SchemaRef> {
+    Ok(match command {
         Command::CommandGetSqlInfo(asked) => asked.into_builder(&server_info()?).schema(),
         Command::CommandGetXdbcTypeInfo(asked) => asked.into_builder(&type_info()?).schema(),
         Command::CommandGetTableTypes(asked) => asked.into_builder().schema(),
@@ -452,15 +431,15 @@ pub(crate) fn metadata_schema(command: Command) -> Result<Option<SchemaRef>> {
         Command::CommandGetExportedKeys(_)
         | Command::CommandGetImportedKeys(_)
         | Command::CommandGetCrossReference(_) => foreign_keys()?.schema(),
-        _ => return Ok(None),
-    }))
+        _ => return not_impl_err!("the server lacks the Flight SQL command"),
+    })
 }
 
-pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<RecordBatch>> {
+pub(crate) fn metadata(session: &Session, command: Command) -> Result<RecordBatch> {
     let wanted = |part: &Option<String>, found: Option<&str>| {
         part.as_deref().is_none_or(|part| Some(part) == found)
     };
-    let batch = match command {
+    Ok(match command {
         Command::CommandGetSqlInfo(asked) => {
             (asked.into_builder(&server_info()?).build()).map_err(external)?
         }
@@ -566,7 +545,6 @@ pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<Rec
         Command::CommandGetExportedKeys(_)
         | Command::CommandGetImportedKeys(_)
         | Command::CommandGetCrossReference(_) => foreign_keys()?,
-        _ => return Ok(None),
-    };
-    Ok(Some(batch))
+        _ => return not_impl_err!("the server lacks the Flight SQL command"),
+    })
 }

@@ -128,10 +128,6 @@ def _finished(client, submitted, seconds=30) -> dict:
         time.sleep(0.05)
 
 
-def _rows(client, ticket) -> dict:
-    return client.do_get(flight.Ticket(ticket.encode())).read_all().to_pydict()
-
-
 def _field(number: int, value: bytes) -> bytes:
     """A length-delimited protobuf field."""
     def varint(value: int) -> bytes:
@@ -149,6 +145,22 @@ def _message(name: str, value: bytes = b"") -> bytes:
 def _command(name: str, value: bytes = b"") -> flight.FlightDescriptor:
     """The descriptor of a Flight SQL command."""
     return flight.FlightDescriptor.for_command(_message(name, value))
+
+
+def _ticket(client, sql, *options) -> flight.Ticket:
+    """The ticket the server gives for a query's rows."""
+    asked = _command("CommandStatementQuery", _field(1, sql.encode()))
+    return client.get_flight_info(asked, *options).endpoints[0].ticket
+
+
+def _rows(client, sql) -> dict:
+    return client.do_get(_ticket(client, sql)).read_all().to_pydict()
+
+
+def _saved(client, query_id) -> dict:
+    """The saved rows of a submission."""
+    found = quail.remote.client.ServerClient(client.endpoint)
+    return found.result_batches(query_id).read_all().to_pydict()
 
 
 def _adbc(client, **options):
@@ -370,6 +382,9 @@ def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
         with pytest.raises(dbapi.ProgrammingError, match="doesn't exist") as refused:
             cursor.adbc_ingest("new", REVIEWS, mode="create", db_schema_name="missing")
         assert refused.value.status_code == AdbcStatusCode.NOT_FOUND
+        # the driver sends nothing for a table with no rows
+        with pytest.raises(dbapi.ProgrammingError, match="the upload is empty"):
+            cursor.adbc_ingest("new", REVIEWS.slice(0, 0), mode="create")
 
 
 def test_an_adbc_client_reads_a_dictionary_a_large_list_and_a_union_column(tmp_path):
@@ -645,14 +660,14 @@ def test_a_stop_with_no_ai_call_keeps_the_workers_for_the_next_ai_query(tmp_path
 def test_a_client_that_stops_reading_gives_up_the_turn(tmp_path):
     many = "SELECT value, repeat('x', 1000) AS pad FROM generate_series(1, 2000000)"
     with serving(tmp_path, idle=1) as client:
-        unread = client.do_get(flight.Ticket(many.encode()))
+        unread = client.do_get(_ticket(client, many))
         began = time.monotonic()
         assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
         assert time.monotonic() - began < 10
         with pytest.raises(flight.FlightTimedOutError, match="no client read"):
             unread.read_all()
         # the server ends on SIGTERM while a statement runs and no one reads it
-        client.do_get(flight.Ticket(many.encode()))
+        client.do_get(_ticket(client, many))
 
 
 def test_a_server_refuses_an_idle_timeout_that_is_not_positive(tmp_path):
@@ -668,9 +683,10 @@ def test_a_runtime_error_and_two_statements_are_the_clients_errors(tmp_path):
     with serving(tmp_path, token="secret") as client:
         lower = flight.FlightCallOptions(headers=[(b"authorization", b"bearer secret")])
         with pytest.raises(pa.ArrowInvalid, match="(?i)cast"):
-            client.do_get(flight.Ticket(b"SELECT CAST('x' AS INT)"), lower).read_all()
+            asked = _ticket(client, "SELECT CAST('x' AS INT)", lower)
+            client.do_get(asked, lower).read_all()
         with pytest.raises(pa.ArrowInvalid, match="one statement"):
-            client.do_get(flight.Ticket(b"SELECT 1; SELECT 2"), lower).read_all()
+            _ticket(client, "SELECT 1; SELECT 2", lower)
 
 
 def test_a_client_that_leaves_during_a_statement_without_rows_stops_it(tmp_path):
@@ -718,7 +734,7 @@ def test_a_submission_keeps_its_status_and_rows_when_the_server_restarts(tmp_pat
         assert submitted["state"] in ("queued", "running", "succeeded")
         status = _finished(client, "first")
         assert (status["state"], status["num_rows"]) == ("succeeded", 3)
-        assert _rows(client, '{"query_id": "first"}') == {"r.id": ["r0", "r2", "r4"]}
+        assert _saved(client, "first") == {"r.id": ["r0", "r2", "r4"]}
         # the same id runs the same query once, and names no other query
         assert _act(client, "submit", {"sql": QUERY, "id": "first"}) == status
         with pytest.raises(pa.ArrowInvalid, match="another query"):
@@ -729,7 +745,7 @@ def test_a_submission_keeps_its_status_and_rows_when_the_server_restarts(tmp_pat
         found = _act(client, "list", "")
         assert [(one["id"], one["state"]) for one in found] == [
             ("first", "succeeded"), (failed["id"], "failed")]
-        assert _rows(client, '{"query_id": "first"}') == {"r.id": ["r0", "r2", "r4"]}
+        assert _saved(client, "first") == {"r.id": ["r0", "r2", "r4"]}
 
 
 def test_a_timeout_or_a_cancel_stops_a_query_and_the_next_one_runs(tmp_path):
