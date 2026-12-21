@@ -18,7 +18,7 @@ datafusion-table-providers-odbc = { version = "0.15.1", default-features = false
 # loads the driver a quail.ADBC names
 adbc_core = "0.25"
 adbc_driver_manager = "0.25"
-# reads an ODBC cursor as Arrow batches
+# maps an ODBC result set to an Arrow schema, and brings odbc-api
 arrow-odbc = "25.3"
 # builds the unixODBC driver manager into the library, so loading
 # Quail needs no libodbc

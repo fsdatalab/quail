@@ -1,19 +1,26 @@
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use adbc_core::error::Status;
 use adbc_core::options::{AdbcVersion, InfoCode, OptionConnection, OptionDatabase, OptionValue};
-use adbc_core::{Connection as _, Database as _, Driver as _, LOAD_FLAG_DEFAULT, Optionable as _};
-use adbc_driver_manager::{ManagedConnection, ManagedDatabase, ManagedDriver};
-use arrow::array::RecordBatch;
-use arrow::compute::{BatchCoalescer, CastOptions, cast_with_options};
-use arrow::datatypes::{DataType, Schema, SchemaRef};
-use arrow::error::ArrowError;
-use arrow::util::display::array_value_to_string;
-use arrow_odbc::{
-    OdbcReaderBuilder, arrow_schema_from,
-    odbc_api::{self, Connection, ResultSetMetadata},
+use adbc_core::{
+    Connection as _, Database as _, Driver as _, LOAD_FLAG_DEFAULT, Optionable as _, Statement as _,
 };
+use adbc_driver_manager::{ManagedConnection, ManagedDatabase, ManagedDriver};
+use arrow::array::{
+    Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
+};
+use arrow::compute::{BatchCoalescer, CastOptions, cast_with_options};
+use arrow::datatypes::{
+    ArrowNativeTypeOp, ArrowPrimitiveType, DataType, Date32Type, Decimal128Type, Field, Int32Type,
+    Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType, UInt32Type,
+};
+use arrow::error::ArrowError;
+use arrow::util::display::{FormatOptions, array_value_to_string};
+use arrow_odbc::arrow_schema_from;
+use arrow_odbc::odbc_api::buffers::{AnyColumnBufferSlice, BufferDesc, ColumnarDynBuffer};
+use arrow_odbc::odbc_api::{self, Connection, Cursor as _, ResultSetMetadata};
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -43,6 +50,7 @@ use datafusion::sql::unparser::dialect::{DefaultDialect, Dialect};
 use datafusion_table_providers_adbc::conn::AdbcDbConnection;
 use datafusion_table_providers_adbc::pool::{ADBCPool, AdbcConnectionPoolBuilder};
 use datafusion_table_providers_common::arrow_bridge::arrow60::array::{Array as _, AsArray as _};
+use datafusion_table_providers_common::arrow_bridge::schema_from_60;
 use datafusion_table_providers_common::sql::db_connection_pool::dbconnection::{
     GenericError, SyncDbConnection as _,
 };
@@ -52,7 +60,8 @@ use datafusion_table_providers_odbc::{
 };
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, lock::OwnedMutexGuard};
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use tokio::task::spawn_blocking;
 
 const SHORTEST_SECRET_BYTES: usize = 4;
@@ -61,17 +70,40 @@ const PUSHED_FILTER_NODES: usize = 1000;
 const ODBC_CONNECTION_STRING_BYTES: usize = i16::MAX as usize;
 const ODBC_VALUE_BYTES: usize = 1 << 20;
 const ODBC_TRANSIT_BYTES: usize = 16 << 20;
+const ODBC_TEXT_BYTES: usize = 64;
+const ADBC_POOL_CONNECTIONS: u32 = 1024;
+const SQLITE_SAMPLE_ROWS: usize = 1024;
+const POSTGRESQL_EPOCH_DAYS: i32 = 10_957;
+const POSTGRESQL_EPOCH_MICROSECONDS: i64 = 946_684_800_000_000;
+const YEAR: &str = "quail:year";
+const REJECTED_STATES: [&str; 3] = ["22", "42", "HY000"];
+const STRICT: CastOptions<'static> = CastOptions {
+    safe: false,
+    format_options: FormatOptions::new(),
+};
 
 type AdbcPool = ADBCPool<ManagedDatabase>;
 type OdbcPool = ODBCDbConnectionPool<'static>;
 type Driven<T> = std::result::Result<T, GenericError>;
 
 #[derive(Deserialize)]
+#[serde(remote = "Self")]
 pub struct Source {
     connection_string: Option<String>,
     uri: Option<String>,
     driver: Option<String>,
     db_kwargs: Option<HashMap<String, String>>,
+}
+
+impl<'de> Deserialize<'de> for Source {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Self::deserialize(deserializer).map_err(|_| {
+            D::Error::custom(
+                "An attached database takes text for connection_string, uri, driver, and each \
+                 value of db_kwargs",
+            )
+        })
+    }
 }
 
 impl Source {
@@ -109,7 +141,16 @@ struct Secrets {
 }
 
 impl Secrets {
-    fn new(uri: Option<&str>, values: Vec<String>, profile: bool) -> Self {
+    fn new<'a>(settings: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let (mut values, mut addresses, mut profile) = (Vec::new(), Vec::new(), false);
+        for (name, value) in settings {
+            if name.eq_ignore_ascii_case("uri") {
+                profile |= value.starts_with("profile:/");
+                addresses.push(value.to_string());
+            }
+            values.extend(secret_name(name).then(|| value.to_string()));
+            values.extend(embedded_secrets(value));
+        }
         let mut values: Vec<String> = (values.into_iter())
             .flat_map(|value| [percent_decoded(&value), value])
             .collect();
@@ -121,7 +162,7 @@ impl Secrets {
             )),
             (false, false) => None,
         };
-        values.extend(uri.map(str::to_string));
+        values.extend(addresses);
         values.retain(|value| !value.is_empty());
         values.sort_by_key(|value| std::cmp::Reverse(value.len()));
         Self { values, hidden }
@@ -157,6 +198,28 @@ fn causes(error: &GenericError) -> impl Iterator<Item = &(dyn std::error::Error 
     std::iter::successors(Some(first), |cause| cause.source())
 }
 
+fn rejected(error: &GenericError) -> bool {
+    causes(error).any(|cause| {
+        let adbc = cause.downcast_ref::<adbc_core::error::Error>();
+        let state: String = match (adbc, cause.downcast_ref()) {
+            (Some(adbc), _) => (adbc.sqlstate.iter())
+                .map(|byte| *byte as u8 as char)
+                .collect(),
+            (_, Some(odbc_api::Error::Diagnostics { record, .. })) => record.state.as_str().into(),
+            _ => return false,
+        };
+        match state.trim_matches(['\0', '0']).is_empty() {
+            true => adbc.is_some_and(|adbc| {
+                matches!(
+                    adbc.status,
+                    Status::InvalidArguments | Status::NotImplemented
+                )
+            }),
+            false => REJECTED_STATES.iter().any(|class| state.starts_with(class)),
+        }
+    })
+}
+
 fn secret_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     (["pwd", "password", "token", "secret", "key"].iter()).any(|word| name.contains(word))
@@ -175,20 +238,22 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn uri_secrets(uri: &str) -> Vec<String> {
-    let address = uri.split_once("://").map_or(uri, |(_, address)| address);
-    let credential = match address.rsplit_once('@') {
+fn embedded_secrets(text: &str) -> Vec<String> {
+    let address = text.split_once("://").map(|(_, address)| address);
+    let credential = address.and_then(|address| match address.rsplit_once('@') {
         Some((user, _)) => Some(user.split_once(':').map_or(user, |(_, password)| password)),
         None => (address.split(['/', '?', '#']).next())
             .and_then(|authority| authority.rsplit_once(':'))
             .map(|(_, port)| port)
             .filter(|port| !port.bytes().all(|byte| byte.is_ascii_digit())),
-    };
-    let named = uri
-        .split(['?', '&', ';', ' ', '#'])
-        .filter_map(|setting| setting.split_once('='))
-        .filter(|(name, _)| secret_name(name))
-        .map(|(_, value)| value.trim_matches('\''));
+    });
+    let mut secret = false;
+    let named = text.split(['?', '&', ';', ' ', '#']).filter_map(|word| {
+        let setting = word.split_once('=');
+        secret = setting.map_or(secret, |(name, _)| secret_name(name));
+        let value = setting.map_or(word, |(_, value)| value);
+        secret.then(|| value.trim_matches('\''))
+    });
     (credential.iter().copied())
         .chain(
             credential
@@ -200,10 +265,10 @@ fn uri_secrets(uri: &str) -> Vec<String> {
         .collect()
 }
 
-fn odbc_secrets(connection_string: &str) -> Vec<String> {
+fn odbc_settings(connection_string: &str) -> Vec<(String, String)> {
     let text = connection_string.replace("}}", "\0");
     let mut rest = text.as_str();
-    let mut secrets = Vec::new();
+    let mut settings = Vec::new();
     while let Some((name, tail)) = rest.split_once('=') {
         let braced = (tail.strip_prefix('{')).and_then(|braced| braced.split_once('}'));
         let (value, tail) = match braced {
@@ -213,21 +278,43 @@ fn odbc_secrets(connection_string: &str) -> Vec<String> {
                 (value.replace('\0', "}}"), tail)
             }
         };
-        if secret_name(name) {
-            secrets.push(value);
-        }
+        settings.push((name.to_string(), value.trim().to_string()));
         rest = tail;
     }
-    secrets
+    settings
 }
 
-struct Quoted(Option<char>);
+#[derive(Clone, Copy, PartialEq)]
+enum Vendor {
+    PostgreSql,
+    MySql,
+    Sqlite,
+    Other,
+}
+
+impl Vendor {
+    fn named(name: &str) -> Self {
+        match name {
+            "PostgreSQL" => Self::PostgreSql,
+            "MySQL" | "MariaDB" => Self::MySql,
+            "SQLite" => Self::Sqlite,
+            _ => Self::Other,
+        }
+    }
+}
+
+struct Quoted {
+    quote: Option<char>,
+    always: bool,
+}
 
 impl Dialect for Quoted {
     fn identifier_quote_style(&self, identifier: &str) -> Option<char> {
-        (DefaultDialect {})
-            .identifier_quote_style(identifier)
-            .and(self.0)
+        let needed = self.always
+            || (DefaultDialect {})
+                .identifier_quote_style(identifier)
+                .is_some();
+        self.quote.filter(|_| needed)
     }
 }
 
@@ -246,6 +333,7 @@ impl Adbc {
     fn pool(database: &ManagedDatabase) -> Driven<Arc<AdbcPool>> {
         let pool = AdbcConnectionPoolBuilder::new(database.clone())
             .with_min_idle(Some(0))
+            .with_max_size(Some(ADBC_POOL_CONNECTIONS))
             .build()?;
         Ok(Arc::new(pool))
     }
@@ -282,8 +370,9 @@ struct Database {
     driver: Driver,
     secrets: Secrets,
     quote: Option<char>,
-    sqlite: bool,
+    vendor: Vendor,
     default_schema: String,
+    money_scale: i8,
 }
 
 impl std::fmt::Debug for Database {
@@ -299,12 +388,13 @@ impl Database {
         db_kwargs: HashMap<String, String>,
     ) -> Result<Self> {
         let (version, flags) = (AdbcVersion::V110, LOAD_FLAG_DEFAULT);
-        let profile = (uri.as_deref()).is_some_and(|uri| uri.starts_with("profile://"));
-        let named = (uri.iter().chain(&driver))
-            .flat_map(|address| uri_secrets(address))
-            .chain(db_kwargs.values().cloned())
-            .collect();
-        let secrets = Secrets::new(uri.as_deref(), named, profile);
+        let addresses = [("uri", uri.as_deref()), ("driver", driver.as_deref())];
+        let options = (db_kwargs.iter()).map(|(name, value)| (name.as_str(), value.as_str()));
+        let secrets = Secrets::new(
+            (addresses.into_iter())
+                .filter_map(|(name, value)| Some((name, value?)))
+                .chain(options),
+        );
         let options = (db_kwargs.into_iter()).map(|(key, value)| {
             (
                 OptionDatabase::from(key.as_str()),
@@ -323,11 +413,18 @@ impl Database {
             }
         }
         .map_err(GenericError::from)
-        .and_then(|database| Ok((database.new_connection()?, Adbc::new(database)?)));
-        let (connection, adbc) =
+        .and_then(|database| {
+            let mut connection = database.new_connection()?;
+            let name = vendor_name(&connection).unwrap_or_default();
+            let money_scale = match Vendor::named(&name) {
+                Vendor::PostgreSql => postgresql_money_scale(&mut connection)?,
+                _ => 0,
+            };
+            Ok((connection, name, money_scale, Adbc::new(database)?))
+        });
+        let (connection, name, money_scale, adbc) =
             opened.map_err(|error| secrets.error("Cannot open ADBC database", &error))?;
-        let vendor = vendor_name(&connection).unwrap_or_default();
-        let quote = match BACKTICK_VENDORS.contains(&vendor.as_str()) {
+        let quote = match BACKTICK_VENDORS.contains(&name.as_str()) {
             true => '`',
             false => '"',
         };
@@ -335,14 +432,17 @@ impl Database {
             driver: Driver::Adbc(adbc),
             secrets,
             quote: Some(quote),
-            sqlite: vendor == "SQLite",
+            vendor: Vendor::named(&name),
             default_schema: (connection.get_option_string(OptionConnection::CurrentSchema))
                 .unwrap_or_default(),
+            money_scale,
         })
     }
 
     fn odbc(mut connection_string: String) -> Result<Self> {
-        let secrets = Secrets::new(None, odbc_secrets(&connection_string), false);
+        let settings = odbc_settings(&connection_string);
+        let secrets =
+            Secrets::new((settings.iter()).map(|(name, value)| (name.as_str(), value.as_str())));
         if !connection_string.ends_with(';') {
             connection_string.push(';');
         }
@@ -369,29 +469,42 @@ impl Database {
             driver: Driver::Odbc(pool),
             secrets,
             quote: quote.filter(|quote| ['"', '`', '['].contains(quote)),
-            sqlite: name == "SQLite",
+            vendor: Vendor::named(&name),
             default_schema: String::new(),
+            money_scale: 0,
         })
     }
 
     async fn schema(self: &Arc<Self>, table: &TableReference) -> Result<SchemaRef> {
         let found: Driven<SchemaRef> = async {
+            let (vendor, quoted) = (self.vendor, self.quoted(table));
             match &self.driver {
                 Driver::Adbc(adbc) => {
-                    let (adbc, named) = (adbc.clone(), table.clone());
+                    let (adbc, named, money_scale) =
+                        (adbc.clone(), table.clone(), self.money_scale);
                     let inferred = spawn_blocking(move || {
-                        adbc.run(|connection| Ok(connection.get_schema(&named)?))
+                        adbc.run(|connection| {
+                            let inferred = connection.get_schema(&named)?;
+                            match vendor {
+                                Vendor::PostgreSql => {
+                                    let sql = format!("SELECT * FROM {quoted}");
+                                    postgresql_declared(connection, &sql, &inferred, money_scale)
+                                }
+                                _ => Ok(inferred),
+                            }
+                        })
                     })
                     .await??;
-                    match self.sqlite {
-                        true => self.sqlite_declared(table, &inferred).await,
-                        false => Ok(inferred),
+                    match vendor {
+                        Vendor::Sqlite => self.sqlite_declared(table, &inferred).await,
+                        _ => Ok(inferred),
                     }
                 }
                 Driver::Odbc(pool) => {
-                    let sql = format!("SELECT * FROM {} WHERE 1 = 0", self.quoted(table));
+                    let sql = format!("SELECT * FROM {quoted} WHERE 1 = 0");
                     let connection = odbc_connection(pool).await?;
-                    spawn_blocking(move || odbc_schema(&mut connection.prepare(&sql)?)).await?
+                    spawn_blocking(move || odbc_schema(&mut connection.prepare(&sql)?, vendor))
+                        .await?
                 }
             }
         }
@@ -405,10 +518,21 @@ impl Database {
         inferred: &SchemaRef,
     ) -> Driven<SchemaRef> {
         let name = table.table().replace('\'', "''");
-        let sql = format!("SELECT name, type FROM pragma_table_info('{name}')");
-        let columns: Vec<RecordBatch> = (self.rows(&sql, Arc::clone(inferred), 1024))
-            .try_collect()
-            .await?;
+        let counts: Vec<String> = (inferred.fields().iter())
+            .map(|field| format!("count({})", Ident::with_quote('"', field.name())))
+            .collect();
+        let sampled = format!(
+            "SELECT {} FROM (SELECT * FROM {} LIMIT {SQLITE_SAMPLE_ROWS})",
+            counts.join(", "),
+            self.quoted(table)
+        );
+        let read = |sql: String| self.read(&sql, Arc::clone(inferred), SQLITE_SAMPLE_ROWS);
+        let columns: Vec<RecordBatch> = read(format!(
+            "SELECT name, type FROM pragma_table_info('{name}')"
+        ))
+        .try_collect()
+        .await?;
+        let sampled: Vec<RecordBatch> = read(sampled).try_collect().await?;
         let mut declared = HashMap::new();
         for batch in &columns {
             for row in 0..batch.num_rows() {
@@ -417,13 +541,14 @@ impl Database {
                 declared.insert(name, kind.to_ascii_uppercase());
             }
         }
-        let fields = inferred.fields().iter().map(|field| {
+        let fields = (inferred.fields().iter().enumerate()).map(|(index, field)| {
             let kind = declared.get(field.name()).map_or("", String::as_str);
-            let affinity = |words: &[&str]| words.iter().any(|word| kind.contains(word));
+            let sampled = sampled.iter().any(|counts| {
+                let counts = counts.column(index).as_primitive_opt::<Int64Type>();
+                counts.is_none_or(|counts| counts.iter().flatten().any(|count| count > 0))
+            });
             let planned = match field.data_type() {
-                DataType::Int64 if affinity(&["INT", "BLOB"]) => DataType::Int64,
-                DataType::Int64 if affinity(&["CHAR", "CLOB", "TEXT"]) => DataType::Utf8,
-                DataType::Int64 if affinity(&["REAL", "FLOA", "DOUB"]) => DataType::Float64,
+                DataType::Int64 => sqlite_type(kind, sampled),
                 inferred => inferred.clone(),
             };
             Arc::new(field.as_ref().clone().with_data_type(planned))
@@ -431,14 +556,25 @@ impl Database {
         Ok(Arc::new(Schema::new(fields.collect::<Vec<_>>())))
     }
 
+    fn dialect(&self) -> Quoted {
+        Quoted {
+            quote: self.quote,
+            always: self.vendor != Vendor::Other,
+        }
+    }
+
     fn quoted(&self, table: &TableReference) -> String {
         let parts = table.to_vec().into_iter().map(|part| {
-            match Quoted(self.quote).identifier_quote_style(&part) {
+            match self.dialect().identifier_quote_style(&part) {
                 Some(quote) => Ident::with_quote(quote, part).to_string(),
                 None => part,
             }
         });
         parts.collect::<Vec<_>>().join(".")
+    }
+
+    fn limits(&self) -> bool {
+        matches!(self.driver, Driver::Adbc(_)) || self.vendor != Vendor::Other
     }
 
     fn names(&self, schema: Option<&str>) -> Result<Vec<String>> {
@@ -463,13 +599,13 @@ impl Database {
         found.map_err(|error| self.secrets.error("Cannot list the database", &error))
     }
 
-    fn rows(
+    fn read(
         self: &Arc<Self>,
         sql: &str,
         schema: SchemaRef,
         batch_rows: usize,
-    ) -> BoxStream<'static, Result<RecordBatch>> {
-        let read = match &self.driver {
+    ) -> BoxStream<'static, Driven<RecordBatch>> {
+        match &self.driver {
             Driver::Adbc(adbc) => {
                 let (adbc, sql) = (adbc.clone(), sql.to_string());
                 let opened = async move {
@@ -483,13 +619,190 @@ impl Database {
                     .try_flatten()
                     .boxed()
             }
-            Driver::Odbc(pool) => odbc_rows(pool, sql, schema, batch_rows)
+            Driver::Odbc(pool) => odbc_rows(pool, sql, schema, batch_rows, self.vendor)
                 .map_err(driver_error)
                 .boxed(),
+        }
+    }
+
+    fn planned(&self, schema: &SchemaRef, batch: Driven<RecordBatch>) -> Result<RecordBatch> {
+        let batch =
+            batch.map_err(|error| self.secrets.error("Cannot read the database", &error))?;
+        let fields = schema.fields();
+        if fields.is_empty() {
+            return Ok(batch.project(&[])?);
+        }
+        if batch.num_columns() != fields.len() {
+            return exec_err!(
+                "The database returned {} columns where Quail planned {}",
+                batch.num_columns(),
+                fields.len()
+            );
+        }
+        let columns = (fields.iter().zip(batch.columns())).map(|(field, column)| {
+            let (planned, returned) = (field.data_type(), column.data_type());
+            let sent = (self.vendor == Vendor::PostgreSql)
+                .then(|| postgresql_value(column, planned))
+                .flatten();
+            let read = sent.unwrap_or_else(|| match returned {
+                returned if returned == planned => Ok(Arc::clone(column)),
+                DataType::Utf8 if planned.is_temporal() => parsed(column, planned),
+                DataType::Utf8
+                    if matches!(planned, DataType::Decimal128(..) | DataType::Decimal256(..)) =>
+                {
+                    cast_with_options(column, planned, &STRICT)
+                }
+                _ => exact(column, planned),
+            });
+            read.map_err(|error| {
+                exec_datafusion_err!(
+                    "Cannot read column {} as {planned}, the type Quail planned: the database \
+                     returned {returned} ({error})",
+                    field.name()
+                )
+            })
+        });
+        Ok(RecordBatch::try_new(
+            Arc::clone(schema),
+            columns.collect::<Result<_>>()?,
+        )?)
+    }
+}
+
+fn sqlite_type(declared: &str, sampled: bool) -> DataType {
+    let has = |words: &[&str]| words.iter().any(|word| declared.contains(word));
+    match () {
+        () if has(&["INT"]) => DataType::Int64,
+        () if has(&["CHAR", "CLOB", "TEXT"]) => DataType::Utf8,
+        () if has(&["REAL", "FLOA", "DOUB"]) => DataType::Float64,
+        () if sampled => DataType::Int64,
+        () if has(&["BLOB"]) => DataType::Binary,
+        () if declared.is_empty() || has(&["DATE", "TIME"]) => DataType::Utf8,
+        () => DataType::Float64,
+    }
+}
+
+fn statement_schema(
+    connection: &AdbcDbConnection<ManagedDatabase>,
+    sql: &str,
+) -> Driven<SchemaRef> {
+    let connection = (connection.conn.lock()).map_err(|_| "The connection lock is poisoned")?;
+    let mut statement = connection.borrow_mut().new_statement()?;
+    statement.set_sql_query(sql)?;
+    Ok(Arc::new(schema_from_60(&statement.execute_schema()?)?))
+}
+
+fn postgresql_money_scale(connection: &mut ManagedConnection) -> Driven<i8> {
+    let mut statement = connection.new_statement()?;
+    statement.set_sql_query("SELECT scale(1::money::numeric)::text")?;
+    let batch = (statement.execute()?.next()).ok_or("PostgreSQL returned no money scale")??;
+    let scale = batch.column(0).as_string_opt::<i32>();
+    let scale = scale.and_then(|scale| scale.iter().next().flatten());
+    Ok(scale.ok_or("Expected the money scale as text")?.parse()?)
+}
+
+fn postgresql_declared(
+    connection: &AdbcDbConnection<ManagedDatabase>,
+    sql: &str,
+    inferred: &Schema,
+    money_scale: i8,
+) -> Driven<SchemaRef> {
+    let noted = |field: &Field, key: &str| field.metadata().get(key).cloned();
+    let kind = |field: &Field| noted(field, "POSTGRESQL:type").unwrap_or_default();
+    let numeric = inferred
+        .fields()
+        .iter()
+        .any(|field| kind(field) == "numeric");
+    let described = match numeric {
+        true => Some(statement_schema(connection, sql)?),
+        false => None,
+    };
+    let fields = inferred.fields().iter().map(|field| {
+        let modifier = (described.as_ref())
+            .and_then(|described| described.field_with_name(field.name()).ok())
+            .and_then(|described| noted(described, "POSTGRESQL:typmod")?.parse::<i32>().ok());
+        let (precision, scale) = modifier.map_or((0, 0), |modifier| {
+            ((modifier - 4) >> 16, (modifier - 4) & 0xffff)
+        });
+        let planned = match kind(field).as_str() {
+            "numeric" if (1..=38).contains(&precision) && scale <= precision => {
+                DataType::Decimal128(precision as u8, scale as i8)
+            }
+            "numeric" if (39..=76).contains(&precision) && scale <= precision => {
+                DataType::Decimal256(precision as u8, scale as i8)
+            }
+            "oid" => DataType::UInt32,
+            "money" => DataType::Decimal128(19, money_scale),
+            _ => return Arc::clone(field),
         };
-        let database = Arc::clone(self);
-        read.map_err(move |error| (database.secrets).error("Cannot read the database", &error))
-            .boxed()
+        Arc::new(Field::new(field.name(), planned, field.is_nullable()))
+    });
+    Ok(Arc::new(Schema::new(fields.collect::<Vec<_>>())))
+}
+
+fn postgresql_value(column: &ArrayRef, planned: &DataType) -> Option<Result<ArrayRef, ArrowError>> {
+    match (column.data_type(), planned) {
+        (DataType::Date32, DataType::Date32) => {
+            Some(finite::<Date32Type>(column, POSTGRESQL_EPOCH_DAYS))
+        }
+        (DataType::Timestamp(TimeUnit::Microsecond, _), planned)
+            if column.data_type() == planned =>
+        {
+            Some(finite::<TimestampMicrosecondType>(
+                column,
+                POSTGRESQL_EPOCH_MICROSECONDS,
+            ))
+        }
+        (DataType::Int32, DataType::UInt32) => {
+            let oids = column.as_primitive::<Int32Type>();
+            Some(Ok(Arc::new(oids.unary::<_, UInt32Type>(|oid| oid as u32))))
+        }
+        (DataType::Int64, DataType::Decimal128(precision, scale)) => {
+            let units = column.as_primitive::<Int64Type>();
+            let money = units.unary::<_, Decimal128Type>(i128::from);
+            Some(
+                money
+                    .with_precision_and_scale(*precision, *scale)
+                    .map(|money| Arc::new(money) as ArrayRef),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn finite<T: ArrowPrimitiveType>(
+    column: &ArrayRef,
+    epoch: T::Native,
+) -> Result<ArrayRef, ArrowError> {
+    let (earliest, latest) = (T::Native::MIN_TOTAL_ORDER, T::Native::MAX_TOTAL_ORDER);
+    let (first, wrapped) = (earliest.add_wrapping(epoch), latest.add_wrapping(epoch));
+    let values = column
+        .as_primitive::<T>()
+        .try_unary::<_, T, _>(|value| match value {
+            value if value == wrapped => Ok(latest),
+            value if value == first => Ok(earliest),
+            value if value < first => Err(ArrowError::CastError(
+                "the value is later than Arrow holds".to_string(),
+            )),
+            value => Ok(value),
+        })?;
+    Ok(Arc::new(values.with_data_type(column.data_type().clone())))
+}
+
+fn exact(column: &ArrayRef, planned: &DataType) -> Result<ArrayRef, ArrowError> {
+    let cast = cast_with_options(column, planned, &STRICT)?;
+    let same = cast_with_options(&cast, column.data_type(), &STRICT)?.as_ref() == column.as_ref();
+    (same.then_some(cast))
+        .ok_or_else(|| ArrowError::CastError("the cast changes a value".to_string()))
+}
+
+fn parsed(column: &ArrayRef, planned: &DataType) -> Result<ArrayRef, ArrowError> {
+    let finest = DataType::Time64(TimeUnit::Nanosecond);
+    match planned {
+        DataType::Time32(_) | DataType::Time64(_) => {
+            exact(&cast_with_options(column, &finest, &STRICT)?, planned)
+        }
+        _ => cast_with_options(column, planned, &STRICT),
     }
 }
 
@@ -531,20 +844,90 @@ async fn odbc_names(pool: &Arc<OdbcPool>) -> Driven<Vec<(String, String)>> {
     .await?
 }
 
-fn odbc_schema(cursor: &mut impl ResultSetMetadata) -> Driven<SchemaRef> {
+fn odbc_schema(cursor: &mut impl ResultSetMetadata, vendor: Vendor) -> Driven<SchemaRef> {
     let schema = arrow_schema_from(cursor, None, false)?;
     let fields = (schema.fields().iter().zip(1..)).map(|(field, number)| {
         let unsigned = field.data_type().is_integer() && cursor.column_is_unsigned(number)?;
         let kind = match (field.data_type(), unsigned) {
             (DataType::FixedSizeBinary(_), _) => DataType::Binary,
+            (DataType::Float32, _) => DataType::Float64,
+            (DataType::Time32(_), _) => DataType::Time64(TimeUnit::Microsecond),
+            (DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, zone), _) => {
+                DataType::Timestamp(TimeUnit::Microsecond, zone.clone())
+            }
             (DataType::Int16, true) => DataType::Int32,
             (DataType::Int32, true) => DataType::Int64,
             (DataType::Int64, true) => DataType::Decimal128(20, 0),
             (kind, _) => kind.clone(),
         };
-        Ok(Arc::new(field.as_ref().clone().with_data_type(kind)))
+        let year = vendor == Vendor::MySql && unsigned && *field.data_type() == DataType::Int16;
+        let noted = year.then(|| (YEAR.to_string(), String::new()));
+        let field = field.as_ref().clone().with_data_type(kind);
+        Ok(Arc::new(field.with_metadata(noted.into_iter().collect())))
     });
     Ok(Arc::new(Schema::new(fields.collect::<Driven<Vec<_>>>()?)))
+}
+
+fn odbc_transit(planned: &Schema) -> SchemaRef {
+    let fields = planned.fields().iter().map(|field| {
+        let kind = match field.data_type() {
+            DataType::Float64 | DataType::Binary => field.data_type().clone(),
+            kind if kind.is_integer() || *kind == DataType::Boolean => DataType::Int64,
+            _ => DataType::Utf8,
+        };
+        Arc::new(field.as_ref().clone().with_data_type(kind))
+    });
+    Arc::new(Schema::new(fields.collect::<Vec<_>>()))
+}
+
+fn odbc_buffer(
+    cursor: &mut impl ResultSetMetadata,
+    number: u16,
+    transit: &DataType,
+) -> Driven<BufferDesc> {
+    let bounded = |bytes: Option<NonZeroUsize>| {
+        bytes
+            .map_or(usize::MAX, NonZeroUsize::get)
+            .min(ODBC_VALUE_BYTES + 1)
+    };
+    Ok(match transit {
+        DataType::Int64 => BufferDesc::I64 { nullable: true },
+        DataType::Float64 => BufferDesc::F64 { nullable: true },
+        DataType::Binary => BufferDesc::Binary {
+            max_bytes: bounded(cursor.col_data_type(number)?.column_size()),
+        },
+        _ => {
+            let bytes = match cursor.col_data_type(number)?.utf8_len() {
+                Some(bytes) => Some(bytes),
+                None => cursor.col_display_size(number)?,
+            };
+            BufferDesc::Text {
+                max_str_len: bounded(bytes).max(ODBC_TEXT_BYTES),
+            }
+        }
+    })
+}
+
+fn odbc_array(values: AnyColumnBufferSlice<'_>, transit: &DataType) -> Driven<ArrayRef> {
+    let other = "The ODBC buffer holds another type than Quail bound";
+    Ok(match transit {
+        DataType::Int64 => {
+            let values = values.as_nullable_slice::<i64>().ok_or(other)?;
+            Arc::new(Int64Array::from_iter(values.map(|value| value.copied())))
+        }
+        DataType::Float64 => {
+            let values = values.as_nullable_slice::<f64>().ok_or(other)?;
+            Arc::new(Float64Array::from_iter(values.map(|value| value.copied())))
+        }
+        DataType::Binary => Arc::new(BinaryArray::from_iter(
+            values.as_binary().ok_or(other)?.iter(),
+        )),
+        _ => {
+            let values = values.as_text().ok_or(other)?;
+            let texts = (values.iter()).map(|value| value.map(std::str::from_utf8).transpose());
+            Arc::new(texts.collect::<std::result::Result<StringArray, _>>()?)
+        }
+    })
 }
 
 fn odbc_rows(
@@ -552,6 +935,7 @@ fn odbc_rows(
     sql: &str,
     schema: SchemaRef,
     batch_rows: usize,
+    vendor: Vendor,
 ) -> SendableRecordBatchStream {
     let mut stream = RecordBatchReceiverStreamBuilder::new(schema, 1);
     let (sender, pool, sql) = (stream.tx(), Arc::clone(pool), sql.to_string());
@@ -560,19 +944,37 @@ fn odbc_rows(
         let read = spawn_blocking(move || {
             let cursor = connection.execute(&sql, (), None)?;
             let mut cursor = cursor.ok_or("ODBC returned no result set")?;
-            let schema = odbc_schema(&mut cursor)?;
-            let widest_row = schema.fields().len() * (ODBC_VALUE_BYTES + 16);
-            let reader = OdbcReaderBuilder::new()
-                .with_schema(Arc::clone(&schema))
-                .with_fallibale_allocations(true)
-                .with_max_num_rows_per_batch(batch_rows)
-                .with_max_text_size(ODBC_VALUE_BYTES)
-                .with_max_binary_size(ODBC_VALUE_BYTES)
-                .with_max_bytes_per_batch(ODBC_TRANSIT_BYTES.max(widest_row))
-                .build(cursor)?;
+            let schema = odbc_transit(&*odbc_schema(&mut cursor, vendor)?);
+            let buffers = (schema.fields().iter().zip(1..))
+                .map(|(field, number)| odbc_buffer(&mut cursor, number, field.data_type()))
+                .collect::<Driven<Vec<_>>>()?;
+            let row_bytes: usize = buffers.iter().map(BufferDesc::bytes_per_row).sum();
+            let block_rows = (ODBC_TRANSIT_BYTES / row_bytes.max(1))
+                .min(batch_rows)
+                .max(1);
+            let block = ColumnarDynBuffer::try_from_descs(block_rows, buffers)?;
+            let mut blocks = cursor.bind_buffer(block)?;
             let mut merged = BatchCoalescer::new(Arc::clone(&schema), batch_rows);
-            for batch in reader {
-                merged.push_batch(batch.map_err(|error| too_long(&schema, error.into()))?)?;
+            loop {
+                let block = blocks.fetch_with_truncation_check(true);
+                let Some(block) = block.map_err(|error| too_long(&schema, error.into()))? else {
+                    break;
+                };
+                let columns = (schema.fields().iter().enumerate())
+                    .map(|(index, field)| odbc_array(block.column(index), field.data_type()))
+                    .collect::<Driven<Vec<_>>>()?;
+                let longest = columns.iter().position(|column| {
+                    let lengths = match column.data_type() {
+                        DataType::Utf8 => column.as_string::<i32>().offsets().lengths().max(),
+                        DataType::Binary => column.as_binary::<i32>().offsets().lengths().max(),
+                        _ => None,
+                    };
+                    lengths.is_some_and(|longest| longest > ODBC_VALUE_BYTES)
+                });
+                if let Some(column) = longest {
+                    return Err(too_long_message(&schema, column).into());
+                }
+                merged.push_batch(RecordBatch::try_new(Arc::clone(&schema), columns)?)?;
                 while let Some(batch) = merged.next_completed_batch() {
                     if sender.blocking_send(Ok(batch)).is_err() {
                         return Ok(());
@@ -596,54 +998,17 @@ fn too_long(schema: &Schema, error: GenericError) -> GenericError {
         _ => None,
     });
     match column {
-        Some(column) => format!(
-            "Column {} holds a value longer than its ODBC driver declares, or longer than \
-             the {ODBC_VALUE_BYTES} bytes Quail reads for one text or binary value",
-            schema.field(column).name()
-        )
-        .into(),
+        Some(column) => too_long_message(schema, column).into(),
         None => error,
     }
 }
 
-fn as_planned(schema: &SchemaRef, batch: RecordBatch) -> Result<RecordBatch> {
-    let fields = schema.fields();
-    if fields.is_empty() {
-        return Ok(batch.project(&[])?);
-    }
-    if batch.num_columns() != fields.len() {
-        return exec_err!(
-            "The database returned {} columns where Quail planned {}",
-            batch.num_columns(),
-            fields.len()
-        );
-    }
-    let strict = CastOptions {
-        safe: false,
-        ..CastOptions::default()
-    };
-    let columns = (fields.iter().zip(batch.columns())).map(|(field, column)| {
-        let (planned, returned) = (field.data_type(), column.data_type());
-        if planned == returned {
-            return Ok(Arc::clone(column));
-        }
-        let exact = cast_with_options(column, planned, &strict).and_then(|cast| {
-            let same = cast_with_options(&cast, returned, &strict)?.as_ref() == column.as_ref();
-            (same.then_some(cast))
-                .ok_or_else(|| ArrowError::CastError("the cast changes a value".to_string()))
-        });
-        exact.map_err(|error| {
-            exec_datafusion_err!(
-                "Cannot read column {} as {planned}, the type Quail planned: the database \
-                 returned {returned} ({error})",
-                field.name()
-            )
-        })
-    });
-    Ok(RecordBatch::try_new(
-        Arc::clone(schema),
-        columns.collect::<Result<_>>()?,
-    )?)
+fn too_long_message(schema: &Schema, column: usize) -> String {
+    format!(
+        "Column {} holds a value longer than its ODBC driver declares, or longer than the \
+         {ODBC_VALUE_BYTES} bytes Quail reads for one text or binary value",
+        schema.field(column).name()
+    )
 }
 
 fn unlisted(error: DataFusionError) -> Vec<String> {
@@ -751,10 +1116,7 @@ impl TableProvider for DatabaseTable {
             })
             .map(|filter| Ok(filter?.data))
             .collect::<Result<Vec<_>>>()?;
-        let pushed_limit = match self.database.driver {
-            Driver::Adbc(_) => limit,
-            Driver::Odbc(_) => None,
-        };
+        let pushed_limit = limit.filter(|_| self.database.limits());
         let unfiltered = match filters.is_empty() {
             true => None,
             false => Some(self.sql(projection, &[], pushed_limit)?),
@@ -791,7 +1153,7 @@ impl DatabaseTable {
         )?
         .limit(0, limit)?
         .build()?;
-        let dialect = Quoted(self.database.quote);
+        let dialect = self.database.dialect();
         Ok(Unparser::new(&dialect).plan_to_sql(&plan)?.to_string())
     }
 
@@ -816,10 +1178,11 @@ impl DatabaseTable {
             let shown = value.to_string();
             let text = matches!(kind, DataType::Utf8 | DataType::LargeUtf8)
                 && *op == Operator::Eq
-                && !self.database.sqlite
+                && self.database.vendor != Vendor::Sqlite
                 && !shown.contains(['\\', '\0'])
                 && !shown.contains("''");
-            *kind == value.data_type() && (kind.is_integer() || text)
+            let year = field.metadata().contains_key(YEAR);
+            *kind == value.data_type() && (kind.is_integer() && !year || text)
         };
         match filter {
             Expr::BinaryExpr(BinaryExpr {
@@ -943,15 +1306,16 @@ impl ExecutionPlan for DatabaseScanExec {
         let (scan, schema) = (self.scan.clone(), self.schema());
         let batch_rows = context.session_config().batch_size();
         let rows = futures::stream::once(async move {
-            let mut rows = (scan.database).rows(&scan.sql, Arc::clone(&schema), batch_rows);
+            let database = scan.database;
+            let mut rows = database.read(&scan.sql, Arc::clone(&schema), batch_rows);
             let first = rows.next().await;
             let rows = match (&first, &scan.unfiltered) {
-                (Some(Err(_)), Some(unfiltered)) => {
-                    (scan.database).rows(unfiltered, Arc::clone(&schema), batch_rows)
+                (Some(Err(error)), Some(unfiltered)) if rejected(error) => {
+                    database.read(unfiltered, Arc::clone(&schema), batch_rows)
                 }
                 _ => futures::stream::iter(first).chain(rows).boxed(),
             };
-            rows.map(move |batch| as_planned(&schema, batch?))
+            rows.map(move |batch| database.planned(&schema, batch))
         })
         .flatten();
         let rows = Box::pin(RecordBatchStreamAdapter::new(self.schema(), rows));

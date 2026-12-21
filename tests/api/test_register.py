@@ -1,7 +1,9 @@
 """Session.register takes each kind of table, and Session.attach a database."""
 
+import datetime
 import json
 import sqlite3
+import threading
 from contextlib import closing
 from decimal import Decimal
 
@@ -86,6 +88,17 @@ def _ids(session, clause: str) -> list:
     return rows.collect().column(0).to_pylist()
 
 
+def _scan(session, text: str) -> str:
+    """The SQL that Quail sends to the database for the query ``text``."""
+    lines = session.sql(text).explain().splitlines()
+    return next(line for line in lines if "DatabaseScanExec" in line)
+
+
+def _values(session, text: str) -> list[list]:
+    """The values of each column that the query ``text`` returns."""
+    return [column.to_pylist() for column in session.sql(text).collect().columns]
+
+
 def test_an_attached_table_reads_current_rows_for_each_query(session, database):
     database.execute("CREATE TABLE feedback (id TEXT PRIMARY KEY, body TEXT)")
     database.execute("INSERT INTO feedback VALUES ('r0', 'good ending')")
@@ -156,11 +169,13 @@ def test_an_attached_table_answers_filters_and_offsets_as_datafusion_does(
     assert ids("WHERE r.body <> 'a' ORDER BY r.id") == [1, 2]
     assert ids("WHERE r.rating <= 2 AND r.body IN ('a', 'b') ORDER BY r.id") == [0, 2]
     assert ids("LIMIT 2 OFFSET 2") == [2, 3]
+    limited = _scan(session, "SELECT r.id FROM shop.feedback r LIMIT 2 OFFSET 2")
+    assert limited.endswith('FROM "feedback" LIMIT 4, fetch=4')
     text = ("SELECT r.id FROM shop.feedback r WHERE r.rating <= 2 "
             "AND r.body = 'a' AND r.body <> 'b'")
     explained = session.sql(text).explain()
-    scan = next(line for line in explained.splitlines() if "DatabaseScanExec" in line)
-    assert scan.replace("feedback.", "").endswith("FROM feedback WHERE (rating <= 2)")
+    assert _scan(session, text).endswith(
+        'FROM "feedback" WHERE ("feedback"."rating" <= 2)')
     assert "body@2 = a AND body@2 != b" in explained
     assert "partial_filters=[shop.feedback.rating <= Int64(2)]" in explained
     plan = session.sql(f"EXPLAIN {text}").collect()
@@ -181,6 +196,32 @@ def test_a_column_without_values_keeps_its_declared_type(session, database):
     assert late.num_rows == 0
 
 
+def test_sqlite_adbc_reads_a_value_after_many_nulls_as_its_declared_type(
+        session, tmp_path):
+    path = tmp_path / "reviews.db"
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        connection.execute("CREATE TABLE feedback "
+                           "(id INTEGER, data BLOB, shipped DATE, price NUMERIC, code)")
+        connection.execute("CREATE TABLE late (id INTEGER, shipped DATE)")
+        connection.executemany("INSERT INTO feedback (id) VALUES (?)",
+                               [(number,) for number in range(1100)])
+        connection.execute(
+            "INSERT INTO feedback VALUES (1100, x'0001', '2024-01-02', 1.5, 'x')")
+        session.attach("shop", sqlite_adbc(path))
+        assert _values(session, "SELECT data, shipped, price, code "
+                                "FROM shop.feedback WHERE id = 1100") == [
+            [b"\x00\x01"], ["2024-01-02"], [1.5], ["x"]]
+        late = session.sql("SELECT id FROM shop.late WHERE shipped = '2024-01-02'")
+        assert late.collect().num_rows == 0
+
+
+def test_an_attached_table_may_have_a_name_the_database_reserves(session, database):
+    database.execute('CREATE TABLE "isnull" (id INTEGER, "isnull" TEXT)')
+    database.execute("""INSERT INTO "isnull" VALUES (1, 'good')""")
+    assert _values(session, 'SELECT "isnull" FROM shop."isnull" WHERE id = 1') == [
+        ["good"]]
+
+
 def test_a_text_filter_on_an_untyped_sqlite_column_keeps_its_rows(session, database):
     database.execute("CREATE TABLE feedback (id INTEGER, code)")
     database.executemany("INSERT INTO feedback VALUES (?, ?)",
@@ -194,6 +235,9 @@ def test_a_filter_too_large_for_the_database_runs_in_quail(session, database):
     chain = " OR ".join(f"(r.id = {number} AND r.rating = {number})"
                         for number in range(2, 1003))
     assert _ids(session, f"WHERE {chain}") == [2]
+    scanned = "SELECT r.id FROM shop.feedback r WHERE "
+    assert "WHERE" in _scan(session, scanned + "r.id = 2")
+    assert "WHERE" not in _scan(session, scanned + chain)
 
 
 def test_odbc_reads_blobs_from_a_table_named_order(session, tmp_path):
@@ -229,11 +273,64 @@ def test_mariadb_reads_unsigned_integers_long_text_and_a_column_named_order(sess
     mariadb("DROP TABLE IF EXISTS feedback; CREATE TABLE feedback "
             "(id BIGINT UNSIGNED, `order` INT UNSIGNED, body LONGTEXT); "
             "INSERT INTO feedback VALUES (18446744073709551615, 4294967295, 'good')")
-    session.attach("shop", quail.ODBC(MARIADB_ODBC.rstrip(";")))
-    rows = session.sql('SELECT id, "order", body FROM shop.feedback '
-                       'WHERE "order" = 4294967295').collect()
-    assert [column.to_pylist() for column in rows.columns] == [
-        [Decimal(18446744073709551615)], [4294967295], ["good"]]
+    for name in (f"shop{number}" for number in range(20)):
+        session.attach(name, quail.ODBC(MARIADB_ODBC.rstrip(";")))
+        assert _values(session, f'SELECT id, "order", body FROM {name}.feedback '
+                                'WHERE "order" = 4294967295') == [
+            [Decimal(18446744073709551615)], [4294967295], ["good"]]
+    mariadb("DROP TABLE feedback")
+
+
+@pytest.mark.skipif(not MARIADB_ODBC, reason="set QUAIL_TEST_MARIADB")
+def test_mariadb_reads_float_bit_and_year_columns_as_the_database_holds_them(session):
+    mariadb("DROP TABLE IF EXISTS feedback")
+    mariadb("CREATE TABLE feedback "
+            "(id INT, score FLOAT, body TEXT, kept BIT(1), made YEAR); "
+            "INSERT INTO feedback SELECT seq, seq / 4, CONCAT('b', seq), "
+            "NULLIF(seq % 3, 2), 1990 + seq % 100 FROM seq_1_to_300")
+    session.attach("shop", quail.ODBC(MARIADB_ODBC))
+    scores, bodies, kept = _values(
+        session, "SELECT score, body, kept FROM shop.feedback ORDER BY id")
+    assert scores == [number / 4 for number in range(1, 301)]
+    assert bodies[-1] == "b300"
+    assert kept[:3] == [True, None, False]
+    assert _ids(session, "WHERE r.score = 0.5") == [2]
+    assert len(_ids(session, "WHERE r.made > 50")) == 300
+    mariadb("DROP TABLE feedback")
+
+
+@pytest.mark.skipif(not MARIADB_ODBC, reason="set QUAIL_TEST_MARIADB")
+def test_mariadb_fails_a_query_on_a_time_or_date_that_arrow_cannot_hold(session):
+    mariadb("DROP TABLE IF EXISTS feedback; CREATE TABLE feedback "
+            "(id INT, spent TIME, exact TIME(6), day DATE, seen DATETIME(6))")
+    mariadb("SET sql_mode = ''; INSERT INTO feedback VALUES "
+            "(1, '03:04:05', '03:04:05.5', '2024-01-02', '2024-01-02 03:04:05.5'), "
+            "(2, '-01:00:00', '838:59:59', '2024-00-00', '2024-00-00 00:00:00')")
+    session.attach("shop", quail.ODBC(MARIADB_ODBC))
+    assert _values(session, "SELECT spent, exact, day, seen FROM shop.feedback "
+                            "WHERE id = 1") == [
+        [datetime.time(3, 4, 5)], [datetime.time(3, 4, 5, 500000)],
+        [datetime.date(2024, 1, 2)], [datetime.datetime(2024, 1, 2, 3, 4, 5, 500000)]]
+    for column, value in (("spent", "-01:00:00"), ("exact", "838:59:59.000000"),
+                          ("day", "2024-00-00"), ("seen", "2024-00-00 00:00:00")):
+        with pytest.raises(RuntimeError, match=f"Cannot read column {column}") as error:
+            session.sql(f"SELECT {column} FROM shop.feedback").collect()
+        assert value in str(error.value)
+    mariadb("DROP TABLE feedback")
+
+
+@pytest.mark.skipif(not MARIADB_ODBC, reason="set QUAIL_TEST_MARIADB")
+def test_mariadb_reads_a_text_of_1_mib_and_fails_a_longer_one(session):
+    mariadb("DROP TABLE IF EXISTS feedback; "
+            "CREATE TABLE feedback (id INT, body LONGTEXT); INSERT INTO feedback "
+            "VALUES (0, REPEAT('a', 1048576)), (1, CONCAT(REPEAT('a', 1048576), 'z'))")
+    session.attach("shop", quail.ODBC(MARIADB_ODBC))
+    body, = _values(session, "SELECT body FROM shop.feedback WHERE id = 0")
+    assert body == ["a" * 2**20]
+    with pytest.raises(RuntimeError, match="Column body .* 1048576 bytes"):
+        session.sql("SELECT body FROM shop.feedback WHERE id = 1").collect()
+    with pytest.raises(RuntimeError, match="Column body .* 1048576 bytes"):
+        session.sql("SELECT COUNT(*) FROM shop.feedback WHERE body LIKE '%z'").collect()
     mariadb("DROP TABLE feedback")
 
 
@@ -276,8 +373,79 @@ def test_postgresql_runs_in_quail_a_filter_it_cannot_answer_as_written(
     assert _ids(session, "WHERE r.body IN ('it''s', '''')") == [1, 2]
     assert _ids(session, "WHERE r.mood = 'sad'") == [1, 2]
     assert _ids(session, "WHERE r.mood = 'calm'") == []
+    session.attach("known", quail.ADBC(driver=POSTGRESQL_ADBC, uri=POSTGRESQL_URI))
+    calm = "SELECT r.id FROM known.feedback r WHERE r.mood = 'calm'"
+    assert _scan(session, calm).endswith("""WHERE ("feedback"."mood" = 'calm')""")
+    assert session.sql(calm).collect().num_rows == 0
     postgresql.execute("DROP TABLE feedback")
     postgresql.execute("DROP TYPE mood")
+
+
+def test_a_cancelled_postgresql_statement_fails_without_a_second_read(
+        session, postgresql):
+    postgresql.execute("DROP TABLE IF EXISTS feedback")
+    postgresql.execute("DROP SEQUENCE IF EXISTS reads CASCADE")
+    postgresql.execute("CREATE SEQUENCE reads")
+    postgresql.execute("""
+        CREATE OR REPLACE FUNCTION cancelled_once() RETURNS boolean AS $$
+        BEGIN
+            IF nextval('reads') = 1 THEN
+                RAISE EXCEPTION 'canceling statement' USING ERRCODE = '57014';
+            END IF;
+            RETURN TRUE;
+        END $$ LANGUAGE plpgsql""")
+    postgresql.execute("CREATE VIEW feedback AS SELECT 7 AS id WHERE cancelled_once()")
+    with pytest.raises(RuntimeError, match="canceling statement"):
+        _ids(session, "WHERE r.id = 7")
+    assert _ids(session, "WHERE r.id = 7") == [7]
+    postgresql.execute("SELECT last_value FROM reads")
+    assert postgresql.fetchall() == [(2,)]
+    postgresql.execute("DROP VIEW feedback")
+    postgresql.execute("DROP FUNCTION cancelled_once")
+    postgresql.execute("DROP SEQUENCE reads")
+
+
+def test_postgresql_numeric_compares_orders_and_sums_as_a_number(session, postgresql):
+    postgresql.execute("DROP TABLE IF EXISTS feedback")
+    postgresql.execute(
+        "CREATE TABLE feedback (id INTEGER, price NUMERIC(10, 2), weight NUMERIC)")
+    postgresql.execute("INSERT INTO feedback VALUES (1, 9.50, 9.5), (2, 10, 10), "
+                       "(3, 100, 100), (4, 25, 25), (5, NULL, NULL), (6, -3, -3)")
+    assert _ids(session, "WHERE r.price > 20") == [3, 4]
+    assert _values(session, "SELECT MAX(price), SUM(price), MAX(weight) "
+                            "FROM shop.feedback") == [
+        [Decimal("100.00")], [Decimal("141.50")], ["9.5"]]
+    ordered = session.sql("SELECT id FROM shop.feedback ORDER BY price").collect()
+    assert ordered.column(0).to_pylist() == [6, 1, 2, 4, 3, 5]
+    postgresql.execute("DROP TABLE feedback")
+
+
+def test_postgresql_infinity_reads_as_the_latest_date_and_timestamp(
+        session, postgresql):
+    postgresql.execute("DROP TABLE IF EXISTS feedback")
+    postgresql.execute("CREATE TABLE feedback (id INTEGER, ends DATE, seen TIMESTAMP)")
+    postgresql.execute(
+        "INSERT INTO feedback VALUES (1, 'infinity', 'infinity'), "
+        "(2, '2020-01-01', '2020-01-01'), (3, '2030-01-01', '2030-01-01'), "
+        "(4, '-infinity', '-infinity')")
+    assert _ids(session, "WHERE r.ends > DATE '2024-06-01'") == [1, 3]
+    assert _ids(session, "WHERE r.seen > TIMESTAMP '2024-06-01'") == [1, 3]
+    for column in ("ends", "seen"):
+        ordered = session.sql(f"SELECT id FROM shop.feedback ORDER BY {column}")
+        assert ordered.collect().column(0).to_pylist() == [4, 2, 3, 1]
+    postgresql.execute("DROP TABLE feedback")
+
+
+def test_postgresql_oid_and_money_read_as_the_database_shows_them(session, postgresql):
+    postgresql.execute("DROP TABLE IF EXISTS feedback")
+    postgresql.execute("CREATE TABLE feedback (id INTEGER, object OID, paid MONEY)")
+    postgresql.execute(
+        "INSERT INTO feedback VALUES (1, 4294967295, '12.50'), (2, 5, '-3')")
+    assert _values(session, "SELECT object, paid FROM shop.feedback ORDER BY id") == [
+        [4294967295, 5], [Decimal("12.50"), Decimal("-3.00")]]
+    assert _ids(session, "WHERE r.object > 5") == [1]
+    assert _ids(session, "WHERE r.object <= 0") == []
+    postgresql.execute("DROP TABLE feedback")
 
 
 def test_a_postgresql_connection_the_server_closed_is_replaced(session, postgresql):
@@ -315,6 +483,7 @@ def test_a_connection_error_keeps_credentials_out_of_the_message(session, tmp_pa
                        '[Options]\npassword = "secret\n')
     for source in (
         quail.ADBC(uri=f"profile://{profile}"),
+        quail.ADBC(uri=f"profile:{profile}"),
         quail.ADBC(driver=SQLITE_ADBC,
                    uri=f"file:{tmp_path}/x?mode=bad&password=secret"),
         quail.ADBC(driver=SQLITE_ADBC, uri=f"file:{tmp_path}/x",
@@ -323,8 +492,11 @@ def test_a_connection_error_keeps_credentials_out_of_the_message(session, tmp_pa
                    db_kwargs={"token": "secret"}),
         quail.ADBC(driver=POSTGRESQL_ADBC, uri="postgresql://reader:secret"),
         quail.ADBC(driver=POSTGRESQL_ADBC, uri="postgresql://reader:%73ecret"),
-        quail.ADBC(driver=POSTGRESQL_ADBC, uri="postgresql://reader:word/secret@db"),
+        quail.ADBC(driver=POSTGRESQL_ADBC, uri="postgresql://reader:secret/word@db"),
         quail.ADBC(driver=POSTGRESQL_ADBC, uri="postgresql://reader:word@secret@db"),
+        quail.ADBC(driver=POSTGRESQL_ADBC,
+                   db_kwargs={"uri": "postgresql://reader:secret"}),
+        quail.ADBC(driver=POSTGRESQL_ADBC, uri="host=localhost password=word secret"),
         quail.ODBC("Driver={Missing;PWD=secret"),
         quail.ODBC("Driver=/missing/secret.so;PWD={secret}"),
     ):
@@ -335,6 +507,10 @@ def test_a_connection_error_keeps_credentials_out_of_the_message(session, tmp_pa
     with pytest.raises(RuntimeError, match="hides the driver's message") as error:
         session.attach("shop", quail.ODBC("Driver=/missing/abracadabra.so;PWD=a"))
     assert "abr" not in str(error.value)
+    with pytest.raises(ValueError, match="takes text") as error:
+        session.attach("shop", quail.ADBC(
+            driver=SQLITE_ADBC, db_kwargs={"password": 12345678}))
+    assert "12345678" not in str(error.value)
 
 
 def test_an_error_after_attach_keeps_credentials_out_of_the_message(
@@ -348,6 +524,11 @@ def test_an_error_after_attach_keeps_credentials_out_of_the_message(
     session.attach("odbc", quail.ODBC(
         sqlite_odbc(path).connection_string + ";PWD=secret"))
     session.attach("profile", quail.ADBC(uri=f"profile://{profile}"))
+    session.attach("option", quail.ADBC(
+        driver=SQLITE_ADBC, uri=str(path),
+        db_kwargs={"adbc.sqlite.query.batch_rows": "64"}))
+    with pytest.raises(CompileError, match="no such table: main.secret"):
+        session.sql("SELECT * FROM option.secret")
     for name in ("adbc", "odbc"):
         with pytest.raises(CompileError, match="no such table") as error:
             session.sql(f"SELECT * FROM {name}.secret")
@@ -366,6 +547,30 @@ def test_attach_refuses_a_name_sql_cannot_use(session, tmp_path):
     with pytest.raises(RuntimeError, match="name has 1 to 255 bytes"):
         session.attach("", missing)
     assert repr(missing) == "ADBC(driver='postgresql://***')"
+
+
+def test_one_of_two_attach_calls_on_a_name_at_once_is_refused(session, tmp_path):
+    with pytest.raises(RuntimeError, match="Cannot open"):
+        session.attach("shop0", quail.ODBC("Driver=/missing/driver.so"))
+    for name in (f"shop{number}" for number in range(10)):
+        both, outcomes = threading.Barrier(2), []
+
+        def attach(path, name=name, both=both, outcomes=outcomes):
+            both.wait()
+            try:
+                session.attach(name, sqlite_adbc(path))
+                outcomes.append("attached")
+            except RuntimeError as error:
+                outcomes.append(str(error))
+
+        threads = [threading.Thread(target=attach, args=(tmp_path / f"{side}.db",))
+                   for side in ("left", "right")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert sorted(outcomes) == [
+            f"Error during planning: The name {name} is already attached", "attached"]
 
 
 def test_attach_refuses_a_source_that_is_not_one_database(session):

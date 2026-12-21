@@ -134,13 +134,30 @@ pub fn attach_database(
         .ok_or_else(|| {
             datafusion::common::internal_datafusion_err!("Expected a default catalog")
         })?;
-    if context.catalog(name).is_some() || default.schema(name).is_some() {
+    static RESERVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let reserved = {
+        let _reserving = RESERVING.lock().expect("the attach lock");
+        let free = context.catalog(name).is_none() && default.schema(name).is_none();
+        if free {
+            let placeholder = datafusion::catalog::MemorySchemaProvider::new();
+            default.register_schema(name, Arc::new(placeholder))?;
+        }
+        free
+    };
+    if !reserved {
         return datafusion::common::plan_err!("The name {name} is already attached");
     }
-    let (tables, schemas) = open()?;
-    default.register_schema(name, tables)?;
-    context.register_catalog(name, schemas);
-    Ok(())
+    match open() {
+        Ok((tables, schemas)) => {
+            default.register_schema(name, tables)?;
+            context.register_catalog(name, schemas);
+            Ok(())
+        }
+        Err(error) => {
+            default.deregister_schema(name, false)?;
+            Err(error)
+        }
+    }
 }
 
 pub fn register_scanned_table(

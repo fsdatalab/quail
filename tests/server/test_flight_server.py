@@ -9,6 +9,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -272,6 +273,33 @@ def test_a_server_refuses_an_attach_that_names_no_database(tmp_path):
         # the server checks the name before it opens the database
         with pytest.raises(pa.ArrowInvalid, match="name has 1 to 255 bytes"):
             _act(client, "attach", {"name": "", "database": unreachable})
+        number = {"driver": SQLITE_ADBC, "db_kwargs": {"password": 12345678}}
+        with pytest.raises(pa.ArrowInvalid, match="takes text") as error:
+            _act(client, "attach", {"name": "shop", "database": number})
+        assert "12345678" not in str(error.value)
+
+
+def test_a_server_attaches_a_name_once_when_two_clients_ask_at_once(tmp_path):
+    with serving(tmp_path) as client:
+        both, outcomes = threading.Barrier(2), []
+
+        def attach(path):
+            shop = {"driver": SQLITE_ADBC, "uri": str(path)}
+            with closing(flight.FlightClient(client.endpoint)) as other:
+                both.wait()
+                try:
+                    _act(other, "attach", {"name": "shop", "database": shop})
+                    outcomes.append("attached")
+                except pa.ArrowInvalid:
+                    outcomes.append("already attached")
+
+        threads = [threading.Thread(target=attach, args=(tmp_path / f"{side}.db",))
+                   for side in ("left", "right")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert sorted(outcomes) == ["already attached", "attached"]
 
 
 def test_a_session_with_an_endpoint_uploads_a_table_without_an_id_column(tmp_path):

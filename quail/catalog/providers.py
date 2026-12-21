@@ -22,7 +22,8 @@ class ADBC:
         uri: The database address or a connection profile such as
             ``profile://shop.toml``.
         driver: The driver's name, or the path of its shared library.
-        db_kwargs: The driver's other options, such as ``username``.
+        db_kwargs: The driver's other options, such as ``username``. Each
+            value is text.
 
     Raises:
         ValueError: Neither ``driver`` nor the scheme of ``uri`` names
