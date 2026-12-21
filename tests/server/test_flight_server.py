@@ -322,6 +322,18 @@ def test_an_adbc_client_lists_the_tables_and_their_columns(tmp_path):
             assert client.get_flight_info(_command(name)).schema.names
 
 
+def test_a_jdbc_client_reads_every_server_property_it_asks_for(tmp_path):
+    with serving(tmp_path) as client:
+        asked = client.get_flight_info(_command("CommandGetSqlInfo"))
+        found = client.do_get(asked.endpoints[0].ticket).read_all()
+        values = dict(zip(found["info_name"].to_pylist(), found["value"].to_pylist()))
+        # the JDBC driver raises on each of the 69 SqlInfo values it reads and
+        # misses, such as 563 (transactions), 572 (batch updates), and 549
+        # (the most connections, 0 for no limit)
+        assert len(values) == 74
+        assert (values[563], values[572], values[549]) == (False, True, 0)
+
+
 def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
     with (serving(tmp_path) as client, _adbc(client) as connection,
           connection.cursor() as cursor):
@@ -336,6 +348,22 @@ def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
         assert counted.fetch_arrow_table().to_pydict() == {"n": [2]}
 
 
+def test_an_adbc_client_reads_a_dictionary_a_large_list_and_a_union_column(tmp_path):
+    kinds = pa.table({
+        "kind": pa.array(["a", "b", "a"]).dictionary_encode(),
+        "tags": pa.array([["x"], [], ["y", "z"]], pa.large_list(pa.string())),
+        "mixed": pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], pa.int8()), pa.array([0, 0, 1], pa.int32()),
+            [pa.array([1, 2]), pa.array(["x"])]),
+    })
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.adbc_ingest("kinds", kinds, mode="create")
+        read = cursor.execute("SELECT * FROM kinds").fetch_arrow_table()
+        assert read.schema.types[:2] == [pa.string(), pa.list_(pa.string())]
+        assert read.rename_columns(kinds.column_names).to_pydict() == kinds.to_pydict()
+
+
 def test_an_adbc_client_binds_parameters_and_runs_statements_without_rows(tmp_path):
     with (serving(tmp_path) as client, _adbc(client) as connection,
           connection.cursor() as cursor):
@@ -345,8 +373,8 @@ def test_an_adbc_client_binds_parameters_and_runs_statements_without_rows(tmp_pa
         assert cursor.execute(longer, (21, "it's")).fetchall() == [("r4",), ("r5",)]
         assert cursor.execute("SELECT ? AS a, ? AS b", (None, 1.5)).fetchall() == [
             (None, 1.5)]
-        with pytest.raises(dbapi.Error, match="not provided a value"):
-            cursor.execute("SELECT r.id FROM reviews r WHERE r.id = ?").fetchall()
+        with pytest.raises(dbapi.ProgrammingError, match="1 parameters, and none"):
+            cursor.execute("SELECT r.id FROM reviews r WHERE r.id = ?")
         # a statement that returns no rows runs at execute, with no fetch
         cursor.execute("CREATE VIEW ends AS SELECT * FROM reviews WHERE id > 'r3'")
         cursor.executemany("CREATE VIEW starts AS SELECT * FROM reviews WHERE id < ?",
@@ -438,10 +466,58 @@ def test_a_ticket_or_a_handle_the_server_did_not_make_names_no_statement(tmp_pat
             client.get_flight_info(asked)
         info = flight.FlightInfo(
             pa.schema([]), asked, [flight.FlightEndpoint(forged, [])])
+        with pytest.raises(pa.ArrowKeyError, match="names no statement"):
+            list(client.do_action(
+                flight.Action("CancelFlightInfo", _field(1, info.serialize()))))
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+
+
+def test_a_client_cannot_guess_the_ticket_of_another_clients_statement(tmp_path):
+    asked = _command("CommandStatementQuery", _field(1, b"SELECT 1 AS n"))
+    with serving(tmp_path) as client:
+        mine = client.get_flight_info(asked).endpoints[0].ticket.ticket[-16:]
+        # the next ticket of a server that counts its tickets
+        guessed = mine[:8] + (int.from_bytes(mine[8:], "big") + 1).to_bytes(8, "big")
+        client.get_flight_info(asked)
+        forged = _message("TicketStatementQuery", _field(1, guessed))
+        with pytest.raises(pa.ArrowKeyError, match="names no statement"):
+            client.do_get(flight.Ticket(forged)).read_all()
+
+
+def test_a_cancel_of_a_statement_that_already_ran_is_not_cancellable(tmp_path):
+    asked = _command("CommandStatementQuery", _field(1, b"CREATE VIEW v AS SELECT 1"))
+    with serving(tmp_path) as client:
+        info = client.get_flight_info(asked)
         answer, = client.do_action(
             flight.Action("CancelFlightInfo", _field(1, info.serialize())))
         assert answer.body.to_pybytes() == b"\x08\x03"
-        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+        assert _rows(client, "SELECT count(*) AS n FROM v") == {"n": [1]}
+
+
+def test_a_ticket_whose_read_began_outlasts_a_thousand_later_tickets(tmp_path):
+    asked = _command("CommandStatementQuery", _field(1, QUERY.encode()))
+    other = _command("CommandStatementQuery", _field(1, b"SELECT 1"))
+    with serving(tmp_path, delay=0.5, chunk_tokens=128) as client, \
+            concurrent.futures.ThreadPoolExecutor() as pool:
+        running, waiting = client.get_flight_info(asked), client.get_flight_info(asked)
+
+        def read(info):
+            ticket = info.endpoints[0].ticket
+            return pool.submit(lambda: client.do_get(ticket).to_reader().read_all())
+
+        first = read(running)
+        time.sleep(0.5)
+        second = read(waiting)
+        time.sleep(0.2)
+        for _ in range(1100):
+            client.get_flight_info(other)
+        answer, = client.do_action(
+            flight.Action("CancelFlightInfo", _field(1, waiting.serialize())))
+        # CANCELLED while it waits its turn, CANCELLING once it runs
+        assert answer.body.to_pybytes() in (b"\x08\x01", b"\x08\x02")
+        with pytest.raises(pa.ArrowCancelled, match="stopped"):
+            second.result()
+        assert first.result().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
 
 
 def test_a_statement_that_changes_rows_runs_once_and_counts_them(tmp_path):
@@ -453,6 +529,8 @@ def test_a_statement_that_changes_rows_runs_once_and_counts_them(tmp_path):
         # a JDBC driver reads no string view, so the server sends a plain string
         named = cursor.execute("SELECT b, [b] AS l FROM made").fetch_arrow_table()
         assert named.schema.types == [pa.string(), pa.list_(pa.string())]
+        listed = connection.adbc_get_table_schema("made")
+        assert listed.types == [pa.int64(), pa.string()]
         cursor.executemany(
             "INSERT INTO made VALUES (?, ?)", [(3, "z"), (4, "w"), (5, "v")])
         assert cursor.rowcount == 3
@@ -469,6 +547,9 @@ def test_a_statement_that_changes_rows_runs_once_and_counts_them(tmp_path):
         chosen = cursor.execute(
             "SELECT b FROM made WHERE a = ?", pa.table({"a": [5, 1]}))
         assert chosen.fetchall() == [("v",), ("x",)]
+        # a later row may be NULL where the first is not
+        nulls = cursor.execute("SELECT ? AS a", pa.table({"a": [1, None, 3]}))
+        assert nulls.fetchall() == [(1,), (None,), (3,)]
 
 
 def test_a_bound_value_keeps_its_type_and_fills_each_parameter(tmp_path):
@@ -540,6 +621,15 @@ def test_a_client_that_stops_reading_gives_up_the_turn(tmp_path):
             unread.read_all()
         # the server ends on SIGTERM while a statement runs and no one reads it
         client.do_get(flight.Ticket(many.encode()))
+
+
+def test_a_server_refuses_an_idle_timeout_that_is_not_positive(tmp_path):
+    started = subprocess.run(
+        [str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
+         "--data", str(tmp_path), "--idle-timeout", "0"],
+        capture_output=True, text=True, timeout=60)
+    assert started.returncode != 0
+    assert "--idle-timeout takes a positive number" in started.stderr
 
 
 def test_a_runtime_error_and_two_statements_are_the_clients_errors(tmp_path):

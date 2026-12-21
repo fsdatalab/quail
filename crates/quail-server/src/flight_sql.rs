@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray};
@@ -9,7 +9,9 @@ use arrow_flight::sql::metadata::{SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfo
 use arrow_flight::sql::{
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
     ActionCreatePreparedStatementResult, Any, Command, Nullable, ProstMessageExt, Searchable,
-    SqlInfo, SqlSupportedTransaction, TicketStatementQuery, XdbcDataType,
+    SqlInfo, SqlOuterJoinsSupportLevel, SqlSupportedGroupBy, SqlSupportedResultSetType,
+    SqlSupportedSubqueries, SqlSupportedTransaction, SqlSupportedUnions,
+    SqlTransactionIsolationLevel, SupportedSqlGrammar, TicketStatementQuery, XdbcDataType,
 };
 use arrow_flight::{IpcMessage, SchemaAsIpc};
 use datafusion::common::{DataFusionError, Result, TableReference, plan_datafusion_err};
@@ -17,7 +19,7 @@ use datafusion::logical_expr::TableType;
 use prost::Message;
 use quail::Session;
 
-use crate::statement::Statement;
+use crate::statement::{Statement, plain_schema};
 use crate::uploads::id_column;
 
 pub(crate) const DIALECT_HEADER: &str = "x-quail-dialect";
@@ -180,6 +182,145 @@ fn server_info() -> Result<arrow_flight::sql::metadata::SqlInfoData> {
     );
     infos.append(SqlInfo::FlightSqlServerCancel, true);
     infos.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
+    for (info, text) in [
+        (SqlInfo::SqlSearchStringEscape, "\\"),
+        (SqlInfo::SqlExtraNameCharacters, ""),
+        (SqlInfo::SqlSchemaTerm, "schema"),
+        (SqlInfo::SqlProcedureTerm, "procedure"),
+        (SqlInfo::SqlCatalogTerm, "catalog"),
+    ] {
+        infos.append(info, text);
+    }
+    for (info, names) in [
+        (SqlInfo::SqlKeywords, ""),
+        (
+            SqlInfo::SqlNumericFunctions,
+            "abs acos asin atan atan2 ceil cos cot degrees exp floor ln log log10 pi power radians round sin sqrt tan trunc",
+        ),
+        (
+            SqlInfo::SqlStringFunctions,
+            "ascii btrim char_length concat left length lower lpad ltrim repeat replace right rpad rtrim strpos substr translate upper",
+        ),
+        (SqlInfo::SqlSystemFunctions, ""),
+        (
+            SqlInfo::SqlDatetimeFunctions,
+            "current_date current_time date_bin date_part date_trunc from_unixtime now to_timestamp",
+        ),
+    ] {
+        let names: Vec<String> = names.split_whitespace().map(str::to_string).collect();
+        infos.append(info, names);
+    }
+    for (info, supported) in [
+        (SqlInfo::SqlSupportsColumnAliasing, true),
+        (SqlInfo::SqlNullPlusNullIsNull, true),
+        (SqlInfo::SqlSupportsTableCorrelationNames, true),
+        (SqlInfo::SqlSupportsDifferentTableCorrelationNames, false),
+        (SqlInfo::SqlSupportsExpressionsInOrderBy, true),
+        (SqlInfo::SqlSupportsOrderByUnrelated, true),
+        (SqlInfo::SqlSupportsLikeEscapeClause, true),
+        (SqlInfo::SqlSupportsNonNullableColumns, true),
+        (SqlInfo::SqlSupportsIntegrityEnhancementFacility, false),
+        (SqlInfo::SqlCatalogAtStart, true),
+        (SqlInfo::SqlSelectForUpdateSupported, false),
+        (SqlInfo::SqlStoredProceduresSupported, false),
+        (SqlInfo::SqlCorrelatedSubqueriesSupported, true),
+        (SqlInfo::SqlMaxRowSizeIncludesBlobs, false),
+        (SqlInfo::SqlTransactionsSupported, false),
+        (SqlInfo::SqlDataDefinitionCausesTransactionCommit, false),
+        (SqlInfo::SqlDataDefinitionsInTransactionsIgnored, false),
+        (SqlInfo::SqlBatchUpdatesSupported, true),
+        (SqlInfo::SqlSavepointsSupported, false),
+        (SqlInfo::SqlNamedParametersSupported, false),
+        (SqlInfo::SqlLocatorsUpdateCopy, false),
+        (SqlInfo::SqlStoredFunctionsUsingCallSyntaxSupported, false),
+    ] {
+        infos.append(info, supported);
+    }
+    let bits = |options: &[i32]| options.iter().fold(0, |bits, option| bits | 1 << option);
+    for (info, options) in [
+        (
+            SqlInfo::SqlSupportedGroupBy,
+            bits(&[
+                SqlSupportedGroupBy::SqlGroupByUnrelated as i32,
+                SqlSupportedGroupBy::SqlGroupByBeyondSelect as i32,
+            ]),
+        ),
+        (
+            SqlInfo::SqlSupportedGrammar,
+            bits(&[
+                SupportedSqlGrammar::SqlMinimumGrammar as i32,
+                SupportedSqlGrammar::SqlCoreGrammar as i32,
+            ]),
+        ),
+        (SqlInfo::SqlAnsi92SupportedLevel, 0),
+        (
+            SqlInfo::SqlOuterJoinsSupportLevel,
+            bits(&[
+                SqlOuterJoinsSupportLevel::SqlLimitedOuterJoins as i32,
+                SqlOuterJoinsSupportLevel::SqlFullOuterJoins as i32,
+            ]),
+        ),
+        (SqlInfo::SqlSchemasSupportedActions, 0),
+        (SqlInfo::SqlCatalogsSupportedActions, 0),
+        (SqlInfo::SqlSupportedPositionedCommands, 0),
+        (
+            SqlInfo::SqlSupportedSubqueries,
+            bits(&[
+                SqlSupportedSubqueries::SqlSubqueriesInComparisons as i32,
+                SqlSupportedSubqueries::SqlSubqueriesInExists as i32,
+                SqlSupportedSubqueries::SqlSubqueriesInIns as i32,
+            ]),
+        ),
+        (
+            SqlInfo::SqlSupportedUnions,
+            bits(&[
+                SqlSupportedUnions::SqlUnion as i32,
+                SqlSupportedUnions::SqlUnionAll as i32,
+            ]),
+        ),
+        (
+            SqlInfo::SqlSupportedResultSetTypes,
+            bits(&[SqlSupportedResultSetType::SqlResultSetTypeForwardOnly as i32]),
+        ),
+        (
+            SqlInfo::SqlSupportedTransactionsIsolationLevels,
+            bits(&[SqlTransactionIsolationLevel::SqlTransactionNone as i32]),
+        ),
+    ] {
+        infos.append(info, options);
+    }
+    infos.append(
+        SqlInfo::SqlDefaultTransactionIsolation,
+        SqlTransactionIsolationLevel::SqlTransactionNone as i64,
+    );
+    for info in [
+        SqlInfo::SqlMaxBinaryLiteralLength,
+        SqlInfo::SqlMaxCharLiteralLength,
+        SqlInfo::SqlMaxColumnNameLength,
+        SqlInfo::SqlMaxColumnsInGroupBy,
+        SqlInfo::SqlMaxColumnsInIndex,
+        SqlInfo::SqlMaxColumnsInOrderBy,
+        SqlInfo::SqlMaxColumnsInSelect,
+        SqlInfo::SqlMaxColumnsInTable,
+        SqlInfo::SqlMaxConnections,
+        SqlInfo::SqlMaxCursorNameLength,
+        SqlInfo::SqlMaxIndexLength,
+        SqlInfo::SqlDbSchemaNameLength,
+        SqlInfo::SqlMaxProcedureNameLength,
+        SqlInfo::SqlMaxCatalogNameLength,
+        SqlInfo::SqlMaxRowSize,
+        SqlInfo::SqlMaxStatementLength,
+        SqlInfo::SqlMaxStatements,
+        SqlInfo::SqlMaxTableNameLength,
+        SqlInfo::SqlMaxTablesInSelect,
+        SqlInfo::SqlMaxUsernameLength,
+    ] {
+        infos.append(info, 0_i64);
+    }
+    infos.append(
+        SqlInfo::SqlSupportsConvert,
+        BTreeMap::<i32, Vec<i32>>::new(),
+    );
     infos.build().map_err(external)
 }
 
@@ -248,7 +389,7 @@ pub(crate) fn metadata(session: &Session, command: Command) -> Result<Option<Rec
                 }
                 let columns = match with_columns {
                     true => match session.table(table) {
-                        Ok(Some(held)) => held.schema(),
+                        Ok(Some(held)) => plain_schema(&held.schema(), false),
                         _ => continue,
                     },
                     false => Arc::clone(&empty),

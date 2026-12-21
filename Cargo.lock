@@ -4853,6 +4853,7 @@ dependencies = [
  "base64 0.22.1",
  "datafusion",
  "futures",
+ "getrandom 0.3.4",
  "prost",
  "quail-database",
  "quail-engine",

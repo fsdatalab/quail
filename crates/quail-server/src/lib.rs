@@ -117,7 +117,7 @@ impl QuailService {
         })
     }
 
-    fn cancel(&self, info: Option<FlightInfo>) -> CancelStatus {
+    fn cancel(&self, info: Option<FlightInfo>) -> Result<CancelStatus, Status> {
         let ticket = info
             .and_then(|info| info.endpoint.into_iter().next())
             .and_then(|endpoint| endpoint.ticket);
@@ -125,7 +125,7 @@ impl QuailService {
             Some(Command::TicketStatementQuery(ticket)) => {
                 self.runs.cancel(&ticket.statement_handle)
             }
-            _ => CancelStatus::NotCancellable,
+            _ => Ok(CancelStatus::NotCancellable),
         }
     }
 }
@@ -375,7 +375,7 @@ impl FlightService for QuailService {
             }
             "CancelFlightInfo" => {
                 let asked = CancelFlightInfoRequest::decode(&*action.body).map_err(invalid)?;
-                let found = CancelFlightInfoResult::new(self.cancel(asked.info));
+                let found = CancelFlightInfoResult::new(self.cancel(asked.info)?);
                 Some(Some(found.encode_to_vec()))
             }
             "CancelQuery" => {
@@ -387,7 +387,7 @@ impl FlightService for QuailService {
                     })?;
                 let info = FlightInfo::decode(&*asked.info).map_err(invalid)?;
                 let found = ActionCancelQueryResult {
-                    result: self.cancel(Some(info)) as i32,
+                    result: self.cancel(Some(info))? as i32,
                 };
                 Some(Some(found.as_any().encode_to_vec()))
             }
@@ -642,6 +642,9 @@ pub fn run(
         Some(seconds) => seconds.parse()?,
         None => IDLE_SECONDS,
     };
+    if idle.is_nan() || idle <= 0.0 {
+        return Err("--idle-timeout takes a positive number of seconds".into());
+    }
     let idle = Duration::try_from_secs_f64(idle)?;
     if !options.is_empty() {
         return Err(USAGE.into());

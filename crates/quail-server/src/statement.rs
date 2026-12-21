@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
-use datafusion::common::{Result, ScalarValue};
+use datafusion::common::{Result, ScalarValue, plan_err};
 use quail::Session;
 
 pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
@@ -18,8 +18,10 @@ fn plain(kind: &DataType) -> DataType {
     match kind {
         DataType::Utf8View => DataType::Utf8,
         DataType::BinaryView => DataType::Binary,
-        DataType::List(field) => DataType::List(plain_field(field)),
-        DataType::LargeList(field) => DataType::LargeList(plain_field(field)),
+        DataType::Dictionary(_, values) => plain(values),
+        DataType::List(field) | DataType::LargeList(field) => DataType::List(plain_field(field)),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(plain_field(field), *size),
+        DataType::Map(field, sorted) => DataType::Map(plain_field(field), *sorted),
         DataType::Struct(fields) => DataType::Struct(fields.iter().map(plain_field).collect()),
         kind => kind.clone(),
     }
@@ -27,11 +29,19 @@ fn plain(kind: &DataType) -> DataType {
 
 fn plain_field(field: &FieldRef) -> FieldRef {
     let kind = plain(field.data_type());
-    Arc::new(field.as_ref().clone().with_data_type(kind))
+    Arc::new(match kind {
+        DataType::Union(..) => Field::new(field.name(), kind, false),
+        kind => field.as_ref().clone().with_data_type(kind),
+    })
 }
 
-fn plain_schema(schema: &Schema) -> SchemaRef {
-    let fields: Vec<FieldRef> = schema.fields().iter().map(plain_field).collect();
+pub(crate) fn plain_schema(schema: &Schema, nullable: bool) -> SchemaRef {
+    let fields: Vec<FieldRef> = (schema.fields().iter())
+        .map(|field| {
+            let nullable = nullable || field.is_nullable();
+            plain_field(&Arc::new(field.as_ref().clone().with_nullable(nullable)))
+        })
+        .collect();
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
@@ -100,9 +110,31 @@ impl Statement {
         self.values().next().unwrap_or_else(|| Ok(Vec::new()))
     }
 
+    fn sent_schema(&self, schema: &Schema) -> SchemaRef {
+        let batches = self.parameters.iter().flat_map(|(_, batches)| batches);
+        plain_schema(
+            schema,
+            batches.map(RecordBatch::num_rows).sum::<usize>() > 1,
+        )
+    }
+
     pub(crate) fn schema(&self, session: &Session) -> Result<Option<SchemaRef>> {
         let schema = session.schema(&self.sql, self.dialect.as_deref(), &self.first_values()?)?;
-        Ok(schema.map(|schema| plain_schema(&schema)))
+        Ok(schema.map(|schema| self.sent_schema(&schema)))
+    }
+
+    pub(crate) fn check_bound(&self, session: &Session) -> Result<()> {
+        if self.parameters.is_some() || !self.sql.contains(['?', '$']) {
+            return Ok(());
+        }
+        let sql = session.number_parameters(&self.sql, self.dialect.as_deref())?;
+        let wanted = session
+            .parameter_types(&sql, self.dialect.as_deref())?
+            .len();
+        if wanted > 0 {
+            return plan_err!("the statement takes {wanted} parameters, and none is bound");
+        }
+        Ok(())
     }
 
     pub(crate) fn rows(self, session: Arc<Session>) -> Result<(SchemaRef, Batches)> {
@@ -113,7 +145,7 @@ impl Statement {
             return Ok((schema, Box::new(std::iter::empty())));
         };
         let first = session.sql_stream(&self.sql, self.dialect.as_deref(), &first?)?;
-        let schema = plain_schema(&first.schema());
+        let schema = self.sent_schema(&first.schema());
         let rest = values.flat_map(move |values| -> Batches {
             let rows = values
                 .and_then(|values| session.sql_stream(&self.sql, self.dialect.as_deref(), &values));

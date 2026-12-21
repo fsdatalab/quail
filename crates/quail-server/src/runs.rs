@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-use std::hash::{BuildHasher, Hasher};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -40,25 +39,43 @@ enum Held {
     Cancelled,
 }
 
+type Key = [u8; 16];
+
 #[derive(Default)]
 struct State {
     num_held: u64,
-    statements: BTreeMap<u64, Statement>,
-    results: BTreeMap<u64, Held>,
-    running: Option<(Option<u64>, Arc<Mutex<Stage>>)>,
+    statements: HashMap<Key, (u64, Statement)>,
+    results: HashMap<Key, (u64, Held)>,
+    reading: Vec<Key>,
+    running: Option<(Option<Key>, Arc<Mutex<Stage>>)>,
 }
 
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn hold<T>(num_held: &mut u64, held: &mut BTreeMap<u64, T>, value: T) -> u64 {
+fn hold<T>(
+    num_held: &mut u64,
+    held: &mut HashMap<Key, (u64, T)>,
+    value: T,
+    in_use: &[Key],
+) -> Vec<u8> {
+    let mut key = Key::default();
+    getrandom::fill(&mut key).expect("random bytes from the operating system");
     *num_held += 1;
-    held.insert(*num_held, value);
+    held.insert(key, (*num_held, value));
     if held.len() > MAX_HELD {
-        held.pop_first();
+        let unused = held.iter().filter(|(key, _)| !in_use.contains(key));
+        let oldest = unused.min_by_key(|(_, (number, _))| *number);
+        if let Some(oldest) = oldest.map(|(key, _)| *key) {
+            held.remove(&oldest);
+        }
     }
-    *num_held
+    key.to_vec()
+}
+
+fn unknown_ticket() -> Status {
+    Status::not_found("the ticket names no statement the server holds")
 }
 
 fn stop(session: &Session, stage: &Mutex<Stage>, stop: Stop) -> bool {
@@ -83,6 +100,20 @@ struct Reading {
 impl Drop for Reading {
     fn drop(&mut self) {
         stop(&self.session, &self.stage, Stop::Cancelled);
+    }
+}
+
+struct Reader {
+    state: Arc<Mutex<State>>,
+    key: Key,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let reading = &mut locked(&self.state).reading;
+        if let Some(index) = reading.iter().position(|key| *key == self.key) {
+            reading.swap_remove(index);
+        }
     }
 }
 
@@ -115,7 +146,7 @@ impl Drop for Turn {
             *stage = Stage::Ended;
         }
         let mut state = locked(&self.state);
-        let ours = |(_, stage): &(Option<u64>, Arc<Mutex<Stage>>)| Arc::ptr_eq(stage, &self.stage);
+        let ours = |(_, stage): &(Option<Key>, Arc<Mutex<Stage>>)| Arc::ptr_eq(stage, &self.stage);
         if state.running.as_ref().is_some_and(ours) {
             state.running = None;
         }
@@ -151,7 +182,6 @@ pub(crate) struct Runs {
     session: Arc<Session>,
     queue: Arc<Queue>,
     state: Arc<Mutex<State>>,
-    salt: u64,
     idle: Duration,
 }
 
@@ -161,19 +191,8 @@ impl Runs {
             session,
             queue,
             state: Arc::default(),
-            salt: std::hash::RandomState::new().build_hasher().finish(),
             idle,
         }
-    }
-
-    fn handle(&self, id: u64) -> Vec<u8> {
-        [self.salt.to_be_bytes(), id.to_be_bytes()].concat()
-    }
-
-    fn id(&self, handle: &[u8]) -> Option<u64> {
-        let (salt, id) = handle.split_first_chunk::<8>()?;
-        let id = <[u8; 8]>::try_from(id).ok()?;
-        (*salt == self.salt.to_be_bytes()).then(|| u64::from_be_bytes(id))
     }
 
     pub(crate) fn prepare(&self, statement: Statement) -> Vec<u8> {
@@ -183,12 +202,12 @@ impl Runs {
             statements,
             ..
         } = &mut *state;
-        self.handle(hold(num_held, statements, statement))
+        hold(num_held, statements, statement, &[])
     }
 
     pub(crate) fn prepared(&self, handle: &[u8]) -> Result<Statement, Status> {
-        let held = self.id(handle);
-        let held = held.and_then(|id| locked(&self.state).statements.get(&id).cloned());
+        let held = locked(&self.state).statements.get(handle).cloned();
+        let held = held.map(|(_, statement)| statement);
         held.ok_or_else(|| Status::not_found("the handle names no prepared statement"))
     }
 
@@ -198,23 +217,20 @@ impl Runs {
         parameters: Option<(SchemaRef, Vec<RecordBatch>)>,
     ) -> Result<(), Status> {
         let bound = self.prepared(handle)?.bound(parameters);
-        let id = self.id(handle).expect("the handle of a prepared statement");
-        if let Some(held) = locked(&self.state).statements.get_mut(&id) {
+        if let Some((_, held)) = locked(&self.state).statements.get_mut(handle) {
             *held = bound;
         }
         Ok(())
     }
 
     pub(crate) fn close(&self, handle: &[u8]) {
-        if let Some(id) = self.id(handle) {
-            locked(&self.state).statements.remove(&id);
-        }
+        locked(&self.state).statements.remove(handle);
     }
 
     fn running(
         &self,
         state: &mut State,
-        id: Option<u64>,
+        id: Option<Key>,
         turn: tokio::sync::OwnedMutexGuard<()>,
     ) -> (Turn, Reading) {
         let stage = Arc::new(Mutex::new(Stage::Running));
@@ -249,10 +265,16 @@ impl Runs {
 
     pub(crate) async fn open(&self, statement: Statement) -> Result<(SchemaRef, Vec<u8>), Status> {
         let (session, planned) = (Arc::clone(&self.session), statement.clone());
-        let schema = tokio::task::spawn_blocking(move || planned.schema(&session))
-            .await
-            .map_err(|error| Status::internal(error.to_string()))?
-            .map_err(crate::query_status)?;
+        let schema = tokio::task::spawn_blocking(move || {
+            let schema = planned.schema(&session)?;
+            if schema.is_some() {
+                planned.check_bound(&session)?;
+            }
+            Ok(schema)
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map_err(crate::query_status)?;
         let held = match schema {
             Some(_) => Held::Waiting(statement),
             None => {
@@ -262,34 +284,48 @@ impl Runs {
         };
         let mut state = locked(&self.state);
         let State {
-            num_held, results, ..
+            num_held,
+            results,
+            reading,
+            ..
         } = &mut *state;
-        let handle = self.handle(hold(num_held, results, held));
+        let handle = hold(num_held, results, held, reading);
         Ok((schema.unwrap_or_else(|| empty().0), handle))
     }
 
     pub(crate) async fn read(&self, handle: &[u8]) -> Result<(SchemaRef, Rows), Status> {
-        let id = self.id(handle);
-        let waiting = |state: &State| match id.and_then(|id| state.results.get(&id)) {
-            None => Err(Status::not_found(
-                "the ticket names no statement the server holds",
-            )),
-            Some(Held::Cancelled) => Err(Status::cancelled("the query was stopped")),
-            Some(Held::Ran) => Ok(None),
-            Some(Held::Waiting(statement)) => Ok(Some(statement.clone())),
+        let key = Key::try_from(handle).map_err(|_| unknown_ticket())?;
+        let waiting = |state: &State| match state.results.get(&key) {
+            None => Err(unknown_ticket()),
+            Some((_, Held::Cancelled)) => Err(Status::cancelled("the query was stopped")),
+            Some((_, Held::Ran)) => Ok(None),
+            Some((_, Held::Waiting(statement))) => Ok(Some(statement.clone())),
         };
-        if waiting(&locked(&self.state))?.is_none() {
-            return Ok(empty());
-        }
+        let reader = {
+            let mut state = locked(&self.state);
+            if waiting(&state)?.is_none() {
+                return Ok(empty());
+            }
+            state.reading.push(key);
+            Reader {
+                state: Arc::clone(&self.state),
+                key,
+            }
+        };
         let turn = self.queue.turn().await;
         let (statement, running) = {
             let mut state = locked(&self.state);
             let Some(statement) = waiting(&state)? else {
                 return Ok(empty());
             };
-            (statement, self.running(&mut state, id, turn))
+            (statement, self.running(&mut state, Some(key), turn))
         };
-        self.streamed(statement, running).await
+        let (schema, rows) = self.streamed(statement, running).await?;
+        let rows = rows.map(move |batch| {
+            let _reader = &reader;
+            batch
+        });
+        Ok((schema, rows.boxed()))
     }
 
     pub(crate) async fn stream(&self, statement: Statement) -> Result<(SchemaRef, Rows), Status> {
@@ -380,22 +416,21 @@ impl Runs {
         Ok((schema, rows))
     }
 
-    pub(crate) fn cancel(&self, handle: &[u8]) -> CancelStatus {
-        let Some(id) = self.id(handle) else {
-            return CancelStatus::NotCancellable;
-        };
+    pub(crate) fn cancel(&self, handle: &[u8]) -> Result<CancelStatus, Status> {
         let mut state = locked(&self.state);
-        if let Some(held @ Held::Waiting(_)) = state.results.get_mut(&id) {
-            *held = Held::Cancelled;
+        let (_, held) = state.results.get_mut(handle).ok_or_else(unknown_ticket)?;
+        if matches!(held, Held::Ran) {
+            return Ok(CancelStatus::NotCancellable);
         }
-        match &state.running {
-            Some((running, stage))
-                if *running == Some(id) && stop(&self.session, stage, Stop::Cancelled) =>
+        *held = Held::Cancelled;
+        Ok(match &state.running {
+            Some((Some(running), stage))
+                if running.as_slice() == handle && stop(&self.session, stage, Stop::Cancelled) =>
             {
                 CancelStatus::Cancelling
             }
             _ => CancelStatus::Cancelled,
-        }
+        })
     }
 
     pub(crate) fn stop(&self) {
