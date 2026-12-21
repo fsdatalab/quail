@@ -359,6 +359,7 @@ pub struct Workers {
     paths: Vec<PathBuf>,
     processes: Arc<Mutex<Vec<Child>>>,
     interrupted: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
     command: Option<Vec<String>>,
     connections: Vec<Arc<Mutex<Connection>>>,
     num_regions: usize,
@@ -384,6 +385,7 @@ impl Workers {
             paths,
             processes: Arc::new(Mutex::new(Vec::new())),
             interrupted: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicBool::new(false)),
             command: None,
             connections: Vec::new(),
             num_regions: 0,
@@ -453,14 +455,17 @@ impl Workers {
         Interrupter {
             processes: Arc::clone(&self.processes),
             interrupted: Arc::clone(&self.interrupted),
+            busy: Arc::clone(&self.busy),
         }
     }
 
-    pub fn check_interrupted(&self) -> Result<()> {
-        match self.interrupted.load(Ordering::SeqCst) {
-            true => Err(failure("the query was stopped")),
-            false => Ok(()),
+    pub fn enter(&self) -> Result<Busy> {
+        let _processes = self.processes.lock().expect("the processes lock");
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Err(failure("the query was stopped"));
         }
+        self.busy.store(true, Ordering::SeqCst);
+        Ok(Busy(Arc::clone(&self.busy)))
     }
 
     pub fn revive(&mut self) -> Result<()> {
@@ -550,22 +555,32 @@ impl Workers {
     }
 }
 
+#[derive(Debug)]
+pub struct Busy(Arc<AtomicBool>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Interrupter {
     processes: Arc<Mutex<Vec<Child>>>,
     interrupted: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
 }
 
 impl Interrupter {
     pub fn interrupt(&self) {
+        let mut processes = self.processes.lock().expect("the processes lock");
         self.interrupted.store(true, Ordering::SeqCst);
-        for process in self
-            .processes
-            .lock()
-            .expect("the processes lock")
-            .iter_mut()
-        {
+        if !self.busy.load(Ordering::SeqCst) {
+            return;
+        }
+        for process in processes.iter_mut() {
             let _ = process.kill();
+            let _ = process.wait();
         }
     }
 

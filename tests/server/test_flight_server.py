@@ -48,7 +48,7 @@ class _Client(flight.FlightClient):
 
 
 @contextlib.contextmanager
-def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None):
+def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=None):
     """A Flight client of a server on `data` whose workers answer from an oracle.
 
     Args:
@@ -58,7 +58,9 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None):
         chunk_tokens: The workers' forward pass size; the plan's when 0.
         certificate: A folder to write a certificate in; the server then
             serves over TLS, and the client trusts ``cert.pem`` there.
+        idle: Seconds the server waits for a client to read a batch.
     """
+    patience = [] if idle is None else ["--idle-timeout", str(idle)]
     encrypted = []
     if certificate is not None:
         subprocess.run(
@@ -75,7 +77,8 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None):
         port = found.getsockname()[1]
     server = subprocess.Popen(
         [str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
-         "--listen", f"127.0.0.1:{port}", "--data", str(data), *encrypted],
+         "--listen", f"127.0.0.1:{port}", "--data", str(data), *encrypted,
+         *patience],
         env={**os.environ, "QUAIL_WORKER": f"{sys.executable} {WORKER}",
              "QUAIL_ORACLE_DELAY": str(delay),
              "QUAIL_ORACLE_CHUNK_TOKENS": str(chunk_tokens),
@@ -132,10 +135,15 @@ def _field(number: int, value: bytes) -> bytes:
     return varint(number << 3 | 2) + varint(len(value)) + value
 
 
-def _command(name: str, value: bytes = b"") -> flight.FlightDescriptor:
-    """The descriptor of a Flight SQL command, as a driver encodes it."""
+def _message(name: str, value: bytes = b"") -> bytes:
+    """A Flight SQL message, as a driver encodes it."""
     url = f"type.googleapis.com/arrow.flight.protocol.sql.{name}".encode()
-    return flight.FlightDescriptor.for_command(_field(1, url) + _field(2, value))
+    return _field(1, url) + _field(2, value)
+
+
+def _command(name: str, value: bytes = b"") -> flight.FlightDescriptor:
+    """The descriptor of a Flight SQL command."""
+    return flight.FlightDescriptor.for_command(_message(name, value))
 
 
 def _adbc(client, **options):
@@ -384,8 +392,9 @@ def test_a_cancel_action_stops_a_statement_that_runs_and_one_that_waits(tmp_path
         running, waiting = client.get_flight_info(asked), client.get_flight_info(asked)
 
         def read(info):
+            # pyarrow's read_all turns a cancelled call into a KeyboardInterrupt
             ticket = info.endpoints[0].ticket
-            return pool.submit(lambda: client.do_get(ticket).read_all())
+            return pool.submit(lambda: client.do_get(ticket).to_reader().read_all())
 
         def cancel(info) -> bytes:
             answer, = client.do_action(
@@ -401,11 +410,141 @@ def test_a_cancel_action_stops_a_statement_that_runs_and_one_that_waits(tmp_path
         second = read(waiting)
         assert cancel(running) == b"\x08\x02"
         for reading in (first, second):
-            with pytest.raises(pa.ArrowException, match="stopped"):
+            with pytest.raises(pa.ArrowCancelled, match="stopped"):
                 reading.result()
         assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
         # the whole AI query takes 3 seconds of oracle answers
         assert time.monotonic() - began < 1.5
+        # a cancelled ticket stays cancelled, and the statement runs when asked again
+        with pytest.raises(pa.ArrowCancelled, match="stopped"):
+            client.do_get(waiting.endpoints[0].ticket).to_reader().read_all()
+        again = client.get_flight_info(asked).endpoints[0].ticket
+        kept = client.do_get(again).read_all()
+        assert kept.to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+        assert cancel(running) == b"\x08\x01"
+
+
+def test_a_ticket_or_a_handle_the_server_did_not_make_names_no_statement(tmp_path):
+    with serving(tmp_path) as client:
+        forged = _message("TicketStatementQuery", _field(1, b'{"sql": "SELECT 1"}'))
+        with pytest.raises(pa.ArrowKeyError, match="names no statement"):
+            client.do_get(flight.Ticket(forged)).read_all()
+        asked = _command("CommandPreparedStatementQuery", _field(1, b"\x00" * 16))
+        with pytest.raises(pa.ArrowKeyError, match="names no prepared statement"):
+            client.get_flight_info(asked)
+        info = flight.FlightInfo(
+            pa.schema([]), asked, [flight.FlightEndpoint(forged, [])])
+        answer, = client.do_action(
+            flight.Action("CancelFlightInfo", _field(1, info.serialize())))
+        assert answer.body.to_pybytes() == b"\x08\x03"
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+
+
+def test_a_statement_that_changes_rows_runs_once_and_counts_them(tmp_path):
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.execute("CREATE TABLE made (a BIGINT, b TEXT)")
+        cursor.execute("INSERT INTO made VALUES (1, 'x'), (2, 'y')")
+        assert cursor.execute("SELECT count(*) FROM made").fetchall() == [(2,)]
+        # a JDBC driver reads no string view, so the server sends a plain string
+        named = cursor.execute("SELECT b, [b] AS l FROM made").fetch_arrow_table()
+        assert named.schema.types == [pa.string(), pa.list_(pa.string())]
+        cursor.executemany(
+            "INSERT INTO made VALUES (?, ?)", [(3, "z"), (4, "w"), (5, "v")])
+        assert cursor.rowcount == 3
+        # a statement bound to no rows runs no times
+        cursor.executemany("INSERT INTO made VALUES (?, ?)", pa.table({
+            "a": pa.array([], pa.int64()), "b": pa.array([], pa.string())}))
+        assert cursor.execute("SELECT count(*) FROM made").fetchall() == [(5,)]
+        copied = tmp_path / "made.csv"
+        cursor.execute(f"COPY made TO '{copied}'")
+        assert len(copied.read_text().splitlines()) == 6
+        cursor.execute("PREPARE later AS SELECT a FROM made WHERE a > $1 ORDER BY a")
+        assert cursor.execute("EXECUTE later(3)").fetchall() == [(4,), (5,)]
+        # a query bound to many rows returns the rows of each
+        chosen = cursor.execute(
+            "SELECT b FROM made WHERE a = ?", pa.table({"a": [5, 1]}))
+        assert chosen.fetchall() == [("v",), ("x",)]
+
+
+def test_a_bound_value_keeps_its_type_and_fills_each_parameter(tmp_path):
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        assert cursor.execute("SELECT ? = 1 AS same", (1.5,)).fetchall() == [(False,)]
+        long = "SELECT count(*) FROM reviews r WHERE length(r.body) > ?"
+        assert cursor.execute(long, (21.5,)).fetchall() == [(2,)]
+        with pytest.raises(dbapi.ProgrammingError, match="takes 1 parameters, and 2"):
+            cursor.execute("SELECT ? AS a", (1, 2))
+        with pytest.raises(dbapi.ProgrammingError, match=r"both \? and \$n"):
+            cursor.execute("SELECT ? AS a, $1 AS b", (1,))
+        parameters = cursor.adbc_prepare(
+            "SELECT $2 AS b, r.id FROM reviews r WHERE r.id = $1")
+        assert parameters.names == ["$1", "$2"]
+        plan = cursor.execute(
+            "EXPLAIN SELECT r.id FROM reviews r WHERE r.id = ?", ("r3",))
+        assert any("r3" in text for _, text in plan.fetchall())
+        later = QUERY.replace("ORDER", "AND r.id > ? ORDER")
+        analyzed = cursor.execute(f"EXPLAIN ANALYZE {later}", ("r1",)).fetchall()
+        assert [kind for kind, _ in analyzed] == ["Plan with Metrics", "model_region_1"]
+
+
+def test_ingests_at_once_keep_every_row_and_a_replace_hides_no_table(tmp_path):
+    rows = pa.table({"n": list(range(10))})
+    with serving(tmp_path) as client, concurrent.futures.ThreadPoolExecutor(8) as pool:
+        def ingest(mode, times):
+            with _adbc(client) as connection, connection.cursor() as cursor:
+                for _ in range(times):
+                    cursor.adbc_ingest("Many.Rows", rows, mode=mode)
+
+        def count(times) -> set:
+            with _adbc(client) as connection, connection.cursor() as cursor:
+                counted = 'SELECT count(*) FROM "Many.Rows"'
+                return {cursor.execute(counted).fetchall()[0][0] for _ in range(times)}
+
+        ingest("create", 1)
+        for appended in [pool.submit(ingest, "append", 10) for _ in range(6)]:
+            appended.result()
+        assert count(1) == {610}
+        replacing = [pool.submit(ingest, "replace", 40) for _ in range(2)]
+        assert pool.submit(count, 200).result() <= {10, 610}
+        for replaced in replacing:
+            replaced.result()
+        assert count(1) == {10}
+
+
+def test_a_stop_with_no_ai_call_keeps_the_workers_for_the_next_ai_query(tmp_path):
+    slow = _command("CommandStatementQuery", _field(
+        1, b"CREATE TABLE big AS SELECT count(*) "
+           b"FROM generate_series(1, 100000000000)"))
+    with serving(tmp_path) as client:
+        assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
+        for _ in range(5):
+            with pytest.raises(
+                    (flight.FlightTimedOutError, flight.FlightCancelledError)):
+                client.get_flight_info(slow, flight.FlightCallOptions(timeout=0.2))
+            assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
+
+
+def test_a_client_that_stops_reading_gives_up_the_turn(tmp_path):
+    many = "SELECT value, repeat('x', 1000) AS pad FROM generate_series(1, 2000000)"
+    with serving(tmp_path, idle=1) as client:
+        unread = client.do_get(flight.Ticket(many.encode()))
+        began = time.monotonic()
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+        assert time.monotonic() - began < 10
+        with pytest.raises(flight.FlightTimedOutError, match="no client read"):
+            unread.read_all()
+        # the server ends on SIGTERM while a statement runs and no one reads it
+        client.do_get(flight.Ticket(many.encode()))
+
+
+def test_a_runtime_error_and_two_statements_are_the_clients_errors(tmp_path):
+    with serving(tmp_path, token="secret") as client:
+        lower = flight.FlightCallOptions(headers=[(b"authorization", b"bearer secret")])
+        with pytest.raises(pa.ArrowInvalid, match="(?i)cast"):
+            client.do_get(flight.Ticket(b"SELECT CAST('x' AS INT)"), lower).read_all()
+        with pytest.raises(pa.ArrowInvalid, match="one statement"):
+            client.do_get(flight.Ticket(b"SELECT 1; SELECT 2"), lower).read_all()
 
 
 def test_a_client_that_leaves_during_a_statement_without_rows_stops_it(tmp_path):

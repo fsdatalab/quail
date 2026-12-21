@@ -1,141 +1,158 @@
 mod flight_sql;
 pub mod queue;
 mod runs;
+mod statement;
+mod uploads;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use arrow::array::RecordBatch;
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::FlightService;
-use arrow_flight::sql::{ActionCancelQueryRequest, ActionCancelQueryResult, Any, ProstMessageExt};
+use arrow_flight::sql::{
+    ActionCancelQueryRequest, ActionCancelQueryResult, Any, Command, CommandStatementIngest,
+    DoPutPreparedStatementResult, DoPutUpdateResult, ProstMessageExt,
+};
 use arrow_flight::{
     Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, Criteria,
     Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest,
     HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
 use base64::Engine;
+use datafusion::arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
 use quail::Session;
 
-use crate::runs::{Rows, Runs, produced};
+use crate::runs::{Rows, Runs};
+use crate::statement::Statement;
+use crate::uploads::Uploads;
 use tonic::{Request, Response, Status, Streaming};
 
 pub struct QuailService {
     session: Arc<Session>,
     queue: Arc<queue::Queue>,
-    num_uploads: AtomicUsize,
-    num_statements: AtomicUsize,
-    runs: Runs,
+    runs: Arc<Runs>,
+    uploads: Arc<Uploads>,
+}
+
+enum Put {
+    Table(String, Option<String>),
+    Ingest(CommandStatementIngest),
+    Update(Statement),
+    Bind(Vec<u8>),
+}
+
+fn lacks() -> Status {
+    Status::unimplemented("the server lacks the Flight SQL command")
+}
+
+async fn blocking<T: Send + 'static>(
+    session: &Arc<Session>,
+    call: impl FnOnce(&Session) -> datafusion::common::Result<T> + Send + 'static,
+) -> Result<T, Status> {
+    let session = Arc::clone(session);
+    tokio::task::spawn_blocking(move || call(&session))
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map_err(query_status)
 }
 
 impl QuailService {
-    pub fn new(session: Arc<Session>, queue: Arc<queue::Queue>) -> Self {
+    pub fn new(session: Arc<Session>, queue: Arc<queue::Queue>, idle: Duration) -> Self {
+        let runs = Runs::new(Arc::clone(&session), Arc::clone(&queue), idle);
         QuailService {
-            runs: Runs::new(Arc::clone(&session), Arc::clone(&queue)),
+            runs: Arc::new(runs),
             session,
             queue,
-            num_uploads: AtomicUsize::new(0),
-            num_statements: AtomicUsize::new(0),
+            uploads: Arc::default(),
         }
     }
 
-    async fn blocking<T: Send + 'static>(
-        &self,
-        call: impl FnOnce(&Session) -> datafusion::common::Result<T> + Send + 'static,
-    ) -> Result<T, Status> {
-        let session = Arc::clone(&self.session);
-        tokio::task::spawn_blocking(move || call(&session))
-            .await
-            .map_err(|error| Status::internal(error.to_string()))?
-            .map_err(query_status)
+    fn statement(&self, command: &Command, dialect: String) -> Result<Option<Statement>, Status> {
+        Ok(match command {
+            Command::CommandStatementQuery(asked) => {
+                Some(Statement::new(asked.query.clone(), Some(dialect)))
+            }
+            Command::CommandPreparedStatementQuery(asked) => {
+                Some(self.runs.prepared(&asked.prepared_statement_handle)?)
+            }
+            _ => None,
+        })
     }
-}
 
-impl QuailService {
-    async fn planned(
-        &self,
-        request: Request<FlightDescriptor>,
-    ) -> Result<(arrow::datatypes::SchemaRef, Vec<u8>, FlightDescriptor), Status> {
-        let dialect = dialect(&request);
-        let descriptor = request.into_inner();
-        let asked = descriptor.cmd.clone();
-        let (schema, ticket) = self
-            .blocking(move |session| flight_sql::planned(session, &asked, &dialect))
-            .await?
-            .ok_or_else(|| Status::unimplemented("the server lacks the Flight SQL command"))?;
-        Ok((schema, ticket, descriptor))
+    async fn put(&self, descriptor: &FlightDescriptor, dialect: String) -> Result<Put, Status> {
+        Ok(match flight_sql::command(&descriptor.cmd) {
+            None => {
+                let [name, id_column @ ..] = descriptor.path.as_slice() else {
+                    return Err(Status::invalid_argument(
+                        "an upload's descriptor path names its table",
+                    ));
+                };
+                Put::Table(name.clone(), id_column.first().cloned())
+            }
+            Some(Command::CommandStatementIngest(asked)) => {
+                let checked = asked.clone();
+                let check = move |session: &Session| Uploads::check(session, &checked);
+                blocking(&self.session, check).await?;
+                Put::Ingest(asked)
+            }
+            Some(Command::CommandStatementUpdate(asked)) => {
+                Put::Update(Statement::new(asked.query, Some(dialect)))
+            }
+            Some(Command::CommandPreparedStatementUpdate(asked)) => {
+                Put::Update(self.runs.prepared(&asked.prepared_statement_handle)?)
+            }
+            Some(Command::CommandPreparedStatementQuery(asked)) => {
+                self.runs.prepared(&asked.prepared_statement_handle)?;
+                Put::Bind(asked.prepared_statement_handle.to_vec())
+            }
+            Some(_) => return Err(Status::unimplemented("Quail Server takes no such upload")),
+        })
     }
 
     fn cancel(&self, info: Option<FlightInfo>) -> CancelStatus {
-        let asked = info
+        let ticket = info
             .and_then(|info| info.endpoint.into_iter().next())
             .and_then(|endpoint| endpoint.ticket);
-        match asked {
-            Some(asked) => self.runs.cancel(&asked.ticket),
-            None => CancelStatus::NotCancellable,
-        }
-    }
-
-    async fn streamed_submission(
-        &self,
-        id: String,
-    ) -> Result<(arrow::datatypes::SchemaRef, Rows), Status> {
-        if self.queue.status(&id).is_none() {
-            return Err(Status::not_found(format!("no submission {id}")));
-        }
-        let queue = Arc::clone(&self.queue);
-        let asked = id.clone();
-        let schema = tokio::task::spawn_blocking(move || {
-            loop {
-                if let (Some(schema), _, _) = queue.rows_after(&asked, 0, STREAM_WAIT)? {
-                    return Ok::<_, String>(schema);
-                }
+        match ticket.and_then(|ticket| flight_sql::command(&ticket.ticket)) {
+            Some(Command::TicketStatementQuery(ticket)) => {
+                self.runs.cancel(&ticket.statement_handle)
             }
-        })
-        .await
-        .map_err(|error| Status::internal(error.to_string()))?
-        .map_err(Status::aborted)?;
-        let queue = Arc::clone(&self.queue);
-        let rows = produced(move |send| {
-            let mut sent = 0;
-            loop {
-                let (batches, done) = match queue.rows_after(&id, sent, STREAM_WAIT) {
-                    Ok((_, batches, done)) => (batches, done),
-                    Err(error) => {
-                        send(Err(FlightError::ExternalError(error.into())));
-                        return;
-                    }
-                };
-                for batch in batches {
-                    sent += batch.num_rows();
-                    if !send(Ok(batch)) {
-                        return;
-                    }
-                }
-                if done {
-                    return;
-                }
-            }
-        });
-        Ok((schema, rows))
+            _ => CancelStatus::NotCancellable,
+        }
     }
 }
 
-const STREAM_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-
 pub(crate) fn query_status(error: DataFusionError) -> Status {
+    let text = error.to_string();
     match error.find_root() {
         DataFusionError::Plan(_)
         | DataFusionError::SQL(_, _)
-        | DataFusionError::SchemaError(_, _) => Status::invalid_argument(error.to_string()),
-        DataFusionError::NotImplemented(_) => Status::unimplemented(error.to_string()),
-        _ => Status::internal(error.to_string()),
+        | DataFusionError::SchemaError(_, _)
+        | DataFusionError::Configuration(_) => Status::invalid_argument(text),
+        DataFusionError::ArrowError(error, _)
+            if matches!(
+                **error,
+                ArrowError::CastError(_)
+                    | ArrowError::ParseError(_)
+                    | ArrowError::ComputeError(_)
+                    | ArrowError::InvalidArgumentError(_)
+                    | ArrowError::ArithmeticOverflow(_)
+                    | ArrowError::DivideByZero
+            ) =>
+        {
+            Status::invalid_argument(text)
+        }
+        DataFusionError::NotImplemented(_) => Status::unimplemented(text),
+        DataFusionError::ResourcesExhausted(_) => Status::resource_exhausted(text),
+        _ => Status::internal(text),
     }
 }
 
@@ -151,11 +168,15 @@ pub fn check_token<T>(token: Option<&str>, request: Request<T>) -> Result<Reques
 
 fn sent_token<T>(request: &Request<T>) -> Option<String> {
     let sent = request.metadata().get("authorization")?.to_str().ok()?;
-    if let Some(token) = sent.strip_prefix("Bearer ") {
-        return Some(token.to_string());
+    let (scheme, sent) = sent.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return Some(sent.to_string());
+    }
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
     }
     let pair = base64::engine::general_purpose::STANDARD
-        .decode(sent.strip_prefix("Basic ")?)
+        .decode(sent)
         .ok()?;
     let (_, password) = std::str::from_utf8(&pair).ok()?.split_once(':')?;
     Some(password.to_string())
@@ -214,6 +235,13 @@ fn asked_query(body: &str) -> Result<(String, Option<String>), Status> {
     Ok((sql.to_string(), dialect))
 }
 
+fn encoded(schema: SchemaRef, batches: Rows) -> BoxStream<'static, Result<FlightData, Status>> {
+    let rows = FlightDataEncoderBuilder::new()
+        .with_schema(schema)
+        .build(batches);
+    rows.map_err(Status::from).boxed()
+}
+
 #[tonic::async_trait]
 impl FlightService for QuailService {
     type HandshakeStream = BoxStream<'static, Result<HandshakeResponse, Status>>;
@@ -229,58 +257,37 @@ impl FlightService for QuailService {
         request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
         let asked = request.into_inner().ticket;
-        if let Some(command) = flight_sql::command(&asked) {
-            let batch = self
-                .blocking(move |session| flight_sql::metadata(session, command))
-                .await?
-                .ok_or_else(|| Status::unimplemented("the server lacks the Flight SQL command"))?;
-            let rows = FlightDataEncoderBuilder::new()
-                .with_schema(batch.schema())
-                .build(stream::once(async { Ok(batch) }))
-                .map_err(Status::from);
-            return Ok(Response::new(rows.boxed()));
-        }
-        let query = text(&asked, "the ticket")?;
-        let ticket = serde_json::from_str::<serde_json::Value>(&query).unwrap_or_default();
-        let submitted = ticket["query_id"].as_str().map(|id| {
-            let streams = ticket["stream"].as_bool() == Some(true);
-            (id.to_string(), ticket["table"].as_u64(), streams)
-        });
-        let statement = ticket["sql"].is_string().then(|| asked.to_vec());
-        if ticket["ran"].as_bool() == Some(true) {
-            let rows = FlightDataEncoderBuilder::new()
-                .with_schema(Arc::new(arrow::datatypes::Schema::empty()))
-                .build(stream::empty())
-                .map_err(Status::from);
-            return Ok(Response::new(rows.boxed()));
-        }
-        let (schema, batches) = match submitted {
-            Some((id, _, true)) => self.streamed_submission(id).await?,
-            Some((id, None, false)) => {
-                let (schema, batches) = self.queue.rows(&id).map_err(Status::not_found)?;
-                (schema, stream::iter(batches.into_iter().map(Ok)).boxed())
+        let (schema, batches) = match flight_sql::command(&asked) {
+            Some(Command::TicketStatementQuery(ticket)) => {
+                self.runs.read(&ticket.statement_handle).await?
             }
-            Some((id, Some(index), false)) => {
-                let (schema, batches) = (self.queue)
-                    .table(&id, index as usize)
-                    .map_err(Status::not_found)?;
-                (schema, stream::iter(batches.into_iter().map(Ok)).boxed())
+            Some(command) => {
+                let metadata = move |session: &Session| flight_sql::metadata(session, command);
+                let batch = blocking(&self.session, metadata).await?;
+                let batch = batch.ok_or_else(lacks)?;
+                (batch.schema(), stream::once(async { Ok(batch) }).boxed())
             }
             None => {
-                let ticket = asked.to_vec();
-                self.runs
-                    .read(ticket, move |session| match &statement {
-                        Some(statement) => flight_sql::rows(session, statement),
-                        None => session.sql_stream(&query, None, &[]),
-                    })
-                    .await?
+                let query = text(&asked, "the ticket")?;
+                let ticket = serde_json::from_str::<serde_json::Value>(&query).unwrap_or_default();
+                let streams = ticket["stream"].as_bool() == Some(true);
+                match (ticket["query_id"].as_str(), ticket["table"].as_u64()) {
+                    (Some(id), _) if streams => self.runs.submission(id.to_string()).await?,
+                    (Some(id), None) => {
+                        let (schema, batches) = self.queue.rows(id).map_err(Status::not_found)?;
+                        (schema, stream::iter(batches.into_iter().map(Ok)).boxed())
+                    }
+                    (Some(id), Some(index)) => {
+                        let (schema, batches) = (self.queue)
+                            .table(id, index as usize)
+                            .map_err(Status::not_found)?;
+                        (schema, stream::iter(batches.into_iter().map(Ok)).boxed())
+                    }
+                    (None, _) => self.runs.stream(Statement::new(query, None)).await?,
+                }
             }
         };
-        let rows = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .build(batches)
-            .map_err(Status::from);
-        Ok(Response::new(rows.boxed()))
+        Ok(Response::new(encoded(schema, batches)))
     }
 
     async fn do_put(
@@ -294,6 +301,7 @@ impl FlightService for QuailService {
             .await?
             .ok_or_else(|| Status::invalid_argument("the upload is empty"))?;
         let descriptor = first.flight_descriptor.clone().unwrap_or_default();
+        let put = self.put(&descriptor, dialect).await?;
         let first = (!first.data_header.is_empty()).then_some(Ok(first));
         let messages = stream::iter(first)
             .chain(uploaded.map_err(FlightError::from))
@@ -304,48 +312,35 @@ impl FlightService for QuailService {
             batches.push(batch);
         }
         let uploaded = decoded.schema().cloned().map(|schema| (schema, batches));
-        let identity = format!(
-            "upload:{}",
-            self.num_uploads.fetch_add(1, Ordering::Relaxed)
-        );
-        let app_metadata = match flight_sql::command(&descriptor.cmd) {
-            Some(command) => {
-                let runs = flight_sql::runs_a_query(&command);
-                let put = move |session: &Session| {
-                    flight_sql::put(session, command, &dialect, uploaded, &identity)
-                };
-                match runs {
-                    true => self.runs.alone(put).await?,
-                    false => self.blocking(put).await?,
-                }
-            }
-            None => {
-                let [name, id_column @ ..] = descriptor.path.as_slice() else {
-                    return Err(Status::invalid_argument(
-                        "an upload's descriptor path names its table",
-                    ));
-                };
-                let (name, id_column) = (name.clone(), id_column.first().cloned());
-                let (schema, batches) =
+        let counted = |record_count: i64| DoPutUpdateResult { record_count }.encode_to_vec();
+        let uploads = Arc::clone(&self.uploads);
+        let app_metadata = match put {
+            Put::Table(name, id_column) => {
+                let uploaded =
                     uploaded.ok_or_else(|| Status::invalid_argument("the upload has no schema"))?;
-                if let Some(column) = &id_column
-                    && schema.index_of(column).is_err()
-                {
-                    return Err(Status::invalid_argument(format!(
-                        "the table has no id column {column}"
-                    )));
-                }
-                let table = datafusion::datasource::MemTable::try_new(schema, vec![batches])
-                    .map_err(query_status)?;
-                self.session
-                    .register_scanned_table(
-                        &name,
-                        Arc::new(table),
-                        id_column.as_deref(),
-                        &format!("{identity}:{name}"),
-                    )
-                    .map_err(query_status)?;
+                let register = move |session: &Session| {
+                    uploads.register(session, &name, id_column.as_deref(), uploaded)
+                };
+                blocking(&self.session, register).await?;
                 Vec::new()
+            }
+            Put::Ingest(asked) => {
+                let uploaded =
+                    uploaded.ok_or_else(|| Status::invalid_argument("the ingest sent no table"))?;
+                let ingest = move |session: &Session| uploads.ingest(session, &asked, uploaded);
+                counted(blocking(&self.session, ingest).await?)
+            }
+            Put::Update(statement) => {
+                let statement = statement.bound(uploaded);
+                let update = move |session: &Session| statement.count(session);
+                counted(self.runs.alone(update).await?)
+            }
+            Put::Bind(handle) => {
+                self.runs.bind(&handle, uploaded)?;
+                let found = DoPutPreparedStatementResult {
+                    prepared_statement_handle: Some(handle.into()),
+                };
+                found.encode_to_vec()
             }
         };
         let found = PutResult {
@@ -365,13 +360,19 @@ impl FlightService for QuailService {
         };
         let answered = match action.r#type.as_str() {
             "CreatePreparedStatement" => {
-                let asked = action.body.clone();
-                let prepared = self
-                    .blocking(move |session| flight_sql::prepared(session, &asked, &dialect))
-                    .await?;
+                let (asked, runs) = (action.body.clone(), Arc::clone(&self.runs));
+                let prepare = move |session: &Session| {
+                    let hold = |statement| runs.prepare(statement);
+                    flight_sql::prepared(session, &asked, &dialect, hold)
+                };
+                let prepared = blocking(&self.session, prepare).await?;
                 Some(Some(prepared))
             }
-            "ClosePreparedStatement" => Some(None),
+            "ClosePreparedStatement" => {
+                let handle = flight_sql::closed(&action.body).map_err(query_status)?;
+                self.runs.close(&handle);
+                Some(None)
+            }
             "CancelFlightInfo" => {
                 let asked = CancelFlightInfoRequest::decode(&*action.body).map_err(invalid)?;
                 let found = CancelFlightInfoResult::new(self.cancel(asked.info));
@@ -408,23 +409,22 @@ impl FlightService for QuailService {
                     .to_string();
                 let source: quail_database::Source =
                     serde_json::from_value(asked["database"].take()).map_err(invalid)?;
-                let attached = self
-                    .blocking(move |session| {
-                        let (tables, schemas) = source.open()?;
-                        session.attach_database(&name, tables, schemas)?;
-                        Ok(name)
-                    })
-                    .await?;
+                let attached = blocking(&self.session, move |session| {
+                    let (tables, schemas) = source.open()?;
+                    session.attach_database(&name, tables, schemas)?;
+                    Ok(name)
+                })
+                .await?;
                 json(serde_json::json!(attached))
             }
             "schema" => {
                 let (sql, dialect) = asked_query(&body)?;
-                let schema = self
-                    .blocking(move |session| {
-                        let schema = session.schema(&sql, dialect.as_deref(), &[])?;
-                        flight_sql::schema_message(&schema)
-                    })
-                    .await?;
+                let schema = blocking(&self.session, move |session| {
+                    let schema = session.schema(&sql, dialect.as_deref(), &[])?;
+                    let schema = schema.unwrap_or_else(|| Arc::new(Schema::empty()));
+                    flight_sql::schema_message(&schema)
+                })
+                .await?;
                 let found = arrow_flight::Result {
                     body: schema.into(),
                 };
@@ -432,8 +432,8 @@ impl FlightService for QuailService {
             }
             "explain" => {
                 let (sql, dialect) = asked_query(&body)?;
-                self.blocking(move |session| {
-                    let rows = session.explain(&sql, dialect.as_deref(), false)?;
+                blocking(&self.session, move |session| {
+                    let rows = session.explain(&sql, dialect.as_deref(), &[], false)?;
                     let sections: Vec<String> = (rows.iter())
                         .map(|(kind, plan)| format!("{kind}:\n{plan}"))
                         .collect();
@@ -542,21 +542,18 @@ impl FlightService for QuailService {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        let (schema, ticket, descriptor) = self.planned(request).await?;
-        let ticket = match serde_json::from_slice::<serde_json::Value>(&ticket) {
-            Ok(mut statement) if statement.is_object() => {
-                if schema.fields().is_empty() {
-                    let held = ticket.clone();
-                    self.runs
-                        .alone(move |session| flight_sql::ran(session, &held))
-                        .await?;
-                    statement["ran"] = serde_json::json!(true);
-                }
-                let call = self.num_statements.fetch_add(1, Ordering::Relaxed);
-                statement["call"] = serde_json::json!(call);
-                statement.to_string().into_bytes()
+        let dialect = dialect(&request);
+        let descriptor = request.into_inner();
+        let command = flight_sql::command(&descriptor.cmd).ok_or_else(lacks)?;
+        let (schema, ticket) = match self.statement(&command, dialect)? {
+            Some(statement) => {
+                let (schema, handle) = self.runs.open(statement).await?;
+                (schema, flight_sql::ticket(handle))
             }
-            _ => ticket,
+            None => {
+                let schema = flight_sql::metadata_schema(command).map_err(query_status)?;
+                (schema.ok_or_else(lacks)?, descriptor.cmd.to_vec())
+            }
         };
         let info = FlightInfo::new()
             .try_with_schema(&schema)
@@ -577,7 +574,18 @@ impl FlightService for QuailService {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
-        let (schema, _, _) = self.planned(request).await?;
+        let dialect = dialect(&request);
+        let command = flight_sql::command(&request.into_inner().cmd).ok_or_else(lacks)?;
+        let schema = match self.statement(&command, dialect)? {
+            Some(statement) => {
+                let schema = blocking(&self.session, move |session| statement.schema(session));
+                schema.await?.unwrap_or_else(|| Arc::new(Schema::empty()))
+            }
+            None => {
+                let schema = flight_sql::metadata_schema(command).map_err(query_status)?;
+                schema.ok_or_else(lacks)?
+            }
+        };
         let schema = flight_sql::schema_message(&schema).map_err(query_status)?;
         Ok(Response::new(SchemaResult {
             schema: schema.into(),
@@ -593,10 +601,12 @@ impl FlightService for QuailService {
 }
 
 const MAX_UPLOAD_MESSAGE_BYTES: usize = 1 << 30;
+const IDLE_SECONDS: f64 = 300.0;
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 pub const USAGE: &str = "usage: quail-server --model <model> --device <device> \
 [--gpus <n>] [--backend <backend>] [--listen <address>] [--data <directory>] \
-[--tls-cert <file> --tls-key <file>]";
+[--tls-cert <file> --tls-key <file>] [--idle-timeout <seconds>]";
 
 pub fn run(
     arguments: impl IntoIterator<Item = String>,
@@ -618,14 +628,21 @@ pub fn run(
     }
     let listen = take("listen").unwrap_or_else(|| "127.0.0.1:50051".to_string());
     let data = take("data").unwrap_or_else(|| "quail-server-data".to_string());
+    let read =
+        |file: String| std::fs::read(&file).map_err(|error| format!("cannot read {file}: {error}"));
     let identity = match (take("tls-cert"), take("tls-key")) {
         (Some(certificate), Some(key)) => Some(tonic::transport::Identity::from_pem(
-            std::fs::read(certificate)?,
-            std::fs::read(key)?,
+            read(certificate)?,
+            read(key)?,
         )),
         (None, None) => None,
         _ => return Err(USAGE.into()),
     };
+    let idle = match take("idle-timeout") {
+        Some(seconds) => seconds.parse()?,
+        None => IDLE_SECONDS,
+    };
+    let idle = Duration::try_from_secs_f64(idle)?;
     if !options.is_empty() {
         return Err(USAGE.into());
     }
@@ -635,11 +652,14 @@ pub fn run(
         .filter(|token| !token.is_empty());
     let session = Arc::new(Session::new(&config)?);
     let queue = queue::Queue::open(std::path::Path::new(&data), Arc::clone(&session))?;
-    let service = QuailService::new(session, Arc::clone(&queue));
+    let service = QuailService::new(session, Arc::clone(&queue), idle);
+    let runs = Arc::clone(&service.runs);
     let mut server = tonic::transport::Server::builder();
     let encrypted = identity.is_some();
     if let Some(identity) = identity {
-        server = server.tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))?;
+        let tls = tonic::transport::ServerTlsConfig::new().identity(identity);
+        server = (server.tls_config(tls))
+            .map_err(|error| format!("cannot serve with the certificate and key: {error}"))?;
     }
     println!(
         "Quail Server: {} on {}, at {listen}{}",
@@ -647,17 +667,30 @@ pub fn run(
         config.device,
         if encrypted { ", with TLS" } else { "" }
     );
-    quail::runtime()?.block_on(
-        server
-            .add_service(tonic::service::interceptor::InterceptedService::new(
-                arrow_flight::flight_service_server::FlightServiceServer::new(service)
-                    .max_decoding_message_size(MAX_UPLOAD_MESSAGE_BYTES),
-                move |request| check_token(token.as_deref(), request),
-            ))
-            .serve_with_shutdown(address, stopped()),
-    )?;
+    let service = tonic::service::interceptor::InterceptedService::new(
+        arrow_flight::flight_service_server::FlightServiceServer::new(service)
+            .max_decoding_message_size(MAX_UPLOAD_MESSAGE_BYTES),
+        move |request| check_token(token.as_deref(), request),
+    );
+    let runtime = quail::runtime()?;
+    let served = runtime.block_on(async {
+        let ending = Arc::new(tokio::sync::Notify::new());
+        let ended = Arc::clone(&ending);
+        let serve = server
+            .add_service(service)
+            .serve_with_shutdown(address, async move {
+                stopped().await;
+                runs.stop();
+                ended.notify_one();
+            });
+        tokio::select! {
+            served = serve => served,
+            _ = async { ending.notified().await; tokio::time::sleep(SHUTDOWN_WAIT).await } => Ok(()),
+        }
+    });
+    runtime.shutdown_background();
     queue.close();
-    Ok(())
+    Ok(served?)
 }
 
 async fn stopped() {

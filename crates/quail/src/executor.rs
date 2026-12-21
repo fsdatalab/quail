@@ -919,7 +919,7 @@ where
     });
     let mut workers = workers.lock().expect("the workers lock");
     workers.revive()?;
-    workers.check_interrupted()?;
+    let _busy = workers.enter()?;
     let entered = std::time::Instant::now();
     let boots = workers.boot(&setup)?;
     if let Some((observer, _)) = &observer {

@@ -19,12 +19,12 @@ use datafusion::arrow::array::{ArrayRef, AsArray, RecordBatch, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     Constraint, Constraints, DataFusionError, Result, ScalarValue, TableReference,
 };
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{LogicalPlan, Statement, TableType};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Statement, TableType};
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
 use quail_datafusion::{
@@ -75,6 +75,7 @@ pub struct Session {
     base: Option<SessionContext>,
     runtime: Option<Runtime>,
     runner: Arc<Executor>,
+    replacing: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -85,14 +86,16 @@ impl std::fmt::Debug for Session {
 
 pub fn register_table(
     context: &SessionContext,
-    name: &str,
+    name: impl Into<TableReference>,
     table: Arc<dyn TableProvider>,
 ) -> Result<()> {
     let separator = quail_planner::operators::INPUT_SEPARATOR;
-    if name.contains(separator) {
+    let name = name.into();
+    if name.table().contains(separator) {
         return datafusion::common::plan_err!(
-            "table name {name:?} has {separator:?}, which Quail keeps for the \
-             inputs of model regions"
+            "table name {:?} has {separator:?}, which Quail keeps for the \
+             inputs of model regions",
+            name.table()
         );
     }
     context.register_table(name, table)?;
@@ -127,7 +130,7 @@ pub fn attach_database(
 
 pub fn register_scanned_table(
     context: &SessionContext,
-    name: &str,
+    name: impl Into<TableReference>,
     table: Arc<dyn TableProvider>,
     id_column: Option<&str>,
     identity: &str,
@@ -171,6 +174,7 @@ impl Session {
             base: None,
             runtime: Some(runtime()?),
             runner: executor,
+            replacing: Arc::default(),
         })
     }
 
@@ -184,6 +188,7 @@ impl Session {
             base: Some(base),
             runtime: Some(runtime()?),
             runner: executor,
+            replacing: Arc::default(),
         })
     }
 
@@ -231,18 +236,16 @@ impl Session {
         attach_database(&self.context, name, tables, schemas)
     }
 
-    pub fn deregister_table(&self, name: &str) -> Result<()> {
-        self.context.deregister_table(name)?;
-        Ok(())
-    }
-
     pub fn register_scanned_table(
         &self,
-        name: &str,
+        name: impl Into<TableReference>,
         table: Arc<dyn TableProvider>,
         id_column: Option<&str>,
         identity: &str,
     ) -> Result<()> {
+        let name = name.into();
+        let _replacing = self.runtime().block_on(self.replacing.write());
+        self.context.deregister_table(name.clone())?;
         register_scanned_table(&self.context, name, table, id_column, identity)
     }
 
@@ -256,7 +259,7 @@ impl Session {
         dialect: Option<&str>,
         parameters: &[ScalarValue],
     ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        match self.explained(query, dialect)? {
+        match self.explained(query, dialect, parameters)? {
             Some(explained) => Ok(explained),
             None => self.collected(query, dialect, parameters),
         }
@@ -294,7 +297,7 @@ impl Session {
         parameters: &[ScalarValue],
     ) -> Result<RowStream> {
         let (sender, received) = std::sync::mpsc::channel();
-        if let Some((schema, batches)) = self.explained(query, dialect)? {
+        if let Some((schema, batches)) = self.explained(query, dialect, parameters)? {
             for batch in batches {
                 let _ = sender.send(Streamed::Batch(batch));
             }
@@ -334,6 +337,7 @@ impl Session {
             base: self.base.clone(),
             runtime: self.runtime().handle().clone(),
             runner: Arc::clone(&self.runner),
+            replacing: Arc::clone(&self.replacing),
             parameters: parameters.to_vec(),
         }
     }
@@ -388,15 +392,23 @@ impl Session {
         let resolved = (table.clone()).resolve(&defaults.default_catalog, &defaults.default_schema);
         let schema = (self.context.catalog(&resolved.catalog))
             .and_then(|catalog| catalog.schema(&resolved.schema));
-        match schema {
-            Some(schema) => self.runtime().block_on(schema.table(&resolved.table)),
-            None => Ok(None),
-        }
+        let Some(schema) = schema else {
+            return Ok(None);
+        };
+        self.runtime().block_on(async {
+            let _replacing = self.replacing.read().await;
+            schema.table(&resolved.table).await
+        })
     }
 
     pub fn rows(&self, table: &TableReference) -> Result<Vec<RecordBatch>> {
-        self.runtime()
-            .block_on(async { self.context.table(table.clone()).await?.collect().await })
+        self.runtime().block_on(async {
+            let held = {
+                let _replacing = self.replacing.read().await;
+                self.context.table(table.clone()).await?
+            };
+            held.collect().await
+        })
     }
 
     pub fn parameter_types(
@@ -405,15 +417,12 @@ impl Session {
         dialect: Option<&str>,
     ) -> Result<Vec<Option<DataType>>> {
         let types = self.runtime().block_on(async {
-            let frame = frame(&self.context, query, dialect, &[]).await?;
+            let frame = self.frame(query, dialect, &[]).await?;
             frame.logical_plan().get_parameter_types()
         })?;
-        let mut found = vec![None; types.len()];
+        let mut found = vec![None; num_parameters(types.keys())?];
         for (name, kind) in types {
-            let position = name.trim_start_matches('$').parse::<usize>().ok();
-            if let Some(slot) = position.and_then(|position| found.get_mut(position - 1)) {
-                *slot = kind;
-            }
+            found[position(&name)? - 1] = kind;
         }
         Ok(found)
     }
@@ -442,8 +451,16 @@ impl Session {
             before + inside
         };
         let (mut numbered, mut copied, mut next) = (String::with_capacity(query.len() + 8), 0, 0);
+        let marked = |token: &tokenizer::TokenWithSpan, numbered: bool| matches!(&token.token, tokenizer::Token::Placeholder(name) if (name == "?") != numbered);
+        if tokens.iter().any(|token| marked(token, false))
+            && tokens.iter().any(|token| marked(token, true))
+        {
+            return datafusion::common::plan_err!(
+                "the statement marks parameters with both ? and $n; use one of them"
+            );
+        }
         for token in tokens {
-            if matches!(&token.token, tokenizer::Token::Placeholder(name) if name == "?") {
+            if marked(&token, false) {
                 let start = offset(token.span.start);
                 next += 1;
                 numbered.push_str(&query[copied..start]);
@@ -460,12 +477,22 @@ impl Session {
         query: &str,
         dialect: Option<&str>,
         parameters: &[ScalarValue],
-    ) -> Result<SchemaRef> {
+    ) -> Result<Option<SchemaRef>> {
         self.runtime().block_on(async {
-            let frame = frame(&self.context, query, dialect, parameters).await?;
+            let frame = self.frame(query, dialect, parameters).await?;
+            let frame = match frame.logical_plan() {
+                LogicalPlan::Statement(Statement::Execute(_)) => {
+                    let plan = frame.into_parts().1;
+                    self.context.execute_logical_plan(plan).await?
+                }
+                _ => frame,
+            };
             Ok(match frame.logical_plan() {
-                LogicalPlan::Ddl(_) | LogicalPlan::Statement(_) => Arc::new(Schema::empty()),
-                plan => quail_schema(plan),
+                LogicalPlan::Ddl(_)
+                | LogicalPlan::Dml(_)
+                | LogicalPlan::Copy(_)
+                | LogicalPlan::Statement(_) => None,
+                plan => Some(quail_schema(plan)),
             })
         })
     }
@@ -474,10 +501,11 @@ impl Session {
         &self,
         query: &str,
         dialect: Option<&str>,
+        parameters: &[ScalarValue],
         verbose: bool,
     ) -> Result<Vec<(String, String)>> {
-        let (verbose, mut rows) = self.plan_rows(query, dialect, verbose)?;
-        let regions = self.explain_regions(query, dialect, verbose)?;
+        let (verbose, mut rows) = self.plan_rows(query, dialect, parameters, verbose)?;
+        let regions = self.explain_regions(query, dialect, parameters, verbose)?;
         for (index, region) in regions.into_iter().enumerate() {
             rows.push((format!("model_region_{}", index + 1), region));
         }
@@ -490,17 +518,18 @@ impl Session {
         dialect: Option<&str>,
         verbose: bool,
     ) -> Result<Vec<(String, String)>> {
-        Ok(self.plan_rows(query, dialect, verbose)?.1)
+        Ok(self.plan_rows(query, dialect, &[], verbose)?.1)
     }
 
     fn plan_rows(
         &self,
         query: &str,
         dialect: Option<&str>,
+        parameters: &[ScalarValue],
         verbose: bool,
     ) -> Result<(bool, Vec<(String, String)>)> {
         let (verbose, batches) = self.runtime().block_on(async {
-            let frame = frame(&self.context, query, dialect, &[]).await?;
+            let frame = self.frame(query, dialect, parameters).await?;
             let (verbose, frame) = match frame.logical_plan() {
                 LogicalPlan::Explain(explain) => (explain.verbose, frame),
                 _ => (verbose, frame.explain(verbose, false)?),
@@ -541,21 +570,23 @@ impl Session {
         &self,
         query: &str,
         dialect: Option<&str>,
+        parameters: &[ScalarValue],
     ) -> Result<Option<(SchemaRef, Vec<RecordBatch>)>> {
         let Some((analyze, verbose)) = self.explain_statement(query, dialect)? else {
             return Ok(None);
         };
         let (schema, mut batches, rows) = if analyze {
             self.runner.discard_regions();
-            let (schema, batches) = self.collected(query, dialect, &[])?;
-            let rows = self.analyzed_regions(query, dialect, verbose)?;
+            let (schema, batches) = self.collected(query, dialect, parameters)?;
+            let rows = self.analyzed_regions(query, dialect, parameters, verbose)?;
             (schema, batches, rows)
         } else {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("plan_type", DataType::Utf8, false),
                 Field::new("plan", DataType::Utf8, false),
             ]));
-            (schema, Vec::new(), self.explain(query, dialect, false)?)
+            let rows = self.explain(query, dialect, parameters, false)?;
+            (schema, Vec::new(), rows)
         };
         let (kinds, plans): (Vec<String>, Vec<String>) = rows.into_iter().unzip();
         let columns: Vec<ArrayRef> = vec![
@@ -570,12 +601,13 @@ impl Session {
         &self,
         query: &str,
         dialect: Option<&str>,
+        parameters: &[ScalarValue],
         verbose: bool,
     ) -> Result<Vec<(String, String)>> {
         let Some(mut measured) = self.runner.analyzed_regions(verbose)? else {
             return Ok(Vec::new());
         };
-        let regions = self.regions(query, dialect)?;
+        let regions = self.regions(query, dialect, parameters)?;
         let ran = |region: &ModelRegion| {
             region
                 .id
@@ -583,7 +615,7 @@ impl Session {
         };
         let estimates = match regions.iter().all(ran) {
             true => Vec::new(),
-            false => self.explain_regions(query, dialect, verbose)?,
+            false => self.explain_regions(query, dialect, parameters, verbose)?,
         };
         let mut rows = Vec::new();
         for (index, region) in regions.iter().enumerate() {
@@ -599,17 +631,25 @@ impl Session {
         Ok(rows)
     }
 
-    pub fn optimized_plan(&self, query: &str, dialect: Option<&str>) -> Result<LogicalPlan> {
+    pub fn optimized_plan(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        parameters: &[ScalarValue],
+    ) -> Result<LogicalPlan> {
         let optimized = self.runtime().block_on(async {
-            frame(&self.context, query, dialect, &[])
-                .await?
-                .into_optimized_plan()
+            (self.frame(query, dialect, parameters).await?).into_optimized_plan()
         })?;
         quail_datafusion::claim_model_regions(optimized, &self.context.state())
     }
 
-    pub fn regions(&self, query: &str, dialect: Option<&str>) -> Result<Vec<ModelRegion>> {
-        let plan = self.optimized_plan(query, dialect)?;
+    pub fn regions(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        parameters: &[ScalarValue],
+    ) -> Result<Vec<ModelRegion>> {
+        let plan = self.optimized_plan(query, dialect, parameters)?;
         let mut regions = Vec::new();
         let mut shared = Vec::new();
         plan.apply_with_subqueries(|node| {
@@ -639,8 +679,9 @@ impl Session {
         &self,
         query: &str,
         dialect: Option<&str>,
+        parameters: &[ScalarValue],
     ) -> Result<Vec<Vec<RegionInput>>> {
-        let regions = self.regions(query, dialect)?;
+        let regions = self.regions(query, dialect, parameters)?;
         self.runtime().block_on(async {
             let mut found = Vec::new();
             for region in regions {
@@ -670,10 +711,11 @@ impl Session {
         &self,
         query: &str,
         dialect: Option<&str>,
+        parameters: &[ScalarValue],
         verbose: bool,
     ) -> Result<Vec<String>> {
         let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
-        self.plans(query, dialect)?
+        self.plans(query, dialect, parameters)?
             .into_iter()
             .map(|(region, planned)| {
                 let Some((planned, _)) = planned else {
@@ -695,9 +737,14 @@ impl Session {
         self.runner.region_report(region)
     }
 
-    pub fn plans(&self, query: &str, dialect: Option<&str>) -> Result<Vec<PlannedEntry>> {
-        let regions = self.regions(query, dialect)?;
-        let computed = self.region_inputs(query, dialect)?;
+    pub fn plans(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        parameters: &[ScalarValue],
+    ) -> Result<Vec<PlannedEntry>> {
+        let regions = self.regions(query, dialect, parameters)?;
+        let computed = self.region_inputs(query, dialect, parameters)?;
         regions
             .iter()
             .zip(computed)
@@ -730,6 +777,15 @@ impl Session {
         self.runtime
             .as_ref()
             .expect("a session's runtime until it drops")
+    }
+
+    async fn frame(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        parameters: &[ScalarValue],
+    ) -> Result<datafusion::dataframe::DataFrame> {
+        frame(&self.context, &self.replacing, query, dialect, parameters).await
     }
 }
 
@@ -794,6 +850,7 @@ struct QueryRun {
     base: Option<SessionContext>,
     runtime: tokio::runtime::Handle,
     runner: Arc<Executor>,
+    replacing: Arc<tokio::sync::RwLock<()>>,
     parameters: Vec<ScalarValue>,
 }
 
@@ -809,6 +866,7 @@ impl QueryRun {
             base,
             runtime,
             runner,
+            replacing,
             parameters,
         } = self;
         let (sender, mut calls) = unbounded_channel::<RegionCall>();
@@ -818,7 +876,14 @@ impl QueryRun {
         let out = sent.clone();
         runtime.block_on(async {
             let query = runtime.spawn(async move {
-                let frame = frame(&context, &query, dialect.as_deref(), &parameters).await?;
+                let frame = frame(
+                    &context,
+                    &replacing,
+                    &query,
+                    dialect.as_deref(),
+                    &parameters,
+                )
+                .await?;
                 let (state, plan) = frame.into_parts();
                 let frame = match plan {
                     LogicalPlan::Statement(statement) => {
@@ -900,31 +965,84 @@ fn parsed(
     let statement = match state.sql_to_statement(query, &dialect) {
         Err(original) if matches!(dialect, datafusion::config::Dialect::Snowflake) => state
             .sql_to_statement(query, &datafusion::config::Dialect::Generic)
-            .map_err(|_| original)?,
-        parsed => parsed?,
+            .map_err(|_| original),
+        parsed => parsed,
     };
+    let statement = statement.map_err(|error| match error {
+        DataFusionError::NotImplemented(_) => {
+            datafusion::common::plan_datafusion_err!("Quail runs one statement in a query")
+        }
+        error => error,
+    })?;
     Ok((state, statement))
+}
+
+fn position(parameter: &str) -> Result<usize> {
+    let position = parameter
+        .strip_prefix('$')
+        .and_then(|name| name.parse().ok());
+    position.filter(|position| *position > 0).ok_or_else(|| {
+        datafusion::common::plan_datafusion_err!(
+            "the parameter {parameter} has a name; number a parameter, as in $1"
+        )
+    })
+}
+
+fn num_parameters<'a>(names: impl Iterator<Item = &'a String>) -> Result<usize> {
+    let positions = names
+        .map(|name| position(name))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(positions.into_iter().max().unwrap_or(0))
 }
 
 async fn frame(
     context: &SessionContext,
+    replacing: &tokio::sync::RwLock<()>,
     query: &str,
     dialect: Option<&str>,
     parameters: &[ScalarValue],
 ) -> Result<datafusion::dataframe::DataFrame> {
     let (state, statement) = parsed(context, query, dialect)?;
-    let mut plan = state.statement_to_plan(statement).await?;
+    let mut plan = {
+        let _replacing = replacing.read().await;
+        state.statement_to_plan(statement).await?
+    };
     if !parameters.is_empty() {
-        let kinds = plan.get_parameter_types()?;
-        let values = (parameters.iter().enumerate())
-            .map(
-                |(index, value)| match kinds.get(&format!("${}", index + 1)) {
-                    Some(Some(kind)) => value.cast_to(kind),
-                    _ => Ok(value.clone()),
-                },
-            )
-            .collect::<Result<Vec<_>>>()?;
-        plan = plan.with_param_values(values)?;
+        let wanted = num_parameters(plan.get_parameter_names()?.iter())?;
+        if wanted != parameters.len() {
+            return datafusion::common::plan_err!(
+                "the statement takes {wanted} parameters, and {} are bound",
+                parameters.len()
+            );
+        }
+        plan = plan.with_param_values(parameters.to_vec())?;
+        plan = plan.transform_up(inserted_as_the_table)?.data;
     }
     Ok(datafusion::dataframe::DataFrame::new(state, plan))
+}
+
+fn inserted_as_the_table(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Dml(mut insert) = plan else {
+        return Ok(Transformed::no(plan));
+    };
+    let (rows, table) = (insert.input.schema(), insert.target.schema());
+    let kinds = |fields: &datafusion::arrow::datatypes::Fields| -> Vec<DataType> {
+        fields
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect()
+    };
+    if kinds(rows.fields()) == kinds(table.fields()) || rows.fields().len() != table.fields().len()
+    {
+        return Ok(Transformed::no(LogicalPlan::Dml(insert)));
+    }
+    let columns: Vec<Expr> = (rows.iter().zip(table.fields()))
+        .map(|((qualifier, field), wanted)| {
+            let column = Expr::Column(datafusion::common::Column::from((qualifier, field)));
+            datafusion::logical_expr::cast(column, wanted.data_type().clone()).alias(field.name())
+        })
+        .collect();
+    let rows = Arc::unwrap_or_clone(insert.input);
+    insert.input = Arc::new(LogicalPlanBuilder::from(rows).project(columns)?.build()?);
+    Ok(Transformed::yes(LogicalPlan::Dml(insert)))
 }

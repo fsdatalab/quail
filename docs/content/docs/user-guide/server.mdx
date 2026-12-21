@@ -33,6 +33,7 @@ startup line when the tokenizer cache is empty.
 | `--listen` | Address used by the gRPC server. | `127.0.0.1:50051` |
 | `--data` | Directory for query records and finished rows. | `quail-server-data` |
 | `--tls-cert`, `--tls-key` | PEM files of the server's certificate and private key. The server then encrypts every connection. | No TLS |
+| `--idle-timeout` | Seconds the server waits for a client to read the next rows of a query. The server then stops the query, so the next query runs. | `300` |
 
 The server starts one worker per GPU. The first query loads the model.
 Later queries reuse the loaded model.
@@ -134,7 +135,8 @@ try (Connection conn = DriverManager.getConnection(url);
 | A client can | ADBC | JDBC |
 | --- | --- | --- |
 | Run a query, with `?` or `$1` parameters | `cursor.execute(sql, params)` | `PreparedStatement` |
-| Run a statement that returns no rows, such as `CREATE VIEW` | `cursor.execute(sql)` | `executeUpdate(sql)` |
+| Run a statement that returns no rows, such as `CREATE VIEW` or `INSERT` | `cursor.execute(sql)` | `executeUpdate(sql)` |
+| Run a statement once per row of parameters | `cursor.executemany(sql, rows)` | `addBatch()` and `executeBatch()` |
 | Read the columns before the rows | `cursor.description` | `ResultSetMetaData` |
 | Stop a query | close the cursor | `Statement.cancel()` |
 | List the tables and their columns | `conn.adbc_get_objects()` | `DatabaseMetaData.getTables()` |
@@ -142,14 +144,27 @@ try (Connection conn = DriverManager.getConnection(url);
 | Upload a table | `cursor.adbc_ingest(name, table)` | |
 
 - The server stops the query when the client closes the cursor or cancels.
+- The server also stops a query when no client reads its rows for the
+  time `--idle-timeout` sets.
 - The server saves no query ID and no rows. Use `query.submit()` in the
   Python client for a query that must keep running after you disconnect.
+- A statement that returns no rows runs once, at `execute`, and
+  `cursor.rowcount` after `executemany` counts the rows the statement
+  changed.
+- The server keeps the last 1,024 prepared statements. Close a statement
+  that you no longer use.
+- All clients share one session: a `SET` or a `CREATE VIEW` from one
+  client applies to every client.
 - The SQL uses the Snowflake dialect. Send the call header
   `x-quail-dialect: bq` for BigQuery; with ADBC, set the option
   `adbc.flight.sql.rpc.call_header.x-quail-dialect`.
 - `adbc_ingest` takes `mode="create"`, `"append"`, `"replace"`, or
   `"create_append"`, and Quail numbers the rows. Register a table with the
   Python client to name an id column.
+- `adbc_ingest` keeps the table name as written. Quote a name with an
+  upper-case letter or a dot in SQL, as in `"My.Table"`.
+- Upload many rows with `adbc_ingest`. `executemany` with an `INSERT`
+  plans the statement once per row.
 - The table listing includes the tables of an
   [attached database](/docs/user-guide/databases#quail-server).
 - Transactions are not supported: every statement commits at once.

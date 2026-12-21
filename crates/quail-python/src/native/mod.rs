@@ -332,13 +332,15 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<(Vec<DerivedRegion>, bool)> {
         py.detach(|| {
-            let plan = self.session.optimized_plan(query, dialect.as_deref())?;
+            let plan = self
+                .session
+                .optimized_plan(query, dialect.as_deref(), &[])?;
             let whole = matches!(&plan, LogicalPlan::Extension(_));
             let mut derived = Vec::new();
             if matches!(&plan, LogicalPlan::Explain(_)) {
                 return Ok((derived, whole));
             }
-            for region in self.session.regions(query, dialect.as_deref())? {
+            for region in self.session.regions(query, dialect.as_deref(), &[])? {
                 derived.push(match derive::derive_region(&region, &turn, layout) {
                     Ok((operators, plan)) => {
                         (Some(crate::region_json(&operators, &plan)?), None, false)
@@ -362,7 +364,7 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<Vec<(String, Option<PyPlan<'py>>)>> {
         let found = py
-            .detach(|| self.session.plans(query, dialect.as_deref()))
+            .detach(|| self.session.plans(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         found
             .into_iter()
@@ -385,7 +387,7 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
         let regions = py
-            .detach(|| self.session.region_inputs(query, dialect.as_deref()))
+            .detach(|| self.session.region_inputs(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         regions
             .into_iter()
@@ -420,6 +422,8 @@ impl NativeSession {
         let schema = py
             .detach(|| self.session.schema(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
+        let schema = schema
+            .unwrap_or_else(|| std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty()));
         to_pyarrow(py, schema, Vec::new())
     }
 
@@ -433,7 +437,9 @@ impl NativeSession {
         regions: bool,
     ) -> PyResult<Vec<(String, String)>> {
         py.detach(|| match regions {
-            true => self.session.explain(query, dialect.as_deref(), verbose),
+            true => self
+                .session
+                .explain(query, dialect.as_deref(), &[], verbose),
             false => self
                 .session
                 .explain_plan(query, dialect.as_deref(), verbose),

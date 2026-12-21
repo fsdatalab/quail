@@ -2,19 +2,22 @@
 
 Each test states a rule that holds for every input, and Hypothesis looks
 for an input that breaks it: a bound value comes back unchanged, binding
-changes nothing else in a statement, and a table an ADBC client uploads
-holds the rows of every upload that succeeded.
+changes nothing else in a statement, a bound value acts as the literal in
+its place, a ticket reads the rows of its statement until a client cancels
+it, and a table an ADBC client uploads holds the rows of every upload that
+succeeded.
 """
 
 import datetime
 import math
 
 import pyarrow as pa
+import pyarrow.flight as flight
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
-from server.test_flight_server import REVIEWS, _adbc, serving
+from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
+from server.test_flight_server import REVIEWS, _adbc, _command, _field, serving
 
 pytestmark = pytest.mark.skipif(
     not __import__("server.test_flight_server").test_flight_server.SERVER.exists(),
@@ -31,10 +34,16 @@ VALUES = st.one_of(
 
 
 @pytest.fixture(scope="module")
-def cursor(tmp_path_factory):
-    """A cursor of one ADBC connection to one server, for a module's examples."""
-    with (serving(tmp_path_factory.mktemp("data")) as client,
-          _adbc(client) as connection, connection.cursor() as found):
+def client(tmp_path_factory):
+    """A Flight client of one server, for a module's examples."""
+    with serving(tmp_path_factory.mktemp("data")) as found:
+        yield found
+
+
+@pytest.fixture(scope="module")
+def cursor(client):
+    """A cursor of one ADBC connection to the module's server."""
+    with _adbc(client) as connection, connection.cursor() as found:
         yield found
 
 
@@ -78,6 +87,78 @@ def test_a_numbered_parameter_takes_the_value_of_its_number(cursor, first, secon
     found, = cursor.execute(
         "SELECT $2 AS b, $1 AS a, $2 AS c", (first, second)).fetchall()
     assert all(_same(*pair) for pair in zip(found, (second, first, second)))
+
+
+NUMBERS = st.one_of(st.integers(-10**6, 10**6),
+                    st.floats(-1e6, 1e6).map(lambda value: round(value, 3)))
+
+
+@SETTINGS
+@given(value=NUMBERS, other=st.integers(-10**6, 10**6))
+def test_a_bound_number_compares_as_the_literal_in_its_place(cursor, value, other):
+    compared = "SELECT {0} < {1} AS less, {0} = {1} AS same, {0} + {1} AS added"
+    literal, = cursor.execute(compared.format(repr(value), other)).fetchall()
+    bound, = cursor.execute(compared.format("$1", other), (value,)).fetchall()
+    assert bound == literal == (value < other, value == other, value + other)
+
+
+@SETTINGS
+@given(number=NUMBERS, text=TEXTS.filter(lambda text: "\x00" not in text))
+def test_an_inserted_value_is_stored_as_the_literal_in_its_place(cursor, number, text):
+    quoted = "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
+    cursor.execute("CREATE OR REPLACE TABLE stored (n BIGINT, x DOUBLE, t TEXT)")
+    cursor.execute(f"INSERT INTO stored VALUES ({number!r}, {number!r}, {quoted})")
+    cursor.execute("INSERT INTO stored VALUES (?, ?, ?)", (number, number, text))
+    literal, bound = cursor.execute("SELECT n, x, t FROM stored").fetchall()
+    assert bound == literal
+
+
+STATEMENTS = st.integers(0, 10**6)
+
+
+class Tickets(RuleBasedStateMachine):
+    """Tickets of Flight SQL statements, against what each read should return."""
+
+    client = None
+    tickets = Bundle("tickets")
+
+    def __init__(self):
+        super().__init__()
+        self.cancelled = set()
+
+    @rule(target=tickets, number=STATEMENTS)
+    def execute(self, number):
+        asked = _command("CommandStatementQuery", _field(
+            1, f"SELECT {number} AS n".encode()))
+        return number, self.client.get_flight_info(asked)
+
+    @rule(ticket=tickets)
+    def read(self, ticket):
+        number, info = ticket
+        def rows() -> dict:
+            read = self.client.do_get(info.endpoints[0].ticket)
+            return read.to_reader().read_all().to_pydict()
+
+        if info.serialize() in self.cancelled:
+            with pytest.raises(pa.ArrowCancelled):
+                rows()
+        else:
+            assert rows() == {"n": [number]}
+
+    @rule(ticket=tickets)
+    def cancel(self, ticket):
+        _, info = ticket
+        answer, = self.client.do_action(
+            flight.Action("CancelFlightInfo", _field(1, info.serialize())))
+        assert answer.body.to_pybytes() == b"\x08\x01"
+        self.cancelled.add(info.serialize())
+
+
+def test_a_ticket_reads_its_statement_until_a_client_cancels_it(client):
+    Tickets.client = client
+    machine = Tickets.TestCase
+    machine.settings = settings(max_examples=25, stateful_step_count=20, deadline=None)
+    machine().runTest()
 
 
 # the driver sends nothing for a table with no rows, so each upload has a row
