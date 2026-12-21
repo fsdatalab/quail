@@ -342,7 +342,13 @@ impl Directory {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let path = parent.join(name);
-        std::fs::create_dir(&path)?;
+        if let Err(error) = std::fs::create_dir(&path) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error.into());
+            }
+            std::fs::remove_dir_all(&path)?;
+            std::fs::create_dir(&path)?;
+        }
         Ok(Directory(path))
     }
 }

@@ -48,7 +48,8 @@ class _Client(flight.FlightClient):
 
 
 @contextlib.contextmanager
-def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=None):
+def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=None,
+            before=""):
     """A Flight client of a server on `data` whose workers answer from an oracle.
 
     Args:
@@ -59,6 +60,8 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
         certificate: A folder to write a certificate in; the server then
             serves over TLS, and the client trusts ``cert.pem`` there.
         idle: Seconds the server waits for a client to read a batch.
+        before: A shell command to run first, in the process the server then
+            replaces, so ``$$`` is the server's process id.
     """
     patience = [] if idle is None else ["--idle-timeout", str(idle)]
     encrypted = []
@@ -75,8 +78,9 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
     with socket.socket() as found:
         found.bind(("127.0.0.1", 0))
         port = found.getsockname()[1]
+    started = ["bash", "-c", f'{before} exec "$@"', "bash"] if before else []
     server = subprocess.Popen(
-        [str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
+        [*started, str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
          "--listen", f"127.0.0.1:{port}", "--data", str(data), *encrypted,
          *patience],
         env={**os.environ, "QUAIL_WORKER": f"{sys.executable} {WORKER}",
@@ -686,3 +690,11 @@ def test_a_stopped_submission_keeps_its_answers_after_a_restart(tmp_path):
     with serving(tmp_path) as client:
         found = _act(client, "answers", {"id": "stopped"})
     assert found["next"] == status["num_answers"]
+
+
+def test_a_server_starts_beside_the_shared_memory_of_a_killed_process_with_its_pid(
+        tmp_path):
+    # the server takes the process id of one that died and left its folder behind
+    left = "mkdir -p /dev/shm/quail-$$-0/left;"
+    with serving(tmp_path, before=left) as client:
+        assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
