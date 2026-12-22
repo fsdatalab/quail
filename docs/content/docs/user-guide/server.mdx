@@ -7,17 +7,10 @@ computer. The server keeps the model available and continues running a
 submitted query after the client disconnects. The client can reconnect
 with the query ID and read the saved rows.
 
-Quail Server is an [Arrow Flight](https://arrow.apache.org/docs/format/Flight.html)
-server. Flight sends Arrow tables over the network. The server speaks
-[Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html), the
-standard protocol for running SQL over Flight. `quail.Session` speaks Flight
-SQL for you, so most users never call Flight directly:
-
-```text
-quail.Session ───┐
-                 ├── Flight SQL ──> Quail Server ──> your database (optional)
-any ADBC client ─┘
-```
+Quail Server uses
+[Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html), a
+standard way to send SQL to a server and get tables back. You write the same
+`quail.Session` code as you do without a server, and add the server's address.
 
 ## Start the server
 
