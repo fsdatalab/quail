@@ -67,7 +67,7 @@ fn now() -> f64 {
 #[derive(Default)]
 struct State {
     submissions: BTreeMap<String, Submission>,
-    waiting: VecDeque<String>,
+    waiting: VecDeque<(String, Arc<Session>)>,
     running: Option<(String, Option<String>)>,
     answers: BTreeMap<String, Arc<Vec<Value>>>,
     closed: bool,
@@ -120,11 +120,12 @@ impl Queue {
 
     pub fn submit(
         &self,
+        session: Arc<Session>,
         sql: &str,
         dialect: Option<String>,
         timeout_s: Option<f64>,
     ) -> Result<String, String> {
-        if self.session.attaches(sql) {
+        if session.attaches(sql) {
             return Err("the server saves a submitted query; run ATTACH without submit".into());
         }
         let count = self.num_submitted.fetch_add(1, Ordering::Relaxed);
@@ -149,7 +150,7 @@ impl Queue {
         save(&self.directory, &mut found).map_err(|error| error.to_string())?;
         let mut state = self.state.lock().expect("the queue lock");
         state.submissions.insert(id.clone(), found);
-        state.waiting.push_back(id.clone());
+        state.waiting.push_back((id.clone(), session));
         self.changed.notify_all();
         Ok(id)
     }
@@ -315,7 +316,7 @@ impl Queue {
         found.error = Some("cancelled before it ran".into());
         found.finished_at = Some(now());
         let _ = save(&self.directory, found);
-        state.waiting.retain(|waiting| waiting != id);
+        state.waiting.retain(|(waiting, _)| waiting != id);
         self.changed.notify_all();
         Some(CancelStatus::Cancelled)
     }
@@ -342,12 +343,6 @@ impl Queue {
         read_table(&path, false).map_err(|error| error.to_string())
     }
 
-    fn run_rows(&self, sql: &str, dialect: Option<&str>) -> datafusion::common::Result<Table> {
-        let rows = self.session.sql_stream(sql, dialect, &[])?;
-        let schema = rows.schema();
-        Ok((schema, rows.collect::<datafusion::common::Result<_>>()?))
-    }
-
     pub fn close(&self) {
         {
             let mut state = self.state.lock().expect("the queue lock");
@@ -362,7 +357,7 @@ impl Queue {
         }
     }
 
-    fn next(&self) -> Option<(Submission, tokio::sync::OwnedMutexGuard<()>)> {
+    fn next(&self) -> Option<(Submission, Arc<Session>, tokio::sync::OwnedMutexGuard<()>)> {
         loop {
             {
                 let mut state = self.state.lock().expect("the queue lock");
@@ -378,7 +373,7 @@ impl Queue {
             if state.closed {
                 return None;
             }
-            let Some(id) = state.waiting.pop_front() else {
+            let Some((id, session)) = state.waiting.pop_front() else {
                 continue;
             };
             state.running = Some((id.clone(), None));
@@ -389,12 +384,12 @@ impl Queue {
             found.state = "running".into();
             found.started_at = Some(now());
             let _ = save(&self.directory, found);
-            return Some((found.clone(), turn));
+            return Some((found.clone(), session, turn));
         }
     }
 
     fn run(self: Arc<Self>) {
-        while let Some((found, _turn)) = self.next() {
+        while let Some((found, session, _turn)) = self.next() {
             let (done, finished) = std::sync::mpsc::channel::<()>();
             let watcher = found.timeout_s.map(|seconds| {
                 let (queue, id) = (Arc::clone(&self), found.id.clone());
@@ -412,7 +407,7 @@ impl Queue {
                 Arc::new(move |event| queue.observed(&id, event))
             };
             self.session.observe(Some(observer), true);
-            let ran = (self.run_rows(&found.sql, found.dialect.as_deref())).and_then(|table| {
+            let ran = run_rows(&session, &found.sql, found.dialect.as_deref()).and_then(|table| {
                 let rows: usize = table.1.iter().map(|batch| batch.num_rows()).sum();
                 let path = self.directory.join(&found.id).join("result.arrow");
                 let _ = std::fs::remove_file(&path);
@@ -461,6 +456,16 @@ impl Queue {
             self.changed.notify_all();
         }
     }
+}
+
+fn run_rows(
+    session: &Session,
+    sql: &str,
+    dialect: Option<&str>,
+) -> datafusion::common::Result<Table> {
+    let rows = session.sql_stream(sql, dialect, &[])?;
+    let schema = rows.schema();
+    Ok((schema, rows.collect::<datafusion::common::Result<_>>()?))
 }
 
 fn save(directory: &Path, found: &mut Submission) -> std::io::Result<()> {

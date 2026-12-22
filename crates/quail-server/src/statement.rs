@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use arrow::array::{Array, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::{Result, ScalarValue, plan_err};
 use quail::Session;
+use tonic::Status;
 
 use crate::queue::Queue;
 
@@ -11,6 +12,7 @@ pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
 
 #[derive(Clone)]
 pub(crate) struct Statement {
+    session: Weak<Session>,
     sql: String,
     dialect: Option<String>,
     parameters: Option<(SchemaRef, Vec<RecordBatch>)>,
@@ -64,16 +66,22 @@ fn affected(batch: &RecordBatch) -> i64 {
 }
 
 impl Statement {
-    pub(crate) fn new(sql: String, dialect: Option<String>) -> Self {
+    pub(crate) fn new(session: &Arc<Session>, sql: String, dialect: String) -> Self {
         Self {
+            session: Arc::downgrade(session),
             sql,
-            dialect,
+            dialect: Some(dialect),
             parameters: None,
         }
     }
 
+    pub(crate) fn session(&self) -> Result<Arc<Session>, Status> {
+        let session = self.session.upgrade();
+        session.ok_or_else(|| Status::not_found("the statement's session is closed"))
+    }
+
     pub(crate) fn prepared(
-        session: &Session,
+        session: &Arc<Session>,
         query: &str,
         dialect: &str,
     ) -> Result<(Self, Schema)> {
@@ -85,7 +93,7 @@ impl Statement {
                 Field::new(format!("${}", index + 1), kind, true)
             })
             .collect();
-        let statement = Self::new(sql, Some(dialect.to_string()));
+        let statement = Self::new(session, sql, dialect.to_string());
         Ok((statement, Schema::new(parameters)))
     }
 
@@ -139,11 +147,14 @@ impl Statement {
         Ok(())
     }
 
-    pub(crate) fn submitted(self, queue: &Queue, timeout_s: Option<f64>) -> Result<String, String> {
+    pub(crate) fn submitted(self, queue: &Queue, timeout_s: Option<f64>) -> Result<String, Status> {
         if self.parameters.is_some() {
-            return Err("the server saves a submitted query without parameters".into());
+            return Err(Status::invalid_argument(
+                "the server saves a submitted query without parameters",
+            ));
         }
-        queue.submit(&self.sql, self.dialect, timeout_s)
+        let submitted = queue.submit(self.session()?, &self.sql, self.dialect, timeout_s);
+        submitted.map_err(Status::invalid_argument)
     }
 
     pub(crate) fn attaches(&self, session: &Session) -> bool {

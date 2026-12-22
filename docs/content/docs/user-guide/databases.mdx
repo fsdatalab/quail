@@ -136,8 +136,8 @@ calls; [Query results and plans](/docs/user-guide/results) explains them.
 
 ## Quail Server
 
-You can use an attached database and [Quail Server](/docs/user-guide/server)
-together. Add `endpoint` to the session, and keep the rest of the code:
+To query an attached database on [Quail Server](/docs/user-guide/server),
+pass `endpoint` when you create the session:
 
 ```python
 with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
@@ -145,15 +145,15 @@ with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
     rows = session.sql("SELECT r.id FROM shop.reviews r WHERE r.rating <= 2").collect()
 ```
 
-[Query an existing database](/docs/user-guide/server#query-an-existing-database)
-shows how to leave a query running on the server. All clients of the server
-can query `shop` once one client attaches the database.
+Attached databases are shared across all sessions on the server. To run a
+query in the background, see
+[Query a database](/docs/user-guide/server#query-a-database).
 
-The server machine connects to the database, not your machine.
+The server opens the database connection:
 
-- Make sure to install the driver on the server machine.
-- In `uri`, `localhost` means the server machine.
-- Without [TLS](/docs/user-guide/server#secure-the-connection), Quail Server
+- Install the driver on the server.
+- In `uri`, `localhost` refers to the server.
+- Without [TLS](/docs/user-guide/server#authentication-and-tls), Quail Server
   does not encrypt network traffic. You can instead keep the password in a
   profile in the server's working directory and pass
   `uri="profile://shop.toml"`.

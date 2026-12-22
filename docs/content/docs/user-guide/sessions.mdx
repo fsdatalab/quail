@@ -160,16 +160,12 @@ measurement.
 
 ## Run on Quail Server
 
-Pass `endpoint` to submit queries to
-[Quail Server](/docs/user-guide/server). Set `endpoint` to the server's
-address when you create the session. For example, use
-`grpc://127.0.0.1:50051` for a server on the same computer.
+To run queries on [Quail Server](/docs/user-guide/server), pass the server's
+address as `endpoint` when you create the session, e.g.,
+`grpc://127.0.0.1:50051` for a local server.
 
-`sql()` returns a `RemoteQuery`, which represents a query on Quail Server.
-`collect()` waits for the rows. `submit()`
-[leaves the query running](/docs/user-guide/server#leave-the-query-running)
-after the client exits. Save the query ID from `submit()` to read the rows
-from another client.
+`collect()` blocks until the query finishes. To run a query in the background,
+use [`submit()`](/docs/user-guide/server#run-a-query-in-the-background).
 
 ## Use several GPUs
 

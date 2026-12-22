@@ -19,6 +19,7 @@ use quail::Session;
 use crate::statement::{Statement, plain_schema};
 
 pub(crate) const DIALECT_HEADER: &str = "x-quail-dialect";
+pub(crate) const SESSION_HEADER: &str = "x-quail-session";
 pub(crate) const TIMEOUT_HEADER: &str = "x-quail-timeout-s";
 pub(crate) const ID_COLUMN_HEADER: &str = "x-quail-id-column";
 pub(crate) const DIALECT: &str = "snowflake";
@@ -36,7 +37,7 @@ fn schema_message(schema: &SchemaRef) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn prepared(
-    session: &Session,
+    session: &Arc<Session>,
     query: &str,
     dialect: &str,
     hold: impl FnOnce(Statement) -> Vec<u8>,

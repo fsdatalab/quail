@@ -12,6 +12,7 @@ pub mod request;
 pub mod results;
 pub mod shared;
 pub mod stages;
+mod temporary;
 pub mod workers;
 
 use std::sync::Arc;
@@ -22,9 +23,10 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
-    Constraint, Constraints, DataFusionError, Result, ScalarValue, TableReference,
+    Constraint, Constraints, DataFusionError, ResolvedTableReference, Result, ScalarValue,
+    TableReference,
 };
-use datafusion::execution::SessionState;
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Statement, TableType};
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
@@ -36,6 +38,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::attach::Attach;
 use crate::executor::RegionCall;
+use crate::temporary::TemporaryTables;
 
 pub fn runtime() -> std::io::Result<Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -76,9 +79,10 @@ impl EngineConfig {
 pub struct Session {
     context: SessionContext,
     base: Option<SessionContext>,
-    runtime: Option<Runtime>,
+    runtime: Option<Arc<Runtime>>,
     runner: Arc<Executor>,
     replacing: Arc<tokio::sync::RwLock<()>>,
+    temporary: Option<TemporaryTables>,
 }
 
 impl std::fmt::Debug for Session {
@@ -92,8 +96,14 @@ pub fn register_table(
     name: impl Into<TableReference>,
     table: Arc<dyn TableProvider>,
 ) -> Result<()> {
-    let separator = quail_planner::operators::INPUT_SEPARATOR;
     let name = name.into();
+    check_name(&name)?;
+    context.register_table(name, table)?;
+    Ok(())
+}
+
+fn check_name(name: &TableReference) -> Result<()> {
+    let separator = quail_planner::operators::INPUT_SEPARATOR;
     if name.table().contains(separator) {
         return datafusion::common::plan_err!(
             "table name {:?} has {separator:?}, which Quail keeps for the \
@@ -101,7 +111,6 @@ pub fn register_table(
             name.table()
         );
     }
-    context.register_table(name, table)?;
     Ok(())
 }
 
@@ -112,6 +121,16 @@ pub fn register_scanned_table(
     id_column: Option<&str>,
     identity: &str,
 ) -> Result<()> {
+    let table = scanned_table(context, table, id_column, identity);
+    register_table(context, name, table)
+}
+
+fn scanned_table(
+    context: &SessionContext,
+    table: Arc<dyn TableProvider>,
+    id_column: Option<&str>,
+    identity: &str,
+) -> Arc<dyn TableProvider> {
     let schema = table.schema();
     let keys: Vec<usize> = id_column
         .and_then(|column| schema.index_of(column).ok())
@@ -123,17 +142,13 @@ pub fn register_scanned_table(
         Constraints::new_unverified(vec![Constraint::PrimaryKey(keys)])
     };
     let state = context.state();
-    let state = datafusion::execution::SessionStateBuilder::new()
+    let state = SessionStateBuilder::new()
         .with_config(state.config().clone())
         .with_runtime_env(Arc::clone(state.runtime_env()))
         .with_default_features()
         .build();
     let table = ScannedTable::new(table, state, constraints);
-    register_table(
-        context,
-        name,
-        Arc::new(IdentifiedTable::new(Arc::new(table), identity)),
-    )
+    Arc::new(IdentifiedTable::new(Arc::new(table), identity))
 }
 
 impl Session {
@@ -149,9 +164,10 @@ impl Session {
         Ok(Self {
             context,
             base: None,
-            runtime: Some(runtime()?),
+            runtime: Some(Arc::new(runtime()?)),
             runner: executor,
             replacing: Arc::default(),
+            temporary: None,
         })
     }
 
@@ -163,10 +179,28 @@ impl Session {
         Ok(Self {
             context: SessionContext::new_with_state(state),
             base: Some(base),
-            runtime: Some(runtime()?),
+            runtime: Some(Arc::new(runtime()?)),
             runner: executor,
             replacing: Arc::default(),
+            temporary: None,
         })
+    }
+
+    pub fn new_session(&self) -> Self {
+        let temporary = TemporaryTables::default();
+        let state = self.context.state();
+        let catalogs = temporary.over(Arc::clone(state.catalog_list()));
+        let state = SessionStateBuilder::new_from_existing(state)
+            .with_catalog_list(catalogs)
+            .build();
+        Self {
+            context: SessionContext::new_with_state(state),
+            base: self.base.clone(),
+            runtime: self.runtime.clone(),
+            runner: Arc::clone(&self.runner),
+            replacing: Arc::clone(&self.replacing),
+            temporary: Some(temporary),
+        }
     }
 
     pub fn observe(&self, observer: Option<Observer>, answers: bool) {
@@ -212,16 +246,13 @@ impl Session {
         matches!(Attach::parsed(query), Ok(Some(_)))
     }
 
-    pub fn register_scanned_table(
+    pub fn scanned_table(
         &self,
-        name: impl Into<TableReference>,
         table: Arc<dyn TableProvider>,
-        id_column: Option<&str>,
+        id_column: &str,
         identity: &str,
-    ) -> Result<()> {
-        self.swapped(name.into(), |context, name| {
-            register_scanned_table(context, name, table, id_column, identity)
-        })
+    ) -> Arc<dyn TableProvider> {
+        scanned_table(&self.context, table, Some(id_column), identity)
     }
 
     pub fn replace_table(
@@ -229,23 +260,42 @@ impl Session {
         name: impl Into<TableReference>,
         table: Arc<dyn TableProvider>,
     ) -> Result<()> {
-        self.swapped(name.into(), |context, name| {
-            register_table(context, name, table)
-        })
-    }
-
-    fn swapped(
-        &self,
-        name: TableReference,
-        register: impl FnOnce(&SessionContext, TableReference) -> Result<()>,
-    ) -> Result<()> {
+        let name = name.into();
         let _replacing = self.runtime().block_on(self.replacing.write());
         let previous = self.context.deregister_table(name.clone())?;
-        let registered = register(&self.context, name.clone());
+        let registered = register_table(&self.context, name.clone(), table);
         if let (Err(_), Some(previous)) = (&registered, previous) {
             self.context.register_table(name, previous)?;
         }
         registered
+    }
+
+    fn temporary_tables(&self) -> Result<&TemporaryTables> {
+        (self.temporary.as_ref()).ok_or_else(|| {
+            datafusion::common::plan_datafusion_err!(
+                "the session that every client shares keeps no temporary table"
+            )
+        })
+    }
+
+    pub fn temporary_table(&self, name: &TableReference) -> Result<Option<Arc<dyn TableProvider>>> {
+        Ok(self.temporary_tables()?.table(&self.resolved(name)))
+    }
+
+    pub fn replace_temporary_table(
+        &self,
+        name: &TableReference,
+        table: Arc<dyn TableProvider>,
+    ) -> Result<()> {
+        check_name(name)?;
+        self.temporary_tables()?.replace(self.resolved(name), table);
+        Ok(())
+    }
+
+    fn resolved(&self, name: &TableReference) -> ResolvedTableReference {
+        let state = self.context.state();
+        let defaults = &state.config_options().catalog;
+        (name.clone()).resolve(&defaults.default_catalog, &defaults.default_schema)
     }
 
     pub fn sql(&self, query: &str) -> Result<Vec<RecordBatch>> {
@@ -387,9 +437,7 @@ impl Session {
     }
 
     pub fn table(&self, table: &TableReference) -> Result<Option<Arc<dyn TableProvider>>> {
-        let state = self.context.state();
-        let defaults = &state.config_options().catalog;
-        let resolved = (table.clone()).resolve(&defaults.default_catalog, &defaults.default_schema);
+        let resolved = self.resolved(table);
         let schema = (self.context.catalog(&resolved.catalog))
             .and_then(|catalog| catalog.schema(&resolved.schema));
         let Some(schema) = schema else {
@@ -785,7 +833,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
+        if let Some(runtime) = self.runtime.take().and_then(Arc::into_inner) {
             runtime.shutdown_background();
         }
     }

@@ -259,11 +259,11 @@ impl Runs {
 
     pub(crate) async fn alone<T: Send + 'static>(
         &self,
+        session: Arc<Session>,
         work: impl FnOnce(&Session) -> Result<T> + Send + 'static,
     ) -> Result<T, Status> {
         let turn = self.queue.turn().await;
         let (turn, _reading) = self.running(&mut locked(&self.state), None, turn);
-        let session = Arc::clone(&self.session);
         tokio::task::spawn_blocking(move || {
             let turn = turn;
             work(&session).map_err(|error| turn.status(error))
@@ -273,7 +273,7 @@ impl Runs {
     }
 
     pub(crate) async fn open(&self, statement: Statement) -> Result<(SchemaRef, Vec<u8>), Status> {
-        let (session, planned) = (Arc::clone(&self.session), statement.clone());
+        let (session, planned) = (statement.session()?, statement.clone());
         let schema = tokio::task::spawn_blocking(move || {
             let schema = planned.schema(&session)?;
             planned.check_bound(&session)?;
@@ -344,19 +344,20 @@ impl Runs {
     }
 
     pub(crate) async fn count(&self, statement: Statement) -> Result<i64, Status> {
-        let attaches = statement.attaches(&self.session);
+        let session = statement.session()?;
+        let attaches = statement.attaches(&session);
         let count = move |session: &Session| {
             statement.check_bound(session)?;
             statement.count(session)
         };
         match attaches {
-            true => crate::blocking(&self.session, count).await,
-            false => self.alone(count).await,
+            true => crate::blocking(&session, count).await,
+            false => self.alone(session, count).await,
         }
     }
 
     async fn explained(&self, statement: Statement) -> Result<Option<(SchemaRef, Rows)>, Status> {
-        let session = Arc::clone(&self.session);
+        let session = statement.session()?;
         let explain = move || {
             if !statement.explains(&session) {
                 return Ok(None);
@@ -379,7 +380,7 @@ impl Runs {
         statement: Statement,
         (turn, reading): (Turn, Reading),
     ) -> Result<(SchemaRef, Rows), Status> {
-        let session = Arc::clone(&self.session);
+        let session = statement.session()?;
         let (started, schema) = tokio::sync::oneshot::channel();
         let batches = produced(self.idle, move |send| {
             let turn = turn;

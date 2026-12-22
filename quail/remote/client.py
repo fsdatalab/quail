@@ -14,6 +14,8 @@ import itertools
 import json
 import os
 import re
+import uuid
+import weakref
 from dataclasses import dataclass, fields
 from pathlib import Path
 from urllib.parse import quote
@@ -139,7 +141,9 @@ class ServerClient:
         roots = os.environ.get(ROOTS_VARIABLE)
         roots = Path(roots).read_bytes() if roots else None
         token = token if token is not None else os.environ.get(TOKEN_VARIABLE)
-        options = {DatabaseOptions.WITH_MAX_MSG_SIZE.value: str(MAX_MESSAGE_BYTES)}
+        session = f"{DatabaseOptions.RPC_CALL_HEADER_PREFIX.value}x-quail-session"
+        options = {DatabaseOptions.WITH_MAX_MSG_SIZE.value: str(MAX_MESSAGE_BYTES),
+                   session: uuid.uuid4().hex}
         if roots:
             options[DatabaseOptions.TLS_ROOT_CERTS.value] = roots.decode()
         if token:
@@ -151,11 +155,11 @@ class ServerClient:
                 flight.FlightClient(endpoint, tls_root_certs=roots))
             self._connection = opened.enter_context(
                 dbapi.connect(endpoint, db_kwargs=options, autocommit=True))
-            self._opened = opened.pop_all()
+            self._close = weakref.finalize(self, opened.pop_all().close)
 
     def close(self) -> None:
-        """Close the connection."""
-        self._opened.close()
+        """Close the connection; the server drops the tables it uploaded."""
+        self._close()
 
     @contextlib.contextmanager
     def _cursor(self, **headers: str):
@@ -185,7 +189,7 @@ class ServerClient:
 
     def upload(self, name: str, reader: pa.RecordBatchReader,
                id_col: str) -> None:
-        """Replace the server's table ``name`` with ``reader``'s rows.
+        """Upload ``reader``'s rows as this connection's table ``name``.
 
         An empty batch goes first, since the driver sends no table without one.
         """
@@ -195,7 +199,7 @@ class ServerClient:
             reader.schema, itertools.chain([empty], reader))
         headers = {"id_column": quote(id_col)} if id_col else {}
         with self._cursor(**headers) as cursor:
-            cursor.adbc_ingest(table, rows, mode="replace",
+            cursor.adbc_ingest(table, rows, mode="replace", temporary=True,
                                catalog_name=catalog, db_schema_name=schema)
 
     def submit(self, sql: str, dialect: str,
@@ -358,7 +362,7 @@ class RemoteConnection:
         self.client = ServerClient(endpoint)
 
     def register(self, name: str, provider) -> None:
-        """Upload a provider's rows as the server's table ``name``."""
+        """Upload a provider's rows as this session's table ``name``."""
         reader = provider.scan(ScanRequest(columns=provider.columns))
         try:
             self.client.upload(name, reader, provider.id_col)
@@ -366,7 +370,7 @@ class RemoteConnection:
             reader.close()
 
     def close(self) -> None:
-        """Close the connection; the server keeps its tables and queries."""
+        """Close the connection; the server keeps the queries it submitted."""
         self.client.close()
 
     def run(self, query_id: str) -> QueryRun:

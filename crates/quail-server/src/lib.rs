@@ -2,6 +2,7 @@ mod flight_sql;
 mod polling;
 pub mod queue;
 mod runs;
+mod sessions;
 mod statement;
 mod uploads;
 
@@ -35,6 +36,7 @@ use prost::Message;
 use quail::Session;
 
 use crate::runs::{Rows, Runs};
+use crate::sessions::Sessions;
 use crate::statement::Statement;
 use crate::uploads::{Uploaded, Uploads};
 use tonic::{Request, Response, Status, Streaming};
@@ -43,7 +45,7 @@ type Sent<T> = Result<Response<BoxStream<'static, Result<T, Status>>>, Status>;
 type Described = Result<Response<FlightInfo>, Status>;
 
 pub struct QuailService {
-    session: Arc<Session>,
+    sessions: Sessions,
     queue: Arc<queue::Queue>,
     runs: Arc<Runs>,
     uploads: Arc<Uploads>,
@@ -65,7 +67,7 @@ impl QuailService {
         let runs = Runs::new(Arc::clone(&session), Arc::clone(&queue), idle);
         QuailService {
             runs: Arc::new(runs),
-            session,
+            sessions: Sessions::new(session),
             queue,
             uploads: Arc::default(),
         }
@@ -82,9 +84,9 @@ impl QuailService {
         described(&schema, ticket, request)
     }
 
-    async fn metadata(&self, asked: Command) -> Sent<FlightData> {
+    async fn metadata(&self, asked: Command, request: Request<Ticket>) -> Sent<FlightData> {
         let metadata = move |session: &Session| flight_sql::metadata(session, asked);
-        let batch = blocking(&self.session, metadata).await?;
+        let batch = blocking(&self.sessions.of(&request)?, metadata).await?;
         sent((batch.schema(), stream::once(async { Ok(batch) }).boxed()))
     }
 
@@ -97,6 +99,7 @@ impl QuailService {
         request: Request<FlightDescriptor>,
     ) -> Result<Response<PollInfo>, Status> {
         let (dialect, timeout_s) = (dialect(&request), timeout_s(&request)?);
+        let session = self.sessions.of(&request)?;
         let asked = request.into_inner();
         let (id, after) = match names(&asked)[..] {
             [SUBMISSION, id, AFTER, after] => {
@@ -108,15 +111,14 @@ impl QuailService {
                 let asked = asked.and_then(|asked| Command::try_from(asked).ok());
                 let statement = match asked {
                     Some(Command::CommandStatementQuery(asked)) => {
-                        Statement::new(asked.query, Some(dialect))
+                        Statement::new(&session, asked.query, dialect)
                     }
                     Some(Command::CommandPreparedStatementQuery(asked)) => {
                         self.runs.prepared(&asked.prepared_statement_handle)?
                     }
                     _ => return Err(Status::unimplemented("a poll takes a SQL query")),
                 };
-                let submitted = statement.submitted(&self.queue, timeout_s);
-                (submitted.map_err(Status::invalid_argument)?, None)
+                (statement.submitted(&self.queue, timeout_s)?, None)
             }
         };
         let status = self.submission(&id, after.unwrap_or(0)).await?;
@@ -308,7 +310,11 @@ fn saved_info(descriptor: FlightDescriptor, saved: String) -> FlightInfo {
         .with_endpoint(endpoint)
 }
 
-const ACTIONS: [(&str, &str); 4] = [
+const ACTIONS: [(&str, &str); 5] = [
+    (
+        "CloseSession",
+        "Drop the temporary tables of the client's session",
+    ),
     (
         "CancelFlightInfo",
         "Stop a query; the body is a CancelFlightInfoRequest",
@@ -387,7 +393,8 @@ impl FlightSqlService for QuailService {
         asked: CommandStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Described {
-        let statement = Statement::new(asked.query, Some(dialect(&request)));
+        let session = self.sessions.of(&request)?;
+        let statement = Statement::new(&session, asked.query, dialect(&request));
         self.opened(statement, request).await
     }
 
@@ -460,9 +467,10 @@ impl FlightSqlService for QuailService {
     async fn do_get_catalogs(
         &self,
         asked: CommandGetCatalogs,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Sent<FlightData> {
-        self.metadata(Command::CommandGetCatalogs(asked)).await
+        self.metadata(Command::CommandGetCatalogs(asked), request)
+            .await
     }
 
     async fn get_flight_info_schemas(
@@ -476,9 +484,10 @@ impl FlightSqlService for QuailService {
     async fn do_get_schemas(
         &self,
         asked: CommandGetDbSchemas,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Sent<FlightData> {
-        self.metadata(Command::CommandGetDbSchemas(asked)).await
+        self.metadata(Command::CommandGetDbSchemas(asked), request)
+            .await
     }
 
     async fn get_flight_info_tables(
@@ -492,9 +501,10 @@ impl FlightSqlService for QuailService {
     async fn do_get_tables(
         &self,
         asked: CommandGetTables,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Sent<FlightData> {
-        self.metadata(Command::CommandGetTables(asked)).await
+        self.metadata(Command::CommandGetTables(asked), request)
+            .await
     }
 
     async fn get_flight_info_table_types(
@@ -508,9 +518,10 @@ impl FlightSqlService for QuailService {
     async fn do_get_table_types(
         &self,
         asked: CommandGetTableTypes,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Sent<FlightData> {
-        self.metadata(Command::CommandGetTableTypes(asked)).await
+        self.metadata(Command::CommandGetTableTypes(asked), request)
+            .await
     }
 
     async fn get_flight_info_sql_info(
@@ -524,9 +535,10 @@ impl FlightSqlService for QuailService {
     async fn do_get_sql_info(
         &self,
         asked: CommandGetSqlInfo,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Sent<FlightData> {
-        self.metadata(Command::CommandGetSqlInfo(asked)).await
+        self.metadata(Command::CommandGetSqlInfo(asked), request)
+            .await
     }
 
     async fn do_put_statement_update(
@@ -534,7 +546,8 @@ impl FlightSqlService for QuailService {
         asked: CommandStatementUpdate,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
-        let statement = Statement::new(asked.query, Some(dialect(&request)));
+        let session = self.sessions.of(&request)?;
+        let statement = Statement::new(&session, asked.query, dialect(&request));
         self.updated(statement).await
     }
 
@@ -566,15 +579,19 @@ impl FlightSqlService for QuailService {
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
         let id_column = id_column(&request)?;
+        let session = match asked.temporary {
+            true => self.sessions.of(&request)?,
+            false => self.sessions.shared(),
+        };
         let (checked, checked_column) = (asked.clone(), id_column.clone());
         let check =
             move |session: &Session| Uploads::check(session, &checked, checked_column.as_deref());
-        blocking(&self.session, check).await?;
+        blocking(&session, check).await?;
         let rows = (uploaded(request).await?)
             .ok_or_else(|| Status::invalid_argument("the ingest sent no table"))?;
         let uploads = Arc::clone(&self.uploads);
         let ingest = move |session: &Session| uploads.ingest(session, &asked, id_column, rows);
-        blocking(&self.session, ingest).await
+        blocking(&session, ingest).await
     }
 
     async fn do_put_error_callback(
@@ -594,11 +611,14 @@ impl FlightSqlService for QuailService {
         request: Request<Action>,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
         let (dialect, runs) = (dialect(&request), Arc::clone(&self.runs));
-        let prepare = move |session: &Session| {
+        let session = self.sessions.of(&request)?;
+        let prepare = move || {
             let hold = |statement| runs.prepare(statement);
-            flight_sql::prepared(session, &asked.query, &dialect, hold)
+            flight_sql::prepared(&session, &asked.query, &dialect, hold)
         };
-        blocking(&self.session, prepare).await
+        (tokio::task::spawn_blocking(prepare).await)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .map_err(query_status)
     }
 
     async fn do_action_close_prepared_statement(
@@ -621,6 +641,10 @@ impl FlightSqlService for QuailService {
     }
 
     async fn do_action_fallback(&self, request: Request<Action>) -> Sent<arrow_flight::Result> {
+        if request.get_ref().r#type == "CloseSession" {
+            self.sessions.close(&request)?;
+            return acted(SESSION_CLOSED.to_vec());
+        }
         let action = request.into_inner();
         if action.r#type == "CancelFlightInfo" {
             let asked = CancelFlightInfoRequest::decode(&*action.body)
@@ -657,6 +681,7 @@ impl FlightSqlService for QuailService {
 }
 
 const SUBMISSION: &str = "submission";
+const SESSION_CLOSED: [u8; 2] = [0x08, 0x01];
 const AFTER: &str = "after";
 const MAX_MESSAGE_BYTES: usize = 1 << 30;
 const IDLE_SECONDS: f64 = 300.0;

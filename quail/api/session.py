@@ -88,9 +88,9 @@ class Session:
     def close(self):
         """Release the local tables and their database connections.
 
-        Closing a remote session closes its connection only; the
-        server keeps its tables, its attached databases, and every
-        submitted query.
+        Closing a remote session drops the tables it registered. The
+        server keeps the attached databases and every submitted query,
+        and a submitted query still reads the session's tables.
         """
         if self._remote is not None:
             self._remote.close()
@@ -116,7 +116,8 @@ class Session:
                 is not a ``TableProvider``; Quail numbers the rows
                 without one.
 
-        A remote session uploads the table's rows to the server.
+        A remote session uploads the table's rows to the server, where
+        only the session's queries read them.
         """
         if isinstance(table, ADBC | ODBC):
             raise TypeError(

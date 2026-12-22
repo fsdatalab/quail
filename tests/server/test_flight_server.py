@@ -32,6 +32,7 @@ REVIEWS = pa.table({
     "id": [f"r{index}" for index in range(6)],
     "body": [f"review {index} " + "pad " * index for index in range(6)],
 })
+ID_COLUMN = {"adbc.flight.sql.rpc.call_header.x-quail-id-column": "id"}
 QUERY = ("SELECT r.id FROM reviews r "
          "WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) ORDER BY r.id")
 
@@ -104,9 +105,14 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
         with pytest.MonkeyPatch.context() as patched:
             if encrypted:
                 patched.setenv("QUAIL_SERVER_CA", str(Path(certificate) / "cert.pem"))
-            with closing(quail.remote.client.ServerClient(
-                    client.endpoint, token)) as found:
-                found.upload("reviews", REVIEWS.to_reader(), "id")
+            login = {} if not token else {
+                "adbc.flight.sql.authorization_header": f"Bearer {token}"}
+            trusted = {} if not encrypted else {
+                "adbc.flight.sql.client_option.tls_root_certs":
+                    (Path(certificate) / "cert.pem").read_text()}
+            with (_adbc(client, **login, **trusted, **ID_COLUMN) as connection,
+                  connection.cursor() as cursor):
+                cursor.adbc_ingest("reviews", REVIEWS, mode="replace")
         yield client
     finally:
         server.terminate()
@@ -295,6 +301,30 @@ def test_a_session_uploads_a_batch_larger_than_grpcs_default_message_limit(
         session.register("notes", quail.DocumentProvider.from_table(long, id_col="id"))
         counted = session.sql("SELECT COUNT(*) AS num_notes FROM notes n")
         assert counted.collect().to_pydict() == {"num_notes": [2]}
+
+
+def test_a_table_that_a_session_registers_is_its_alone(tmp_path):
+    counted = "SELECT count(*) AS n FROM reviews"
+    with (serving(tmp_path, delay=0.1) as client,
+          quail.Session(CONFIG, endpoint=client.endpoint) as one):
+        one.register("reviews", REVIEWS.slice(0, 3), id_col="id")
+        with quail.Session(CONFIG, endpoint=client.endpoint) as two:
+            two.register("reviews", REVIEWS.slice(3), id_col="id")
+            assert one.sql(QUERY).collect().to_pydict() == {"r.id": ["r0", "r2"]}
+            assert two.sql(QUERY).collect().to_pydict() == {"r.id": ["r3", "r5"]}
+            assert two.sql(counted).collect().to_pydict() == {"n": [3]}
+            two.sql("DROP TABLE reviews").collect()
+            assert two.sql(counted).collect().to_pydict() == {"n": [6]}
+            two.register("notes", REVIEWS.slice(3), id_col="id")
+            running = one.sql(QUERY).submit()
+            waiting = two.sql(QUERY.replace("reviews", "notes")).submit()
+        assert running.collect().to_pydict() == {"r.id": ["r0", "r2"]}
+        # the query outlives the session that registered its table
+        assert one.get_run(waiting.id).collect().to_pydict() == {
+            "r.id": ["r3", "r5"]}
+        with pytest.raises(CompileError, match="notes"):
+            one.sql("SELECT * FROM notes")
+        assert _rows(client, counted) == {"n": [6]}
 
 
 def test_a_remote_session_registers_the_names_and_the_rows_a_local_one_does(tmp_path):

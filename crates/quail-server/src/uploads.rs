@@ -38,6 +38,7 @@ fn kept(column: &ArrayRef, field: &FieldRef) -> Result<ArrayRef> {
 
 struct Ingest {
     table: TableReference,
+    temporary: bool,
     held: Option<Arc<dyn TableProvider>>,
     id_column: Option<String>,
 }
@@ -49,9 +50,6 @@ impl Ingest {
         id_column: Option<String>,
     ) -> Result<Self> {
         let name = asked.table.as_str();
-        if asked.temporary {
-            return plan_err!("the server shares every table, so it keeps no temporary table");
-        }
         if asked.transaction_id.is_some() {
             return plan_err!("the server runs no transactions");
         }
@@ -66,7 +64,10 @@ impl Ingest {
                 TableReference::full(catalog.as_str(), schema.as_str(), name)
             }
         };
-        let existing = session.table(&table)?;
+        let existing = match asked.temporary {
+            true => session.temporary_table(&table)?,
+            false => session.table(&table)?,
+        };
         let (if_exists, if_not_exist) = (asked.table_definition_options)
             .map(|options| (options.if_exists, options.if_not_exist))
             .unwrap_or_default();
@@ -103,6 +104,7 @@ impl Ingest {
         }
         Ok(Self {
             table,
+            temporary: asked.temporary,
             held,
             id_column,
         })
@@ -111,6 +113,7 @@ impl Ingest {
     fn run(self, session: &Session, (sent, batches): Uploaded, number: usize) -> Result<i64> {
         let Self {
             table,
+            temporary,
             held,
             id_column,
         } = self;
@@ -125,13 +128,15 @@ impl Ingest {
             if let Some(name) = id_column.filter(|name| sent.index_of(name).is_err()) {
                 return plan_err!("the table has no id column {name}");
             }
-            let rows = Arc::new(MemTable::try_new(sent, vec![batches])?);
-            match id_column {
-                Some(_) => {
-                    let identity = format!("upload:{number}:{table}");
-                    session.register_scanned_table(table, rows, id_column, &identity)?;
-                }
-                None => session.replace_table(table, rows)?,
+            let mut rows: Arc<dyn TableProvider> =
+                Arc::new(MemTable::try_new(sent, vec![batches])?);
+            if let Some(id_column) = id_column {
+                let identity = format!("upload:{number}:{table}");
+                rows = session.scanned_table(rows, id_column, &identity);
+            }
+            match temporary {
+                true => session.replace_temporary_table(&table, rows)?,
+                false => session.replace_table(table, rows)?,
             }
             return Ok(record_count);
         };
