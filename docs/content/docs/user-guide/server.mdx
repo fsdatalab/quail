@@ -264,8 +264,8 @@ no time limit when `timeout_s` is omitted. `run.collect()` raises
 
 ## Share a server
 
-Several clients can use one server. The server runs one query at a time, and
-the other queries wait in line.
+Several clients can use one server. The server has a queue and runs one query
+at a time.
 
 Clients share tables, views, and attached databases. Once one client attaches
 `shop`, every client can query `shop`.
