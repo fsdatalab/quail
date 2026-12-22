@@ -1,4 +1,4 @@
-"""Find agent failures in ATIF traces, and score Quail against people's labels.
+"""Find agent failures in ATIF traces, and score Quail against Arena's labels.
 
 The traces are the 296 sessions of ``lmarena-ai/agent-arena-alignment``,
 written as ATIF v2.0. ``demos/atif_failures_modal.py`` runs the demo.
