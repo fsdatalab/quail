@@ -2,50 +2,37 @@
 title: Quail Server
 ---
 
-Use Quail Server to run queries on a GPU machine from another program or
-computer. The server keeps the model available and continues running a
-submitted query after the client disconnects. The client can reconnect
-with the query ID and read the saved rows.
+Query from your laptop while the model runs on a GPU machine. Start Quail
+Server on the GPU machine, then add its address to your session:
 
-Quail Server uses
-[Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html), a
-standard way to send SQL to a server and get tables back. You write the same
-`quail.Session` code as you do without a server, and add the server's address.
+```python
+with quail.Session(config=config, endpoint="grpc://my-gpu-machine:50051") as session:
+    rows = session.sql("SELECT ...").collect()
+```
+
+The model stays loaded between queries, so only the first query waits for
+the model to load. For a long query, you can close your laptop and read the
+rows later.
 
 ## Start the server
 
-Install Quail on a machine with a
-[supported GPU](/docs/user-guide/models), then start one server:
+On a machine with a [supported GPU](/docs/user-guide/models), install Quail
+and start the server:
 
 ```bash
 uv pip install quail-engine
 quail-server --model qwen3-4b-fp8 --device h100-sxm
 ```
 
-```text title="Server output"
-Quail Server: qwen3-4b-fp8 on h100-sxm, at 127.0.0.1:50051
-```
+The server accepts connections only from the same machine by default. To
+connect from another computer, add `--listen 0.0.0.0:50051`, and
+[secure the connection](#secure-the-connection).
 
-The server may print a Hugging Face download progress bar before the
-startup line when the tokenizer cache is empty.
-
-| Option | Meaning | Default |
-| --- | --- | --- |
-| `--model` | Model run by the server. | Required |
-| `--device` | GPU type used by the server. | Required |
-| `--gpus` | Number of GPU workers and model copies. | `1` |
-| `--backend` | Execution backend. | `quail` |
-| `--listen` | Address used by the gRPC server. | `127.0.0.1:50051` |
-| `--data` | Directory for query records and finished rows. | `quail-server-data` |
-| `--tls-cert`, `--tls-key` | PEM files of the server's certificate and private key. The server then encrypts every connection. | No TLS |
-| `--idle-timeout` | Seconds, more than 0, the server waits for a client to read the next rows of a query. The server then stops the query, so the next query runs. | `300` |
-
-The server starts one worker per GPU. The first query loads the model.
-Later queries reuse the loaded model.
+[Server options](#server-options) lists the other settings.
 
 ## Choose how to query
 
-Query with `quail.Session`. The place that holds your rows decides the call:
+Pick the call by where your rows are:
 
 | Your rows are in | Use |
 | --- | --- |
@@ -162,8 +149,10 @@ with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
 
 ## Query without installing Quail
 
-Skip the section if you use `quail.Session`. A program without the `quail`
-package, such as a dashboard, can send SQL to the server through the standard
+Skip the section if you use `quail.Session`. Quail Server speaks
+[Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html), a
+standard way to send SQL to a server and get tables back. A program without
+the `quail` package, such as a dashboard, can use the standard
 [ADBC](https://arrow.apache.org/adbc/current/) driver for Flight SQL:
 
 ```bash
@@ -274,6 +263,19 @@ The server keeps registered tables and
 [attached databases](/docs/user-guide/databases#quail-server) in memory, so
 register each table and attach each database again after a restart. A
 restart marks every unfinished query as failed. Submit a failed query again.
+
+## Server options
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `--model` | Model run by the server. | Required |
+| `--device` | GPU type used by the server. | Required |
+| `--gpus` | Number of GPU workers and model copies. | `1` |
+| `--backend` | Execution backend. | `quail` |
+| `--listen` | Address used by the gRPC server. | `127.0.0.1:50051` |
+| `--data` | Directory for query records and finished rows. | `quail-server-data` |
+| `--tls-cert`, `--tls-key` | PEM files of the server's certificate and private key. The server then encrypts every connection. | No TLS |
+| `--idle-timeout` | Seconds, more than 0, the server waits for a client to read the next rows of a query. The server then stops the query, so the next query runs. | `300` |
 
 ## Secure the connection
 
