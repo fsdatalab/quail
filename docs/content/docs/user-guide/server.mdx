@@ -52,17 +52,18 @@ Later queries reuse the loaded model.
 
 ## Choose how to query
 
-There are two ways to query with `quail`, and an optional third way without
-installing Quail:
+Query with `quail.Session`. The place that holds your rows decides the call:
 
 | Your rows are in | Use |
 | --- | --- |
 | Python or files | [`session.register`](#query-your-tables) |
 | An existing database | [`session.attach`](#query-an-existing-database) |
-| Either, from a tool that speaks ADBC | [ADBC](#query-without-installing-quail) |
 
-Each way can wait for the rows, or leave the query running and read the rows
-later.
+With both, you can wait for the rows, or leave the query running and read
+the rows later.
+
+A program that cannot install `quail` can still
+[query the server](#query-without-installing-quail) with a standard driver.
 
 ## Query your tables
 
@@ -168,8 +169,9 @@ with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
 
 ## Query without installing Quail
 
-Any [ADBC](https://arrow.apache.org/adbc/current/) client can query the
-server through the standard Flight SQL driver:
+Skip the section if you use `quail.Session`. A program without the `quail`
+package, such as a dashboard, can send SQL to the server through the standard
+[ADBC](https://arrow.apache.org/adbc/current/) driver for Flight SQL:
 
 ```bash
 uv pip install adbc-driver-flightsql pyarrow
