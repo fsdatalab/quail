@@ -8,7 +8,7 @@ use arrow::datatypes::{FieldRef, SchemaRef};
 use arrow_flight::sql::CommandStatementIngest;
 use datafusion::catalog::TableProvider;
 use datafusion::common::config::CatalogOptions;
-use datafusion::common::{Constraint, Result, TableReference, exec_err, plan_err};
+use datafusion::common::{Result, TableReference, exec_err, plan_err};
 use datafusion::datasource::MemTable;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::SessionStateBuilder;
@@ -21,18 +21,6 @@ const IF_EXISTS_APPEND: i32 = 2;
 const IF_EXISTS_REPLACE: i32 = 3;
 
 pub(crate) type Uploaded = (SchemaRef, Vec<RecordBatch>);
-
-pub(crate) fn key_columns(table: &Arc<dyn TableProvider>) -> Vec<String> {
-    let schema = table.schema();
-    let keys = table.constraints().and_then(|constraints| {
-        constraints.iter().find_map(|found| match found {
-            Constraint::PrimaryKey(keys) => Some(keys.clone()),
-            Constraint::Unique(_) => None,
-        })
-    });
-    let keys = keys.unwrap_or_default();
-    (keys.iter().map(|index| schema.field(*index).name().clone())).collect()
-}
 
 fn kept(column: &ArrayRef, field: &FieldRef) -> Result<ArrayRef> {
     let options = CastOptions {

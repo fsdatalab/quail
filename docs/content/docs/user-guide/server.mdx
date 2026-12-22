@@ -77,14 +77,11 @@ The server uses the model, device, GPU count, and backend from its startup
 command. The client still passes `EngineConfig` because local and remote
 sessions share one API.
 
-## Connect with ADBC or JDBC
+## Connect with ADBC
 
 Quail Server speaks [Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html),
-so any [ADBC](https://arrow.apache.org/adbc/current/) or JDBC client can
-query it with the stock Flight SQL driver. The client needs no Quail package.
-
-<Tabs items={['ADBC', 'JDBC']} groupId="flight-sql-client" className="quail-code-tabs">
-<Tab value="adbc">
+so any [ADBC](https://arrow.apache.org/adbc/current/) client can query it
+with the stock Flight SQL driver. The client needs no Quail package.
 
 ```bash
 uv pip install adbc-driver-flightsql
@@ -108,45 +105,16 @@ with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
 `execute`. Read the rows with any cursor method, such as
 `fetch_arrow_table()`, `fetch_df()`, `fetch_polars()`, or `fetchall()`.
 
-</Tab>
-<Tab value="jdbc">
+| A client can | With |
+| --- | --- |
+| Run a query, with `?` or `$1` parameters | `cursor.execute(sql, params)` |
+| Run a statement that returns no rows, such as `CREATE VIEW` or `INSERT` | `cursor.execute(sql)` |
+| Run a statement once per row of parameters | `cursor.executemany(sql, rows)` |
+| Read the columns before the rows | `cursor.description` |
+| Stop a query | close the cursor |
+| List the tables and their columns | `conn.adbc_get_objects()` |
+| Upload a table | `cursor.adbc_ingest(name, table)` |
 
-Add the [Arrow Flight SQL JDBC driver](https://arrow.apache.org/docs/java/flight_sql_jdbc_driver.html)
-to the class path:
-
-```java
-String url = "jdbc:arrow-flight-sql://127.0.0.1:50051?useEncryption=false";
-try (Connection conn = DriverManager.getConnection(url);
-     PreparedStatement query = conn.prepareStatement(
-         "SELECT r.id FROM reviews r WHERE length(r.body) > ? "
-         + "AND AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))")) {
-    query.setInt(1, 20);
-    try (ResultSet rows = query.executeQuery()) {
-        while (rows.next()) {
-            System.out.println(rows.getString(1));
-        }
-    }
-}
-```
-
-</Tab>
-</Tabs>
-
-| A client can | ADBC | JDBC |
-| --- | --- | --- |
-| Run a query, with `?` or `$1` parameters | `cursor.execute(sql, params)` | `PreparedStatement` |
-| Run a statement that returns no rows, such as `CREATE VIEW` or `INSERT` | `cursor.execute(sql)` | `executeUpdate(sql)` |
-| Run a statement once per row of parameters | `cursor.executemany(sql, rows)` | `addBatch()` and `executeBatch()` |
-| Read the columns before the rows | `cursor.description` | `ResultSetMetaData` |
-| Stop a query | close the cursor | `Statement.cancel()` |
-| List the tables and their columns | `conn.adbc_get_objects()` | `DatabaseMetaData.getTables()` |
-| Read a table's id column | | `DatabaseMetaData.getPrimaryKeys()` |
-| Upload a table | `cursor.adbc_ingest(name, table)` | |
-
-- A JDBC `PreparedStatement` binds each parameter as the type the server
-  declares: the column's type in a comparison, BIGINT in `LIMIT ?` and
-  `OFFSET ?`, and `T` in `CAST(? AS T)`. Where nothing gives the type, as in
-  `SELECT ?`, the type is VARCHAR, so bind it with `setString` or `setNull`.
 - The server stops the query when the client closes the cursor or cancels.
 - The server also stops a query when no client reads its rows for the
   time `--idle-timeout` sets.
@@ -160,7 +128,7 @@ try (Connection conn = DriverManager.getConnection(url);
 - All clients share one session: a `SET` or a `CREATE VIEW` from one
   client applies to every client.
 - The SQL uses the Snowflake dialect. Send the call header
-  `x-quail-dialect: bq` for BigQuery; with ADBC, set the option
+  `x-quail-dialect: bq` for BigQuery, with the option
   `adbc.flight.sql.rpc.call_header.x-quail-dialect`.
 - `adbc_ingest` takes `mode="create"`, `"append"`, `"replace"`, or
   `"create_append"`, and Quail numbers the rows. Register a table with the
@@ -265,7 +233,7 @@ with a new ID.
 
 **Token.** Set `QUAIL_SERVER_TOKEN` on the server to require a token. Set the
 same environment variable on each client so `Session` sends the token. An
-ADBC or JDBC client sends the token as the password, with any user name:
+ADBC client sends the token as the password, with any user name:
 
 ```python
 from adbc_driver_flightsql import dbapi
@@ -289,7 +257,6 @@ of its issuer:
 | --- | --- |
 | `quail.Session` | the environment variable `QUAIL_SERVER_CA`, set to the PEM file's path |
 | ADBC | the option `adbc.flight.sql.client_option.tls_root_certs`, set to the PEM text |
-| JDBC | `useEncryption=true&tlsRootCerts=<PEM file's path>` in the URL |
 
 Without a certificate, the server does not encrypt network traffic. The
 default address accepts connections only from the same machine. Use another

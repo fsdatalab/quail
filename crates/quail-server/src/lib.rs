@@ -14,11 +14,9 @@ use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::server::{DoPutError, FlightSqlService, PeekableFlightDataStream};
 use arrow_flight::sql::{
-    ActionCancelQueryRequest, ActionCancelQueryResult, ActionClosePreparedStatementRequest,
-    ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult, Any, Command,
-    CommandGetCatalogs, CommandGetCrossReference, CommandGetDbSchemas, CommandGetExportedKeys,
-    CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetSqlInfo, CommandGetTableTypes,
-    CommandGetTables, CommandGetXdbcTypeInfo, CommandPreparedStatementQuery,
+    ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
+    ActionCreatePreparedStatementResult, Any, Command, CommandGetCatalogs, CommandGetDbSchemas,
+    CommandGetSqlInfo, CommandGetTableTypes, CommandGetTables, CommandPreparedStatementQuery,
     CommandPreparedStatementUpdate, CommandStatementIngest, CommandStatementQuery,
     CommandStatementUpdate, DoPutPreparedStatementResult, SqlInfo, TicketStatementQuery,
 };
@@ -186,20 +184,11 @@ fn dialect<T>(request: &Request<T>) -> String {
     sent.unwrap_or(flight_sql::DIALECT).to_string()
 }
 
-const ACTIONS: [(&str, &str); 13] = [
+const ACTIONS: [(&str, &str); 10] = [
     (
         "CancelFlightInfo",
         "Stop a Flight SQL statement; the body is a CancelFlightInfoRequest",
     ),
-    (
-        "SetSessionOptions",
-        "Choose the catalog datafusion and the schema public, the only ones of the shared session",
-    ),
-    (
-        "GetSessionOptions",
-        "Return the session's catalog and schema",
-    ),
-    ("CloseSession", "End a client's session"),
     (
         "schema",
         "Return a query's row schema as an Arrow IPC message; the body is JSON with sql, dialect",
@@ -423,87 +412,6 @@ impl FlightSqlService for QuailService {
         self.metadata(Command::CommandGetSqlInfo(asked)).await
     }
 
-    async fn get_flight_info_primary_keys(
-        &self,
-        asked: CommandGetPrimaryKeys,
-        request: Request<FlightDescriptor>,
-    ) -> Described {
-        self.metadata_info(Command::CommandGetPrimaryKeys(asked), request)
-    }
-
-    async fn do_get_primary_keys(
-        &self,
-        asked: CommandGetPrimaryKeys,
-        _request: Request<Ticket>,
-    ) -> Sent<FlightData> {
-        self.metadata(Command::CommandGetPrimaryKeys(asked)).await
-    }
-
-    async fn get_flight_info_exported_keys(
-        &self,
-        asked: CommandGetExportedKeys,
-        request: Request<FlightDescriptor>,
-    ) -> Described {
-        self.metadata_info(Command::CommandGetExportedKeys(asked), request)
-    }
-
-    async fn do_get_exported_keys(
-        &self,
-        asked: CommandGetExportedKeys,
-        _request: Request<Ticket>,
-    ) -> Sent<FlightData> {
-        self.metadata(Command::CommandGetExportedKeys(asked)).await
-    }
-
-    async fn get_flight_info_imported_keys(
-        &self,
-        asked: CommandGetImportedKeys,
-        request: Request<FlightDescriptor>,
-    ) -> Described {
-        self.metadata_info(Command::CommandGetImportedKeys(asked), request)
-    }
-
-    async fn do_get_imported_keys(
-        &self,
-        asked: CommandGetImportedKeys,
-        _request: Request<Ticket>,
-    ) -> Sent<FlightData> {
-        self.metadata(Command::CommandGetImportedKeys(asked)).await
-    }
-
-    async fn get_flight_info_cross_reference(
-        &self,
-        asked: CommandGetCrossReference,
-        request: Request<FlightDescriptor>,
-    ) -> Described {
-        self.metadata_info(Command::CommandGetCrossReference(asked), request)
-    }
-
-    async fn do_get_cross_reference(
-        &self,
-        asked: CommandGetCrossReference,
-        _request: Request<Ticket>,
-    ) -> Sent<FlightData> {
-        self.metadata(Command::CommandGetCrossReference(asked))
-            .await
-    }
-
-    async fn get_flight_info_xdbc_type_info(
-        &self,
-        asked: CommandGetXdbcTypeInfo,
-        request: Request<FlightDescriptor>,
-    ) -> Described {
-        self.metadata_info(Command::CommandGetXdbcTypeInfo(asked), request)
-    }
-
-    async fn do_get_xdbc_type_info(
-        &self,
-        asked: CommandGetXdbcTypeInfo,
-        _request: Request<Ticket>,
-    ) -> Sent<FlightData> {
-        self.metadata(Command::CommandGetXdbcTypeInfo(asked)).await
-    }
-
     async fn do_put_statement_update(
         &self,
         asked: CommandStatementUpdate,
@@ -608,18 +516,6 @@ impl FlightSqlService for QuailService {
         Ok(())
     }
 
-    async fn do_action_cancel_query(
-        &self,
-        asked: ActionCancelQueryRequest,
-        _request: Request<Action>,
-    ) -> Result<ActionCancelQueryResult, Status> {
-        let info = FlightInfo::decode(&*asked.info)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        Ok(ActionCancelQueryResult {
-            result: self.cancel(Some(info))? as i32,
-        })
-    }
-
     async fn list_custom_actions(&self) -> Option<Vec<Result<ActionType, Status>>> {
         let actions = ACTIONS.iter().map(|(name, description)| {
             Ok(ActionType {
@@ -632,20 +528,11 @@ impl FlightSqlService for QuailService {
 
     async fn do_action_fallback(&self, request: Request<Action>) -> Sent<arrow_flight::Result> {
         let action = request.into_inner();
-        match action.r#type.as_str() {
-            "CancelFlightInfo" => {
-                let asked = CancelFlightInfoRequest::decode(&*action.body)
-                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
-                let found = CancelFlightInfoResult::new(self.cancel(asked.info)?);
-                return acted(found.encode_to_vec());
-            }
-            "SetSessionOptions" => {
-                let refused = flight_sql::set_session_options(&action.body);
-                return acted(refused.map_err(query_status)?);
-            }
-            "GetSessionOptions" => return acted(flight_sql::session_options()),
-            "CloseSession" => return acted(flight_sql::closed_session()),
-            _ => {}
+        if action.r#type == "CancelFlightInfo" {
+            let asked = CancelFlightInfoRequest::decode(&*action.body)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            let found = CancelFlightInfoResult::new(self.cancel(asked.info)?);
+            return acted(found.encode_to_vec());
         }
         let body = text(&action.body, "the action's body")?;
         let json = |value: serde_json::Value| value.to_string();

@@ -326,39 +326,6 @@ def test_an_adbc_client_lists_the_tables_and_their_columns(tmp_path):
                 for schema in catalog["catalog_db_schemas"]
                 for table in schema["db_schema_tables"]] == [
                     ("long", "VIEW"), ("reviews", "TABLE")]
-        # the id column of an uploaded table is its primary key
-        asked = _command("CommandGetPrimaryKeys", _field(3, b"reviews"))
-        keys = client.do_get(client.get_flight_info(asked).endpoints[0].ticket)
-        assert keys.read_all().select(["table_name", "column_name"]).to_pylist() == [
-            {"table_name": "reviews", "column_name": "id"}]
-        with connection.cursor() as cursor:
-            cursor.execute("CREATE TABLE pairs (a INT, b INT, PRIMARY KEY (a, b))")
-            for schema in ("zeta", "alpha", "mid"):
-                cursor.execute(f"CREATE SCHEMA {schema}")
-                cursor.execute(
-                    f"CREATE TABLE {schema}.pairs (a INT, b INT, PRIMARY KEY (b, a))")
-        # the rows come by catalog, schema, table, and key sequence
-        asked = _command("CommandGetPrimaryKeys", _field(3, b"pairs"))
-        keys = client.do_get(client.get_flight_info(asked).endpoints[0].ticket)
-        columns = ["db_schema_name", "column_name", "key_sequence"]
-        rows = keys.read_all().select(columns).to_pylist()
-        assert [tuple(row.values()) for row in rows] == [
-            ("alpha", "b", 1), ("alpha", "a", 2), ("mid", "b", 1), ("mid", "a", 2),
-            ("public", "a", 1), ("public", "b", 2), ("zeta", "b", 1), ("zeta", "a", 2)]
-        for name in ("CommandGetImportedKeys", "CommandGetXdbcTypeInfo"):
-            assert client.get_flight_info(_command(name)).schema.names
-
-
-def test_a_jdbc_client_reads_every_server_property_it_asks_for(tmp_path):
-    with serving(tmp_path) as client:
-        asked = client.get_flight_info(_command("CommandGetSqlInfo"))
-        found = client.do_get(asked.endpoints[0].ticket).read_all()
-        values = dict(zip(found["info_name"].to_pylist(), found["value"].to_pylist()))
-        # the JDBC driver raises on each of the 69 SqlInfo values it reads and
-        # misses, such as 563 (transactions), 572 (batch updates), and 549
-        # (the most connections, 0 for no limit)
-        assert len(values) == 80
-        assert (values[563], values[572], values[549]) == (False, True, 0)
 
 
 def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
@@ -565,7 +532,7 @@ def test_a_statement_that_changes_rows_runs_once_and_counts_them(tmp_path):
         cursor.execute("CREATE TABLE made (a BIGINT, b TEXT)")
         cursor.execute("INSERT INTO made VALUES (1, 'x'), (2, 'y')")
         assert cursor.execute("SELECT count(*) FROM made").fetchall() == [(2,)]
-        # a JDBC driver reads no string view, so the server sends a plain string
+        # the server sends a string view as a plain string
         named = cursor.execute("SELECT b, [b] AS l FROM made").fetch_arrow_table()
         assert named.schema.types == [pa.string(), pa.list_(pa.string())]
         listed = connection.adbc_get_table_schema("made")
@@ -854,18 +821,6 @@ def test_an_ingest_of_a_temporary_table_or_in_a_transaction_keeps_the_shared_tab
         assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
 
 
-def test_a_limit_or_a_cast_parameter_takes_the_type_it_needs(tmp_path):
-    with (serving(tmp_path) as client, _adbc(client) as connection,
-          connection.cursor() as cursor):
-        typed = cursor.adbc_prepare(
-            "SELECT CAST(? AS DATE) AS d, CAST(? AS INT) AS i, ? AS s "
-            "FROM reviews LIMIT ? OFFSET ?")
-        assert typed.types == [
-            pa.date32(), pa.int32(), pa.string(), pa.int64(), pa.int64()]
-        limited = cursor.execute("SELECT id FROM reviews ORDER BY id LIMIT ?", (2,))
-        assert limited.fetchall() == [("r0",), ("r1",)]
-
-
 def test_an_ingest_into_a_view_is_refused_and_keeps_the_view(tmp_path):
     with (serving(tmp_path) as client, _adbc(client) as connection,
           connection.cursor() as cursor):
@@ -948,22 +903,6 @@ def test_a_union_of_two_integer_types_returns_the_wider_type(tmp_path):
         assert found.to_pydict() == {"a": [1, 9000000000]}
 
 
-def test_a_client_chooses_the_one_catalog_and_schema_of_the_shared_session(tmp_path):
-    with serving(tmp_path) as client, _adbc(client) as connection:
-        assert connection.adbc_current_catalog == "datafusion"
-        assert connection.adbc_current_db_schema == "public"
-        connection.adbc_current_catalog = "datafusion"
-        connection.adbc_current_db_schema = "public"
-        with pytest.raises(dbapi.Error, match="(?i)invalid"):
-            connection.adbc_current_db_schema = "other"
-        with connection.cursor() as cursor:
-            assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
-            cursor.adbc_ingest(
-                "named", REVIEWS, mode="create", catalog_name="datafusion")
-            counted = "SELECT count(*) FROM datafusion.public.named"
-            assert cursor.execute(counted).fetchall() == [(6,)]
-
-
 def test_a_client_error_arrives_with_the_status_of_its_cause(tmp_path):
     def run(sql, command="CommandStatementQuery"):
         asked = _command(command, _field(1, sql.encode()))
@@ -1004,32 +943,3 @@ def test_a_ticket_read_to_the_end_is_not_cancellable_and_reads_again(tmp_path):
             flight.Action("CancelFlightInfo", _field(1, info.serialize())))
         assert answer.body.to_pybytes() == b"\x08\x03"
         assert client.do_get(ticket).read_all().to_pydict() == {"n": [6]}
-        listed = {action.type for action in client.list_actions()}
-        assert {"CreatePreparedStatement", "ClosePreparedStatement", "CancelFlightInfo",
-                "CancelQuery", "SetSessionOptions", "GetSessionOptions",
-                "CloseSession"} <= listed
-
-
-def test_a_client_reads_the_name_case_the_null_order_and_the_size_of_each_type(
-        tmp_path):
-    def read(name):
-        asked = client.get_flight_info(_command(name))
-        return client.do_get(asked.endpoints[0].ticket).read_all()
-
-    with serving(tmp_path) as client:
-        found = read("CommandGetSqlInfo")
-        values = dict(zip(found["info_name"].to_pylist(), found["value"].to_pylist()))
-        # the arrow crate's version, bulk ingestion with no transactions, no
-        # timeout of a prepared statement, lower-case names, case-sensitive
-        # quoted names, nulls sorted high, and only \ as the LIKE escape
-        assert len(values[2].split(".")) == 3
-        assert [values[code] for code in (10, 11, 100, 503, 505, 507, 523)] == [
-            True, False, 0, 3, 0, 0, False]
-        nulls = "SELECT x FROM (VALUES (1), (NULL)) AS t(x) ORDER BY x"
-        assert _rows(client, nulls) == {"t.x": [1, None]}
-        assert _rows(client, nulls + " DESC") == {"t.x": [None, 1]}
-        types = read("CommandGetXdbcTypeInfo").to_pylist()
-        sizes = {row["type_name"]: (row["column_size"], row["num_prec_radix"])
-                 for row in types}
-        assert (sizes["BIGINT"], sizes["DECIMAL"], sizes["SMALLINT"], sizes["TINYINT"],
-                sizes["TIME"]) == ((19, 10), (38, 10), (5, 10), (3, 10), (18, None))
