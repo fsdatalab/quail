@@ -63,10 +63,9 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl QuailService {
-    pub fn new(session: Arc<Session>, queue: Arc<queue::Queue>, idle: Duration) -> Self {
-        let runs = Runs::new(Arc::clone(&session), Arc::clone(&queue), idle);
+    fn new(session: Arc<Session>, queue: Arc<queue::Queue>, runs: Arc<Runs>) -> Self {
         QuailService {
-            runs: Arc::new(runs),
+            runs,
             sessions: Sessions::new(session),
             queue,
             uploads: Arc::default(),
@@ -741,8 +740,9 @@ pub fn run(
     let session = Arc::new(Session::new(&config)?);
     session.open_databases_with(quail_database::open);
     let queue = queue::Queue::open(std::path::Path::new(&data), Arc::clone(&session))?;
-    let service = QuailService::new(session, Arc::clone(&queue), idle);
-    let runs = Arc::clone(&service.runs);
+    let runs = Runs::new(Arc::clone(&session), Arc::clone(&queue), idle);
+    let runs = Arc::new(runs);
+    let service = QuailService::new(session, Arc::clone(&queue), Arc::clone(&runs));
     let mut server = tonic::transport::Server::builder().http2_keepalive_interval(Some(KEEPALIVE));
     let encrypted = identity.is_some();
     if let Some(identity) = identity {
