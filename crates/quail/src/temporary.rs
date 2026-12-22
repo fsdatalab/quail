@@ -1,27 +1,42 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider};
+use datafusion::catalog::{
+    CatalogProvider, CatalogProviderList, MemorySchemaProvider, SchemaProvider, TableProvider,
+};
 use datafusion::common::{ResolvedTableReference, Result};
 use datafusion::logical_expr::TableType;
 
-type Held = HashMap<ResolvedTableReference, Arc<dyn TableProvider>>;
+type Schemas = HashMap<(Arc<str>, Arc<str>), Arc<MemorySchemaProvider>>;
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TemporaryTables(Arc<Mutex<Held>>);
+pub(crate) struct TemporaryTables(Arc<Mutex<Schemas>>);
 
 impl TemporaryTables {
-    fn held(&self) -> MutexGuard<'_, Held> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn schema(&self, catalog: &Arc<str>, schema: &Arc<str>) -> Arc<MemorySchemaProvider> {
+        let mut schemas = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let named = (Arc::clone(catalog), Arc::clone(schema));
+        Arc::clone(schemas.entry(named).or_default())
     }
 
-    pub(crate) fn table(&self, name: &ResolvedTableReference) -> Option<Arc<dyn TableProvider>> {
-        self.held().get(name).cloned()
+    pub(crate) async fn table(
+        &self,
+        name: &ResolvedTableReference,
+    ) -> Result<Option<Arc<dyn TableProvider>>> {
+        let schema = self.schema(&name.catalog, &name.schema);
+        schema.table(&name.table).await
     }
 
-    pub(crate) fn replace(&self, name: ResolvedTableReference, table: Arc<dyn TableProvider>) {
-        self.held().insert(name, table);
+    pub(crate) fn replace(
+        &self,
+        name: &ResolvedTableReference,
+        table: Arc<dyn TableProvider>,
+    ) -> Result<()> {
+        let schema = self.schema(&name.catalog, &name.schema);
+        schema.deregister_table(&name.table)?;
+        schema.register_table(name.table.to_string(), table)?;
+        Ok(())
     }
 
     pub(crate) fn over(
@@ -77,10 +92,8 @@ impl CatalogProvider for Catalog {
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
         Some(Arc::new(Schema {
-            catalog: Arc::clone(&self.name),
-            name: name.into(),
             shared: self.shared.schema(name)?,
-            temporary: self.temporary.clone(),
+            temporary: self.temporary.schema(&self.name, &name.into()),
         }))
     }
 
@@ -103,18 +116,15 @@ impl CatalogProvider for Catalog {
 
 #[derive(Debug)]
 struct Schema {
-    catalog: Arc<str>,
-    name: Arc<str>,
     shared: Arc<dyn SchemaProvider>,
-    temporary: TemporaryTables,
+    temporary: Arc<MemorySchemaProvider>,
 }
 
 impl Schema {
-    fn named(&self, table: &str) -> ResolvedTableReference {
-        ResolvedTableReference {
-            catalog: Arc::clone(&self.catalog),
-            schema: Arc::clone(&self.name),
-            table: table.into(),
+    fn holding(&self, table: &str) -> &dyn SchemaProvider {
+        match self.temporary.table_exist(table) {
+            true => self.temporary.as_ref(),
+            false => self.shared.as_ref(),
         }
     }
 }
@@ -127,27 +137,17 @@ impl SchemaProvider for Schema {
 
     fn table_names(&self) -> Vec<String> {
         let mut names = self.shared.table_names();
-        for table in self.temporary.held().keys() {
-            let here = table.catalog == self.catalog && table.schema == self.name;
-            if here && !names.iter().any(|name| **name == *table.table) {
-                names.push(table.table.to_string());
-            }
-        }
+        names.retain(|name| !self.temporary.table_exist(name));
+        names.extend(self.temporary.table_names());
         names
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        match self.temporary.table(&self.named(name)) {
-            Some(table) => Ok(Some(table)),
-            None => self.shared.table(name).await,
-        }
+        self.holding(name).table(name).await
     }
 
     async fn table_type(&self, name: &str) -> Result<Option<TableType>> {
-        match self.temporary.table(&self.named(name)) {
-            Some(table) => Ok(Some(table.table_type())),
-            None => self.shared.table_type(name).await,
-        }
+        self.holding(name).table_type(name).await
     }
 
     fn register_table(
@@ -159,14 +159,10 @@ impl SchemaProvider for Schema {
     }
 
     fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        let temporary = self.temporary.held().remove(&self.named(name));
-        match temporary {
-            Some(table) => Ok(Some(table)),
-            None => self.shared.deregister_table(name),
-        }
+        self.holding(name).deregister_table(name)
     }
 
     fn table_exist(&self, name: &str) -> bool {
-        self.temporary.table(&self.named(name)).is_some() || self.shared.table_exist(name)
+        self.holding(name).table_exist(name)
     }
 }

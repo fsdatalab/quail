@@ -279,7 +279,9 @@ impl Session {
     }
 
     pub fn temporary_table(&self, name: &TableReference) -> Result<Option<Arc<dyn TableProvider>>> {
-        Ok(self.temporary_tables()?.table(&self.resolved(name)))
+        let temporary = self.temporary_tables()?;
+        let name = self.resolved(name);
+        self.runtime().block_on(temporary.table(&name))
     }
 
     pub fn replace_temporary_table(
@@ -288,8 +290,9 @@ impl Session {
         table: Arc<dyn TableProvider>,
     ) -> Result<()> {
         check_name(name)?;
-        self.temporary_tables()?.replace(self.resolved(name), table);
-        Ok(())
+        let temporary = self.temporary_tables()?;
+        let _replacing = self.runtime().block_on(self.replacing.write());
+        temporary.replace(&self.resolved(name), table)
     }
 
     fn resolved(&self, name: &TableReference) -> ResolvedTableReference {
