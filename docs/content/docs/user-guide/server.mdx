@@ -38,6 +38,8 @@ startup line when the tokenizer cache is empty.
 The server starts one worker per GPU. The first query loads the model.
 Later queries reuse the loaded model.
 
+## Choose how to query
+
 There are two ways to query with `quail`, and an optional third way without
 installing Quail:
 
@@ -107,10 +109,19 @@ with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
 
 ## Query an existing database
 
-Attach the database in place of uploading a table. Quail reads live rows
-from the database when the query runs:
+Use Quail Server and an existing database together. Your code sends the SQL
+to Quail Server, and Quail Server reads live rows from the database:
+
+```text
+your code ──> Quail Server ──> PostgreSQL
+```
+
+`endpoint` names the server, and `session.attach` names the database:
 
 ```python
+import quail
+
+config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
 shop = quail.ADBC(driver="postgresql", uri="postgresql://db.example.com:5432/shop")
 
 with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
@@ -124,8 +135,8 @@ with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
     rows = query.collect()
 ```
 
-The server connects to the database, not the client, so install the driver
-on the server.
+Quail Server opens the connection to the database, so install the database
+driver on the server's machine, and use an address that the server can reach.
 [Attaching external databases](/docs/user-guide/databases) covers drivers
 and passwords.
 
