@@ -262,16 +262,13 @@ no time limit when `timeout_s` is omitted. `run.collect()` raises
 [Query results and plans](/docs/user-guide/results) explains plans.
 [Metrics](/docs/user-guide/metrics) explains the report fields.
 
-## Wait for another query
+## Share a server
 
-The server runs one query at a time. Other queries wait in submission
-order. `run.status()` returns `queued` while a query waits.
+Several clients can use one server. The server runs one query at a time, and
+the other queries wait in line.
 
-The server stops a query from `collect()` or `execute_stream()` when no
-client reads its rows for the time `--idle-timeout` sets.
-
-All clients share one session, so a `SET`, a `CREATE VIEW`, or an attached
-database applies to every client.
+Clients share tables, views, and attached databases. Once one client attaches
+`shop`, every client can query `shop`.
 
 ## Restart the server
 
