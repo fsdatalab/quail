@@ -1,10 +1,10 @@
 """The client side of a remote Session: an ADBC client of Quail Server.
 
 ``ServerClient`` runs SQL and uploads tables with the stock Flight SQL
-driver, and calls the server's actions over Arrow Flight for what Flight
-SQL lacks, such as a submission. ``RemoteQuery`` and
-``QueryRun`` are what ``Session.sql`` and ``Session.get_run`` return when
-the session has an endpoint.
+driver, submits and polls queries with Flight's ``PollFlightInfo``, and
+calls the server's actions for what Flight lacks, such as a report.
+``RemoteQuery`` and ``QueryRun`` are what ``Session.sql`` and
+``Session.get_run`` return when the session has an endpoint.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import itertools
 import json
 import os
 import re
-from collections.abc import Iterator
 from dataclasses import dataclass, fields
 from pathlib import Path
 from urllib.parse import quote
@@ -27,7 +26,7 @@ from quail.catalog.providers import ScanRequest
 from quail.common.expressions import CompileError
 from quail.execution.result import QueryResult, limited_batches
 
-DEFAULT_WAIT_S = 1.0
+SUBMISSION = "submission"
 TOKEN_VARIABLE = "QUAIL_SERVER_TOKEN"
 ROOTS_VARIABLE = "QUAIL_SERVER_CA"
 MAX_MESSAGE_BYTES = 1 << 30
@@ -84,7 +83,7 @@ class QueryStatus:
 
 
 class QueryFailedError(RuntimeError):
-    """Raised by result() when the query finished without rows."""
+    """Raised by a run's collect() when the query finished without rows."""
 
     def __init__(self, status: QueryStatus):
         self.status = status
@@ -92,7 +91,14 @@ class QueryFailedError(RuntimeError):
             f"query {status.id} {status.state}: {status.error or status.state}")
 
 
-def _status(body: bytes) -> QueryStatus:
+def _check_batches(batch_rows: int, limit: int | None) -> None:
+    if batch_rows <= 0:
+        raise ValueError("batch_rows must be positive")
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be nonnegative")
+
+
+def _status(body: str) -> QueryStatus:
     found = json.loads(body)
     names = {field.name for field in fields(QueryStatus)}
     return QueryStatus(**{name: found[name] for name in names if name in found})
@@ -136,6 +142,8 @@ class ServerClient:
                 flight.FlightClient(endpoint, tls_root_certs=roots))
             self._connection = opened.enter_context(
                 dbapi.connect(endpoint, db_kwargs=options, autocommit=True))
+            self._submissions = opened.enter_context(contextlib.closing(
+                _quail_native.Submissions(endpoint, token or None, roots)))
             self._opened = opened.pop_all()
 
     def close(self) -> None:
@@ -183,29 +191,40 @@ class ServerClient:
             cursor.adbc_ingest(table, rows, mode="replace",
                                catalog_name=catalog, db_schema_name=schema)
 
-    def submit(self, sql: str, *, dialect: str | None = None,
-               query_id: str | None = None,
-               timeout_s: float | None = None) -> QueryStatus:
-        """Queue a query; submitting one id twice runs the query once."""
-        asked = {"sql": sql, "dialect": dialect, "id": query_id,
-                 "timeout_s": timeout_s}
-        return _status(self._act("submit", {
-            key: value for key, value in asked.items() if value is not None}))
+    def submit(self, sql: str, dialect: str,
+               timeout_s: float | None = None) -> str:
+        """Queue a query; return the id the server gives it."""
+        headers = [("x-quail-dialect", dialect)]
+        if timeout_s is not None:
+            headers.append(("x-quail-timeout-s", str(timeout_s)))
+        status, _ = self._submissions.submit(sql, headers)
+        return _status(status).id
 
-    def status(self, query_id: str, *, after: int | None = None,
-               wait_s: float = 0.0) -> QueryStatus:
-        """Return a submission's status.
+    def _poll(self, path: list[str]) -> tuple[QueryStatus, list[str] | None]:
+        """Return a submission's status and the path to poll next, if it runs.
 
-        Args:
-            query_id: The submission's id.
-            after: A revision. The server answers once the status is
-                newer, or after ``wait_s`` seconds at the latest.
-            wait_s: The most seconds the server waits, 60 at most.
+        A poll of a query that ended without rows fails, as Flight defines
+        it, so the status comes from the server's list.
         """
-        if after is None:
-            return _status(self._act("status", query_id))
-        return _status(self._act("status", {
-            "id": query_id, "after": after, "wait_s": wait_s}))
+        try:
+            status, following = self._submissions.poll(path)
+        except RuntimeError:
+            found = self.submissions(path[1])
+            if not found or not found[0].done:
+                raise
+            return found[0], None
+        return _status(status), following
+
+    def status(self, query_id: str) -> QueryStatus:
+        """Return a submission's status now."""
+        return self._poll([SUBMISSION, query_id])[0]
+
+    def wait(self, query_id: str) -> QueryStatus:
+        """Wait for a submission to finish; return its last status."""
+        path = [SUBMISSION, query_id]
+        while path is not None:
+            status, path = self._poll(path)
+        return status
 
     def answers(self, query_id: str, *, after: int = 0,
                 limit: int = 1000) -> dict:
@@ -227,14 +246,14 @@ class ServerClient:
         """Return the operator port table a status lists at ``index``."""
         return self._saved(query_id, str(index)).read_all()
 
-    def cancel(self, query_id: str) -> QueryStatus:
+    def cancel(self, query_id: str) -> None:
         """Stop a submission."""
-        return _status(self._act("cancel", query_id))
+        self._submissions.cancel([SUBMISSION, query_id])
 
-    def submissions(self) -> list[QueryStatus]:
-        """Return every submission the server has."""
+    def submissions(self, query_id: str = "") -> list[QueryStatus]:
+        """Return every submission the server has, or the one with an id."""
         return [_status(json.dumps(found))
-                for found in json.loads(self._act("list", ""))]
+                for found in json.loads(self._act("list", query_id))]
 
     def schema(self, sql: str, dialect: str) -> pa.Schema:
         """Return the row schema of a query, which the server plans and does not run.
@@ -272,7 +291,7 @@ class ServerClient:
         return pa.RecordBatchReader.from_stream(reader)
 
     def _saved(self, *path: str) -> flight.FlightStreamReader:
-        asked = flight.FlightDescriptor.for_path("submission", *path)
+        asked = flight.FlightDescriptor.for_path(SUBMISSION, *path)
         info = self._flight.get_flight_info(asked, self._options)
         return self._flight.do_get(info.endpoints[0].ticket, self._options)
 
@@ -295,23 +314,10 @@ class QueryRun:
         """Return the query's status now."""
         return self._client.status(self.id)
 
-    def watch(self, wait_s: float = DEFAULT_WAIT_S) -> Iterator[QueryStatus]:
-        """Yield the query's status each time it changes, until it finishes.
-
-        Args:
-            wait_s: The most seconds between two statuses.
-        """
-        status = self.status()
-        while True:
-            yield status
-            if status.done:
-                return
-            status = self._client.status(
-                self.id, after=status.revision, wait_s=wait_s)
-
     def cancel(self) -> QueryStatus:
-        """Stop the query."""
-        return self._client.cancel(self.id)
+        """Stop the query; return its status."""
+        self._client.cancel(self.id)
+        return self.status()
 
     def answers(self, after: int = 0, limit: int = 1000) -> dict:
         """Return the run's answer events, as ``ServerClient.answers`` does."""
@@ -321,31 +327,31 @@ class QueryRun:
         """Return each model region's report, once the query succeeded."""
         return self._client.report(self.id)
 
-    def wait(self, wait_s: float = DEFAULT_WAIT_S) -> QueryStatus:
-        """Wait for the query to finish; return its last status."""
-        for status in self.watch(wait_s):
-            pass
-        return status
-
-    def stream_result(self, wait_s: float = DEFAULT_WAIT_S
-                      ) -> pa.RecordBatchReader:
+    def execute_stream(self, batch_rows: int = 65_536,
+                       limit: int | None = None) -> pa.RecordBatchReader:
         """Wait for the query, then stream its rows.
 
+        Args:
+            batch_rows: The most rows of each batch.
+            limit: The most rows to return, or None for every row.
+
         Raises:
             QueryFailedError: The query failed or was cancelled.
+            ValueError: ``batch_rows`` is not positive, or ``limit`` is
+                negative.
         """
-        status = self.wait(wait_s)
+        _check_batches(batch_rows, limit)
+        status = self._client.wait(self.id)
         if status.state != "succeeded":
             raise QueryFailedError(status)
-        return self._client.result_batches(self.id)
+        rows = self._client.result_batches(self.id)
+        return pa.RecordBatchReader.from_batches(
+            rows.schema, limited_batches(rows, batch_rows, limit))
 
-    def result(self, wait_s: float = DEFAULT_WAIT_S) -> QueryResult:
-        """Wait for the query, then return its rows.
-
-        Raises:
-            QueryFailedError: The query failed or was cancelled.
-        """
-        return QueryResult.from_table(self.stream_result(wait_s).read_all())
+    def collect(self, limit: int | None = None,
+                batch_rows: int = 65_536) -> pa.Table:
+        """Wait for the query, then return its rows, as ``execute_stream`` does."""
+        return self.execute_stream(batch_rows, limit).read_all()
 
 
 class RemoteConnection:
@@ -392,19 +398,14 @@ class RemoteQuery:
             self._schema = client.schema(self.text, self.dialect)
         return self._schema
 
-    def submit(self, *, query_id: str | None = None,
-               timeout_s: float | None = None) -> QueryRun:
+    def submit(self, *, timeout_s: float | None = None) -> QueryRun:
         """Queue the query on the server; return its run at once.
 
         Args:
-            query_id: A name for the submission. Submitting the same
-                query under one id twice runs it once.
             timeout_s: The most seconds the query may run.
         """
         client = self.session._remote.client
-        status = client.submit(self.text, dialect=self.dialect,
-                               query_id=query_id, timeout_s=timeout_s)
-        return QueryRun(client, status.id)
+        return QueryRun(client, client.submit(self.text, self.dialect, timeout_s))
 
     def _read(self, sql: str) -> pa.Table:
         return self.session._remote.client.read(sql, self.dialect)
@@ -444,10 +445,7 @@ class RemoteQuery:
             ValueError: ``batch_rows`` is not positive, or ``limit`` is
                 negative.
         """
-        if batch_rows <= 0:
-            raise ValueError("batch_rows must be positive")
-        if limit is not None and limit < 0:
-            raise ValueError("limit must be nonnegative")
+        _check_batches(batch_rows, limit)
         client = self.session._remote.client
         return client.stream(self.text, self.dialect, batch_rows, limit)
 

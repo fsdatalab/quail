@@ -121,8 +121,8 @@ with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
 - The server stops the query when the client closes the cursor or cancels.
 - The server also stops a query when no client reads its rows for the
   time `--idle-timeout` sets.
-- The server saves no query ID and no rows. Use `query.submit()` in the
-  Python client for a query that must keep running after you disconnect.
+- The server saves no rows. Use `query.submit()` in the `quail` package for a
+  query that must keep running after you disconnect.
 - A statement that returns no rows runs once, at `execute`, and
   `cursor.rowcount` after `executemany` counts the rows the statement
   changed.
@@ -150,26 +150,23 @@ with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
 
 ## Submit a query without waiting
 
-`query.collect()` saves no rows on the server. `query.submit()` saves the
-query and its rows, and returns a `QueryRun`, a handle for the saved query.
-Give the query a stable ID when another process may need the
-result:
+`query.collect()` saves no rows on the server, and the query stops if the
+client disconnects. `query.submit()` returns at once with a `QueryRun`. The
+server runs the query after the client disconnects, and saves its rows:
 
 ```python
-run = query.submit(query_id="ending-reviews-001")
-query_id = run.id
+run = query.submit()
+print(run.id)
 ```
 
-The server keeps running after the client disconnects. Save `query_id`
-outside the client process.
-
-Use `run.watch()` to receive each status change. Use `run.result()` to
-wait for completion and download the saved rows.
+A run returns its rows as a query does. `run.collect()` waits for the query
+to finish, and `run.execute_stream()` then reads the rows in batches:
 
 ```python
-result = run.result()
-rows = result.collect()
+rows = run.collect()
 ```
+
+`run.status().state` is one of:
 
 | State | Meaning |
 | --- | --- |
@@ -181,7 +178,8 @@ rows = result.collect()
 
 ## Reconnect to a query
 
-Create another remote session and pass the saved ID to `get_run()`. The
+Save `run.id`. Then create another remote session, from any machine, and
+pass the ID to `get_run()`. The
 server already has the query and finished rows, so the new client does not
 register the table again.
 
@@ -190,13 +188,9 @@ with quail.Session(
     config=config,
     endpoint="grpc://127.0.0.1:50051",
 ) as session:
-    saved = session.get_run("ending-reviews-001")
-    rows = saved.result().collect()
+    run = session.get_run("q1798000000000-0")
+    rows = run.collect()
 ```
-
-Submitting the same SQL and dialect with the same query ID returns the
-existing query. Submitting different SQL or a different dialect with the
-same ID returns an error.
 
 ## Inspect or stop a query
 
@@ -205,13 +199,13 @@ An AI region is a group of AI functions Quail runs together.
 | Call | Result |
 | --- | --- |
 | `run.status()` | Current state, progress, error, and row count. |
-| `run.watch()` | Each status change until the query finishes. |
+| `run.answers()` | Answers of the AI functions so far, while the query runs. |
 | `run.report()` | Metrics for each AI region after success. |
 | `run.cancel()` | A request to stop the query. |
 | `query.explain()` | Plan produced by the server. |
 
 Pass `timeout_s` to `query.submit()` to limit execution time. A query has
-no time limit when `timeout_s` is omitted. `run.result()` raises
+no time limit when `timeout_s` is omitted. `run.collect()` raises
 `QueryFailedError` after a failure or cancellation.
 
 [Query results and plans](/docs/user-guide/results) explains plans.
@@ -232,8 +226,7 @@ restart.
 The server keeps registered tables and
 [attached databases](/docs/user-guide/databases#quail-server) in memory, so
 register each table and attach each database again after a restart. A
-restart marks every unfinished query as failed. Submit a failed query again
-with a new ID.
+restart marks every unfinished query as failed. Submit a failed query again.
 
 ## Secure the connection
 
@@ -263,6 +256,18 @@ of its issuer:
 | --- | --- |
 | `quail.Session` | the environment variable `QUAIL_SERVER_CA`, set to the PEM file's path |
 | ADBC | the option `adbc.flight.sql.client_option.tls_root_certs`, set to the PEM text |
+
+To test without an issuer, make a certificate that signs itself, with the
+server's address in `subjectAltName`. Give each client `server.pem`:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=quail" \
+  -addext "subjectAltName=IP:127.0.0.1" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -keyout server-key.pem -out server.pem
+```
+
+`query.submit()` refuses such a certificate without `CA:FALSE`.
 
 Without a certificate, the server does not encrypt network traffic. The
 default address accepts connections only from the same machine. Use another

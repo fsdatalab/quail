@@ -5,6 +5,8 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::{Result, ScalarValue, plan_err};
 use quail::Session;
 
+use crate::queue::Queue;
+
 pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
 
 #[derive(Clone)]
@@ -135,6 +137,13 @@ impl Statement {
             return plan_err!("the statement takes {wanted} parameters, and none is bound");
         }
         Ok(())
+    }
+
+    pub(crate) fn submitted(self, queue: &Queue, timeout_s: Option<f64>) -> Result<String, String> {
+        if self.parameters.is_some() {
+            return Err("the server saves a submitted query without parameters".into());
+        }
+        queue.submit(&self.sql, self.dialect, timeout_s)
     }
 
     pub(crate) fn attaches(&self, session: &Session) -> bool {

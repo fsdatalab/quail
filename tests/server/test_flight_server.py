@@ -16,7 +16,7 @@ import pyarrow as pa
 import pyarrow.flight as flight
 import pytest
 from adbc_driver_flightsql import DatabaseOptions, dbapi
-from adbc_driver_manager import AdbcStatusCode
+from adbc_driver_manager import AdbcStatusCode, StatementOptions
 from helpers.databases import SQLITE_ADBC, sqlite_adbc, sqlite_odbc
 from helpers.sessions import CONFIG
 
@@ -70,6 +70,7 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
              "-subj", "/CN=quail", "-addext", "subjectAltName=IP:127.0.0.1",
+             "-addext", "basicConstraints=critical,CA:FALSE",
              "-keyout", "key.pem", "-out", "cert.pem"],
             cwd=certificate, check=True, capture_output=True)
         encrypted = ["--tls-cert", str(Path(certificate) / "cert.pem"),
@@ -119,14 +120,16 @@ def _act(client, name, body) -> dict | list:
     return json.loads(answer.body.to_pybytes())
 
 
-def _finished(client, submitted, seconds=30) -> dict:
-    """Wait for a submission to finish; return its status."""
-    deadline = time.monotonic() + seconds
-    while True:
-        status = _act(client, "status", submitted)
-        if status["state"] not in ("queued", "running"):
-            return status
-        assert time.monotonic() < deadline, status
+def _server(client):
+    """The remote session's client, which submits and polls queries."""
+    return closing(quail.remote.client.ServerClient(client.endpoint))
+
+
+def _running(server, query_id) -> None:
+    """Wait until the server runs a submission."""
+    deadline = time.monotonic() + 30
+    while server.status(query_id).state != "running":
+        assert time.monotonic() < deadline
         time.sleep(0.05)
 
 
@@ -157,12 +160,6 @@ def _ticket(client, sql, *options) -> flight.Ticket:
 
 def _rows(client, sql) -> dict:
     return client.do_get(_ticket(client, sql)).read_all().to_pydict()
-
-
-def _saved(client, query_id) -> dict:
-    """The saved rows of a submission."""
-    with closing(quail.remote.client.ServerClient(client.endpoint)) as found:
-        return found.result_batches(query_id).read_all().to_pydict()
 
 
 def _adbc(client, **options):
@@ -200,9 +197,13 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
         assert explained.startswith("logical_plan:\n")
         assert "\n\nphysical_plan:\n" in explained
         assert "ModelRegionExec" in explained and "\n\nmodel_region_1:\n" in explained
-        run = query.submit(query_id="named")
-        assert run.wait(wait_s=0.05).num_rows == 3
-        assert session.get_run("named").result().count() == 3
+        run = query.submit()
+        assert run.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+        assert run.status().num_rows == 3
+        again = session.get_run(run.id)
+        assert again.collect(limit=2).to_pydict() == {"r.id": ["r0", "r2"]}
+        batches = again.execute_stream(batch_rows=2)
+        assert [batch.num_rows for batch in batches] == [2, 1]
         assert query.schema.names == ["r.id"]
         with pytest.raises(CompileError, match="missing"):
             session.sql("SELECT * FROM missing")
@@ -212,7 +213,7 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
         assert ordered.to_pydict() == {"t.x": [None, 1]}
         failed = session.sql("SELECT CAST(r.body AS INT) FROM notes r").submit()
         with pytest.raises(quail.QueryFailedError, match="(?i)cast"):
-            failed.result(wait_s=0.05)
+            failed.collect()
 
 
 @pytest.mark.parametrize("source", [sqlite_adbc, sqlite_odbc], ids=["adbc", "odbc"])
@@ -250,11 +251,11 @@ def test_an_adbc_client_attaches_a_database_while_a_query_runs(tmp_path):
           _adbc(client) as connection, connection.cursor() as cursor):
         session.register("reviews", REVIEWS, id_col="id")
         running = session.sql(QUERY).submit()
-        next(status for status in running.watch() if status.state == "running")
+        _running(session._remote.client, running.id)
         cursor.execute(attach)
         assert connection.adbc_get_table_schema(
             "feedback", db_schema_filter="shop").names == ["id"]
-        with pytest.raises(pa.ArrowInvalid, match="run ATTACH without submit"):
+        with pytest.raises(RuntimeError, match="run ATTACH without submit"):
             session.sql(attach.replace("shop (", "later (")).submit()
         running.cancel()
         assert cursor.execute("SELECT id FROM shop.feedback").fetchall() == [("r0",)]
@@ -326,12 +327,10 @@ def test_a_run_shows_its_plan_its_answers_its_report_and_its_port_tables(
         tmp_path):
     with serving(tmp_path) as client, quail.Session(
             CONFIG, endpoint=client.endpoint) as session:
-        run = session.sql(QUERY).submit(query_id="shown")
-        seen = list(run.watch(wait_s=5))
-        last = seen[-1]
+        run = session.sql(QUERY).submit()
+        run.collect()
+        last = run.status()
         assert last.state == "succeeded" and last.ready
-        # the status changed at least when planned, ready, and finished
-        assert len({status.revision for status in seen}) >= 3
         (plan,) = last.plans
         assert "AiFilter" in plan["text"] and plan["estimated_seconds"] > 0
         # the oracle answers its six documents as one chunk: one event
@@ -345,12 +344,12 @@ def test_a_run_shows_its_plan_its_answers_its_report_and_its_port_tables(
         (report,) = run.report()
         assert report["fresh_tokens"] > 0 and report["wall_s"] > 0
         assert last.tables and all(
-            session._remote.client.table("shown", index).num_rows
+            session._remote.client.table(run.id, index).num_rows
             == saved["num_rows"] for index, saved in enumerate(last.tables))
     # a server started again still has the answers and the report
     with serving(tmp_path) as client:
-        assert _act(client, "answers", {"id": "shown"})["next"] == 1
-        assert _act(client, "report", "shown")["regions"][0]["fresh_tokens"] > 0
+        assert _act(client, "answers", {"id": run.id})["next"] == 1
+        assert _act(client, "report", run.id)["regions"][0]["fresh_tokens"] > 0
 
 
 def test_an_adbc_client_runs_an_ai_query_and_reads_its_rows(tmp_path):
@@ -469,8 +468,9 @@ def test_a_server_with_a_certificate_serves_its_clients_over_tls(tmp_path, monke
         trusted = tmp_path / "cert.pem"
         monkeypatch.setenv("QUAIL_SERVER_CA", str(trusted))
         with quail.Session(CONFIG, endpoint=client.endpoint) as session:
-            assert session.sql(QUERY).collect().to_pydict() == {
-                "r.id": ["r0", "r2", "r4"]}
+            query = session.sql(QUERY)
+            assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+            assert query.submit().collect() == query.collect()
         roots = {DatabaseOptions.TLS_ROOT_CERTS.value: trusted.read_text()}
         with _adbc(client, **roots) as connection, connection.cursor() as cursor:
             assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
@@ -752,45 +752,63 @@ def test_a_server_with_a_token_refuses_a_call_without_it(tmp_path):
 
 
 def test_a_submission_keeps_its_status_and_rows_when_the_server_restarts(tmp_path):
-    with serving(tmp_path) as client:
-        submitted = _act(client, "submit", {"sql": QUERY, "id": "first"})
-        assert submitted["state"] in ("queued", "running", "succeeded")
-        status = _finished(client, "first")
-        assert (status["state"], status["num_rows"]) == ("succeeded", 3)
-        assert _saved(client, "first") == {"r.id": ["r0", "r2", "r4"]}
-        # the same id runs the same query once, and names no other query
-        assert _act(client, "submit", {"sql": QUERY, "id": "first"}) == status
-        with pytest.raises(pa.ArrowInvalid, match="another query"):
-            _act(client, "submit", {"sql": "SELECT 1", "id": "first"})
-        failed = _act(client, "submit", {"sql": "SELECT * FROM missing"})
-        assert _finished(client, failed["id"])["state"] == "failed"
-    with serving(tmp_path) as client:
-        found = _act(client, "list", "")
-        assert [(one["id"], one["state"]) for one in found] == [
-            ("first", "succeeded"), (failed["id"], "failed")]
-        assert _saved(client, "first") == {"r.id": ["r0", "r2", "r4"]}
+    with serving(tmp_path) as client, quail.Session(
+            CONFIG, endpoint=client.endpoint) as session:
+        run = session.sql(QUERY).submit()
+        assert run.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+        failed = session.sql("SELECT CAST(r.body AS INT) FROM reviews r").submit()
+        with pytest.raises(quail.QueryFailedError, match="(?i)cast"):
+            failed.collect()
+    with serving(tmp_path) as client, quail.Session(
+            CONFIG, endpoint=client.endpoint) as session:
+        assert [(one["id"], one["state"]) for one in _act(client, "list", "")] == [
+            (run.id, "succeeded"), (failed.id, "failed")]
+        assert session.get_run(run.id).status().num_rows == 3
+        assert session.get_run(run.id).collect().to_pydict() == {
+            "r.id": ["r0", "r2", "r4"]}
+        assert "ast" in session.get_run(failed.id).status().error
+        with pytest.raises(RuntimeError, match="no submission q0"):
+            session.get_run("q0").status()
 
 
 def test_a_timeout_or_a_cancel_stops_a_query_and_the_next_one_runs(tmp_path):
     # six answers of 0.5 s each: the query takes about 3 s
-    with serving(tmp_path, delay=0.5) as client:
-        slow = _act(client, "submit", {"sql": QUERY, "timeout_s": 0.5})
-        waiting = _act(client, "submit", {"sql": QUERY, "id": "waiting"})
-        running = _act(client, "submit", {"sql": QUERY, "id": "running"})
+    with serving(tmp_path, delay=0.5) as client, quail.Session(
+            CONFIG, endpoint=client.endpoint) as session:
+        query = session.sql(QUERY)
+        slow = query.submit(timeout_s=0.5)
+        waiting, running = query.submit(), query.submit()
+        assert waiting.status().state == running.status().state == "queued"
         # a waiting submission that is cancelled never runs
-        assert _act(client, "cancel", "waiting")["state"] == "cancelled"
-        status = _finished(client, slow["id"])
-        assert status["state"] == "failed" and "timed out" in status["error"]
+        assert waiting.cancel().state == "cancelled"
+        with pytest.raises(quail.QueryFailedError, match="timed out"):
+            slow.collect()
+        assert slow.status().state == "failed"
         # the next query runs on workers Quail started again
-        deadline = time.monotonic() + 30
-        while _act(client, "status", "running")["state"] != "running":
-            assert time.monotonic() < deadline
-            time.sleep(0.05)
-        _act(client, "cancel", "running")
-        assert _finished(client, "running")["state"] == "cancelled"
-        assert waiting["state"] == "queued" and running["state"] == "queued"
-        last = _act(client, "submit", {"sql": "SELECT count(*) AS n FROM reviews"})
-        assert _finished(client, last["id"])["num_rows"] == 1
+        _running(session._remote.client, running.id)
+        running.cancel()
+        with pytest.raises(quail.QueryFailedError, match="cancelled while it ran"):
+            running.collect()
+        assert running.cancel().state == "cancelled"
+        last = session.sql("SELECT count(*) AS n FROM reviews").submit()
+        assert last.collect().to_pydict() == {"n": [6]}
+        with pytest.raises(RuntimeError, match="no number of seconds"):
+            query.submit(timeout_s=-1)
+
+
+def test_an_adbc_client_polls_a_query_and_another_one_reads_its_rows(tmp_path):
+    incremental = {StatementOptions.INCREMENTAL.value: "true"}
+    with (serving(tmp_path, delay=0.3) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.adbc_statement.set_options(**incremental)
+        (part,), _ = cursor.adbc_execute_partitions(QUERY)
+        assert cursor.adbc_execute_partitions(QUERY)[0] == []
+        # another connection reads the rows the server saved
+        with _adbc(client) as later, later.cursor() as reading:
+            reading.adbc_read_partition(part)
+            assert reading.fetchall() == [("r0",), ("r2",), ("r4",)]
+        with pytest.raises(dbapi.Error, match="missing"):
+            cursor.adbc_execute_partitions("SELECT * FROM missing")
 
 
 def test_a_remote_stream_hands_out_kept_rows_while_the_query_runs(tmp_path):
@@ -814,40 +832,39 @@ def test_a_remote_stream_hands_out_kept_rows_while_the_query_runs(tmp_path):
 
 def test_a_submission_and_direct_queries_keep_out_of_each_others_runs(tmp_path):
     expected = {"r.id": ["r0", "r2", "r4"]}
-    with serving(tmp_path, delay=0.2) as client, \
+    with serving(tmp_path, delay=0.2) as client, _server(client) as server, \
             concurrent.futures.ThreadPoolExecutor() as pool:
         direct = pool.submit(_rows, client, QUERY)
         time.sleep(0.3)
-        _act(client, "submit", {"sql": QUERY, "id": "stopped"})
-        assert _act(client, "cancel", "stopped")["state"] == "cancelled"
+        stopped = server.submit(QUERY, "snowflake")
+        server.cancel(stopped)
+        assert server.status(stopped).state == "cancelled"
         assert direct.result() == expected
-        _act(client, "submit", {"sql": QUERY, "id": "kept"})
+        kept = server.submit(QUERY, "snowflake")
         others = [pool.submit(_rows, client, QUERY) for _ in range(3)]
-        status = _finished(client, "kept")
+        status = server.wait(kept)
         assert [other.result() for other in others] == [expected] * 3
-        assert status["state"] == "succeeded" and len(status["plans"]) == 1
-        assert status["num_answers"] == 1 and status["tables"]
-        assert len(_act(client, "report", "kept")["regions"]) == 1
+        assert status.state == "succeeded" and len(status.plans) == 1
+        assert status.num_answers == 1 and status.tables
+        assert len(server.report(kept)) == 1
 
 
 def test_a_timeout_stops_a_query_with_no_ai_call(tmp_path):
     slow = ("SELECT count(*) AS n FROM generate_series(1, 400000000) t(v) "
             "WHERE v % 7 = 3")
-    with serving(tmp_path) as client:
-        _act(client, "submit", {"sql": slow, "id": "slow", "timeout_s": 0.2})
-        status = _finished(client, "slow")
-    assert status["state"] == "failed" and "timed out" in status["error"]
-    assert status["finished_at"] - status["started_at"] < 1
+    with serving(tmp_path) as client, _server(client) as server:
+        status = server.wait(server.submit(slow, "snowflake", timeout_s=0.2))
+    assert status.state == "failed" and "timed out" in status.error
+    assert status.finished_at - status.started_at < 1
 
 
 def test_a_stopped_submission_keeps_its_answers_after_a_restart(tmp_path):
-    with serving(tmp_path, delay=0.5, chunk_tokens=128) as client:
-        _act(client, "submit", {"sql": QUERY, "id": "stopped", "timeout_s": 1.8})
-        status = _finished(client, "stopped")
-        assert status["state"] == "failed" and status["num_answers"] > 0
-    with serving(tmp_path) as client:
-        found = _act(client, "answers", {"id": "stopped"})
-    assert found["next"] == status["num_answers"]
+    with (serving(tmp_path, delay=0.5, chunk_tokens=128) as client,
+          _server(client) as server):
+        status = server.wait(server.submit(QUERY, "snowflake", timeout_s=1.8))
+        assert status.state == "failed" and status.num_answers > 0
+    with serving(tmp_path) as client, _server(client) as server:
+        assert server.answers(status.id)["next"] == status.num_answers
 
 
 def test_a_server_starts_beside_the_shared_memory_of_a_killed_process_with_its_pid(

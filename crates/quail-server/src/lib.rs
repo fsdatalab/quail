@@ -1,4 +1,6 @@
+pub mod client;
 mod flight_sql;
+mod polling;
 pub mod queue;
 mod runs;
 mod statement;
@@ -22,8 +24,8 @@ use arrow_flight::sql::{
 };
 use arrow_flight::{
     Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, FlightData,
-    FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, PutResult,
-    Ticket,
+    FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, PollInfo,
+    PutResult, Ticket,
 };
 use base64::Engine;
 use datafusion::arrow::error::ArrowError;
@@ -91,7 +93,67 @@ impl QuailService {
         self.runs.count(statement).await
     }
 
+    async fn polled(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<PollInfo>, Status> {
+        let (dialect, timeout_s) = (dialect(&request), timeout_s(&request)?);
+        let asked = request.into_inner();
+        let (id, after) = match names(&asked)[..] {
+            [SUBMISSION, id] => (id.to_string(), 0),
+            [SUBMISSION, id, AFTER, after] => {
+                let after = after.parse().map_err(|_| no_submission(id))?;
+                (id.to_string(), after)
+            }
+            _ => {
+                let asked = Any::decode(&*asked.cmd).ok();
+                let asked = asked.and_then(|asked| Command::try_from(asked).ok());
+                let statement = match asked {
+                    Some(Command::CommandStatementQuery(asked)) => {
+                        Statement::new(asked.query, Some(dialect))
+                    }
+                    Some(Command::CommandPreparedStatementQuery(asked)) => {
+                        self.runs.prepared(&asked.prepared_statement_handle)?
+                    }
+                    _ => return Err(Status::unimplemented("a poll takes a SQL query")),
+                };
+                let submitted = statement.submitted(&self.queue, timeout_s);
+                (submitted.map_err(Status::invalid_argument)?, 0)
+            }
+        };
+        let (queue, waited) = (Arc::clone(&self.queue), id.clone());
+        let status = move || queue.status_after(&waited, after, POLL_WAIT);
+        let status = (tokio::task::spawn_blocking(status).await)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ok_or_else(|| no_submission(&id))?;
+        let ended = || {
+            let reason = status["error"].as_str().unwrap_or_default();
+            format!("the submission {id} ended: {reason}")
+        };
+        let path = |rest: &[&str]| {
+            let path = [&[SUBMISSION, &id], rest].concat();
+            FlightDescriptor::new_path(path.into_iter().map(str::to_string).collect())
+        };
+        let info = match status["state"].as_str() {
+            Some("failed") => return Err(Status::internal(ended())),
+            Some("cancelled") => return Err(Status::cancelled(ended())),
+            Some("succeeded") => PollInfo::new().with_info(saved_info(path(&[]), id.clone())),
+            _ => PollInfo::new()
+                .with_info(FlightInfo::new().with_descriptor(path(&[])))
+                .with_descriptor(path(&[AFTER, &status["revision"].to_string()])),
+        };
+        let status = status.to_string();
+        Ok(Response::new(PollInfo {
+            info: info.info.map(|info| info.with_app_metadata(status)),
+            ..info
+        }))
+    }
+
     fn cancel(&self, info: Option<FlightInfo>) -> Result<CancelStatus, Status> {
+        let submitted = (info.as_ref()).and_then(|info| info.flight_descriptor.as_ref());
+        if let Some([SUBMISSION, id, ..]) = submitted.map(names).as_deref() {
+            return (self.queue.cancel(id)).ok_or_else(|| no_submission(id));
+        }
         let ticket = info
             .and_then(|info| info.endpoint.into_iter().next())
             .and_then(|endpoint| endpoint.ticket);
@@ -189,18 +251,40 @@ fn id_column<T>(request: &Request<T>) -> Result<Option<String>, Status> {
     Ok(Some(name.into_owned()))
 }
 
-const ACTIONS: [(&str, &str); 7] = [
+fn timeout_s<T>(request: &Request<T>) -> Result<Option<f64>, Status> {
+    let Some(sent) = request.metadata().get(flight_sql::TIMEOUT_HEADER) else {
+        return Ok(None);
+    };
+    let seconds = sent.to_str().ok().and_then(|sent| sent.parse().ok());
+    seconds
+        .filter(|seconds| Duration::try_from_secs_f64(*seconds).is_ok())
+        .map(Some)
+        .ok_or_else(|| Status::invalid_argument("the timeout is no number of seconds"))
+}
+
+fn names(descriptor: &FlightDescriptor) -> Vec<&str> {
+    descriptor.path.iter().map(String::as_str).collect()
+}
+
+fn no_submission(id: &str) -> Status {
+    Status::not_found(format!("no submission {id}"))
+}
+
+fn saved_info(descriptor: FlightDescriptor, saved: String) -> FlightInfo {
+    let ticket = Any {
+        type_url: SUBMISSION.to_string(),
+        value: saved.into_bytes().into(),
+    };
+    let endpoint = FlightEndpoint::new().with_ticket(Ticket::new(ticket.encode_to_vec()));
+    FlightInfo::new()
+        .with_descriptor(descriptor)
+        .with_endpoint(endpoint)
+}
+
+const ACTIONS: [(&str, &str); 4] = [
     (
         "CancelFlightInfo",
-        "Stop a Flight SQL statement; the body is a CancelFlightInfoRequest",
-    ),
-    (
-        "submit",
-        "Queue a query; the body is JSON with sql, dialect, id, timeout_s",
-    ),
-    (
-        "status",
-        "Return a submission's status, by id or JSON with id, after, wait_s",
+        "Stop a query; the body is a CancelFlightInfoRequest",
     ),
     (
         "answers",
@@ -210,22 +294,15 @@ const ACTIONS: [(&str, &str); 7] = [
         "report",
         "Return each region's report of a submission, by id",
     ),
-    ("cancel", "Stop a submission, by id"),
-    ("list", "Return every submission"),
+    (
+        "list",
+        "Return every submission, or the one whose id is the body",
+    ),
 ];
 
 fn text(bytes: &[u8], what: &str) -> Result<String, Status> {
     String::from_utf8(bytes.to_vec())
         .map_err(|_| Status::invalid_argument(format!("{what} is not UTF-8 text")))
-}
-
-fn asked_query(body: &str) -> Result<(String, Option<String>), Status> {
-    let asked: serde_json::Value =
-        serde_json::from_str(body).map_err(|error| Status::invalid_argument(error.to_string()))?;
-    let sql =
-        (asked["sql"].as_str()).ok_or_else(|| Status::invalid_argument("a query needs sql"))?;
-    let dialect = asked["dialect"].as_str().map(str::to_string);
-    Ok((sql.to_string(), dialect))
 }
 
 fn described(schema: &SchemaRef, ticket: Vec<u8>, request: Request<FlightDescriptor>) -> Described {
@@ -305,23 +382,15 @@ impl FlightSqlService for QuailService {
         request: Request<FlightDescriptor>,
     ) -> Described {
         let descriptor = request.into_inner();
-        let Some((SUBMISSION, saved)) =
-            (descriptor.path.split_first()).map(|(kind, saved)| (kind.as_str(), saved.join("/")))
-        else {
-            return Err(Status::unimplemented(
+        match descriptor.path.split_first() {
+            Some((kind, saved)) if kind == SUBMISSION => {
+                let saved = saved.join("/");
+                Ok(Response::new(saved_info(descriptor, saved)))
+            }
+            _ => Err(Status::unimplemented(
                 "the server lacks the Flight SQL command",
-            ));
-        };
-        let ticket = Any {
-            type_url: SUBMISSION.to_string(),
-            value: saved.into_bytes().into(),
-        };
-        let endpoint = FlightEndpoint::new().with_ticket(Ticket::new(ticket.encode_to_vec()));
-        Ok(Response::new(
-            FlightInfo::new()
-                .with_descriptor(descriptor)
-                .with_endpoint(endpoint),
-        ))
+            )),
+        }
     }
 
     async fn do_get_statement(
@@ -531,38 +600,6 @@ impl FlightSqlService for QuailService {
         let body = text(&action.body, "the action's body")?;
         let json = |value: serde_json::Value| value.to_string();
         let answer = match action.r#type.as_str() {
-            "submit" => {
-                let (sql, dialect) = asked_query(&body)?;
-                let asked: serde_json::Value = serde_json::from_str(&body)
-                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
-                let id = asked["id"].as_str().map(str::to_string);
-                let found = (self.queue)
-                    .submit(&sql, dialect, id, asked["timeout_s"].as_f64())
-                    .map_err(Status::invalid_argument)?;
-                json(serde_json::json!(found))
-            }
-            "status" => {
-                let asked = serde_json::from_str::<serde_json::Value>(&body)
-                    .ok()
-                    .filter(serde_json::Value::is_object);
-                let found = match asked {
-                    None => self.queue.status(&body),
-                    Some(asked) => {
-                        let queue = Arc::clone(&self.queue);
-                        let wait = asked["wait_s"].as_f64().unwrap_or(0.0).clamp(0.0, 60.0);
-                        tokio::task::spawn_blocking(move || {
-                            queue.status_after(
-                                asked["id"].as_str().unwrap_or_default(),
-                                asked["after"].as_u64().unwrap_or(0),
-                                std::time::Duration::from_secs_f64(wait),
-                            )
-                        })
-                        .await
-                        .map_err(|error| Status::internal(error.to_string()))?
-                    }
-                };
-                json(found.ok_or_else(|| Status::not_found("no such submission"))?)
-            }
             "answers" => {
                 let asked: serde_json::Value = serde_json::from_str(&body)
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -574,10 +611,7 @@ impl FlightSqlService for QuailService {
                 json(found.map_err(Status::not_found)?)
             }
             "report" => self.queue.report(&body).map_err(Status::not_found)?,
-            "cancel" => json(serde_json::json!(
-                self.queue.cancel(&body).map_err(Status::not_found)?
-            )),
-            "list" => json(serde_json::json!(self.queue.list())),
+            "list" => json(serde_json::json!(self.queue.list(&body))),
             other => {
                 return Err(Status::unimplemented(format!(
                     "unknown action {other}; the server has {}",
@@ -592,8 +626,10 @@ impl FlightSqlService for QuailService {
 }
 
 const SUBMISSION: &str = "submission";
-const MAX_UPLOAD_MESSAGE_BYTES: usize = 1 << 30;
+const AFTER: &str = "after";
+const MAX_MESSAGE_BYTES: usize = 1 << 30;
 const IDLE_SECONDS: f64 = 300.0;
+const POLL_WAIT: Duration = Duration::from_secs(1);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 pub const USAGE: &str = "usage: quail-server --model <model> --device <device> \
@@ -664,8 +700,8 @@ pub fn run(
         if encrypted { ", with TLS" } else { "" }
     );
     let service = tonic::service::interceptor::InterceptedService::new(
-        arrow_flight::flight_service_server::FlightServiceServer::new(service)
-            .max_decoding_message_size(MAX_UPLOAD_MESSAGE_BYTES),
+        arrow_flight::flight_service_server::FlightServiceServer::new(polling::Polling(service))
+            .max_decoding_message_size(MAX_MESSAGE_BYTES),
         move |request| check_token(token.as_deref(), request),
     );
     let runtime = quail::runtime()?;

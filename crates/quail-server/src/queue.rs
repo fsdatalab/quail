@@ -5,6 +5,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arrow_flight::CancelStatus;
 use quail::shared::{Table, read_table, write_table};
 use quail::{Observer, RegionEvent, Session};
 use serde::{Deserialize, Serialize};
@@ -121,27 +122,14 @@ impl Queue {
         &self,
         sql: &str,
         dialect: Option<String>,
-        id: Option<String>,
         timeout_s: Option<f64>,
-    ) -> Result<Submission, String> {
-        let mut state = self.state.lock().expect("the queue lock");
-        let id = id.unwrap_or_else(|| {
-            let count = self.num_submitted.fetch_add(1, Ordering::Relaxed);
-            format!("q{:.0}-{count}", now() * 1000.0)
-        });
-        if id.is_empty() || id.contains(['/', '\\', '.']) {
-            return Err(format!("{id:?} is not a submission id"));
-        }
+    ) -> Result<String, String> {
         if self.session.attaches(sql) {
             return Err("the server saves a submitted query; run ATTACH without submit".into());
         }
-        if let Some(found) = state.submissions.get(&id) {
-            return match found.sql == sql && found.dialect == dialect {
-                true => Ok(found.clone()),
-                false => Err(format!("the id {id} names another query")),
-            };
-        }
-        let found = Submission {
+        let count = self.num_submitted.fetch_add(1, Ordering::Relaxed);
+        let id = format!("q{:.0}-{count}", now() * 1000.0);
+        let mut found = Submission {
             id: id.clone(),
             sql: sql.to_string(),
             dialect,
@@ -158,12 +146,12 @@ impl Queue {
             num_answers: 0,
             tables: Vec::new(),
         };
-        let mut found = found;
         save(&self.directory, &mut found).map_err(|error| error.to_string())?;
-        state.submissions.insert(id.clone(), found.clone());
-        state.waiting.push_back(id);
+        let mut state = self.state.lock().expect("the queue lock");
+        state.submissions.insert(id.clone(), found);
+        state.waiting.push_back(id.clone());
         self.changed.notify_all();
-        Ok(found)
+        Ok(id)
     }
 
     pub async fn turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
@@ -306,26 +294,33 @@ impl Queue {
         Ok(saved)
     }
 
-    pub fn list(&self) -> Vec<Submission> {
+    pub fn list(&self, id: &str) -> Vec<Submission> {
         let state = self.state.lock().expect("the queue lock");
-        let mut found: Vec<Submission> = state.submissions.values().cloned().collect();
+        let mut found: Vec<Submission> = (state.submissions.values())
+            .filter(|found| id.is_empty() || found.id == id)
+            .cloned()
+            .collect();
         found.sort_by(|one, two| one.submitted_at.total_cmp(&two.submitted_at));
         found
     }
 
-    pub fn cancel(&self, id: &str) -> Result<Submission, String> {
+    pub fn cancel(&self, id: &str) -> Option<CancelStatus> {
         let mut state = self.state.lock().expect("the queue lock");
-        let unknown = || format!("no submission {id}");
-        if state.submissions.get(id).ok_or_else(unknown)?.state == "queued" {
-            state.waiting.retain(|waiting| waiting != id);
-            let found = state.submissions.get_mut(id).ok_or_else(unknown)?;
-            found.state = "cancelled".into();
-            found.error = Some("cancelled before it ran".into());
-            found.finished_at = Some(now());
-            let _ = save(&self.directory, found);
+        let found = state.submissions.get_mut(id)?;
+        if found.finished() {
+            return Some(CancelStatus::NotCancellable);
         }
-        self.stop(&mut state, id, "cancelled");
-        state.submissions.get(id).cloned().ok_or_else(unknown)
+        if found.state == "running" {
+            self.stop(&mut state, id, "cancelled");
+            return Some(CancelStatus::Cancelling);
+        }
+        found.state = "cancelled".into();
+        found.error = Some("cancelled before it ran".into());
+        found.finished_at = Some(now());
+        let _ = save(&self.directory, found);
+        state.waiting.retain(|waiting| waiting != id);
+        self.changed.notify_all();
+        Some(CancelStatus::Cancelled)
     }
 
     fn stop(&self, state: &mut State, id: &str, reason: &str) {

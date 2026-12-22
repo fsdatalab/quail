@@ -19,6 +19,7 @@ use quail::Session;
 use crate::statement::{Statement, plain_schema};
 
 pub(crate) const DIALECT_HEADER: &str = "x-quail-dialect";
+pub(crate) const TIMEOUT_HEADER: &str = "x-quail-timeout-s";
 pub(crate) const ID_COLUMN_HEADER: &str = "x-quail-id-column";
 pub(crate) const DIALECT: &str = "snowflake";
 
