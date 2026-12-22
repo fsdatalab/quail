@@ -121,8 +121,9 @@ with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
 - The server stops the query when the client closes the cursor or cancels.
 - The server also stops a query when no client reads its rows for the
   time `--idle-timeout` sets.
-- The server saves no rows. Use `query.submit()` in the `quail` package for a
-  query that must keep running after you disconnect.
+- After `execute`, the server saves no rows. For a query that must keep
+  running after you disconnect, see
+  [Submit a query without waiting](#submit-a-query-without-waiting).
 - A statement that returns no rows runs once, at `execute`, and
   `cursor.rowcount` after `executemany` counts the rows the statement
   changed.
@@ -164,6 +165,20 @@ to finish, and `run.execute_stream()` then reads the rows in batches:
 
 ```python
 rows = run.collect()
+```
+
+An ADBC client does the same with the driver's incremental option. Save the
+handle, then read the rows from any connection:
+
+```python
+with conn.cursor() as cursor:
+    cursor.adbc_statement.set_options(**{"adbc.statement.exec.incremental": "true"})
+    handles, _ = cursor.adbc_execute_partitions(sql)
+    saved = handles[0]
+
+with conn.cursor() as cursor:
+    cursor.adbc_read_partition(saved)
+    rows = cursor.fetch_arrow_table()
 ```
 
 `run.status().state` is one of:
