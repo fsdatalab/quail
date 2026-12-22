@@ -144,7 +144,7 @@ with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
     session.attach("shop", shop)
 ```
 
-An [ADBC client](/docs/user-guide/server#connect-with-adbc) runs `ATTACH`
+An [ADBC client](/docs/user-guide/server#query-without-installing-quail) runs `ATTACH`
 with `cursor.execute`. All clients of the server can then query `shop`.
 
 The server machine connects to the database, not your machine.

@@ -165,10 +165,11 @@ Pass `endpoint` to submit queries to
 address when you create the session. For example, use
 `grpc://127.0.0.1:50051` for a server on the same computer.
 
-`sql()` returns a [`RemoteQuery`](/docs/user-guide/server#submit-a-query),
-which represents a query on Quail Server. The server keeps an accepted
-query running after the client exits. Save the query ID from `submit()`
-to read the query from another client.
+`sql()` returns a `RemoteQuery`, which represents a query on Quail Server.
+`collect()` waits for the rows. `submit()`
+[leaves the query running](/docs/user-guide/server#leave-the-query-running)
+after the client exits. Save the query ID from `submit()` to read the rows
+from another client.
 
 ## Use several GPUs
 

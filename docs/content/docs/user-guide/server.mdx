@@ -38,7 +38,19 @@ startup line when the tokenizer cache is empty.
 The server starts one worker per GPU. The first query loads the model.
 Later queries reuse the loaded model.
 
-## Connect a Python client
+There are two ways to query with `quail`, and an optional third way without
+installing Quail:
+
+| Your rows are in | Use |
+| --- | --- |
+| Python or files | [`session.register`](#query-your-tables) |
+| An existing database | [`session.attach`](#query-an-existing-database) |
+| Either, from a tool that speaks ADBC | [ADBC](#query-without-installing-quail) |
+
+Each way can wait for the rows, or leave the query running and read the rows
+later.
+
+## Query your tables
 
 Pass the server address as `endpoint`. The client uploads each registered
 table and sends SQL to the server.
@@ -54,132 +66,154 @@ reviews = pa.table({
 provider = quail.DocumentProvider.from_table(reviews, id_col="id")
 config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
 
-with quail.Session(
-    config=config,
-    endpoint="grpc://127.0.0.1:50051",
-) as session:
+with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
     session.register("reviews", provider)
     query = session.sql("""
         SELECT r.id
         FROM reviews r
         WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
-    """, dialect="bq")
+    """)
     rows = query.collect()
 ```
 
 `session.sql()` asks the server to plan the SQL, so bad SQL raises at
-`sql()`, as in a local session. `query.collect()` runs the query and returns
-a PyArrow table. `query.execute_stream()` returns the rows as the server
-produces them. The server stops the query when the client disconnects or
-closes the stream.
+`sql()`, as in a local session. `query.collect()` returns a PyArrow table.
+`query.execute_stream()` returns the rows as the server produces them. The
+server stops the query when the client disconnects or closes the stream.
 
 The server uses the model, device, GPU count, and backend from its startup
 command. The client still passes `EngineConfig` because local and remote
 sessions share one API.
 
-## Connect with ADBC
+### Leave the query running
 
-Quail Server speaks [Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html),
-a standard protocol for running SQL on a server. `quail.Session` is an
-[ADBC](https://arrow.apache.org/adbc/current/) client of the server, and any
-other ADBC client works the same way with the stock Flight SQL driver. The
-other client needs no Quail package.
+`query.submit()` returns at once. The server runs the query after the client
+disconnects, and saves its rows:
+
+```python
+    run = query.submit()
+    print(run.id)
+```
+
+Pass the saved ID to `get_run()` later, from any machine. `run.collect()`
+waits if the query still runs:
+
+```python
+with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
+    run = session.get_run(saved_id)
+    print(run.status().state)
+    rows = run.collect()
+```
+
+## Query an existing database
+
+Attach the database in place of uploading a table. Quail reads live rows
+from the database when the query runs:
+
+```python
+shop = quail.ADBC(driver="postgresql", uri="postgresql://db.example.com:5432/shop")
+
+with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
+    session.attach("shop", shop)
+    query = session.sql("""
+        SELECT r.id
+        FROM shop.reviews r
+        WHERE r.rating <= 2
+          AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
+    """)
+    rows = query.collect()
+```
+
+The server connects to the database, not the client, so install the driver
+on the server.
+[Attaching external databases](/docs/user-guide/databases) covers drivers
+and passwords.
+
+### Leave the query running
+
+`submit()` and `get_run()` work as they do for a registered table:
+
+```python
+    run = query.submit()
+    print(run.id)
+```
+
+```python
+with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
+    rows = session.get_run(saved_id).collect()
+```
+
+## Query without installing Quail
+
+Any [ADBC](https://arrow.apache.org/adbc/current/) client can query the
+server, because Quail Server speaks
+[Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html), a
+standard protocol for running SQL on a server. The client needs only the
+standard driver:
 
 ```bash
-uv pip install adbc-driver-flightsql
+uv pip install adbc-driver-flightsql pyarrow
 ```
 
 ```python
 from adbc_driver_flightsql import dbapi
 
+sql = """
+    SELECT r.id
+    FROM reviews r
+    WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
+"""
+
 with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
     with conn.cursor() as cursor:
-        ending = cursor.execute("""
-            SELECT r.id
-            FROM reviews r
-            WHERE length(r.body) > ?
-              AND AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
-        """, (20,))
-        rows = ending.fetch_arrow_table()
+        cursor.adbc_ingest("reviews", reviews, mode="replace")
+        cursor.execute(sql)
+        rows = cursor.fetch_arrow_table()
 ```
 
-`execute` checks the SQL and returns the cursor, so bad SQL raises at
-`execute`. Read the rows with any cursor method, such as
-`fetch_arrow_table()`, `fetch_df()`, `fetch_polars()`, or `fetchall()`.
+To query an existing database, attach the database in place of
+`adbc_ingest`:
 
-| A client can | With |
-| --- | --- |
-| Run a query, with `?` or `$1` parameters | `cursor.execute(sql, params)` |
-| Run a statement that returns no rows, such as `CREATE VIEW` or `INSERT` | `cursor.execute(sql)` |
-| Run a statement once per row of parameters | `cursor.executemany(sql, rows)` |
-| Read the columns before the rows | `cursor.description` |
-| Stop a query | close the cursor |
-| List the tables and their columns | `conn.adbc_get_objects()` |
-| Upload a table | `cursor.adbc_ingest(name, table)` |
-| [Attach a database](/docs/user-guide/databases#attach-a-database) | `cursor.execute("ATTACH '...' AS shop")` |
+```python
+        cursor.execute("ATTACH 'postgresql://db.example.com:5432/shop' AS shop")
+```
 
-- The server stops the query when the client closes the cursor or cancels.
-- The server also stops a query when no client reads its rows for the
-  time `--idle-timeout` sets.
-- After `execute`, the server saves no rows. For a query that must keep
-  running after you disconnect, see
-  [Submit a query without waiting](#submit-a-query-without-waiting).
-- A statement that returns no rows runs once, at `execute`, and
-  `cursor.rowcount` after `executemany` counts the rows the statement
-  changed.
-- The server keeps the last 1,024 prepared statements. Close a statement
-  that you no longer use.
-- All clients share one session: a `SET` or a `CREATE VIEW` from one
-  client applies to every client.
-- The SQL uses the Snowflake dialect. Send the call header
-  `x-quail-dialect: bq` for BigQuery, with the option
-  `adbc.flight.sql.rpc.call_header.x-quail-dialect`.
-- `adbc_ingest` takes `mode="create"`, `"append"`, `"replace"`, or
-  `"create_append"`, and Quail numbers the rows. Send the call header
-  `x-quail-id-column` to name an id column.
-- `adbc_ingest` appends only to a table without an id column. Replace a
-  table that has one.
-- The driver refuses a message over 16 MiB. Set the option
+### Leave the query running
+
+Turn on the driver's incremental option, and save the handle that the driver
+returns at once:
+
+```python
+with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
+    with conn.cursor() as cursor:
+        cursor.adbc_statement.set_options(**{"adbc.statement.exec.incremental": "true"})
+        handles, _ = cursor.adbc_execute_partitions(sql)
+        saved = handles[0]
+```
+
+Read the rows later, from any machine. The read waits if the query still
+runs:
+
+```python
+with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
+    with conn.cursor() as cursor:
+        cursor.adbc_read_partition(saved)
+        rows = cursor.fetch_arrow_table()
+```
+
+### Options and limits
+
+- `cursor.execute(sql, params)` fills each `?` or `$1` in the SQL.
+- The SQL uses the Snowflake dialect. For BigQuery, set the option
+  `adbc.flight.sql.rpc.call_header.x-quail-dialect` to `bq`.
+- `adbc_ingest` numbers the rows. To name an id column, set the option
+  `adbc.flight.sql.rpc.call_header.x-quail-id-column`. `adbc_ingest` cannot
+  append to a table with an id column, so replace the table.
+- The driver refuses a message over 16 MiB. Raise
   `adbc.flight.sql.client_option.with_max_msg_size` to upload a larger batch.
-- `adbc_ingest` keeps the table name as written. Quote a name with an
-  upper-case letter or a dot in SQL, as in `"My.Table"`.
-- Upload many rows with `adbc_ingest`. `executemany` with an `INSERT`
-  plans the statement once per row.
-- The table listing includes the tables of an
-  [attached database](/docs/user-guide/databases#quail-server).
 - Transactions are not supported: every statement commits at once.
 
-## Submit a query without waiting
-
-`query.collect()` saves no rows on the server, and the query stops if the
-client disconnects. `query.submit()` returns at once with a `QueryRun`. The
-server runs the query after the client disconnects, and saves its rows:
-
-```python
-run = query.submit()
-print(run.id)
-```
-
-A run returns its rows as a query does. `run.collect()` waits for the query
-to finish, and `run.execute_stream()` then reads the rows in batches:
-
-```python
-rows = run.collect()
-```
-
-An ADBC client does the same with the driver's incremental option. Save the
-handle, then read the rows from any connection:
-
-```python
-with conn.cursor() as cursor:
-    cursor.adbc_statement.set_options(**{"adbc.statement.exec.incremental": "true"})
-    handles, _ = cursor.adbc_execute_partitions(sql)
-    saved = handles[0]
-
-with conn.cursor() as cursor:
-    cursor.adbc_read_partition(saved)
-    rows = cursor.fetch_arrow_table()
-```
+## Inspect or stop a query
 
 `run.status().state` is one of:
 
@@ -190,24 +224,6 @@ with conn.cursor() as cursor:
 | `succeeded` | The rows are ready. |
 | `failed` | The query ended without rows. `status.error` gives the reason. |
 | `cancelled` | A client cancelled the query. |
-
-## Reconnect to a query
-
-Save `run.id`. Then create another remote session, from any machine, and
-pass the ID to `get_run()`. The
-server already has the query and finished rows, so the new client does not
-register the table again.
-
-```python
-with quail.Session(
-    config=config,
-    endpoint="grpc://127.0.0.1:50051",
-) as session:
-    run = session.get_run("q1798000000000-0")
-    rows = run.collect()
-```
-
-## Inspect or stop a query
 
 An AI region is a group of AI functions Quail runs together.
 
@@ -230,6 +246,12 @@ no time limit when `timeout_s` is omitted. `run.collect()` raises
 
 The server runs one query at a time. Other queries wait in submission
 order. `run.status()` returns `queued` while a query waits.
+
+The server stops a query from `collect()` or `execute_stream()` when no
+client reads its rows for the time `--idle-timeout` sets.
+
+All clients share one session, so a `SET`, a `CREATE VIEW`, or an attached
+database applies to every client.
 
 ## Restart the server
 
