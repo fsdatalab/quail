@@ -80,9 +80,6 @@ the `model` values. "filters" means `AI.IF` in a filter and not in a join.
 | Base Labs elephant-1<br />`elephant-1-bf16` | filters | yes | yes | no | no |
 | Qwen3 Reranker<br />`qwen3-reranker-0.6b-bf16`<br />`qwen3-reranker-4b-bf16` | no | yes | no | no | no |
 
-`qwen3.5-2b-sae-bf16`, Qwen3.5 2B Base with the Qwen-Scope SAE, runs
-`AI.SAE_FEATURES` only.
-
 The d1-2B models run `AI.SCORE` over one table only. The FP8 d1-2B model
 converts the published BF16 weights to FP8 while loading them.
 
@@ -174,6 +171,30 @@ sets:
 ```python
 config = quail.EngineConfig(model="onejev-1.7g-31b-fp8", device="h100-sxm")
 ```
+
+## Qwen-Scope
+
+Start with Qwen3.5 9B Base for
+[`AI.SAE_FEATURES`](/docs/user-guide/sql/ai-functions#aisae_featuresprompt-options).
+
+```python
+config = quail.EngineConfig(model="qwen3.5-9b-sae-bf16", device="h100-sxm")
+```
+
+Quail runs the first half of the model. The [Qwen-Scope sparse
+autoencoder (SAE)](https://huggingface.co/collections/Qwen/qwen-scope)
+reads the output of the layer in the table and keeps up to 100 features
+per token. Feature IDs refer to one model and layer.
+
+| Model | `model` value | Layer (zero-based) | Features |
+| --- | --- | ---: | ---: |
+| Qwen3.5 9B Base | `qwen3.5-9b-sae-bf16` | 15 | 65,536 |
+| Qwen3.5 2B Base | `qwen3.5-2b-sae-bf16` | 11 | 32,768 |
+| Qwen3.5 27B Instruct | `qwen3.5-27b-sae-bf16` | 31 | 81,920 |
+| Qwen3.5 35B-A3B Base | `qwen3.5-35b-a3b-sae-bf16` | 19 | 131,072 |
+
+SAE models run only `AI.SAE_FEATURES`. Use a separate session for other
+AI functions.
 
 ## GPUs
 

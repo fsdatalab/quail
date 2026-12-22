@@ -1,0 +1,29 @@
+base = "qwen3.6-35b-a3b-fp8"
+name = "qwen3.5-35b-a3b-sae-bf16"
+hf_name = "Qwen/Qwen3.5-35B-A3B-Base"
+revision = "0f0813072d2358973511097385626f21fcb6d422"
+params = 1_208_320_000
+layers = 20
+checkpoint_layers = 40
+chunk_cap_tokens = 4096
+w_bytes = 2.0
+weight_precision = "bf16"
+w_mem_bytes = 69_992_922_624
+vision_mem_bytes = 0
+turn_prefix = ""
+turn_suffix = ""
+prompt_format = "raw-v1"
+layer_kinds = [
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+]
+
+[sae]
+hf_name = "Qwen/SAE-Res-Qwen3.5-35B-A3B-Base-W128K-L0_100"
+revision = "c960d05effbd7e5e5839886ddbe221a6144e8d86"
+file = "layer19.sae.pt"
+num_features = 131_072
+keep = 100
