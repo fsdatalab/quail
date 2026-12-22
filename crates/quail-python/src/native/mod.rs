@@ -2,7 +2,6 @@ mod budgets;
 mod cost;
 mod graph;
 mod physical;
-mod submissions;
 mod workers;
 
 use std::io::Cursor;
@@ -1293,7 +1292,6 @@ pub fn _quail_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeSession>()?;
     module.add_class::<RowStream>()?;
     module.add_class::<DataFusionContext>()?;
-    module.add_class::<submissions::PySubmissions>()?;
     module.add_class::<Tokenizer>()?;
     module.add_class::<PrefixIndex>()?;
     module.add_class::<NativePlanner>()?;

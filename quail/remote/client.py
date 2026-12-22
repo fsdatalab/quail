@@ -1,8 +1,8 @@
 """The client side of a remote Session: an ADBC client of Quail Server.
 
 ``ServerClient`` runs SQL and uploads tables with the stock Flight SQL
-driver, submits and polls queries with Flight's ``PollFlightInfo``, and
-calls the server's actions for what Flight lacks, such as a report.
+driver, and calls the server over Arrow Flight for a submitted query's
+status, rows, and report.
 ``RemoteQuery`` and ``QueryRun`` are what ``Session.sql`` and
 ``Session.get_run`` return when the session has an endpoint.
 """
@@ -26,7 +26,6 @@ from quail.catalog.providers import ScanRequest
 from quail.common.expressions import CompileError
 from quail.execution.result import QueryResult, limited_batches
 
-SUBMISSION = "submission"
 TOKEN_VARIABLE = "QUAIL_SERVER_TOKEN"
 ROOTS_VARIABLE = "QUAIL_SERVER_CA"
 MAX_MESSAGE_BYTES = 1 << 30
@@ -98,7 +97,17 @@ def _check_batches(batch_rows: int, limit: int | None) -> None:
         raise ValueError("limit must be nonnegative")
 
 
-def _status(body: str) -> QueryStatus:
+def _cancel_request(info: flight.FlightInfo) -> bytes:
+    """Encode Flight's CancelFlightInfoRequest, which PyArrow has no class for."""
+    body = info.serialize()
+    size, left = bytearray(), len(body)
+    while left > 0x7F:
+        size.append(left & 0x7F | 0x80)
+        left >>= 7
+    return b"\x0a" + bytes(size) + bytes([left]) + body
+
+
+def _status(body: str | bytes) -> QueryStatus:
     found = json.loads(body)
     names = {field.name for field in fields(QueryStatus)}
     return QueryStatus(**{name: found[name] for name in names if name in found})
@@ -142,8 +151,6 @@ class ServerClient:
                 flight.FlightClient(endpoint, tls_root_certs=roots))
             self._connection = opened.enter_context(
                 dbapi.connect(endpoint, db_kwargs=options, autocommit=True))
-            self._submissions = opened.enter_context(contextlib.closing(
-                _quail_native.Submissions(endpoint, token or None, roots)))
             self._opened = opened.pop_all()
 
     def close(self) -> None:
@@ -194,37 +201,23 @@ class ServerClient:
     def submit(self, sql: str, dialect: str,
                timeout_s: float | None = None) -> str:
         """Queue a query; return the id the server gives it."""
-        headers = [("x-quail-dialect", dialect)]
-        if timeout_s is not None:
-            headers.append(("x-quail-timeout-s", str(timeout_s)))
-        status, _ = self._submissions.submit(sql, headers)
-        return _status(status).id
+        from adbc_driver_manager import StatementOptions
 
-    def _poll(self, path: list[str]) -> tuple[QueryStatus, list[str] | None]:
-        """Return a submission's status and the path to poll next, if it runs.
+        headers = {} if timeout_s is None else {"timeout_s": str(timeout_s)}
+        with self._cursor(dialect=dialect, **headers) as cursor:
+            cursor.adbc_statement.set_options(
+                **{StatementOptions.INCREMENTAL.value: "true"})
+            (saved,), _ = cursor.adbc_execute_partitions(sql)
+        _, query_id = flight.FlightInfo.deserialize(saved).descriptor.path
+        return query_id.decode()
 
-        A poll of a query that ended without rows fails, as Flight defines
-        it, so the status comes from the server's list.
-        """
-        try:
-            status, following = self._submissions.poll(path)
-        except RuntimeError:
-            found = self.submissions(path[1])
-            if not found or not found[0].done:
-                raise
-            return found[0], None
-        return _status(status), following
+    def _info(self, *path: str) -> flight.FlightInfo:
+        asked = flight.FlightDescriptor.for_path("submission", *path)
+        return self._flight.get_flight_info(asked, self._options)
 
     def status(self, query_id: str) -> QueryStatus:
         """Return a submission's status now."""
-        return self._poll([SUBMISSION, query_id])[0]
-
-    def wait(self, query_id: str) -> QueryStatus:
-        """Wait for a submission to finish; return its last status."""
-        path = [SUBMISSION, query_id]
-        while path is not None:
-            status, path = self._poll(path)
-        return status
+        return _status(self._info(query_id).app_metadata)
 
     def answers(self, query_id: str, *, after: int = 0,
                 limit: int = 1000) -> dict:
@@ -248,12 +241,14 @@ class ServerClient:
 
     def cancel(self, query_id: str) -> None:
         """Stop a submission."""
-        self._submissions.cancel([SUBMISSION, query_id])
+        asked = _cancel_request(self._info(query_id))
+        list(self._flight.do_action(
+            flight.Action("CancelFlightInfo", asked), self._options))
 
-    def submissions(self, query_id: str = "") -> list[QueryStatus]:
-        """Return every submission the server has, or the one with an id."""
+    def submissions(self) -> list[QueryStatus]:
+        """Return every submission the server has."""
         return [_status(json.dumps(found))
-                for found in json.loads(self._act("list", query_id))]
+                for found in json.loads(self._act("list", ""))]
 
     def schema(self, sql: str, dialect: str) -> pa.Schema:
         """Return the row schema of a query, which the server plans and does not run.
@@ -291,12 +286,11 @@ class ServerClient:
         return pa.RecordBatchReader.from_stream(reader)
 
     def _saved(self, *path: str) -> flight.FlightStreamReader:
-        asked = flight.FlightDescriptor.for_path(SUBMISSION, *path)
-        info = self._flight.get_flight_info(asked, self._options)
-        return self._flight.do_get(info.endpoints[0].ticket, self._options)
+        ticket = self._info(*path).endpoints[0].ticket
+        return self._flight.do_get(ticket, self._options)
 
     def result_batches(self, query_id: str) -> pa.RecordBatchReader:
-        """Return the saved rows of a submission that succeeded."""
+        """Wait for a submission to finish, then return its saved rows."""
         return self._saved(query_id).to_reader()
 
 
@@ -341,10 +335,13 @@ class QueryRun:
                 negative.
         """
         _check_batches(batch_rows, limit)
-        status = self._client.wait(self.id)
-        if status.state != "succeeded":
-            raise QueryFailedError(status)
-        rows = self._client.result_batches(self.id)
+        try:
+            rows = self._client.result_batches(self.id)
+        except pa.ArrowException:
+            status = self.status()
+            if status.state not in ("failed", "cancelled"):
+                raise
+            raise QueryFailedError(status) from None
         return pa.RecordBatchReader.from_batches(
             rows.schema, limited_batches(rows, batch_rows, limit))
 

@@ -257,18 +257,6 @@ of its issuer:
 | `quail.Session` | the environment variable `QUAIL_SERVER_CA`, set to the PEM file's path |
 | ADBC | the option `adbc.flight.sql.client_option.tls_root_certs`, set to the PEM text |
 
-To test without an issuer, make a certificate that signs itself, with the
-server's address in `subjectAltName`. Give each client `server.pem`:
-
-```bash
-openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=quail" \
-  -addext "subjectAltName=IP:127.0.0.1" \
-  -addext "basicConstraints=critical,CA:FALSE" \
-  -keyout server-key.pem -out server.pem
-```
-
-`query.submit()` refuses such a certificate without `CA:FALSE`.
-
 Without a certificate, the server does not encrypt network traffic. The
 default address accepts connections only from the same machine. Use another
 address, such as `--listen 0.0.0.0:50051`, only with TLS or on a trusted

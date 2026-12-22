@@ -1,4 +1,3 @@
-pub mod client;
 mod flight_sql;
 mod polling;
 pub mod queue;
@@ -100,10 +99,9 @@ impl QuailService {
         let (dialect, timeout_s) = (dialect(&request), timeout_s(&request)?);
         let asked = request.into_inner();
         let (id, after) = match names(&asked)[..] {
-            [SUBMISSION, id] => (id.to_string(), 0),
             [SUBMISSION, id, AFTER, after] => {
                 let after = after.parse().map_err(|_| no_submission(id))?;
-                (id.to_string(), after)
+                (id.to_string(), Some(after))
             }
             _ => {
                 let asked = Any::decode(&*asked.cmd).ok();
@@ -118,35 +116,45 @@ impl QuailService {
                     _ => return Err(Status::unimplemented("a poll takes a SQL query")),
                 };
                 let submitted = statement.submitted(&self.queue, timeout_s);
-                (submitted.map_err(Status::invalid_argument)?, 0)
+                (submitted.map_err(Status::invalid_argument)?, None)
             }
         };
-        let (queue, waited) = (Arc::clone(&self.queue), id.clone());
-        let status = move || queue.status_after(&waited, after, POLL_WAIT);
-        let status = (tokio::task::spawn_blocking(status).await)
-            .map_err(|error| Status::internal(error.to_string()))?
-            .ok_or_else(|| no_submission(&id))?;
-        let ended = || {
-            let reason = status["error"].as_str().unwrap_or_default();
-            format!("the submission {id} ended: {reason}")
-        };
-        let path = |rest: &[&str]| {
-            let path = [&[SUBMISSION, &id], rest].concat();
-            FlightDescriptor::new_path(path.into_iter().map(str::to_string).collect())
-        };
-        let info = match status["state"].as_str() {
-            Some("failed") => return Err(Status::internal(ended())),
-            Some("cancelled") => return Err(Status::cancelled(ended())),
-            Some("succeeded") => PollInfo::new().with_info(saved_info(path(&[]), id.clone())),
-            _ => PollInfo::new()
-                .with_info(FlightInfo::new().with_descriptor(path(&[])))
-                .with_descriptor(path(&[AFTER, &status["revision"].to_string()])),
-        };
-        let status = status.to_string();
-        Ok(Response::new(PollInfo {
-            info: info.info.map(|info| info.with_app_metadata(status)),
-            ..info
+        let status = self.submission(&id, after.unwrap_or(0)).await?;
+        if let (Some(_), Some(ended)) = (after, ended_without_rows(&status)) {
+            return Err(ended);
+        }
+        let found = PollInfo::new().with_info(submission_info(&id, &status));
+        Ok(Response::new(match status["state"] == "succeeded" {
+            true => found,
+            false => {
+                let revision = status["revision"].to_string();
+                found.with_descriptor(submission_path(&[&id, AFTER, &revision]))
+            }
         }))
+    }
+
+    async fn submission(&self, id: &str, after: u64) -> Result<serde_json::Value, Status> {
+        let (queue, id) = (Arc::clone(&self.queue), id.to_string());
+        let status = move || {
+            let status = queue.status_after(&id, after, POLL_WAIT);
+            status.ok_or_else(|| no_submission(&id))
+        };
+        (tokio::task::spawn_blocking(status).await)
+            .map_err(|error| Status::internal(error.to_string()))?
+    }
+
+    async fn finished(&self, id: &str) -> Result<(), Status> {
+        let mut after = 0;
+        loop {
+            let status = self.submission(id, after).await?;
+            if let Some(ended) = ended_without_rows(&status) {
+                return Err(ended);
+            }
+            if status["state"] == "succeeded" {
+                return Ok(());
+            }
+            after = status["revision"].as_u64().unwrap_or(after);
+        }
     }
 
     fn cancel(&self, info: Option<FlightInfo>) -> Result<CancelStatus, Status> {
@@ -270,6 +278,25 @@ fn no_submission(id: &str) -> Status {
     Status::not_found(format!("no submission {id}"))
 }
 
+fn ended_without_rows(status: &serde_json::Value) -> Option<Status> {
+    let text = |name: &str| status[name].as_str().unwrap_or_default();
+    let ended = format!("the submission {} ended: {}", text("id"), text("error"));
+    match text("state") {
+        "failed" => Some(Status::internal(ended)),
+        "cancelled" => Some(Status::cancelled(ended)),
+        _ => None,
+    }
+}
+
+fn submission_path(names: &[&str]) -> FlightDescriptor {
+    let path = [&[SUBMISSION], names].concat();
+    FlightDescriptor::new_path(path.into_iter().map(str::to_string).collect())
+}
+
+fn submission_info(id: &str, status: &serde_json::Value) -> FlightInfo {
+    saved_info(submission_path(&[id]), id.to_string()).with_app_metadata(status.to_string())
+}
+
 fn saved_info(descriptor: FlightDescriptor, saved: String) -> FlightInfo {
     let ticket = Any {
         type_url: SUBMISSION.to_string(),
@@ -294,10 +321,7 @@ const ACTIONS: [(&str, &str); 4] = [
         "report",
         "Return each region's report of a submission, by id",
     ),
-    (
-        "list",
-        "Return every submission, or the one whose id is the body",
-    ),
+    ("list", "Return every submission"),
 ];
 
 fn text(bytes: &[u8], what: &str) -> Result<String, Status> {
@@ -382,15 +406,19 @@ impl FlightSqlService for QuailService {
         request: Request<FlightDescriptor>,
     ) -> Described {
         let descriptor = request.into_inner();
-        match descriptor.path.split_first() {
-            Some((kind, saved)) if kind == SUBMISSION => {
-                let saved = saved.join("/");
-                Ok(Response::new(saved_info(descriptor, saved)))
+        let info = match names(&descriptor)[..] {
+            [SUBMISSION, id] => submission_info(id, &self.submission(id, 0).await?),
+            [SUBMISSION, id, index] => {
+                let saved = format!("{id}/{index}");
+                saved_info(descriptor, saved)
             }
-            _ => Err(Status::unimplemented(
-                "the server lacks the Flight SQL command",
-            )),
-        }
+            _ => {
+                return Err(Status::unimplemented(
+                    "the server lacks the Flight SQL command",
+                ));
+            }
+        };
+        Ok(Response::new(info))
     }
 
     async fn do_get_statement(
@@ -412,7 +440,10 @@ impl FlightSqlService for QuailService {
                 let index = index.parse().map_err(|_| unknown())?;
                 self.queue.table(id, index)
             }
-            None => self.queue.rows(&ticket),
+            None => {
+                self.finished(&ticket).await?;
+                self.queue.rows(&ticket)
+            }
         };
         let (schema, batches) = saved.map_err(Status::not_found)?;
         sent((schema, stream::iter(batches.into_iter().map(Ok)).boxed()))
@@ -611,7 +642,7 @@ impl FlightSqlService for QuailService {
                 json(found.map_err(Status::not_found)?)
             }
             "report" => self.queue.report(&body).map_err(Status::not_found)?,
-            "list" => json(serde_json::json!(self.queue.list(&body))),
+            "list" => json(serde_json::json!(self.queue.list())),
             other => {
                 return Err(Status::unimplemented(format!(
                     "unknown action {other}; the server has {}",
@@ -630,6 +661,7 @@ const AFTER: &str = "after";
 const MAX_MESSAGE_BYTES: usize = 1 << 30;
 const IDLE_SECONDS: f64 = 300.0;
 const POLL_WAIT: Duration = Duration::from_secs(1);
+const KEEPALIVE: Duration = Duration::from_secs(30);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 pub const USAGE: &str = "usage: quail-server --model <model> --device <device> \
@@ -686,7 +718,7 @@ pub fn run(
     let queue = queue::Queue::open(std::path::Path::new(&data), Arc::clone(&session))?;
     let service = QuailService::new(session, Arc::clone(&queue), idle);
     let runs = Arc::clone(&service.runs);
-    let mut server = tonic::transport::Server::builder();
+    let mut server = tonic::transport::Server::builder().http2_keepalive_interval(Some(KEEPALIVE));
     let encrypted = identity.is_some();
     if let Some(identity) = identity {
         let tls = tonic::transport::ServerTlsConfig::new().identity(identity);

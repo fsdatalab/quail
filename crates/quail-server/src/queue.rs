@@ -294,12 +294,9 @@ impl Queue {
         Ok(saved)
     }
 
-    pub fn list(&self, id: &str) -> Vec<Submission> {
+    pub fn list(&self) -> Vec<Submission> {
         let state = self.state.lock().expect("the queue lock");
-        let mut found: Vec<Submission> = (state.submissions.values())
-            .filter(|found| id.is_empty() || found.id == id)
-            .cloned()
-            .collect();
+        let mut found: Vec<Submission> = state.submissions.values().cloned().collect();
         found.sort_by(|one, two| one.submitted_at.total_cmp(&two.submitted_at));
         found
     }
