@@ -116,6 +116,7 @@ with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
 | Stop a query | close the cursor |
 | List the tables and their columns | `conn.adbc_get_objects()` |
 | Upload a table | `cursor.adbc_ingest(name, table)` |
+| [Attach a database](/docs/user-guide/databases#attach-a-database) | `cursor.execute("ATTACH '...' AS shop")` |
 
 - The server stops the query when the client closes the cursor or cancels.
 - The server also stops a query when no client reads its rows for the

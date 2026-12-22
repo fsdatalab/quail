@@ -132,6 +132,9 @@ impl Queue {
         if id.is_empty() || id.contains(['/', '\\', '.']) {
             return Err(format!("{id:?} is not a submission id"));
         }
+        if self.session.attaches(sql) {
+            return Err("the server saves a submitted query; run ATTACH without submit".into());
+        }
         if let Some(found) = state.submissions.get(&id) {
             return match found.sql == sql && found.dialect == dialect {
                 true => Ok(found.clone()),

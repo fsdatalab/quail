@@ -37,6 +37,21 @@ with quail.Session(config=config) as session:
 | `shop.sales.reviews` | `reviews` in the `sales` schema |
 | `shop.sales."Reviews"` | `Reviews` (double-quote mixed-case names) |
 
+SQL can also attach a database, as in DuckDB:
+
+```sql
+ATTACH 'postgresql://localhost:5432/shop' AS shop (TYPE postgresql)
+```
+
+- `TYPE` names the ADBC driver. Leave `TYPE` out when the scheme of the URI
+  names the driver.
+- Add the driver's other options after `TYPE`, as in
+  `(TYPE postgresql, username 'reader')`. Double-quote an option name that
+  has a dot.
+- `TYPE odbc` attaches through ODBC, with the connection string in place of
+  the URI.
+- `ATTACH IF NOT EXISTS` does nothing when the name is already attached.
+
 ## Configure a driver
 
 <Tabs items={['ADBC', 'ODBC']} groupId="database-driver" className="quail-code-tabs">
@@ -128,6 +143,9 @@ calls; [Query results and plans](/docs/user-guide/results) explains them.
 with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
     session.attach("shop", shop)
 ```
+
+An [ADBC client](/docs/user-guide/server#connect-with-adbc) runs `ATTACH`
+with `cursor.execute`. All clients of the server can then query `shop`.
 
 The server machine connects to the database, not your machine.
 

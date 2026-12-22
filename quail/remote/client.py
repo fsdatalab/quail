@@ -15,7 +15,7 @@ import json
 import os
 import re
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
 from pathlib import Path
 from urllib.parse import quote
 
@@ -23,7 +23,7 @@ import _quail_native
 import pyarrow as pa
 import pyarrow.flight as flight
 
-from quail.catalog.providers import ADBC, ODBC, ScanRequest
+from quail.catalog.providers import ScanRequest
 from quail.common.expressions import CompileError
 from quail.execution.result import QueryResult, limited_batches
 
@@ -182,10 +182,6 @@ class ServerClient:
         with self._cursor(**headers) as cursor:
             cursor.adbc_ingest(table, rows, mode="replace",
                                catalog_name=catalog, db_schema_name=schema)
-
-    def attach(self, name: str, database: ADBC | ODBC) -> None:
-        """Have the server open ``database`` and name its tables under ``name``."""
-        self._act("attach", {"name": name, "database": asdict(database)})
 
     def submit(self, sql: str, *, dialect: str | None = None,
                query_id: str | None = None,
@@ -365,10 +361,6 @@ class RemoteConnection:
             self.client.upload(name, reader, provider.id_col)
         finally:
             reader.close()
-
-    def attach(self, name: str, database: ADBC | ODBC) -> None:
-        """Attach ``database`` on the server as ``name``."""
-        self.client.attach(name, database)
 
     def close(self) -> None:
         """Close the connection; the server keeps its tables and queries."""

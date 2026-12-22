@@ -285,7 +285,7 @@ impl Runs {
         let held = match schema {
             Some(_) => Held::Waiting(statement),
             None => {
-                self.alone(move |session| statement.count(session)).await?;
+                self.count(statement).await?;
                 Held::Ran
             }
         };
@@ -341,6 +341,18 @@ impl Runs {
             batch
         });
         Ok((schema, rows.boxed()))
+    }
+
+    pub(crate) async fn count(&self, statement: Statement) -> Result<i64, Status> {
+        let attaches = statement.attaches(&self.session);
+        let count = move |session: &Session| {
+            statement.check_bound(session)?;
+            statement.count(session)
+        };
+        match attaches {
+            true => crate::blocking(&self.session, count).await,
+            false => self.alone(count).await,
+        }
     }
 
     async fn explained(&self, statement: Statement) -> Result<Option<(SchemaRef, Rows)>, Status> {

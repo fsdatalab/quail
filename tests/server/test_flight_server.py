@@ -231,7 +231,7 @@ def test_a_session_with_an_endpoint_attaches_a_database_the_server_reads(
         assert query.collect().to_pydict() == {"r.id": ["r0", "r2"]}
         database.executemany("INSERT INTO feedback VALUES (:id, :body)", rows[4:])
         assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
-        with pytest.raises(pa.ArrowInvalid, match="already attached"):
+        with pytest.raises(RuntimeError, match="already attached"):
             session.attach("shop", shop)
         with _adbc(client) as connection:
             listed = connection.adbc_get_table_schema(
@@ -239,10 +239,31 @@ def test_a_session_with_an_endpoint_attaches_a_database_the_server_reads(
             assert listed.names == ["id", "body"]
 
 
+def test_an_adbc_client_attaches_a_database_while_a_query_runs(tmp_path):
+    path = tmp_path / "shop.db"
+    with closing(sqlite3.connect(path, autocommit=True)) as database:
+        database.execute("CREATE TABLE feedback (id TEXT)")
+        database.execute("INSERT INTO feedback VALUES ('r0')")
+    attach = f"ATTACH '{path}' AS shop (TYPE '{SQLITE_ADBC}')"
+    with (serving(tmp_path, delay=1) as client,
+          quail.Session(CONFIG, endpoint=client.endpoint) as session,
+          _adbc(client) as connection, connection.cursor() as cursor):
+        session.register("reviews", REVIEWS, id_col="id")
+        running = session.sql(QUERY).submit()
+        next(status for status in running.watch() if status.state == "running")
+        cursor.execute(attach)
+        assert connection.adbc_get_table_schema(
+            "feedback", db_schema_filter="shop").names == ["id"]
+        with pytest.raises(pa.ArrowInvalid, match="run ATTACH without submit"):
+            session.sql(attach.replace("shop (", "later (")).submit()
+        running.cancel()
+        assert cursor.execute("SELECT id FROM shop.feedback").fetchall() == [("r0",)]
+
+
 def test_a_server_that_cannot_open_a_database_hides_its_password(tmp_path):
     with serving(tmp_path) as client, quail.Session(
             CONFIG, endpoint=client.endpoint) as session:
-        with pytest.raises(pa.ArrowException, match="Cannot open") as error:
+        with pytest.raises(RuntimeError, match="Cannot open") as error:
             session.attach("shop", quail.ADBC(
                 driver=SQLITE_ADBC,
                 uri=f"file:{tmp_path}/x?mode=bad&password=secret"))

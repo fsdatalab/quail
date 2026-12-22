@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import os
-from dataclasses import asdict
 
 import _quail_native
 
@@ -13,7 +11,13 @@ from quail.api.config import EngineConfig, resolve_model
 from quail.api.context import as_provider, register_provider
 from quail.api.query import QueryLike
 from quail.builtins import built_in_registry
-from quail.catalog import ADBC, ODBC, ArrowDatasetProvider, Catalog
+from quail.catalog import (
+    ADBC,
+    ODBC,
+    ArrowDatasetProvider,
+    Catalog,
+    attach_statement,
+)
 from quail.common.expressions import CompileError
 from quail.common.tokens import Tokenizer
 from quail.extensions import ExtensionRegistry
@@ -147,10 +151,7 @@ class Session:
             name: The database's name in SQL.
             database: A ``quail.ADBC`` or ``quail.ODBC``.
         """
-        if self._remote is not None:
-            self._remote.attach(name, database)
-        else:
-            self.datafusion.attach_database(name, json.dumps(asdict(database)))
+        self.sql(attach_statement(name, database)).collect()
 
     def register_parquet(self, name: str, path: str, id_col: str = "") -> None:
         """Register the Parquet file or folder at ``path``.

@@ -137,6 +137,10 @@ impl Statement {
         Ok(())
     }
 
+    pub(crate) fn attaches(&self, session: &Session) -> bool {
+        session.attaches(&self.sql)
+    }
+
     pub(crate) fn explains(&self, session: &Session) -> bool {
         let asked = session.explain_statement(&self.sql, self.dialect.as_deref());
         matches!(asked, Ok(Some((false, _))))

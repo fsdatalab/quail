@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
-    Column, Result, TableReference, exec_datafusion_err, internal_datafusion_err,
+    Column, Result, TableReference, exec_datafusion_err, internal_datafusion_err, plan_err,
 };
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::expr::InList;
@@ -45,42 +45,30 @@ use datafusion_table_providers_odbc::{
     pool::ODBCPool,
 };
 use futures::{StreamExt, TryStreamExt, lock::OwnedMutexGuard};
-use serde::Deserialize;
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub enum Source {
-    Odbc {
-        connection_string: String,
-    },
-    Adbc {
-        uri: Option<String>,
-        driver: Option<String>,
-        db_kwargs: Option<HashMap<String, String>>,
-    },
-}
-
-impl Source {
-    pub fn open(self) -> Result<(Arc<dyn SchemaProvider>, Arc<dyn CatalogProvider>)> {
-        let database = match self {
-            Self::Adbc {
-                uri,
-                driver,
-                db_kwargs,
-            } => Database::Adbc(adbc_pool(uri, driver, db_kwargs.unwrap_or_default())?),
-            Self::Odbc { connection_string } => {
-                let (pool, secrets) = odbc_pool(connection_string)?;
-                quail::runtime()?.block_on(odbc_connection(&pool, Some(&secrets)))?;
-                Database::Odbc(pool, secrets)
-            }
-        };
-        let database = Arc::new(database);
-        let tables = DatabaseSchema {
-            database: Arc::clone(&database),
-            name: None,
-        };
-        Ok((Arc::new(tables), Arc::new(DatabaseCatalog(database))))
-    }
+pub fn open(
+    uri: String,
+    options: quail::Options,
+) -> Result<(Arc<dyn SchemaProvider>, Arc<dyn CatalogProvider>)> {
+    let mut options: HashMap<String, String> = options.into_iter().collect();
+    let driver = options.remove("type");
+    let database = if driver.as_deref() == Some("odbc") {
+        if !options.is_empty() {
+            return plan_err!("an ODBC database takes its options in the connection string");
+        }
+        let (pool, secrets) = odbc_pool(uri)?;
+        quail::runtime()?.block_on(odbc_connection(&pool, Some(&secrets)))?;
+        Database::Odbc(pool, secrets)
+    } else {
+        let uri = Some(uri).filter(|uri| !uri.is_empty());
+        Database::Adbc(adbc_pool(uri, driver, options)?)
+    };
+    let database = Arc::new(database);
+    let tables = DatabaseSchema {
+        database: Arc::clone(&database),
+        name: None,
+    };
+    Ok((Arc::new(tables), Arc::new(DatabaseCatalog(database))))
 }
 
 type AdbcPool = ADBCPool<ManagedDatabase>;

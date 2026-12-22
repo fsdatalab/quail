@@ -88,11 +88,7 @@ impl QuailService {
     }
 
     async fn updated(&self, statement: Statement) -> Result<i64, Status> {
-        let update = move |session: &Session| {
-            statement.check_bound(session)?;
-            statement.count(session)
-        };
-        self.runs.alone(update).await
+        self.runs.count(statement).await
     }
 
     fn cancel(&self, info: Option<FlightInfo>) -> Result<CancelStatus, Status> {
@@ -193,14 +189,10 @@ fn id_column<T>(request: &Request<T>) -> Result<Option<String>, Status> {
     Ok(Some(name.into_owned()))
 }
 
-const ACTIONS: [(&str, &str); 8] = [
+const ACTIONS: [(&str, &str); 7] = [
     (
         "CancelFlightInfo",
         "Stop a Flight SQL statement; the body is a CancelFlightInfoRequest",
-    ),
-    (
-        "attach",
-        "Attach a database the server reads; the body is JSON with name, database",
     ),
     (
         "submit",
@@ -539,23 +531,6 @@ impl FlightSqlService for QuailService {
         let body = text(&action.body, "the action's body")?;
         let json = |value: serde_json::Value| value.to_string();
         let answer = match action.r#type.as_str() {
-            "attach" => {
-                let invalid =
-                    |error: serde_json::Error| Status::invalid_argument(error.to_string());
-                let mut asked: serde_json::Value = serde_json::from_str(&body).map_err(invalid)?;
-                let name = (asked["name"].as_str())
-                    .ok_or_else(|| Status::invalid_argument("an attached database needs a name"))?
-                    .to_string();
-                let source: quail_database::Source =
-                    serde_json::from_value(asked["database"].take()).map_err(invalid)?;
-                let attached = blocking(&self.session, move |session| {
-                    let (tables, schemas) = source.open()?;
-                    session.attach_database(&name, tables, schemas)?;
-                    Ok(name)
-                })
-                .await?;
-                json(serde_json::json!(attached))
-            }
             "submit" => {
                 let (sql, dialect) = asked_query(&body)?;
                 let asked: serde_json::Value = serde_json::from_str(&body)
@@ -671,6 +646,7 @@ pub fn run(
         .ok()
         .filter(|token| !token.is_empty());
     let session = Arc::new(Session::new(&config)?);
+    session.open_databases_with(quail_database::open);
     let queue = queue::Queue::open(std::path::Path::new(&data), Arc::clone(&session))?;
     let service = QuailService::new(session, Arc::clone(&queue), idle);
     let runs = Arc::clone(&service.runs);

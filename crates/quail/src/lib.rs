@@ -1,6 +1,7 @@
 #[cfg(test)]
 use quail_dylib as _;
 
+mod attach;
 mod executor;
 pub mod finished;
 mod images;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, AsArray, RecordBatch, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
+use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     Constraint, Constraints, DataFusionError, Result, ScalarValue, TableReference,
@@ -33,6 +34,7 @@ use quail_datafusion::{
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::unbounded_channel;
 
+use crate::attach::Attach;
 use crate::executor::RegionCall;
 
 pub fn runtime() -> std::io::Result<Runtime> {
@@ -44,6 +46,7 @@ pub fn runtime() -> std::io::Result<Runtime> {
 pub use quail_datafusion as extension;
 pub use quail_planner as planner;
 
+pub use crate::attach::{OpenDatabase, Options, open_databases_with};
 pub use crate::images::{ImageSizing, image_size};
 
 pub use crate::executor::{
@@ -99,26 +102,6 @@ pub fn register_table(
         );
     }
     context.register_table(name, table)?;
-    Ok(())
-}
-
-pub fn attach_database(
-    context: &SessionContext,
-    name: &str,
-    tables: Arc<dyn SchemaProvider>,
-    schemas: Arc<dyn CatalogProvider>,
-) -> Result<()> {
-    let state = context.state();
-    let default = context
-        .catalog(&state.config_options().catalog.default_catalog)
-        .ok_or_else(|| {
-            datafusion::common::internal_datafusion_err!("Expected a default catalog")
-        })?;
-    if context.catalog(name).is_some() || default.schema(name).is_some() {
-        return datafusion::common::plan_err!("The name {name} is already attached");
-    }
-    default.register_schema(name, tables)?;
-    context.register_catalog(name, schemas);
     Ok(())
 }
 
@@ -221,13 +204,12 @@ impl Session {
         register_table(&self.context, name, table)
     }
 
-    pub fn attach_database(
-        &self,
-        name: &str,
-        tables: Arc<dyn SchemaProvider>,
-        schemas: Arc<dyn CatalogProvider>,
-    ) -> Result<()> {
-        attach_database(&self.context, name, tables, schemas)
+    pub fn open_databases_with(&self, open: OpenDatabase) {
+        open_databases_with(&self.context, open);
+    }
+
+    pub fn attaches(&self, query: &str) -> bool {
+        matches!(Attach::parsed(query), Ok(Some(_)))
     }
 
     pub fn register_scanned_table(
@@ -881,6 +863,11 @@ impl QueryRun {
             replacing,
             parameters,
         } = self;
+        if let Some(attach) = Attach::parsed(&query)? {
+            let _ = sent.send(Streamed::Schema(attach.run(&context)?));
+            let _ = sent.send(Streamed::Done);
+            return Ok(());
+        }
         let (sender, mut calls) = unbounded_channel::<RegionCall>();
         let _caller = runner.enter(sender)?;
         let mut stopped = runner.stopped();
@@ -992,6 +979,10 @@ fn parsed(
         }
     }
     let dialect = state.config().options().sql_parser.dialect;
+    if let Some(attach) = Attach::parsed(query)? {
+        let statement = state.sql_to_statement(&attach.planned_as(), &dialect)?;
+        return Ok((state, statement));
+    }
     let statement = match state.sql_to_statement(query, &dialect) {
         Err(original) if matches!(dialect, datafusion::config::Dialect::Snowflake) => state
             .sql_to_statement(query, &datafusion::config::Dialect::Generic)

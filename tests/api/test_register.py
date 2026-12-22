@@ -231,6 +231,41 @@ def test_a_connection_error_keeps_credentials_out_of_the_message(session, tmp_pa
         assert "secret" not in repr(source)
 
 
+@pytest.mark.parametrize("dialect", ["snowflake", "bq"])
+def test_attach_in_sql_attaches_once_and_only_when_run(session, tmp_path, dialect):
+    path = tmp_path / "it's.db"
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        connection.execute("CREATE TABLE feedback (id TEXT)")
+        connection.execute("INSERT INTO feedback VALUES ('r0')")
+    quoted = str(path).replace("'", "''")
+
+    def attach(name: str):
+        return session.sql(f"""
+            -- the shop's reviews
+            ATTACH {name} (TYPE '{SQLITE_ADBC}');""", dialect=dialect)
+
+    waiting = attach(f"'{quoted}' AS Shop")
+    assert "secret" not in attach("'secret' AS Shop").explain()
+    with pytest.raises(CompileError, match="shop.feedback.*not found"):
+        session.sql("SELECT id FROM shop.feedback")
+    assert waiting.collect().num_rows == 0
+    attach("IF NOT EXISTS 'elsewhere' AS shop").collect()
+    rows = session.sql("SELECT id FROM shop.feedback").collect()
+    assert rows.column(0).to_pylist() == ["r0"]
+    with pytest.raises(RuntimeError, match="shop is already attached"):
+        waiting.collect()
+
+
+@pytest.mark.parametrize("statement, message", [
+    ("ATTACH 'x' (TYPE sqlite)", "Expected: AS"),
+    ("ATTACH 'x' AS shop (TYPE sqlite, type duckdb)", "option type twice"),
+    ("ATTACH 'x' AS shop; SELECT 1", "Expected: EOF"),
+])
+def test_an_attach_that_does_not_parse_names_the_mistake(session, statement, message):
+    with pytest.raises(CompileError, match=message):
+        session.sql(statement)
+
+
 def test_register_points_a_database_to_attach(session, tmp_path):
     with pytest.raises(TypeError, match="Session.attach"):
         session.register("reviews", sqlite_adbc(tmp_path / "reviews.db"))
