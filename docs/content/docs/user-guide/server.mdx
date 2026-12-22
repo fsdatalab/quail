@@ -247,13 +247,11 @@ with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
 | `failed` | The query ended without rows. `status.error` gives the reason. |
 | `cancelled` | A client cancelled the query. |
 
-An AI region is a group of AI functions Quail runs together.
-
 | Call | Result |
 | --- | --- |
 | `run.status()` | Current state, progress, error, and row count. |
 | `run.answers()` | Answers of the AI functions so far, while the query runs. |
-| `run.report()` | Metrics for each AI region after success. |
+| `run.report()` | [Metrics](/docs/user-guide/metrics) of the AI functions, after success. |
 | `run.cancel()` | A request to stop the query. |
 | `query.explain()` | Plan produced by the server. |
 
