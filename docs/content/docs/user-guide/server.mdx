@@ -7,6 +7,18 @@ computer. The server keeps the model available and continues running a
 submitted query after the client disconnects. The client can reconnect
 with the query ID and read the saved rows.
 
+Quail Server is an [Arrow Flight](https://arrow.apache.org/docs/format/Flight.html)
+server. Flight sends Arrow tables over the network. The server speaks
+[Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html), the
+standard protocol for running SQL over Flight. `quail.Session` speaks Flight
+SQL for you, so most users never call Flight directly:
+
+```text
+quail.Session ───┐
+                 ├── Flight SQL ──> Quail Server ──> your database (optional)
+any ADBC client ─┘
+```
+
 ## Start the server
 
 Install Quail on a machine with a
@@ -157,10 +169,7 @@ with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
 ## Query without installing Quail
 
 Any [ADBC](https://arrow.apache.org/adbc/current/) client can query the
-server, because Quail Server speaks
-[Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html), a
-standard protocol for running SQL on a server. The client needs only the
-standard driver:
+server through the standard Flight SQL driver:
 
 ```bash
 uv pip install adbc-driver-flightsql pyarrow
