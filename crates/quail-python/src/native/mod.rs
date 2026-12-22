@@ -20,6 +20,7 @@ type PrefixTree = (Vec<usize>, Vec<Option<usize>>, Vec<i64>);
 type AnswerTable = (String, Py<PyAny>, Py<PyAny>);
 type NamedTable = (String, Py<PyAny>);
 type IndexedTable = (i64, Py<PyAny>);
+type TableName = (Option<String>, Option<String>, String);
 type CollectedAnswers = (Vec<AnswerTable>, Vec<NamedTable>, Vec<IndexedTable>, String);
 
 fn python_error(error: DataFusionError) -> PyErr {
@@ -1277,6 +1278,17 @@ fn region_stages(graph: &str, gpus: usize) -> PyResult<String> {
     serde_json::to_string(&cut).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+#[pyfunction]
+fn table_name(sql: &str) -> TableName {
+    let name = datafusion::common::TableReference::from(sql);
+    let part = |part: Option<&str>| part.map(str::to_string);
+    (
+        part(name.catalog()),
+        part(name.schema()),
+        name.table().to_string(),
+    )
+}
+
 #[pymodule]
 pub fn _quail_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     physical::register(module)?;
@@ -1299,6 +1311,7 @@ pub fn _quail_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(explain_plan, module)?)?;
     module.add_function(wrap_pyfunction!(image_size, module)?)?;
     module.add_function(wrap_pyfunction!(serve, module)?)?;
+    module.add_function(wrap_pyfunction!(table_name, module)?)?;
     module.add_function(wrap_pyfunction!(parse_expression, module)?)?;
     module.add_function(wrap_pyfunction!(model_answers, module)?)?;
     module.add_function(wrap_pyfunction!(first_documents, module)?)?;

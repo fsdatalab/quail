@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
@@ -184,22 +184,23 @@ fn dialect<T>(request: &Request<T>) -> String {
     sent.unwrap_or(flight_sql::DIALECT).to_string()
 }
 
-const ACTIONS: [(&str, &str); 10] = [
+fn id_column<T>(request: &Request<T>) -> Result<Option<String>, Status> {
+    let Some(sent) = request.metadata().get(flight_sql::ID_COLUMN_HEADER) else {
+        return Ok(None);
+    };
+    let name = percent_encoding::percent_decode(sent.as_bytes()).decode_utf8();
+    let name = name.map_err(|_| Status::invalid_argument("the id column is not UTF-8 text"))?;
+    Ok(Some(name.into_owned()))
+}
+
+const ACTIONS: [(&str, &str); 8] = [
     (
         "CancelFlightInfo",
         "Stop a Flight SQL statement; the body is a CancelFlightInfoRequest",
     ),
     (
-        "schema",
-        "Return a query's row schema as an Arrow IPC message; the body is JSON with sql, dialect",
-    ),
-    (
         "attach",
         "Attach a database the server reads; the body is JSON with name, database",
-    ),
-    (
-        "explain",
-        "Return a query's plan; the body is JSON with sql, dialect",
     ),
     (
         "submit",
@@ -306,6 +307,31 @@ impl FlightSqlService for QuailService {
         self.opened(statement, request).await
     }
 
+    async fn get_flight_info_fallback(
+        &self,
+        _asked: Command,
+        request: Request<FlightDescriptor>,
+    ) -> Described {
+        let descriptor = request.into_inner();
+        let Some((SUBMISSION, saved)) =
+            (descriptor.path.split_first()).map(|(kind, saved)| (kind.as_str(), saved.join("/")))
+        else {
+            return Err(Status::unimplemented(
+                "the server lacks the Flight SQL command",
+            ));
+        };
+        let ticket = Any {
+            type_url: SUBMISSION.to_string(),
+            value: saved.into_bytes().into(),
+        };
+        let endpoint = FlightEndpoint::new().with_ticket(Ticket::new(ticket.encode_to_vec()));
+        Ok(Response::new(
+            FlightInfo::new()
+                .with_descriptor(descriptor)
+                .with_endpoint(endpoint),
+        ))
+    }
+
     async fn do_get_statement(
         &self,
         ticket: TicketStatementQuery,
@@ -315,18 +341,17 @@ impl FlightSqlService for QuailService {
     }
 
     async fn do_get_fallback(&self, _request: Request<Ticket>, asked: Any) -> Sent<FlightData> {
-        if asked.type_url != SUBMISSION_TICKET {
-            return Err(Status::invalid_argument("the server made no such ticket"));
+        let unknown = || Status::invalid_argument("the server made no such ticket");
+        if asked.type_url != SUBMISSION {
+            return Err(unknown());
         }
-        let ticket: serde_json::Value = serde_json::from_slice(&asked.value)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        let id = ticket["query_id"].as_str().unwrap_or_default();
-        if ticket["stream"].as_bool() == Some(true) {
-            return sent(self.runs.submission(id.to_string()).await?);
-        }
-        let saved = match ticket["table"].as_u64() {
-            Some(index) => self.queue.table(id, index as usize),
-            None => self.queue.rows(id),
+        let ticket = text(&asked.value, "the ticket")?;
+        let saved = match ticket.split_once('/') {
+            Some((id, index)) => {
+                let index = index.parse().map_err(|_| unknown())?;
+                self.queue.table(id, index)
+            }
+            None => self.queue.rows(&ticket),
         };
         let (schema, batches) = saved.map_err(Status::not_found)?;
         sent((schema, stream::iter(batches.into_iter().map(Ok)).boxed()))
@@ -448,39 +473,16 @@ impl FlightSqlService for QuailService {
         asked: CommandStatementIngest,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
-        let checked = asked.clone();
-        let check = move |session: &Session| Uploads::check(session, &checked);
+        let id_column = id_column(&request)?;
+        let (checked, checked_column) = (asked.clone(), id_column.clone());
+        let check =
+            move |session: &Session| Uploads::check(session, &checked, checked_column.as_deref());
         blocking(&self.session, check).await?;
         let rows = (uploaded(request).await?)
             .ok_or_else(|| Status::invalid_argument("the ingest sent no table"))?;
         let uploads = Arc::clone(&self.uploads);
-        let ingest = move |session: &Session| uploads.ingest(session, &asked, rows);
+        let ingest = move |session: &Session| uploads.ingest(session, &asked, id_column, rows);
         blocking(&self.session, ingest).await
-    }
-
-    async fn do_put_fallback(
-        &self,
-        mut request: Request<PeekableFlightDataStream>,
-        _asked: Any,
-    ) -> Sent<PutResult> {
-        let first = std::pin::Pin::new(request.get_mut()).peek().await.cloned();
-        let descriptor = first.transpose()?.and_then(|first| first.flight_descriptor);
-        let path = descriptor.unwrap_or_default().path;
-        let [name, id_column @ ..] = path.as_slice() else {
-            return Err(Status::invalid_argument(
-                "an upload's descriptor path names its table",
-            ));
-        };
-        let (name, id_column) = (name.clone(), id_column.first().cloned());
-        let rows = (uploaded(request).await?)
-            .ok_or_else(|| Status::invalid_argument("the upload has no schema"))?;
-        let uploads = Arc::clone(&self.uploads);
-        let register =
-            move |session: &Session| uploads.register(session, &name, id_column.as_deref(), rows);
-        blocking(&self.session, register).await?;
-        Ok(Response::new(
-            stream::once(async { Ok(PutResult::default()) }).boxed(),
-        ))
     }
 
     async fn do_put_error_callback(
@@ -554,27 +556,6 @@ impl FlightSqlService for QuailService {
                 .await?;
                 json(serde_json::json!(attached))
             }
-            "schema" => {
-                let (sql, dialect) = asked_query(&body)?;
-                let schema = blocking(&self.session, move |session| {
-                    let schema = session.schema(&sql, dialect.as_deref(), &[])?;
-                    let schema = schema.unwrap_or_else(|| Arc::new(Schema::empty()));
-                    flight_sql::schema_message(&schema)
-                })
-                .await?;
-                return acted(schema);
-            }
-            "explain" => {
-                let (sql, dialect) = asked_query(&body)?;
-                blocking(&self.session, move |session| {
-                    let rows = session.explain(&sql, dialect.as_deref(), &[], false)?;
-                    let sections: Vec<String> = (rows.iter())
-                        .map(|(kind, plan)| format!("{kind}:\n{plan}"))
-                        .collect();
-                    Ok(sections.join("\n\n"))
-                })
-                .await?
-            }
             "submit" => {
                 let (sql, dialect) = asked_query(&body)?;
                 let asked: serde_json::Value = serde_json::from_str(&body)
@@ -635,7 +616,7 @@ impl FlightSqlService for QuailService {
     async fn register_sql_info(&self, _id: i32, _info: &SqlInfo) {}
 }
 
-const SUBMISSION_TICKET: &str = "quail/submission";
+const SUBMISSION: &str = "submission";
 const MAX_UPLOAD_MESSAGE_BYTES: usize = 1 << 30;
 const IDLE_SECONDS: f64 = 300.0;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);

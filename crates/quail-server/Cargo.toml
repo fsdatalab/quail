@@ -15,6 +15,8 @@ datafusion = { version = "55.2.0", default-features = false, features = ["sql", 
 base64 = "0.22"
 futures = "0.3"
 getrandom = "0.3"
+# decodes the name of an id column, which a call header carries as ASCII
+percent-encoding = "2"
 # decodes a Flight SQL message
 prost = "0.14"
 quail = { package = "quail-engine", path = "../quail" }

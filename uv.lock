@@ -2777,6 +2777,7 @@ dependencies = [
 name = "quail-engine"
 source = { editable = "." }
 dependencies = [
+    { name = "adbc-driver-flightsql" },
     { name = "datasets" },
     { name = "gigatoken" },
     { name = "huggingface-hub" },
@@ -2790,7 +2791,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "adbc-driver-flightsql" },
     { name = "adbc-driver-postgresql" },
     { name = "adbc-driver-sqlite" },
     { name = "boto3" },
@@ -2810,6 +2810,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "adbc-driver-flightsql", specifier = "==1.13.0" },
     { name = "datasets", specifier = "==5.0.1" },
     { name = "gigatoken", specifier = "==0.10.0" },
     { name = "huggingface-hub", specifier = "==1.28.0" },
@@ -2823,7 +2824,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "adbc-driver-flightsql", specifier = "==1.13.0" },
     { name = "adbc-driver-postgresql", specifier = "==1.13.0" },
     { name = "adbc-driver-sqlite", specifier = "==1.13.0" },
     { name = "boto3", specifier = "==1.43.89" },

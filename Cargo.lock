@@ -4854,6 +4854,7 @@ dependencies = [
  "datafusion",
  "futures",
  "getrandom 0.3.4",
+ "percent-encoding",
  "prost",
  "quail-database",
  "quail-engine",

@@ -101,10 +101,12 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
                 assert server.poll() is None, "quail-server exited"
                 assert time.monotonic() < deadline, "quail-server did not start"
                 time.sleep(0.1)
-        descriptor = flight.FlightDescriptor.for_path("reviews", "id")
-        writer, _ = client.do_put(descriptor, REVIEWS.schema, options)
-        writer.write_table(REVIEWS)
-        writer.close()
+        with pytest.MonkeyPatch.context() as patched:
+            if encrypted:
+                patched.setenv("QUAIL_SERVER_CA", str(Path(certificate) / "cert.pem"))
+            with closing(quail.remote.client.ServerClient(
+                    client.endpoint, token)) as found:
+                found.upload("reviews", REVIEWS.to_reader(), "id")
         yield client
     finally:
         server.terminate()
@@ -159,8 +161,8 @@ def _rows(client, sql) -> dict:
 
 def _saved(client, query_id) -> dict:
     """The saved rows of a submission."""
-    found = quail.remote.client.ServerClient(client.endpoint)
-    return found.result_batches(query_id).read_all().to_pydict()
+    with closing(quail.remote.client.ServerClient(client.endpoint)) as found:
+        return found.result_batches(query_id).read_all().to_pydict()
 
 
 def _adbc(client, **options):
@@ -172,9 +174,8 @@ def test_a_client_uploads_a_table_and_reads_the_rows_of_an_ai_query(tmp_path):
     with serving(tmp_path) as client:
         # the oracle keeps the documents at even positions
         assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
-        plan, = client.do_action(
-            flight.Action("explain", json.dumps({"sql": QUERY}).encode()))
-        assert "ModelRegionExec" in plan.body.to_pybytes().decode()
+        plan = _rows(client, f"EXPLAIN {QUERY}")
+        assert any("ModelRegionExec" in text for text in plan["plan"])
         # EXPLAIN ANALYZE runs the query and adds the measured model region
         analyzed = _rows(client, f"EXPLAIN ANALYZE {QUERY}")
         assert analyzed["plan_type"] == ["Plan with Metrics", "model_region_1"]
@@ -264,6 +265,40 @@ def test_a_session_uploads_a_batch_larger_than_grpcs_default_message_limit(
         session.register("notes", quail.DocumentProvider.from_table(long, id_col="id"))
         counted = session.sql("SELECT COUNT(*) AS num_notes FROM notes n")
         assert counted.collect().to_pydict() == {"num_notes": [2]}
+
+
+def test_a_remote_session_registers_the_names_and_the_rows_a_local_one_does(tmp_path):
+    tables = {"Notes": REVIEWS, '"My.Notes"': REVIEWS, "public.kept": REVIEWS,
+              "none": REVIEWS.slice(0, 0)}
+    named = REVIEWS.rename_columns(["número %", "body"])
+
+    def counts(session) -> list:
+        for name, table in tables.items():
+            session.register(name, table)
+        session.register("named", named, id_col="número %")
+        return [session.sql(f"SELECT count(*) AS n FROM {name}").collect().to_pydict()
+                for name in (*tables, "notes", "named")]
+
+    with serving(tmp_path) as client, quail.Session(CONFIG) as local, quail.Session(
+            CONFIG, endpoint=client.endpoint) as remote:
+        assert counts(remote) == counts(local) == [
+            {"n": [count]} for count in (6, 6, 6, 0, 6, 6)]
+
+
+def test_a_remote_explain_answers_during_a_query_and_measures_one_when_asked(tmp_path):
+    with serving(tmp_path, delay=0.5, chunk_tokens=128) as client, quail.Session(
+            CONFIG, endpoint=client.endpoint) as session:
+        query = session.sql(QUERY.replace(" ORDER BY r.id", ""))
+        # the whole query takes 3 seconds of oracle answers
+        with closing(query.execute_stream()) as reader:
+            reader.read_next_batch()
+            began = time.monotonic()
+            assert "model_region_1:" in query.explain()
+            assert time.monotonic() - began < 1
+        # closing the stream stopped the query, so the next one runs at once
+        assert session.sql("SELECT 1 AS a").collect().to_pydict() == {"a": [1]}
+        assert time.monotonic() - began < 1.5
+        assert query.explain(analyze=True).startswith("Plan with Metrics:")
 
 
 def test_a_run_shows_its_plan_its_answers_its_report_and_its_port_tables(
@@ -689,7 +724,7 @@ def test_a_server_with_a_token_refuses_a_call_without_it(tmp_path):
         with pytest.raises(flight.FlightUnauthenticatedError):
             _act(client, "list", "")
         with quail.Session(CONFIG, endpoint=client.endpoint) as session:
-            with pytest.raises(flight.FlightUnauthenticatedError):
+            with pytest.raises(RuntimeError, match="needs its token"):
                 session.sql("SELECT 1")
         found = quail.remote.client.ServerClient(client.endpoint, token="secret")
         assert found.submissions() == []
@@ -747,12 +782,9 @@ def test_a_remote_stream_hands_out_kept_rows_while_the_query_runs(tmp_path):
                             "WHERE AI_FILTER(PROMPT('q1: {0}', r.body))")
         reader = query.execute_stream()
         first = reader.read_next_batch()
-        (run,) = [found for found in _act(client, "list", "")
-                  if found["state"] == "running"]
         assert first.to_pydict() == {"r.id": ["r0"]}
         rest = reader.read_all().to_pydict()["r.id"]
         assert ["r0", *rest] == ["r0", "r2", "r4"]
-        assert _finished(client, run["id"])["state"] == "succeeded"
         # a stream of a query that fails raises its error
         failing = session.sql("SELECT CAST(r.body AS INT) FROM notes r")
         with pytest.raises(pa.ArrowException, match="(?i)cast"):
@@ -866,12 +898,6 @@ def test_a_refused_ingest_create_or_replace_changes_no_table(tmp_path):
                 ("kept@rows", REVIEWS, "replace", "keeps for the inputs")]:
             with pytest.raises(dbapi.ProgrammingError, match=refused):
                 cursor.adbc_ingest(table, sent, mode=mode)
-        # an upload by path that the name refuses keeps the table too
-        writer, _ = client.do_put(
-            flight.FlightDescriptor.for_path("kept@rows"), REVIEWS.schema)
-        with pytest.raises(pa.ArrowException, match="keeps for the inputs"):
-            writer.write_table(REVIEWS)
-            writer.close()
         assert cursor.adbc_ingest("notes", REVIEWS, mode="create") == 6
         assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
         assert cursor.execute('SELECT count(*) FROM "kept@rows"').fetchall() == [(6,)]
@@ -890,8 +916,19 @@ def test_an_ingest_append_reaches_a_view_an_insert_and_the_next_ai_query(tmp_pat
         assert cursor.execute(notes).fetchall() == [("r0",), ("r2",), ("r4",)]
         assert cursor.execute(notes.replace("notes", "seen")).fetchall() == [
             ("r0",), ("r2",), ("r4",)]
+
+
+def test_an_adbc_client_names_the_id_column_of_an_ingest(tmp_path):
+    header = "adbc.flight.sql.rpc.call_header.x-quail-id-column"
+    with (serving(tmp_path) as client, _adbc(client, **{header: "id"}) as connection,
+          connection.cursor() as cursor):
+        cursor.adbc_ingest("notes", REVIEWS, mode="create")
+        kept = cursor.execute(QUERY.replace("reviews", "notes")).fetchall()
+        assert kept == [("r0",), ("r2",), ("r4",)]
         with pytest.raises(dbapi.ProgrammingError, match="takes no appended rows"):
-            cursor.adbc_ingest("reviews", REVIEWS.slice(0, 1), mode="append")
+            cursor.adbc_ingest("notes", REVIEWS, mode="append")
+        with pytest.raises(dbapi.ProgrammingError, match="no id column id"):
+            cursor.adbc_ingest("other", REVIEWS.select(["body"]), mode="create")
 
 
 def test_a_union_of_two_integer_types_returns_the_wider_type(tmp_path):

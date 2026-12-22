@@ -7,7 +7,6 @@ import os
 from dataclasses import asdict
 
 import _quail_native
-import pyarrow as pa
 
 from quail.api.compile import SQLDialect, compile_message
 from quail.api.config import EngineConfig, resolve_model
@@ -209,10 +208,8 @@ class Session:
             query = RemoteQuery(self, text, dialect=SQLDialect(dialect).value)
             try:
                 _ = query.schema
-            except pa.ArrowInvalid as error:
-                message = str(error).split("with message: ", 1)[-1]
-                message = message.split(". gRPC client debug context", 1)[0]
-                raise CompileError(compile_message(message, text)) from None
+            except CompileError as error:
+                raise CompileError(compile_message(error, text)) from None
             return query
         from quail.api.query import Query
 

@@ -41,8 +41,7 @@ Later queries reuse the loaded model.
 ## Connect a Python client
 
 Pass the server address as `endpoint`. The client uploads each registered
-table and sends SQL to the server over Arrow Flight, a gRPC protocol for
-moving Arrow tables between processes.
+table and sends SQL to the server.
 
 ```python
 import pyarrow as pa
@@ -69,9 +68,10 @@ with quail.Session(
 ```
 
 `session.sql()` asks the server to plan the SQL, so bad SQL raises at
-`sql()`, as in a local session. `query.collect()` submits the query, waits
-for completion, and returns a PyArrow table. Use the returned `rows` as you
-would use rows from a local session.
+`sql()`, as in a local session. `query.collect()` runs the query and returns
+a PyArrow table. `query.execute_stream()` returns the rows as the server
+produces them. The server stops the query when the client disconnects or
+closes the stream.
 
 The server uses the model, device, GPU count, and backend from its startup
 command. The client still passes `EngineConfig` because local and remote
@@ -80,8 +80,10 @@ sessions share one API.
 ## Connect with ADBC
 
 Quail Server speaks [Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html),
-so any [ADBC](https://arrow.apache.org/adbc/current/) client can query it
-with the stock Flight SQL driver. The client needs no Quail package.
+a standard protocol for running SQL on a server. `quail.Session` is an
+[ADBC](https://arrow.apache.org/adbc/current/) client of the server, and any
+other ADBC client works the same way with the stock Flight SQL driver. The
+other client needs no Quail package.
 
 ```bash
 uv pip install adbc-driver-flightsql
@@ -131,10 +133,12 @@ with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
   `x-quail-dialect: bq` for BigQuery, with the option
   `adbc.flight.sql.rpc.call_header.x-quail-dialect`.
 - `adbc_ingest` takes `mode="create"`, `"append"`, `"replace"`, or
-  `"create_append"`, and Quail numbers the rows. Register a table with the
-  Python client to name an id column.
-- `adbc_ingest` appends only to a table that `CREATE TABLE` or an ingest
-  made. Replace a table that the Python client registered.
+  `"create_append"`, and Quail numbers the rows. Send the call header
+  `x-quail-id-column` to name an id column.
+- `adbc_ingest` appends only to a table without an id column. Replace a
+  table that has one.
+- The driver refuses a message over 16 MiB. Set the option
+  `adbc.flight.sql.client_option.with_max_msg_size` to upload a larger batch.
 - `adbc_ingest` keeps the table name as written. Quote a name with an
   upper-case letter or a dot in SQL, as in `"My.Table"`.
 - Upload many rows with `adbc_ingest`. `executemany` with an `INSERT`
@@ -145,8 +149,9 @@ with dbapi.connect("grpc://127.0.0.1:50051", autocommit=True) as conn:
 
 ## Submit a query without waiting
 
-`query.submit()` saves the query and returns a `QueryRun`, a handle for the
-saved query. Give the query a stable ID when another process may need the
+`query.collect()` saves no rows on the server. `query.submit()` saves the
+query and its rows, and returns a `QueryRun`, a handle for the saved query.
+Give the query a stable ID when another process may need the
 result:
 
 ```python

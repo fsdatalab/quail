@@ -137,6 +137,11 @@ impl Statement {
         Ok(())
     }
 
+    pub(crate) fn explains(&self, session: &Session) -> bool {
+        let asked = session.explain_statement(&self.sql, self.dialect.as_deref());
+        matches!(asked, Ok(Some((false, _))))
+    }
+
     pub(crate) fn rows(self, session: Arc<Session>) -> Result<(SchemaRef, Batches)> {
         let mut values = self.values();
         let Some(first) = values.next() else {

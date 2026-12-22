@@ -39,10 +39,15 @@ fn kept(column: &ArrayRef, field: &FieldRef) -> Result<ArrayRef> {
 struct Ingest {
     table: TableReference,
     held: Option<Arc<dyn TableProvider>>,
+    id_column: Option<String>,
 }
 
 impl Ingest {
-    fn new(session: &Session, asked: &CommandStatementIngest) -> Result<Self> {
+    fn new(
+        session: &Session,
+        asked: &CommandStatementIngest,
+        id_column: Option<String>,
+    ) -> Result<Self> {
         let name = asked.table.as_str();
         if asked.temporary {
             return plan_err!("the server shares every table, so it keeps no temporary table");
@@ -76,7 +81,7 @@ impl Ingest {
             (Some(_), IF_EXISTS_APPEND, _) => {
                 return plan_err!(
                     "{table} takes no appended rows; append to a table that CREATE TABLE \
-                     or an ingest made"
+                     or an ingest without an id column made"
                 );
             }
             (Some(_), _, _) => return exec_err!("the table {table} already exists"),
@@ -93,11 +98,22 @@ impl Ingest {
             }
             (None, _, _) => return exec_err!("the table {table} doesn't exist"),
         };
-        Ok(Self { table, held })
+        if held.is_some() && id_column.is_some() {
+            return plan_err!("an append takes no id column; {table} exists");
+        }
+        Ok(Self {
+            table,
+            held,
+            id_column,
+        })
     }
 
-    fn run(self, session: &Session, (sent, batches): Uploaded) -> Result<i64> {
-        let Self { table, held } = self;
+    fn run(self, session: &Session, (sent, batches): Uploaded, number: usize) -> Result<i64> {
+        let Self {
+            table,
+            held,
+            id_column,
+        } = self;
         let record_count = batches.iter().map(|batch| batch.num_rows() as i64).sum();
         let mut names = HashSet::new();
         let mut sent_names = sent.fields().iter().map(|field| field.name());
@@ -105,8 +121,18 @@ impl Ingest {
             return plan_err!("the rows have two columns {name}");
         }
         let Some(held) = held else {
-            let rows = MemTable::try_new(sent, vec![batches])?;
-            session.replace_table(table, Arc::new(rows))?;
+            let id_column = id_column.as_deref();
+            if let Some(name) = id_column.filter(|name| sent.index_of(name).is_err()) {
+                return plan_err!("the table has no id column {name}");
+            }
+            let rows = Arc::new(MemTable::try_new(sent, vec![batches])?);
+            match id_column {
+                Some(_) => {
+                    let identity = format!("upload:{number}:{table}");
+                    session.register_scanned_table(table, rows, id_column, &identity)?;
+                }
+                None => session.replace_table(table, rows)?,
+            }
             return Ok(record_count);
         };
         let schema = held.schema();
@@ -147,41 +173,23 @@ pub(crate) struct Uploads {
 }
 
 impl Uploads {
-    fn identity(&self) -> String {
-        format!(
-            "upload:{}",
-            self.num_uploads.fetch_add(1, Ordering::Relaxed)
-        )
-    }
-
-    pub(crate) fn register(
-        &self,
+    pub(crate) fn check(
         session: &Session,
-        name: &str,
+        asked: &CommandStatementIngest,
         id_column: Option<&str>,
-        (schema, batches): Uploaded,
     ) -> Result<()> {
-        if let Some(column) = id_column
-            && schema.index_of(column).is_err()
-        {
-            return plan_err!("the table has no id column {column}");
-        }
-        let table = MemTable::try_new(schema, vec![batches])?;
-        let identity = format!("{}:{name}", self.identity());
-        session.register_scanned_table(name, Arc::new(table), id_column, &identity)
-    }
-
-    pub(crate) fn check(session: &Session, asked: &CommandStatementIngest) -> Result<()> {
-        Ingest::new(session, asked).map(drop)
+        Ingest::new(session, asked, id_column.map(str::to_string)).map(drop)
     }
 
     pub(crate) fn ingest(
         &self,
         session: &Session,
         asked: &CommandStatementIngest,
+        id_column: Option<String>,
         uploaded: Uploaded,
     ) -> Result<i64> {
         let _ingesting = (self.ingesting.lock()).unwrap_or_else(PoisonError::into_inner);
-        Ingest::new(session, asked)?.run(session, uploaded)
+        let number = self.num_uploads.fetch_add(1, Ordering::Relaxed);
+        Ingest::new(session, asked, id_column)?.run(session, uploaded, number)
     }
 }

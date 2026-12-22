@@ -19,7 +19,6 @@ use crate::statement::Statement;
 pub(crate) type Rows = BoxStream<'static, Result<RecordBatch, FlightError>>;
 
 const MAX_HELD: usize = 1024;
-const SUBMISSION_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 enum Stop {
@@ -311,6 +310,12 @@ impl Runs {
                 Ok(Some(statement.clone()))
             }
         };
+        let asked = waiting(&locked(&self.state))?;
+        if let Some(statement) = asked
+            && let Some(plan) = self.explained(statement).await?
+        {
+            return Ok(plan);
+        }
         let reader = {
             let mut state = locked(&self.state);
             if waiting(&state)?.is_none() {
@@ -336,6 +341,25 @@ impl Runs {
             batch
         });
         Ok((schema, rows.boxed()))
+    }
+
+    async fn explained(&self, statement: Statement) -> Result<Option<(SchemaRef, Rows)>, Status> {
+        let session = Arc::clone(&self.session);
+        let explain = move || {
+            if !statement.explains(&session) {
+                return Ok(None);
+            }
+            let (schema, plan) = statement.rows(session)?;
+            Ok(Some((schema, plan.collect::<Result<Vec<_>>>()?)))
+        };
+        let explained = tokio::task::spawn_blocking(explain)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+            .map_err(crate::query_status)?;
+        Ok(explained.map(|(schema, plan)| {
+            let plan = futures::stream::iter(plan.into_iter().map(Ok));
+            (schema, plan.boxed())
+        }))
     }
 
     async fn streamed(
@@ -378,46 +402,6 @@ impl Runs {
             batch
         });
         Ok((schema, batches.boxed()))
-    }
-
-    pub(crate) async fn submission(&self, id: String) -> Result<(SchemaRef, Rows), Status> {
-        if self.queue.status(&id).is_none() {
-            return Err(Status::not_found(format!("no submission {id}")));
-        }
-        let (queue, asked) = (Arc::clone(&self.queue), id.clone());
-        let schema = tokio::task::spawn_blocking(move || {
-            loop {
-                if let (Some(schema), _, _) = queue.rows_after(&asked, 0, SUBMISSION_WAIT)? {
-                    return Ok::<_, String>(schema);
-                }
-            }
-        })
-        .await
-        .map_err(|error| Status::internal(error.to_string()))?
-        .map_err(Status::aborted)?;
-        let queue = Arc::clone(&self.queue);
-        let rows = produced(self.idle, move |send| {
-            let mut sent = 0;
-            loop {
-                let (batches, done) = match queue.rows_after(&id, sent, SUBMISSION_WAIT) {
-                    Ok((_, batches, done)) => (batches, done),
-                    Err(error) => {
-                        send(Err(FlightError::ExternalError(error.into())));
-                        return;
-                    }
-                };
-                for batch in batches {
-                    sent += batch.num_rows();
-                    if !send(Ok(batch)) {
-                        return;
-                    }
-                }
-                if done {
-                    return;
-                }
-            }
-        });
-        Ok((schema, rows))
     }
 
     pub(crate) fn cancel(&self, handle: &[u8]) -> Result<CancelStatus, Status> {

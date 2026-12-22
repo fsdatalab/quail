@@ -1,6 +1,8 @@
-"""The client side of a remote Session: Arrow Flight calls to Quail Server.
+"""The client side of a remote Session: an ADBC client of Quail Server.
 
-``ServerClient`` wraps the server's Flight calls. ``RemoteQuery`` and
+``ServerClient`` runs SQL and uploads tables with the stock Flight SQL
+driver, and calls the server's actions over Arrow Flight for what Flight
+SQL lacks, such as a submission. ``RemoteQuery`` and
 ``QueryRun`` are what ``Session.sql`` and ``Session.get_run`` return when
 the session has an endpoint.
 """
@@ -8,21 +10,27 @@ the session has an endpoint.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
+import re
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
+from urllib.parse import quote
 
+import _quail_native
 import pyarrow as pa
 import pyarrow.flight as flight
 
 from quail.catalog.providers import ADBC, ODBC, ScanRequest
+from quail.common.expressions import CompileError
 from quail.execution.result import QueryResult, limited_batches
 
 DEFAULT_WAIT_S = 1.0
 TOKEN_VARIABLE = "QUAIL_SERVER_TOKEN"
 ROOTS_VARIABLE = "QUAIL_SERVER_CA"
+MAX_MESSAGE_BYTES = 1 << 30
 FINISHED_STATES = frozenset({"succeeded", "failed", "cancelled"})
 
 
@@ -90,21 +98,15 @@ def _status(body: bytes) -> QueryStatus:
     return QueryStatus(**{name: found[name] for name in names if name in found})
 
 
-def _ticket(asked: dict) -> flight.Ticket:
-    """Return the ticket of a submission's rows, a protobuf ``Any`` of JSON."""
-    fields = []
-    for number, value in ((1, b"quail/submission"), (2, json.dumps(asked).encode())):
-        size = len(value)
-        length = bytearray()
-        while size > 0x7F:
-            length.append(size & 0x7F | 0x80)
-            size >>= 7
-        fields += [bytes([number << 3 | 2]), bytes([*length, size]), value]
-    return flight.Ticket(b"".join(fields))
+def _message(error: Exception) -> str:
+    """Return the server's message, without what the driver adds around it."""
+    found = re.match(
+        r"(?:\w+: )?\[FlightSQL\] (.*) \(\w+; ", str(error), re.DOTALL)
+    return found[1] if found else str(error)
 
 
 class ServerClient:
-    """Arrow Flight calls to one Quail Server.
+    """The SQL and the actions of one Quail Server.
 
     Args:
         endpoint: The server's address, such as ``grpc://127.0.0.1:50051``,
@@ -116,17 +118,49 @@ class ServerClient:
     """
 
     def __init__(self, endpoint: str, token: str | None = None):
+        from adbc_driver_flightsql import DatabaseOptions, dbapi
+
         self.endpoint = endpoint
         roots = os.environ.get(ROOTS_VARIABLE)
-        self._flight = flight.FlightClient(
-            endpoint, tls_root_certs=Path(roots).read_bytes() if roots else None)
+        roots = Path(roots).read_bytes() if roots else None
         token = token if token is not None else os.environ.get(TOKEN_VARIABLE)
+        options = {DatabaseOptions.WITH_MAX_MSG_SIZE.value: str(MAX_MESSAGE_BYTES)}
+        if roots:
+            options[DatabaseOptions.TLS_ROOT_CERTS.value] = roots.decode()
+        if token:
+            options[DatabaseOptions.AUTHORIZATION_HEADER.value] = f"Bearer {token}"
         self._options = flight.FlightCallOptions(headers=[] if not token else [
             (b"authorization", f"Bearer {token}".encode())])
+        with contextlib.ExitStack() as opened:
+            self._flight = opened.enter_context(
+                flight.FlightClient(endpoint, tls_root_certs=roots))
+            self._connection = opened.enter_context(
+                dbapi.connect(endpoint, db_kwargs=options, autocommit=True))
+            self._opened = opened.pop_all()
 
     def close(self) -> None:
         """Close the connection."""
-        self._flight.close()
+        self._opened.close()
+
+    @contextlib.contextmanager
+    def _cursor(self, **headers: str):
+        """Open a cursor whose calls carry ``headers``.
+
+        Raises:
+            RuntimeError: The statement or the upload failed.
+        """
+        from adbc_driver_flightsql import DatabaseOptions
+        from adbc_driver_manager import dbapi
+
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.adbc_statement.set_options(**{
+                    f"{DatabaseOptions.RPC_CALL_HEADER_PREFIX.value}x-quail-"
+                    f"{name.replace('_', '-')}": value
+                    for name, value in headers.items()})
+                yield cursor
+        except (dbapi.Error, pa.ArrowException) as error:
+            raise RuntimeError(_message(error)) from error
 
     def _act(self, name: str, body) -> bytes:
         text = body if isinstance(body, str) else json.dumps(body)
@@ -136,16 +170,18 @@ class ServerClient:
 
     def upload(self, name: str, reader: pa.RecordBatchReader,
                id_col: str) -> None:
-        """Register ``reader``'s rows on the server as the table ``name``."""
-        path = (name, id_col) if id_col else (name,)
-        descriptor = flight.FlightDescriptor.for_path(*path)
-        writer, _ = self._flight.do_put(
-            descriptor, reader.schema, self._options)
-        try:
-            for batch in reader:
-                writer.write_batch(batch)
-        finally:
-            writer.close()
+        """Replace the server's table ``name`` with ``reader``'s rows.
+
+        An empty batch goes first, since the driver sends no table without one.
+        """
+        catalog, schema, table = _quail_native.table_name(name)
+        empty = pa.RecordBatch.from_pylist([], reader.schema)
+        rows = pa.RecordBatchReader.from_batches(
+            reader.schema, itertools.chain([empty], reader))
+        headers = {"id_column": quote(id_col)} if id_col else {}
+        with self._cursor(**headers) as cursor:
+            cursor.adbc_ingest(table, rows, mode="replace",
+                               catalog_name=catalog, db_schema_name=schema)
 
     def attach(self, name: str, database: ADBC | ODBC) -> None:
         """Have the server open ``database`` and name its tables under ``name``."""
@@ -193,8 +229,7 @@ class ServerClient:
 
     def table(self, query_id: str, index: int) -> pa.Table:
         """Return the operator port table a status lists at ``index``."""
-        ticket = _ticket({"query_id": query_id, "table": index})
-        return self._flight.do_get(ticket, self._options).read_all()
+        return self._saved(query_id, str(index)).read_all()
 
     def cancel(self, query_id: str) -> QueryStatus:
         """Stop a submission."""
@@ -205,35 +240,49 @@ class ServerClient:
         return [_status(json.dumps(found))
                 for found in json.loads(self._act("list", ""))]
 
-    def schema(self, sql: str, dialect: str | None = None) -> pa.Schema:
+    def schema(self, sql: str, dialect: str) -> pa.Schema:
         """Return the row schema of a query, which the server plans and does not run.
 
         Raises:
-            pyarrow.ArrowInvalid: The SQL does not plan.
+            CompileError: The SQL does not plan.
         """
-        asked = {"sql": sql} if dialect is None else {
-            "sql": sql, "dialect": dialect}
-        return pa.ipc.read_schema(pa.py_buffer(self._act("schema", asked)))
+        from adbc_driver_manager import AdbcStatusCode
 
-    def explain(self, sql: str, dialect: str | None = None) -> str:
-        """Return the server's plan of a query."""
-        asked = {"sql": sql} if dialect is None else {
-            "sql": sql, "dialect": dialect}
-        return self._act("explain", asked).decode()
+        try:
+            with self._cursor(dialect=dialect) as cursor:
+                return cursor.adbc_execute_schema(sql)
+        except RuntimeError as error:
+            if getattr(error.__cause__, "status_code", None) not in (
+                    AdbcStatusCode.INVALID_ARGUMENT, AdbcStatusCode.NOT_IMPLEMENTED):
+                raise
+            raise CompileError(str(error)) from None
+
+    def read(self, sql: str, dialect: str) -> pa.Table:
+        """Run a statement and return its rows."""
+        with self._cursor(dialect=dialect) as cursor:
+            return cursor.execute(sql).fetch_arrow_table()
+
+    def stream(self, sql: str, dialect: str, batch_rows: int,
+               limit: int | None) -> pa.RecordBatchReader:
+        """Run a query and return its rows as the server produces them."""
+        def batches():
+            with self._cursor(dialect=dialect) as cursor:
+                rows = cursor.execute(sql).fetch_record_batch()
+                yield rows.schema
+                yield from limited_batches(rows, batch_rows, limit)
+
+        found = batches()
+        reader = pa.RecordBatchReader.from_batches(next(found), found)
+        return pa.RecordBatchReader.from_stream(reader)
+
+    def _saved(self, *path: str) -> flight.FlightStreamReader:
+        asked = flight.FlightDescriptor.for_path("submission", *path)
+        info = self._flight.get_flight_info(asked, self._options)
+        return self._flight.do_get(info.endpoints[0].ticket, self._options)
 
     def result_batches(self, query_id: str) -> pa.RecordBatchReader:
         """Return the saved rows of a submission that succeeded."""
-        ticket = _ticket({"query_id": query_id})
-        return self._flight.do_get(ticket, self._options).to_reader()
-
-    def stream_batches(self, query_id: str) -> pa.RecordBatchReader:
-        """Return a submission's rows as the server's query produces them.
-
-        The reader waits while the submission waits its turn, and raises
-        an error if the submission fails or is cancelled.
-        """
-        ticket = _ticket({"query_id": query_id, "stream": True})
-        return self._flight.do_get(ticket, self._options).to_reader()
+        return self._saved(query_id).to_reader()
 
 
 class QueryRun:
@@ -344,7 +393,7 @@ class RemoteQuery:
         """The names and types of the columns the query returns; no model runs.
 
         Raises:
-            pyarrow.ArrowInvalid: The SQL does not plan.
+            CompileError: The SQL does not plan.
         """
         if self._schema is None:
             client = self.session._remote.client
@@ -365,25 +414,28 @@ class RemoteQuery:
                                query_id=query_id, timeout_s=timeout_s)
         return QueryRun(client, status.id)
 
-    def run(self, plan=None, *, timeout_s: float | None = None) -> QueryResult:
-        """Run the query on the server and wait for its rows.
+    def _read(self, sql: str) -> pa.Table:
+        return self.session._remote.client.read(sql, self.dialect)
+
+    def run(self, plan=None) -> QueryResult:
+        """Run the query on the server and return its rows.
 
         Raises:
             ValueError: ``plan`` is given; the server plans its queries.
-            QueryFailedError: The query failed or was cancelled.
+            RuntimeError: The query failed.
         """
         if plan is not None:
             raise ValueError("a remote query runs the server's plan")
-        return self.submit(timeout_s=timeout_s).result()
+        return QueryResult.from_table(self._read(self.text))
 
     def collect(self, limit: int | None = None,
                 batch_rows: int = 65_536) -> pa.Table:
         """Run the query and return its rows."""
         return self.run().collect(limit=limit, batch_rows=batch_rows)
 
-    def execute_stream(self, batch_rows: int = 65_536, limit: int | None = None,
-                       *, timeout_s: float | None = None) -> pa.RecordBatchReader:
-        """Submit the query and stream its rows as the server produces them.
+    def execute_stream(self, batch_rows: int = 65_536,
+                       limit: int | None = None) -> pa.RecordBatchReader:
+        """Run the query and stream its rows as the server produces them.
 
         The rows an AI filter keeps arrive while the model still answers
         about the others; an aggregate or a sort above a model region
@@ -392,7 +444,9 @@ class RemoteQuery:
         Args:
             batch_rows: The most rows of each batch.
             limit: The most rows to return, or None for every row.
-            timeout_s: The most seconds the query may run.
+
+        Returns:
+            A reader to exhaust or close. Closing it early stops the query.
 
         Raises:
             ValueError: ``batch_rows`` is not positive, or ``limit`` is
@@ -402,18 +456,21 @@ class RemoteQuery:
             raise ValueError("batch_rows must be positive")
         if limit is not None and limit < 0:
             raise ValueError("limit must be nonnegative")
-        run = self.submit(timeout_s=timeout_s)
-        reader = run._client.stream_batches(run.id)
+        client = self.session._remote.client
+        return client.stream(self.text, self.dialect, batch_rows, limit)
 
-        def batches():
-            with contextlib.closing(reader):
-                yield from limited_batches(reader, batch_rows, limit)
+    def explain(self, *, verbose: bool = False, analyze: bool = False) -> str:
+        """Return the server's plan, then each model region's plan.
 
-        return pa.RecordBatchReader.from_batches(reader.schema, batches())
-
-    def explain(self, **_options) -> str:
-        """Return the server's plan, then each model region's plan."""
-        return self.session._remote.client.explain(self.text, self.dialect)
+        Args:
+            verbose: Include each step of the planner.
+            analyze: Run the query, and show what each node measured.
+        """
+        options = "ANALYZE " * analyze + "VERBOSE " * verbose
+        explains = self.schema.names == ["plan_type", "plan"]
+        plan = self._read(self.text if explains else f"EXPLAIN {options}{self.text}")
+        return "\n\n".join(
+            f"{row['plan_type']}:\n{row['plan'].rstrip()}" for row in plan.to_pylist())
 
     def plan(self):
         """A remote query has no local plan; ``explain()`` shows the server's."""
