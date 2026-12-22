@@ -23,7 +23,9 @@ use quail_planner::prompts::Turn;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::EngineConfig;
-use crate::planning::{PlannedRegion, Planner, ScanInputs, Settings, TableRows, outcome_json};
+use crate::planning::{
+    PlannedRegion, Planner, ScanInputs, Settings, TableRows, TokenStores, outcome_json,
+};
 use crate::workers::Workers;
 
 pub struct EngineRegion<'a> {
@@ -1026,7 +1028,7 @@ fn input_hint(
                 let kept = filter_record_batch(&all, &keep)?;
                 inputs[input].1 = vec![kept.clone()];
                 if let Some(rows) = tables.get_mut(&table) {
-                    rows.identity = None;
+                    rows.stores = None;
                     rows.batches = vec![kept.clone()];
                 }
                 Some(kept)
@@ -1262,7 +1264,7 @@ fn planning_tables(
         tables.insert(
             name,
             TableRows {
-                identity: Some(table.identity().to_string()),
+                stores: Some(Arc::clone(&scanned.stores)),
                 schema,
                 batches,
             },
@@ -1272,7 +1274,7 @@ fn planning_tables(
         tables.insert(
             name.clone(),
             TableRows {
-                identity: whole_table_identity(input),
+                stores: whole_table_stores(input),
                 schema: Arc::new(input.schema().as_arrow().clone()),
                 batches: batches.clone(),
             },
@@ -1281,11 +1283,11 @@ fn planning_tables(
     Ok(tables)
 }
 
-fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option<String> {
+fn whole_table_stores(input: &datafusion::logical_expr::LogicalPlan) -> Option<TokenStores> {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::datasource::source_as_provider;
     use datafusion::logical_expr::LogicalPlan;
-    let mut identity = None;
+    let mut stores = None;
     let mut whole = true;
     let mut scans = 0;
     let _ = input.apply(|node| {
@@ -1293,13 +1295,13 @@ fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option
             LogicalPlan::TableScan(scan) => {
                 scans += 1;
                 whole &= scan.filters.is_empty() && scan.fetch.is_none();
-                identity = source_as_provider(&scan.source).ok().and_then(|provider| {
+                stores = source_as_provider(&scan.source).ok().and_then(|provider| {
                     let table = provider.downcast_ref::<IdentifiedTable>()?;
                     let scanned = table.inner().downcast_ref::<ScannedTable>()?;
                     let ordered = scanned
                         .id_column()
                         .is_some_and(|key| input.schema().as_arrow().index_of(key).is_ok());
-                    ordered.then(|| table.identity().to_string())
+                    ordered.then(|| Arc::clone(&scanned.stores))
                 });
             }
             LogicalPlan::SubqueryAlias(_) => {}
@@ -1319,7 +1321,7 @@ fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option
         }
         Ok(TreeNodeRecursion::Continue)
     });
-    if whole && scans == 1 { identity } else { None }
+    if whole && scans == 1 { stores } else { None }
 }
 
 fn conform(batch: RecordBatch, names: &[String], schema: &SchemaRef) -> Result<RecordBatch> {
@@ -1350,6 +1352,7 @@ fn conform(batch: RecordBatch, names: &[String], schema: &SchemaRef) -> Result<R
 }
 
 pub struct ScannedTable {
+    stores: TokenStores,
     pub(crate) schema: SchemaRef,
     pub(crate) inner: Arc<dyn TableProvider>,
     pub(crate) state: SessionState,
@@ -1371,6 +1374,7 @@ impl ScannedTable {
         constraints: Constraints,
     ) -> Self {
         Self {
+            stores: Arc::default(),
             schema: inner.schema(),
             inner,
             state,

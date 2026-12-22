@@ -42,9 +42,7 @@ pub(crate) fn prepared(
     dialect: &str,
     hold: impl FnOnce(Statement) -> Vec<u8>,
 ) -> Result<ActionCreatePreparedStatementResult> {
-    let (statement, parameters) = Statement::prepared(session, query, dialect)?;
-    let rows = statement.schema(session)?;
-    let rows = rows.unwrap_or_else(|| Arc::new(Schema::empty()));
+    let (statement, parameters, rows) = Statement::prepared(session, query, dialect)?;
     Ok(ActionCreatePreparedStatementResult {
         prepared_statement_handle: hold(statement).into(),
         dataset_schema: schema_message(&rows)?.into(),

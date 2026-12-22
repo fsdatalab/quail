@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
@@ -14,12 +14,18 @@ pub type Options = Vec<(String, String)>;
 pub type OpenDatabase =
     fn(String, Options) -> Result<(Arc<dyn SchemaProvider>, Arc<dyn CatalogProvider>)>;
 
-struct Opener(OpenDatabase);
+struct Opener {
+    open: OpenDatabase,
+    attaching: Mutex<()>,
+}
 
 pub fn open_databases_with(context: &SessionContext, open: OpenDatabase) {
     let state = context.state_ref();
     let mut state = state.write();
-    state.config_mut().set_extension(Arc::new(Opener(open)));
+    state.config_mut().set_extension(Arc::new(Opener {
+        open,
+        attaching: Mutex::default(),
+    }));
 }
 
 pub(crate) struct Attach {
@@ -93,12 +99,16 @@ impl Attach {
         let default = &state.config_options().catalog.default_catalog;
         let default = (context.catalog(default))
             .ok_or_else(|| internal_datafusion_err!("Expected a default catalog"))?;
+        let Some(opener) = state.config().get_extension::<Opener>() else {
+            return plan_err!("the session opens no databases");
+        };
+        let _attaching = opener
+            .attaching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let name = self.name;
         if context.catalog(&name).is_none() && default.schema(&name).is_none() {
-            let Some(opener) = state.config().get_extension::<Opener>() else {
-                return plan_err!("the session opens no databases");
-            };
-            let (tables, schemas) = opener.0(self.uri, self.options)?;
+            let (tables, schemas) = (opener.open)(self.uri, self.options)?;
             default.register_schema(&name, tables)?;
             context.register_catalog(name, schemas);
         } else if !self.if_not_exists {

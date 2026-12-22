@@ -14,7 +14,7 @@ use datafusion::common::{DataFusionError, Result, exec_err, internal_err};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode};
+use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode, WriteOp};
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
@@ -447,6 +447,48 @@ impl ExtensionPlanner for ModelRegionPlanner {
     }
 }
 
+fn check_write(plan: &LogicalPlan) -> Result<()> {
+    use datafusion::common::plan_err;
+
+    if matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_))
+        && plan.exists(|node| {
+            Ok(matches!(node, LogicalPlan::Dml(write)
+            if !matches!(write.op, WriteOp::Insert(_) | WriteOp::Ctas)))
+        })?
+    {
+        return plan_err!("EXPLAIN cannot safely plan a DELETE, UPDATE, TRUNCATE or MERGE");
+    }
+    let LogicalPlan::Dml(write) = plan else {
+        return Ok(());
+    };
+    if !matches!(write.op, WriteOp::Delete | WriteOp::Update) {
+        return Ok(());
+    }
+    let mut input = write.input.as_ref();
+    if let LogicalPlan::Projection(projection) = input {
+        input = &projection.input;
+    }
+    if let LogicalPlan::Filter(filter) = input {
+        for column in filter.predicate.column_refs() {
+            if column
+                .relation
+                .as_ref()
+                .is_some_and(|name| !name.resolved_eq(&write.table_name))
+            {
+                return plan_err!("the WHERE of a DELETE or UPDATE must refer to the target table");
+            }
+        }
+        input = &filter.input;
+    }
+    if !matches!(input, LogicalPlan::TableScan(scan) if scan.table_name.resolved_eq(&write.table_name))
+    {
+        return plan_err!(
+            "Quail cannot safely apply the WHERE of a DELETE or UPDATE without a single target scan"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct QuailQueryPlanner {
     runner: Arc<dyn RegionRunner>,
@@ -469,6 +511,7 @@ impl QueryPlanner for QuailQueryPlanner {
             ModelRegionPlanner::new(Arc::clone(&self.runner)),
         )]);
         let claimed = crate::claim_model_regions(logical_plan.clone(), session)?;
+        check_write(&claimed)?;
         planner.create_physical_plan(&claimed, session).await
     }
 }

@@ -273,19 +273,11 @@ impl Runs {
     }
 
     pub(crate) async fn open(&self, statement: Statement) -> Result<(SchemaRef, Vec<u8>), Status> {
-        let (session, planned) = (statement.session()?, statement.clone());
-        let schema = tokio::task::spawn_blocking(move || {
-            let schema = planned.schema(&session)?;
-            planned.check_bound(&session)?;
-            Ok(schema)
-        })
-        .await
-        .map_err(|error| Status::internal(error.to_string()))?
-        .map_err(crate::query_status)?;
+        let schema = self.schema(&statement).await?;
         let held = match schema {
             Some(_) => Held::Waiting(statement),
             None => {
-                self.count(statement).await?;
+                self.execute(statement, true).await?;
                 Held::Ran
             }
         };
@@ -343,13 +335,21 @@ impl Runs {
         Ok((schema, rows.boxed()))
     }
 
+    async fn schema(&self, statement: &Statement) -> Result<Option<SchemaRef>, Status> {
+        let session = statement.session()?;
+        let statement = statement.clone();
+        crate::blocking(&session, move |session| statement.schema(session)).await
+    }
+
     pub(crate) async fn count(&self, statement: Statement) -> Result<i64, Status> {
+        let counts = self.schema(&statement).await?.is_none();
+        self.execute(statement, counts).await
+    }
+
+    async fn execute(&self, statement: Statement, counts: bool) -> Result<i64, Status> {
         let session = statement.session()?;
         let attaches = statement.attaches(&session);
-        let count = move |session: &Session| {
-            statement.check_bound(session)?;
-            statement.count(session)
-        };
+        let count = move |session: &Session| statement.count(session, counts);
         match attaches {
             true => crate::blocking(&session, count).await,
             false => self.alone(session, count).await,

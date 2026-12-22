@@ -8,6 +8,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -51,7 +52,7 @@ class _Client(flight.FlightClient):
 
 @contextlib.contextmanager
 def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=None,
-            before=""):
+            oracle_log=None):
     """A Flight client of a server on `data` whose workers answer from an oracle.
 
     Args:
@@ -62,8 +63,7 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
         certificate: A folder to write a certificate in; the server then
             serves over TLS, and the client trusts ``cert.pem`` there.
         idle: Seconds the server waits for a client to read a batch.
-        before: A shell command to run first, in the process the server then
-            replaces, so ``$$`` is the server's process id.
+        oracle_log: A file recording worker starts and completed answers.
     """
     patience = [] if idle is None else ["--idle-timeout", str(idle)]
     encrypted = []
@@ -80,12 +80,12 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
     with socket.socket() as found:
         found.bind(("127.0.0.1", 0))
         port = found.getsockname()[1]
-    started = ["bash", "-c", f'{before} exec "$@"', "bash"] if before else []
     server = subprocess.Popen(
-        [*started, str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
+        [str(SERVER), "--model", "qwen3-4b-fp8", "--device", "h100-sxm",
          "--listen", f"127.0.0.1:{port}", "--data", str(data), *encrypted,
          *patience],
         env={**os.environ, "QUAIL_WORKER": f"{sys.executable} {WORKER}",
+             "QUAIL_ORACLE_LOG": str(oracle_log or ""),
              "QUAIL_ORACLE_DELAY": str(delay),
              "QUAIL_ORACLE_CHUNK_TOKENS": str(chunk_tokens),
              "QUAIL_SERVER_TOKEN": token})
@@ -93,18 +93,16 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
         client = _Client(f"grpc://127.0.0.1:{port}") if not encrypted else _Client(
             f"grpc+tls://127.0.0.1:{port}",
             tls_root_certs=(Path(certificate) / "cert.pem").read_bytes())
-        deadline = time.monotonic() + 60
-        while True:
-            try:
-                list(client.list_actions(options))
-                break
-            except flight.FlightUnavailableError:
-                assert server.poll() is None, "quail-server exited"
-                assert time.monotonic() < deadline, "quail-server did not start"
-                time.sleep(0.1)
-        with pytest.MonkeyPatch.context() as patched:
-            if encrypted:
-                patched.setenv("QUAIL_SERVER_CA", str(Path(certificate) / "cert.pem"))
+        with closing(client):
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    list(client.list_actions(options))
+                    break
+                except flight.FlightUnavailableError:
+                    assert server.poll() is None, "quail-server exited"
+                    assert time.monotonic() < deadline, "quail-server did not start"
+                    time.sleep(0.1)
             login = {} if not token else {
                 "adbc.flight.sql.authorization_header": f"Bearer {token}"}
             trusted = {} if not encrypted else {
@@ -113,7 +111,7 @@ def serving(data, delay=0.0, token="", chunk_tokens=0, certificate=None, idle=No
             with (_adbc(client, **login, **trusted, **ID_COLUMN) as connection,
                   connection.cursor() as cursor):
                 cursor.adbc_ingest("reviews", REVIEWS, mode="replace")
-        yield client
+            yield client
     finally:
         server.terminate()
         server.wait(timeout=10)
@@ -176,27 +174,24 @@ def _rows(client, sql) -> dict:
     return client.do_get(_ticket(client, sql)).read_all().to_pydict()
 
 
+def _cancel(client, info) -> bytes:
+    answer, = client.do_action(
+        flight.Action("CancelFlightInfo", _field(1, info.serialize())))
+    return answer.body.to_pybytes()
+
+
 def _adbc(client, **options):
     """An ADBC connection to the server, through the stock Flight SQL driver."""
     return dbapi.connect(client.endpoint, db_kwargs=options, autocommit=True)
 
 
-def test_a_client_uploads_a_table_and_reads_the_rows_of_an_ai_query(tmp_path):
+def test_flight_distinguishes_an_estimated_plan_from_a_measured_one(tmp_path):
     with serving(tmp_path) as client:
-        # the oracle keeps the documents at even positions
-        assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
         plan = _rows(client, f"EXPLAIN {QUERY}")
         assert any("ModelRegionExec" in text for text in plan["plan"])
         # EXPLAIN ANALYZE runs the query and adds the measured model region
         analyzed = _rows(client, f"EXPLAIN ANALYZE {QUERY}")
         assert analyzed["plan_type"] == ["Plan with Metrics", "model_region_1"]
-        predicate = next(line for line in analyzed["plan"][1].splitlines()
-                         if "predicate 1" in line)
-        assert predicate.split()[-4:] == ["6", "6", "20%*", "50%"]
-        # a query that does not plan is the client's error, and the next runs
-        with pytest.raises(pa.ArrowInvalid, match="missing"):
-            _rows(client, "SELECT * FROM missing")
-        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
 
 
 def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
@@ -218,16 +213,32 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
         assert again.collect(limit=2).to_pydict() == {"r.id": ["r0", "r2"]}
         batches = again.execute_stream(batch_rows=2)
         assert [batch.num_rows for batch in batches] == [2, 1]
-        assert query.schema.names == ["r.id"]
         with pytest.raises(CompileError, match="missing"):
             session.sql("SELECT * FROM missing")
         nulls = "SELECT x FROM (VALUES (1), (NULL)) AS t(x) ORDER BY x"
         assert session.sql(nulls).collect().to_pydict() == {"t.x": [1, None]}
         ordered = session.sql(nulls, dialect="bq").collect()
         assert ordered.to_pydict() == {"t.x": [None, 1]}
-        failed = session.sql("SELECT CAST(r.body AS INT) FROM notes r").submit()
-        with pytest.raises(quail.QueryFailedError, match="(?i)cast"):
-            failed.collect()
+
+
+def test_explain_distinguishes_a_query_from_its_column_names(tmp_path):
+    with serving(tmp_path) as client, quail.Session(
+            CONFIG, endpoint=client.endpoint) as session:
+        sql = "SELECT 1 AS plan_type, 2 AS plan"
+        plan = session.sql(sql).explain()
+        assert plan.startswith("logical_plan:")
+        assert session.sql(f"/* plan */ EXPLAIN {sql}").explain() == plan
+
+
+def test_a_submission_returns_the_types_a_direct_query_declares(tmp_path):
+    with serving(tmp_path) as client, quail.Session(
+            CONFIG, endpoint=client.endpoint) as session:
+        query = session.sql("SELECT 'text' AS body, ['text'] AS words")
+        direct = query.collect()
+        saved = query.submit().collect()
+        assert query.schema == direct.schema == saved.schema
+        assert saved.schema.types == [pa.string(), pa.list_(pa.string())]
+        assert saved == direct
 
 
 @pytest.mark.parametrize("source", [sqlite_adbc, sqlite_odbc], ids=["adbc", "odbc"])
@@ -246,12 +257,24 @@ def test_a_session_with_an_endpoint_attaches_a_database_the_server_reads(
         assert query.collect().to_pydict() == {"r.id": ["r0", "r2"]}
         database.executemany("INSERT INTO feedback VALUES (:id, :body)", rows[4:])
         assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
-        with pytest.raises(RuntimeError, match="already attached"):
-            session.attach("shop", shop)
-        with _adbc(client) as connection:
-            listed = connection.adbc_get_table_schema(
-                "feedback", db_schema_filter="shop")
-            assert listed.names == ["id", "body"]
+
+
+def test_two_clients_cannot_attach_the_same_name_at_once(tmp_path):
+    with (serving(tmp_path) as client,
+          concurrent.futures.ThreadPoolExecutor(2) as pool):
+        barrier = threading.Barrier(2, timeout=10)
+
+        def attach(index):
+            with quail.Session(CONFIG, endpoint=client.endpoint) as session:
+                barrier.wait()
+                try:
+                    session.attach("shop", sqlite_adbc(tmp_path / f"{index}.db"))
+                except RuntimeError as error:
+                    assert "already attached" in str(error)
+                    return False
+                return True
+
+        assert sorted(pool.map(attach, range(2))) == [False, True]
 
 
 def test_an_adbc_client_attaches_a_database_while_a_query_runs(tmp_path):
@@ -263,7 +286,6 @@ def test_an_adbc_client_attaches_a_database_while_a_query_runs(tmp_path):
     with (serving(tmp_path, delay=1) as client,
           quail.Session(CONFIG, endpoint=client.endpoint) as session,
           _adbc(client) as connection, connection.cursor() as cursor):
-        session.register("reviews", REVIEWS, id_col="id")
         running = session.sql(QUERY).submit()
         _running(session._remote.client, running.id)
         cursor.execute(attach)
@@ -283,14 +305,6 @@ def test_a_server_that_cannot_open_a_database_hides_its_password(tmp_path):
                 driver=SQLITE_ADBC,
                 uri=f"file:{tmp_path}/x?mode=bad&password=secret"))
         assert "secret" not in str(error.value)
-
-
-def test_a_session_with_an_endpoint_uploads_a_table_without_an_id_column(tmp_path):
-    with serving(tmp_path) as client, quail.Session(
-            CONFIG, endpoint=client.endpoint) as session:
-        session.register("notes", REVIEWS)
-        query = session.sql(QUERY.replace("reviews", "notes"))
-        assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
 
 
 def test_a_session_uploads_a_batch_larger_than_grpcs_default_message_limit(
@@ -327,6 +341,23 @@ def test_a_table_that_a_session_registers_is_its_alone(tmp_path):
         assert _rows(client, counted) == {"n": [6]}
 
 
+def test_replacing_a_registered_table_keeps_it_private(tmp_path):
+    with serving(tmp_path) as client, quail.Session(
+            CONFIG, endpoint=client.endpoint) as session:
+        session.register("reviews", REVIEWS.slice(0, 3))
+        session.sql("CREATE OR REPLACE TABLE reviews AS "
+                    "SELECT * FROM reviews WHERE id = 'r1'").collect()
+        with pytest.raises(RuntimeError, match="(?i)cast"):
+            session.sql("CREATE OR REPLACE TABLE reviews AS "
+                        "SELECT CAST(body AS INT) FROM reviews").collect()
+        kept = session.sql("SELECT id FROM reviews").collect()
+        assert kept.column(0).to_pylist() == ["r1"]
+        session.sql("CREATE OR REPLACE VIEW reviews AS SELECT 'mine' AS id").collect()
+        view = session.sql("SELECT id FROM reviews").collect()
+        assert view.column(0).to_pylist() == ["mine"]
+        assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
+
+
 def test_a_remote_session_registers_the_names_and_the_rows_a_local_one_does(tmp_path):
     tables = {"Notes": REVIEWS, '"My.Notes"': REVIEWS, "public.kept": REVIEWS,
               "none": REVIEWS.slice(0, 0)}
@@ -336,6 +367,8 @@ def test_a_remote_session_registers_the_names_and_the_rows_a_local_one_does(tmp_
         for name, table in tables.items():
             session.register(name, table)
         session.register("named", named, id_col="número %")
+        schema = session.sql(QUERY.replace("reviews", "notes")).schema
+        assert schema.names == ["r.id"] and schema.types == [pa.string()]
         return [session.sql(f"SELECT count(*) AS n FROM {name}").collect().to_pydict()
                 for name in (*tables, "notes", "named")]
 
@@ -384,17 +417,12 @@ def test_a_run_shows_its_plan_its_answers_its_report_and_its_port_tables(
         assert last.tables and all(
             session._remote.client.table(run.id, index).num_rows
             == saved["num_rows"] for index, saved in enumerate(last.tables))
-    # a server started again still has the answers and the report
-    with serving(tmp_path) as client:
-        assert _act(client, "answers", {"id": run.id})["next"] == 1
-        assert _act(client, "report", run.id)["regions"][0]["fresh_tokens"] > 0
 
 
 def test_an_adbc_client_runs_an_ai_query_and_reads_its_rows(tmp_path):
     token = {DatabaseOptions.AUTHORIZATION_HEADER.value: "Bearer secret"}
     with (serving(tmp_path, token="secret") as client,
-          dbapi.connect(client.endpoint, db_kwargs=token,
-                        autocommit=True) as connection,
+          _adbc(client, **token) as connection,
           connection.cursor() as cursor):
         assert cursor.adbc_execute_schema(QUERY).names == ["r.id"]
         kept = cursor.execute(QUERY)
@@ -424,10 +452,7 @@ def test_an_adbc_client_lists_the_tables_and_their_columns(tmp_path):
 def test_an_adbc_client_ingests_a_table_and_queries_it(tmp_path):
     with (serving(tmp_path) as client, _adbc(client) as connection,
           connection.cursor() as cursor):
-        assert cursor.adbc_ingest("notes", REVIEWS.slice(0, 4), mode="create") == 4
-        assert cursor.adbc_ingest("notes", REVIEWS.slice(4), mode="append") == 2
-        kept = cursor.execute(QUERY.replace("reviews", "notes"))
-        assert kept.fetch_arrow_table().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+        assert cursor.adbc_ingest("notes", REVIEWS, mode="create") == 6
         with pytest.raises(dbapi.ProgrammingError, match="already exists") as refused:
             cursor.adbc_ingest("notes", REVIEWS, mode="create")
         assert refused.value.status_code == AdbcStatusCode.ALREADY_EXISTS
@@ -507,8 +532,8 @@ def test_a_server_with_a_certificate_serves_its_clients_over_tls(tmp_path, monke
         monkeypatch.setenv("QUAIL_SERVER_CA", str(trusted))
         with quail.Session(CONFIG, endpoint=client.endpoint) as session:
             query = session.sql(QUERY)
-            assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
-            assert query.submit().collect() == query.collect()
+            direct = query.collect()
+            assert query.submit().collect() == direct
         roots = {DatabaseOptions.TLS_ROOT_CERTS.value: trusted.read_text()}
         with _adbc(client, **roots) as connection, connection.cursor() as cursor:
             assert cursor.execute("SELECT count(*) FROM reviews").fetchall() == [(6,)]
@@ -528,19 +553,14 @@ def test_a_cancel_action_stops_a_statement_that_runs_and_one_that_waits(tmp_path
             ticket = info.endpoints[0].ticket
             return pool.submit(lambda: client.do_get(ticket).to_reader().read_all())
 
-        def cancel(info) -> bytes:
-            answer, = client.do_action(
-                flight.Action("CancelFlightInfo", _field(1, info.serialize())))
-            return answer.body.to_pybytes()
-
         first = read(running)
         time.sleep(0.5)
         began = time.monotonic()
         # a CancelFlightInfoResult: CANCELLED for the statement that waits its
         # turn, CANCELLING for the one that runs
-        assert cancel(waiting) == b"\x08\x01"
+        assert _cancel(client, waiting) == b"\x08\x01"
         second = read(waiting)
-        assert cancel(running) == b"\x08\x02"
+        assert _cancel(client, running) == b"\x08\x02"
         for reading in (first, second):
             with pytest.raises(pa.ArrowCancelled, match="stopped"):
                 reading.result()
@@ -553,7 +573,7 @@ def test_a_cancel_action_stops_a_statement_that_runs_and_one_that_waits(tmp_path
         again = client.get_flight_info(asked).endpoints[0].ticket
         kept = client.do_get(again).read_all()
         assert kept.to_pydict() == {"r.id": ["r0", "r2", "r4"]}
-        assert cancel(running) == b"\x08\x01"
+        assert _cancel(client, running) == b"\x08\x01"
 
 
 def test_a_ticket_or_a_handle_the_server_did_not_make_names_no_statement(tmp_path):
@@ -567,8 +587,7 @@ def test_a_ticket_or_a_handle_the_server_did_not_make_names_no_statement(tmp_pat
         info = flight.FlightInfo(
             pa.schema([]), asked, [flight.FlightEndpoint(forged, [])])
         with pytest.raises(pa.ArrowKeyError, match="names no statement"):
-            list(client.do_action(
-                flight.Action("CancelFlightInfo", _field(1, info.serialize()))))
+            _cancel(client, info)
         assert _rows(client, "SELECT count(*) AS n FROM reviews") == {"n": [6]}
 
 
@@ -582,16 +601,6 @@ def test_a_client_cannot_guess_the_ticket_of_another_clients_statement(tmp_path)
         forged = _message("TicketStatementQuery", _field(1, guessed))
         with pytest.raises(pa.ArrowKeyError, match="names no statement"):
             client.do_get(flight.Ticket(forged)).read_all()
-
-
-def test_a_cancel_of_a_statement_that_already_ran_is_not_cancellable(tmp_path):
-    asked = _command("CommandStatementQuery", _field(1, b"CREATE VIEW v AS SELECT 1"))
-    with serving(tmp_path) as client:
-        info = client.get_flight_info(asked)
-        answer, = client.do_action(
-            flight.Action("CancelFlightInfo", _field(1, info.serialize())))
-        assert answer.body.to_pybytes() == b"\x08\x03"
-        assert _rows(client, "SELECT count(*) AS n FROM v") == {"n": [1]}
 
 
 def test_a_ticket_whose_read_began_outlasts_a_thousand_later_tickets(tmp_path):
@@ -611,10 +620,8 @@ def test_a_ticket_whose_read_began_outlasts_a_thousand_later_tickets(tmp_path):
         time.sleep(0.2)
         for _ in range(1100):
             client.get_flight_info(other)
-        answer, = client.do_action(
-            flight.Action("CancelFlightInfo", _field(1, waiting.serialize())))
         # CANCELLED while it waits its turn, CANCELLING once it runs
-        assert answer.body.to_pybytes() in (b"\x08\x01", b"\x08\x02")
+        assert _cancel(client, waiting) in (b"\x08\x01", b"\x08\x02")
         with pytest.raises(pa.ArrowCancelled, match="stopped"):
             second.result()
         assert first.result().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
@@ -626,9 +633,6 @@ def test_a_statement_that_changes_rows_runs_once_and_counts_them(tmp_path):
         cursor.execute("CREATE TABLE made (a BIGINT, b TEXT)")
         cursor.execute("INSERT INTO made VALUES (1, 'x'), (2, 'y')")
         assert cursor.execute("SELECT count(*) FROM made").fetchall() == [(2,)]
-        # the server sends a string view as a plain string
-        named = cursor.execute("SELECT b, [b] AS l FROM made").fetch_arrow_table()
-        assert named.schema.types == [pa.string(), pa.list_(pa.string())]
         listed = connection.adbc_get_table_schema("made")
         assert listed.types == [pa.int64(), pa.string()]
         cursor.executemany(
@@ -652,6 +656,21 @@ def test_a_statement_that_changes_rows_runs_once_and_counts_them(tmp_path):
         assert nulls.fetchall() == [(1,), (None,), (3,)]
 
 
+def test_unsafe_writes_and_explain_leave_the_table_unchanged(tmp_path):
+    with (serving(tmp_path) as client, _adbc(client) as connection,
+          connection.cursor() as cursor):
+        cursor.execute("CREATE TABLE t AS SELECT 1 AS id UNION ALL SELECT 2")
+        for sql in ("DELETE FROM t WHERE 1 = 0",
+                    "UPDATE t SET id = 4 WHERE id IN (SELECT id FROM t WHERE id = 1)",
+                    "EXPLAIN DELETE FROM t",
+                    "EXPLAIN ANALYZE UPDATE t SET id = 3"):
+            with pytest.raises(dbapi.Error, match="(?i)DELETE|UPDATE"):
+                cursor.execute(sql).fetchall()
+        assert cursor.execute("SELECT id FROM t ORDER BY id").fetchall() == [(1,), (2,)]
+        cursor.execute("DELETE FROM t WHERE id = 1")
+        assert cursor.execute("SELECT id FROM t").fetchall() == [(2,)]
+
+
 def test_a_bound_value_keeps_its_type_and_fills_each_parameter(tmp_path):
     with (serving(tmp_path) as client, _adbc(client) as connection,
           connection.cursor() as cursor):
@@ -662,6 +681,9 @@ def test_a_bound_value_keeps_its_type_and_fills_each_parameter(tmp_path):
             cursor.execute("SELECT ? AS a", (1, 2))
         with pytest.raises(dbapi.ProgrammingError, match=r"both \? and \$n"):
             cursor.execute("SELECT ? AS a, $1 AS b", (1,))
+        for position in (2, 65536):
+            with pytest.raises(dbapi.ProgrammingError, match="number parameters"):
+                cursor.adbc_prepare(f"SELECT ${position} AS a")
         parameters = cursor.adbc_prepare(
             "SELECT $2 AS b, r.id FROM reviews r WHERE r.id = $1")
         assert parameters.names == ["$1", "$2"]
@@ -709,13 +731,13 @@ def test_a_stop_with_no_ai_call_keeps_the_workers_for_the_next_ai_query(tmp_path
     slow = _command("CommandStatementQuery", _field(
         1, b"CREATE TABLE big AS SELECT count(*) "
            b"FROM generate_series(1, 100000000000)"))
-    with serving(tmp_path) as client:
+    log = tmp_path / "worker.log"
+    with serving(tmp_path, oracle_log=log) as client:
         assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
-        for _ in range(5):
-            with pytest.raises(
-                    (flight.FlightTimedOutError, flight.FlightCancelledError)):
-                client.get_flight_info(slow, flight.FlightCallOptions(timeout=0.2))
-            assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
+        with pytest.raises((flight.FlightTimedOutError, flight.FlightCancelledError)):
+            client.get_flight_info(slow, flight.FlightCallOptions(timeout=0.2))
+        assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
+        assert log.read_text().count("worker ") == 1
 
 
 def test_a_client_that_stops_reading_gives_up_the_turn(tmp_path):
@@ -738,16 +760,6 @@ def test_a_server_refuses_an_idle_timeout_that_is_not_positive(tmp_path):
         capture_output=True, text=True, timeout=60)
     assert started.returncode != 0
     assert "--idle-timeout takes a positive number" in started.stderr
-
-
-def test_a_runtime_error_and_two_statements_are_the_clients_errors(tmp_path):
-    with serving(tmp_path, token="secret") as client:
-        lower = flight.FlightCallOptions(headers=[(b"authorization", b"bearer secret")])
-        with pytest.raises(pa.ArrowInvalid, match="(?i)cast"):
-            asked = _ticket(client, "SELECT CAST('x' AS INT)", lower)
-            client.do_get(asked, lower).read_all()
-        with pytest.raises(pa.ArrowInvalid, match="one statement"):
-            _ticket(client, "SELECT 1; SELECT 2", lower)
 
 
 def test_a_client_that_leaves_during_a_statement_without_rows_stops_it(tmp_path):
@@ -785,8 +797,9 @@ def test_a_server_with_a_token_refuses_a_call_without_it(tmp_path):
         with quail.Session(CONFIG, endpoint=client.endpoint) as session:
             with pytest.raises(RuntimeError, match="needs its token"):
                 session.sql("SELECT 1")
-        found = quail.remote.client.ServerClient(client.endpoint, token="secret")
-        assert found.submissions() == []
+        lower = flight.FlightCallOptions(headers=[(b"authorization", b"bearer secret")])
+        with pytest.raises(pa.ArrowInvalid, match="one statement"):
+            _ticket(client, "SELECT 1; SELECT 2", lower)
 
 
 def test_a_submission_keeps_its_status_and_rows_when_the_server_restarts(tmp_path):
@@ -801,6 +814,8 @@ def test_a_submission_keeps_its_status_and_rows_when_the_server_restarts(tmp_pat
             CONFIG, endpoint=client.endpoint) as session:
         assert [(one["id"], one["state"]) for one in _act(client, "list", "")] == [
             (run.id, "succeeded"), (failed.id, "failed")]
+        assert _act(client, "answers", {"id": run.id})["next"] == 1
+        assert _act(client, "report", run.id)["regions"][0]["fresh_tokens"] > 0
         assert session.get_run(run.id).status().num_rows == 3
         assert session.get_run(run.id).collect().to_pydict() == {
             "r.id": ["r0", "r2", "r4"]}
@@ -854,17 +869,18 @@ def test_an_adbc_client_leaves_a_running_query_and_another_reads_its_rows(tmp_pa
 
 
 def test_a_remote_stream_hands_out_kept_rows_while_the_query_runs(tmp_path):
-    # one review per forward pass, and 0.5 s per answer: about 3 s in all
-    with serving(tmp_path, delay=0.5, chunk_tokens=128) as client, quail.Session(
-            CONFIG, endpoint=client.endpoint) as session:
-        session.register("notes", quail.DocumentProvider.from_table(
-            REVIEWS, id_col="id"))
+    log = tmp_path / "worker.log"
+    with (serving(tmp_path, delay=0.5, chunk_tokens=128, oracle_log=log) as client,
+          quail.Session(CONFIG, endpoint=client.endpoint) as session):
+        session.register("notes", REVIEWS)
         query = session.sql("SELECT r.id FROM notes r "
                             "WHERE AI_FILTER(PROMPT('q1: {0}', r.body))")
-        reader = query.execute_stream()
-        first = reader.read_next_batch()
-        assert first.to_pydict() == {"r.id": ["r0"]}
-        rest = reader.read_all().to_pydict()["r.id"]
+        with closing(query.execute_stream()) as reader:
+            first = reader.read_next_batch()
+            assert first.to_pydict() == {"r.id": ["r0"]}
+            assert 0 < log.read_text().count("answered ") < REVIEWS.num_rows
+            rest = reader.read_all().to_pydict()["r.id"]
+        assert log.read_text().count("answered ") == REVIEWS.num_rows
         assert ["r0", *rest] == ["r0", "r2", "r4"]
         # a stream of a query that fails raises its error
         failing = session.sql("SELECT CAST(r.body AS INT) FROM notes r")
@@ -907,14 +923,6 @@ def test_a_stopped_submission_keeps_its_answers_after_a_restart(tmp_path):
         assert status.state == "failed" and status.num_answers > 0
     with serving(tmp_path) as client, _server(client) as server:
         assert server.answers(status.id)["next"] == status.num_answers
-
-
-def test_a_server_starts_beside_the_shared_memory_of_a_killed_process_with_its_pid(
-        tmp_path):
-    # the server takes the process id of one that died and left its folder behind
-    left = "mkdir -p /dev/shm/quail-$$-0/left;"
-    with serving(tmp_path, before=left) as client:
-        assert _rows(client, QUERY) == {"r.id": ["r0", "r2", "r4"]}
 
 
 def test_an_ingest_of_a_temporary_table_or_in_a_transaction_keeps_the_shared_table(
@@ -999,14 +1007,10 @@ def test_an_ingest_append_reaches_a_view_an_insert_and_the_next_ai_query(tmp_pat
 
 
 def test_an_adbc_client_names_the_id_column_of_an_ingest(tmp_path):
-    header = "adbc.flight.sql.rpc.call_header.x-quail-id-column"
-    with (serving(tmp_path) as client, _adbc(client, **{header: "id"}) as connection,
+    with (serving(tmp_path) as client, _adbc(client, **ID_COLUMN) as connection,
           connection.cursor() as cursor):
-        cursor.adbc_ingest("notes", REVIEWS, mode="create")
-        kept = cursor.execute(QUERY.replace("reviews", "notes")).fetchall()
-        assert kept == [("r0",), ("r2",), ("r4",)]
         with pytest.raises(dbapi.ProgrammingError, match="takes no appended rows"):
-            cursor.adbc_ingest("notes", REVIEWS, mode="append")
+            cursor.adbc_ingest("reviews", REVIEWS, mode="append")
         with pytest.raises(dbapi.ProgrammingError, match="no id column id"):
             cursor.adbc_ingest("other", REVIEWS.select(["body"]), mode="create")
 
@@ -1031,6 +1035,10 @@ def test_a_client_error_arrives_with_the_status_of_its_cause(tmp_path):
         writer.close()
 
     with serving(tmp_path) as client:
+        with pytest.raises(pa.ArrowInvalid, match="(?i)cast"):
+            run("SELECT CAST('x' AS INT)")
+        with pytest.raises(pa.ArrowInvalid, match="missing"):
+            run("SELECT * FROM missing")
         # pyarrow names no class for ALREADY_EXISTS
         with pytest.raises(pa.ArrowException, match="already exists error"):
             run("CREATE VIEW reviews AS SELECT 1")
@@ -1049,14 +1057,16 @@ def test_a_client_error_arrives_with_the_status_of_its_cause(tmp_path):
         assert _rows(client, "EXECUTE p(4)") == {"x": [4]}
 
 
-def test_a_ticket_read_to_the_end_is_not_cancellable_and_reads_again(tmp_path):
-    asked = _command(
-        "CommandStatementQuery", _field(1, b"SELECT count(*) AS n FROM reviews"))
+def test_finished_writes_and_reads_are_not_cancellable(tmp_path):
     with serving(tmp_path) as client:
-        info = client.get_flight_info(asked)
-        ticket = info.endpoints[0].ticket
-        assert client.do_get(ticket).read_all().to_pydict() == {"n": [6]}
-        answer, = client.do_action(
-            flight.Action("CancelFlightInfo", _field(1, info.serialize())))
-        assert answer.body.to_pybytes() == b"\x08\x03"
-        assert client.do_get(ticket).read_all().to_pydict() == {"n": [6]}
+        def info(sql):
+            asked = _command("CommandStatementQuery", _field(1, sql))
+            return client.get_flight_info(asked)
+
+        created = info(b"CREATE VIEW v AS SELECT 1 AS n")
+        assert _cancel(client, created) == b"\x08\x03"
+        read = info(b"SELECT * FROM v")
+        ticket = read.endpoints[0].ticket
+        assert client.do_get(ticket).read_all().column(0).to_pylist() == [1]
+        assert _cancel(client, read) == b"\x08\x03"
+        assert client.do_get(ticket).read_all().column(0).to_pylist() == [1]

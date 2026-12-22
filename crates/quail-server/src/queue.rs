@@ -5,6 +5,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::statement::{plain_batch, plain_schema};
 use arrow_flight::CancelStatus;
 use quail::shared::{Table, read_table, write_table};
 use quail::{Observer, RegionEvent, Session};
@@ -464,8 +465,11 @@ fn run_rows(
     dialect: Option<&str>,
 ) -> datafusion::common::Result<Table> {
     let rows = session.sql_stream(sql, dialect, &[])?;
-    let schema = rows.schema();
-    Ok((schema, rows.collect::<datafusion::common::Result<_>>()?))
+    let schema = plain_schema(&rows.schema(), false);
+    let batches = rows
+        .map(|batch| plain_batch(&schema, batch?))
+        .collect::<datafusion::common::Result<_>>()?;
+    Ok((schema, batches))
 }
 
 fn save(directory: &Path, found: &mut Submission) -> std::io::Result<()> {

@@ -117,7 +117,12 @@ impl QuailService {
                     }
                     _ => return Err(Status::unimplemented("a poll takes a SQL query")),
                 };
-                (statement.submitted(&self.queue, timeout_s)?, None)
+                let (session, sql, dialect) = statement.into_submission()?;
+                let id = self
+                    .queue
+                    .submit(session, &sql, dialect, timeout_s)
+                    .map_err(Status::invalid_argument)?;
+                (id, None)
             }
         };
         let status = self.submission(&id, after.unwrap_or(0)).await?;

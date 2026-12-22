@@ -53,6 +53,26 @@ fn reviews() -> Result<MemTable> {
 }
 
 #[test]
+fn a_private_table_reuses_its_tokens_until_the_session_closes() -> Result<()> {
+    let shared = quail_python::session_with_engine(engine())?;
+    let session = shared.new_session();
+    let table = session.scanned_table(Arc::new(reviews()?), "id", "reviews");
+    session.replace_temporary_table(&"reviews".into(), table)?;
+    let tokens = || -> Result<_> {
+        let sql = "SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q1: {0}', r.body))";
+        let plans = session.plans(sql, None, &[])?;
+        let (_, scans) = plans[0].1.as_ref().expect("a planned region");
+        Ok(Arc::downgrade(&scans[0].tokens))
+    };
+    let first = tokens()?;
+    assert!(first.ptr_eq(&tokens()?));
+    assert!(first.upgrade().is_some());
+    drop(session);
+    assert!(first.upgrade().is_none());
+    Ok(())
+}
+
+#[test]
 fn a_rust_program_creates_a_table_from_model_results() -> Result<()> {
     let session = quail_python::session_with_engine(engine())?;
     session.register_table("reviews", Arc::new(reviews()?))?;

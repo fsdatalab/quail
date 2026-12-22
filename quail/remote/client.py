@@ -27,6 +27,7 @@ import pyarrow.flight as flight
 from quail.catalog.providers import ScanRequest
 from quail.common.expressions import CompileError
 from quail.execution.result import QueryResult, limited_batches
+from quail.explain import plan_sections
 
 TOKEN_VARIABLE = "QUAIL_SERVER_TOKEN"
 ROOTS_VARIABLE = "QUAIL_SERVER_CA"
@@ -458,10 +459,9 @@ class RemoteQuery:
             analyze: Run the query, and show what each node measured.
         """
         options = "ANALYZE " * analyze + "VERBOSE " * verbose
-        explains = self.schema.names == ["plan_type", "plan"]
+        explains = _quail_native.is_explain(self.text, self.dialect)
         plan = self._read(self.text if explains else f"EXPLAIN {options}{self.text}")
-        return "\n\n".join(
-            f"{row['plan_type']}:\n{row['plan'].rstrip()}" for row in plan.to_pylist())
+        return plan_sections(zip(*(column.to_pylist() for column in plan.columns)))
 
     def plan(self):
         """A remote query has no local plan; ``explain()`` shows the server's."""

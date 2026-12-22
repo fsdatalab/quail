@@ -411,8 +411,8 @@ impl NativeSession {
         query: &str,
         dialect: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let schema = py
-            .detach(|| self.session.schema(query, dialect.as_deref(), &[]))
+        let (_, schema) = py
+            .detach(|| self.session.describe(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         let schema = schema
             .unwrap_or_else(|| std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty()));
@@ -1270,6 +1270,14 @@ fn region_stages(graph: &str, gpus: usize) -> PyResult<String> {
 }
 
 #[pyfunction]
+fn is_explain(query: &str, dialect: &str) -> PyResult<bool> {
+    let state = quail_datafusion::base_state().map_err(python_error)?;
+    quail::explain_statement(state, query, Some(dialect))
+        .map(|options| options.is_some())
+        .map_err(python_error)
+}
+
+#[pyfunction]
 fn table_name(sql: &str) -> TableName {
     let name = datafusion::common::TableReference::from(sql);
     let part = |part: Option<&str>| part.map(str::to_string);
@@ -1303,6 +1311,7 @@ pub fn _quail_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(image_size, module)?)?;
     module.add_function(wrap_pyfunction!(serve, module)?)?;
     module.add_function(wrap_pyfunction!(table_name, module)?)?;
+    module.add_function(wrap_pyfunction!(is_explain, module)?)?;
     module.add_function(wrap_pyfunction!(parse_expression, module)?)?;
     module.add_function(wrap_pyfunction!(model_answers, module)?)?;
     module.add_function(wrap_pyfunction!(first_documents, module)?)?;

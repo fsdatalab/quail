@@ -3,10 +3,61 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use datafusion::catalog::{
-    CatalogProvider, CatalogProviderList, MemorySchemaProvider, SchemaProvider, TableProvider,
+    CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
+    MemorySchemaProvider, SchemaProvider, TableProvider,
 };
-use datafusion::common::{ResolvedTableReference, Result};
-use datafusion::logical_expr::TableType;
+use datafusion::common::{ResolvedTableReference, Result, internal_datafusion_err};
+use datafusion::execution::SessionState;
+use datafusion::logical_expr::{DdlStatement, LogicalPlan, TableType};
+use datafusion::prelude::{DataFrame, SessionContext};
+
+pub(crate) async fn execute(
+    state: SessionState,
+    ddl: DdlStatement,
+    temporary: Option<TemporaryTables>,
+    replacing: &tokio::sync::RwLock<()>,
+) -> Result<DataFrame> {
+    let name = match &ddl {
+        DdlStatement::CreateMemoryTable(table) if table.or_replace && !table.if_not_exists => {
+            table.name.clone()
+        }
+        DdlStatement::CreateView(view) if view.or_replace => view.name.clone(),
+        _ => {
+            return SessionContext::new_with_state(state)
+                .execute_logical_plan(LogicalPlan::Ddl(ddl))
+                .await;
+        }
+    };
+    let defaults = &state.config_options().catalog;
+    let resolved = name
+        .clone()
+        .resolve(&defaults.default_catalog, &defaults.default_schema);
+    let target = state.schema_for_ref(name.clone())?;
+    let staging = SessionContext::new_with_state(state);
+    staging.register_catalog_list(Arc::new(MemoryCatalogProviderList::new()));
+    let catalog = Arc::new(MemoryCatalogProvider::new());
+    catalog.register_schema(&resolved.schema, Arc::new(MemorySchemaProvider::new()))?;
+    staging.register_catalog(resolved.catalog.to_string(), catalog);
+    let result = staging.execute_logical_plan(LogicalPlan::Ddl(ddl)).await?;
+    let table = staging
+        .deregister_table(name)?
+        .ok_or_else(|| internal_datafusion_err!("missing replacement for {resolved}"))?;
+    let _replacing = replacing.write().await;
+    if let Some(temporary) = temporary
+        && temporary.table(&resolved).await?.is_some()
+    {
+        temporary.replace(&resolved, table)?;
+    } else {
+        let previous = target.deregister_table(&resolved.table)?;
+        if let Err(error) = target.register_table(resolved.table.to_string(), table) {
+            if let Some(previous) = previous {
+                target.register_table(resolved.table.to_string(), previous)?;
+            }
+            return Err(error);
+        }
+    }
+    Ok(result)
+}
 
 type Schemas = HashMap<(Arc<str>, Arc<str>), Arc<MemorySchemaProvider>>;
 

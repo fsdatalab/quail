@@ -325,42 +325,8 @@ impl WorkerEnd {
     }
 }
 
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new() -> Result<Self> {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let memory = Path::new("/dev/shm");
-        let parent = if memory.is_dir() {
-            memory.to_path_buf()
-        } else {
-            std::env::temp_dir()
-        };
-        let name = format!(
-            "quail-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = parent.join(name);
-        if let Err(error) = std::fs::create_dir(&path) {
-            if error.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(error.into());
-            }
-            std::fs::remove_dir_all(&path)?;
-            std::fs::create_dir(&path)?;
-        }
-        Ok(Directory(path))
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 pub struct Workers {
-    directory: Directory,
+    directory: tempfile::TempDir,
     listeners: Vec<UnixListener>,
     paths: Vec<PathBuf>,
     processes: Arc<Mutex<Vec<Child>>>,
@@ -373,9 +339,17 @@ pub struct Workers {
 
 impl Workers {
     pub fn bind(gpus: usize) -> Result<Self> {
-        let directory = Directory::new()?;
+        let memory = Path::new("/dev/shm");
+        let parent = if memory.is_dir() {
+            memory.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let directory = tempfile::Builder::new()
+            .prefix("quail-")
+            .tempdir_in(parent)?;
         let paths: Vec<PathBuf> = (0..gpus)
-            .map(|gpu| directory.0.join(format!("gpu{gpu}.sock")))
+            .map(|gpu| directory.path().join(format!("gpu{gpu}.sock")))
             .collect();
         let listeners = paths
             .iter()
@@ -530,7 +504,10 @@ impl Workers {
         let mut shared = Vec::with_capacity(tables.len());
         let mut ran = Ok(());
         for (index, (name, table)) in tables.iter().enumerate() {
-            let path = (self.directory.0).join(format!("region{}.{index}", self.num_regions));
+            let path = self
+                .directory
+                .path()
+                .join(format!("region{}.{index}", self.num_regions));
             ran = write_table(&path, table);
             shared.push((name.clone(), path.to_string_lossy().into_owned()));
             if ran.is_err() {

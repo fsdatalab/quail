@@ -6,8 +6,6 @@ use datafusion::common::{Result, ScalarValue, plan_err};
 use quail::Session;
 use tonic::Status;
 
-use crate::queue::Queue;
-
 pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
 
 #[derive(Clone)]
@@ -49,7 +47,7 @@ pub(crate) fn plain_schema(schema: &Schema, nullable: bool) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
-fn plain_batch(schema: &SchemaRef, batch: RecordBatch) -> Result<RecordBatch> {
+pub(crate) fn plain_batch(schema: &SchemaRef, batch: RecordBatch) -> Result<RecordBatch> {
     if batch.schema_ref() == schema {
         return Ok(batch);
     }
@@ -84,9 +82,12 @@ impl Statement {
         session: &Arc<Session>,
         query: &str,
         dialect: &str,
-    ) -> Result<(Self, Schema)> {
+    ) -> Result<(Self, Schema, SchemaRef)> {
         let sql = session.number_parameters(query, Some(dialect))?;
-        let kinds = session.parameter_types(&sql, Some(dialect))?;
+        let (kinds, rows) = session.describe(&sql, Some(dialect), &[])?;
+        let rows = rows
+            .map(|schema| plain_schema(&schema, false))
+            .unwrap_or_else(|| Arc::new(Schema::empty()));
         let parameters: Vec<Field> = (kinds.into_iter().enumerate())
             .map(|(index, kind)| {
                 let kind = kind.map_or(DataType::Utf8, |kind| plain(&kind));
@@ -94,7 +95,7 @@ impl Statement {
             })
             .collect();
         let statement = Self::new(session, sql, dialect.to_string());
-        Ok((statement, Schema::new(parameters)))
+        Ok((statement, Schema::new(parameters), rows))
     }
 
     pub(crate) fn bound(mut self, parameters: Option<(SchemaRef, Vec<RecordBatch>)>) -> Self {
@@ -129,32 +130,25 @@ impl Statement {
     }
 
     pub(crate) fn schema(&self, session: &Session) -> Result<Option<SchemaRef>> {
-        let schema = session.schema(&self.sql, self.dialect.as_deref(), &self.first_values()?)?;
+        let dialect = self.dialect.as_deref();
+        let sql = session.number_parameters(&self.sql, dialect)?;
+        let (kinds, schema) = session.describe(&sql, dialect, &self.first_values()?)?;
+        if self.parameters.is_none() && !kinds.is_empty() {
+            return plan_err!(
+                "the statement takes {} parameters, and none is bound",
+                kinds.len()
+            );
+        }
         Ok(schema.map(|schema| self.sent_schema(&schema)))
     }
 
-    pub(crate) fn check_bound(&self, session: &Session) -> Result<()> {
-        if self.parameters.is_some() || !self.sql.contains(['?', '$']) {
-            return Ok(());
-        }
-        let sql = session.number_parameters(&self.sql, self.dialect.as_deref())?;
-        let wanted = session
-            .parameter_types(&sql, self.dialect.as_deref())?
-            .len();
-        if wanted > 0 {
-            return plan_err!("the statement takes {wanted} parameters, and none is bound");
-        }
-        Ok(())
-    }
-
-    pub(crate) fn submitted(self, queue: &Queue, timeout_s: Option<f64>) -> Result<String, Status> {
+    pub(crate) fn into_submission(self) -> Result<(Arc<Session>, String, Option<String>), Status> {
         if self.parameters.is_some() {
             return Err(Status::invalid_argument(
                 "the server saves a submitted query without parameters",
             ));
         }
-        let submitted = queue.submit(self.session()?, &self.sql, self.dialect, timeout_s);
-        submitted.map_err(Status::invalid_argument)
+        Ok((self.session()?, self.sql, self.dialect))
     }
 
     pub(crate) fn attaches(&self, session: &Session) -> bool {
@@ -188,8 +182,7 @@ impl Statement {
         Ok((schema, Box::new(rows)))
     }
 
-    pub(crate) fn count(&self, session: &Session) -> Result<i64> {
-        let counts = self.schema(session)?.is_none();
+    pub(crate) fn count(&self, session: &Session, counts: bool) -> Result<i64> {
         let mut count = 0;
         for values in self.values() {
             let (_, batches) =
