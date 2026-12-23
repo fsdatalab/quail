@@ -7,10 +7,10 @@ description = "Quail Server: Quail's session over Arrow Flight"
 publish = false
 
 [dependencies]
-arrow = { version = "59.3.2", default-features = false, features = ["ffi", "ipc"] }
+arrow = { version = "60.2.0", default-features = false, features = ["ffi", "ipc"] }
 # flight-sql: the messages of a Flight SQL statement, which an ADBC client sends
-arrow-flight = { version = "59.3.2", features = ["flight-sql"] }
-datafusion = { version = "55.2.0", default-features = false, features = ["sql", "nested_expressions"] }
+arrow-flight = { version = "60.2.0", features = ["flight-sql"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions"] }
 # decodes the user and password of basic authentication
 base64 = "0.22"
 futures = "0.3"

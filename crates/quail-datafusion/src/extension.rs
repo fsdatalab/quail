@@ -10,7 +10,6 @@ use datafusion::physical_planner::ExtensionPlanner;
 
 use crate::functions::{QuailFunction, quail_functions};
 use crate::region::exec::{ModelRegionPlanner, QuailQueryPlanner, RegionRunner};
-use crate::region::filter_guard::{BEFORE_RULE, GuardRegionFilters};
 use crate::region::probe_side::{AFTER_RULE, ProbeModelRegions};
 use crate::region::stream_filters::StreamRegionRows;
 use crate::rules::{logical_rules, with_quail_rules};
@@ -85,13 +84,6 @@ impl QuailExtension {
                 .position(|rule| rule.name() == AFTER_RULE)
                 .map_or(0, |position| position + 1);
             physical.insert(position, probe);
-            let guard = Arc::new(GuardRegionFilters);
-            physical.retain(|rule| rule.name() != guard.name());
-            let position = physical
-                .iter()
-                .position(|rule| rule.name() == BEFORE_RULE)
-                .unwrap_or(physical.len());
-            physical.insert(position, guard);
             let stream = Arc::new(StreamRegionRows);
             physical.retain(|rule| rule.name() != stream.name());
             physical.push(stream);

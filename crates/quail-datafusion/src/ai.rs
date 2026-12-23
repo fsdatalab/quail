@@ -4,7 +4,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::Field;
+use datafusion::arrow::datatypes::{Field, Metadata};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, Result, TableReference, internal_err, plan_err};
 use datafusion::logical_expr::expr::ScalarFunction;
@@ -169,8 +169,7 @@ impl AiNode {
         {
             return plan_err!("{} reads {missing}, which its input lacks", self.answer);
         }
-        let added =
-            DFSchema::from_unqualified_fields(self.fields.clone().into(), Default::default())?;
+        let added = DFSchema::from_unqualified_fields(self.fields.clone().into(), Metadata::new())?;
         let mut all = self.input.schema().as_ref().clone();
         all.merge(&added);
         if all.fields().len() != self.input.schema().fields().len() + self.fields.len() {
@@ -187,7 +186,7 @@ impl AiNode {
             Semantics::Rows => {
                 let kept = DFSchema::from_unqualified_fields(
                     self.returned_fields().into(),
-                    Default::default(),
+                    Metadata::new(),
                 )?;
                 let mut schema = self.input.schema().as_ref().clone();
                 schema.merge(&kept);

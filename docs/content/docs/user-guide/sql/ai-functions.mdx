@@ -253,7 +253,7 @@ FROM reviews r;
 | **Alias** | `AI_SAE_FEATURES` |
 | **prompt** | A `PROMPT` over one document column. |
 | **pooling** | `'last'` returns the features of the prompt's last token, at most 100. `'max'` returns each feature's largest strength over all tokens, often thousands of features. |
-| **Model** | `AI.SAE_FEATURES` runs on `qwen3.5-2b-sae-bf16` only, and `qwen3.5-2b-sae-bf16` runs no other AI function. |
+| **Model** | Start with Qwen3.5 9B Base (`qwen3.5-9b-sae-bf16`). [Qwen-Scope models](/docs/user-guide/models#qwen-scope) run only `AI.SAE_FEATURES`. |
 
 ### `HINT(condition, options)`
 

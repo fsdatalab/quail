@@ -239,7 +239,7 @@ impl TableProvider for PythonTable {
     async fn scan(
         &self,
         _state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -385,7 +385,7 @@ pub fn register_files(
 ) -> Result<()> {
     let format: Arc<dyn FileFormat> = match format {
         "parquet" => Arc::new(ParquetFormat::default()),
-        "arrow" => Arc::new(ArrowFormat),
+        "arrow" => Arc::new(ArrowFormat::default()),
         "json" => Arc::new(JsonFormat::default()),
         "csv" => Arc::new(CsvFormat::default()),
         other => return datafusion::common::plan_err!("Quail reads no file format {other:?}"),

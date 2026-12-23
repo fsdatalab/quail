@@ -1,24 +1,10 @@
-"""Quail's layer 11 residual stream and SAE features against transformers.
+"""Compare Quail's last-token residuals and SAE features with Transformers.
 
-Two steps, each in its own container. reference runs Qwen3.5-2B-Base
-through transformers in bf16, hooks the residual stream after layer 11,
-and records, for each document-plus-question prompt, the last token's
-hidden state and its top 100 SAE features. quail loads the 12-layer
-qwen3.5-2b-sae-bf16 spec through Quail's loader, runs the same prompts
-as one-stage chunks, reads the residual rows the pipeline returns, and
-records the same values.
+    uv run --no-sync modal run --detach -m experiments.cells.sae_agreement \
+        --model qwen3.5-9b-sae-bf16 2>&1 | tee /tmp/sae_agreement.log
 
-Prediction: the last-token hidden states agree within bf16 tolerance
-(median relative error under 1 percent, maximum under 3 percent), and
-at least 90 percent of the prompts keep the same top 100 feature set.
-The engines round their GEMMs differently, so boundary features may
-swap; the comparison also reports the mean feature overlap.
-
-    uv run modal run --detach -m experiments.cells.sae_agreement \
-        2>&1 | tee /tmp/sae_agreement.log
-
-Records: /results/ablations/qwen3.5-2b-sae-agreement-{reference,quail}.json
-and the comparison in .../qwen3.5-2b-sae-agreement.json.
+Each model saves its reference and comparison on quail-results under
+ablations/<model>-agreement-{reference,quail}.json.
 """
 
 import json
@@ -40,8 +26,6 @@ VOLUMES = {"/root/.cache/huggingface": hf_cache,
            "/root/.cache/kernels": kernel_cache,
            "/results": results}
 
-MODEL = "qwen3.5-2b-sae-bf16"
-BUDGET = 8192
 QUESTION = "\n\nWhat is this text about?"
 HEAD = "DOCUMENT:\n"
 TOPICS = ("a river", "an engineer", "a market", "a storm", "a violinist",
@@ -58,7 +42,7 @@ def _text(index: int) -> str:
     return (sentence * (words // 14 + 1))[: words * 6]
 
 
-def _prompts(spec, tokenizer):
+def _prompts(tokenizer):
     """Return (document ids, question ids) per prompt, laid out as Quail's."""
     pairs = []
     for index in range(SEQUENCES):
@@ -66,56 +50,53 @@ def _prompts(spec, tokenizer):
                              add_special_tokens=False)["input_ids"]
         tail = tokenizer(QUESTION, add_special_tokens=False)["input_ids"]
         pairs.append((document, tail))
-    del spec
     return pairs
 
 
 @app.function(image=image, gpu="H100!", memory=98304, timeout=3600,
               volumes=VOLUMES)
-def reference() -> dict:
-    """Transformers' layer 11 residual and features for each prompt."""
+def reference(model_name: str) -> dict:
+    """Read the residual and features at the model spec's last layer."""
     import torch
     from huggingface_hub import hf_hub_download
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from quail.specs import MODELS
 
-    spec = MODELS[MODEL]
+    spec = MODELS[model_name]
     tokenizer = AutoTokenizer.from_pretrained(spec.hf_name,
                                               revision=spec.revision or None)
     # device_map would need accelerate, which the image does not carry
     model = AutoModelForCausalLM.from_pretrained(
         spec.hf_name, revision=spec.revision or None,
-        torch_dtype=torch.bfloat16).to("cuda")
+        dtype=torch.bfloat16).to("cuda")
     model.eval()
     sae_path = hf_hub_download(spec.sae.hf_name, spec.sae.file,
                                revision=spec.sae.revision or None)
-    sae = torch.load(sae_path, map_location="cuda", weights_only=True)
+    sae = torch.load(sae_path, map_location="cpu", weights_only=True)
+    weight = sae["W_enc"].float().cuda()
+    bias = sae["b_enc"].float().cuda()
     captured = {}
 
     def hook(_module, _inputs, output):
         hidden = output[0] if isinstance(output, tuple) else output
         captured["residual"] = hidden.detach()
 
-    layers = model.model.layers if hasattr(model, "model") else (
-        model.language_model.model.layers)
-    handle = layers[11].register_forward_hook(hook)
-    record = {"model": MODEL, "hidden": [], "features": []}
-    with torch.no_grad():
-        for document, tail in _prompts(spec, tokenizer):
+    layer = model.model.layers[spec.layers - 1]
+    record = {"model": model_name, "hidden": [], "features": []}
+    with layer.register_forward_hook(hook), torch.no_grad():
+        for document, tail in _prompts(tokenizer):
             ids = torch.tensor([document + tail], device="cuda")
-            model(input_ids=ids)
+            model(input_ids=ids, use_cache=False, logits_to_keep=1)
             last = captured["residual"][0, -1].float()
-            pre = last @ sae["W_enc"].T.float().cuda() + sae["b_enc"].float(
-            ).cuda()
+            pre = last @ weight.T + bias
             values, index = torch.topk(pre.clamp(min=0.0), spec.sae.keep)
             record["hidden"].append(last.cpu().tolist())
             record["features"].append(sorted(
                 int(feature) for feature, value in
                 zip(index.tolist(), values.tolist()) if value > 0))
-    handle.remove()
     results.reload()
-    with open(f"/results/ablations/{MODEL}-agreement-reference.json",
+    with open(f"/results/ablations/{model_name}-agreement-reference.json",
               "w") as out:
         json.dump(record, out)
     results.commit()
@@ -124,8 +105,8 @@ def reference() -> dict:
 
 @app.function(image=image, gpu="H100!", memory=98304, timeout=3600,
               volumes=VOLUMES)
-def quail() -> dict:
-    """Quail's layer 11 residual and features, against the saved reference."""
+def quail(model_name: str) -> dict:
+    """Compare Quail's residual and features with the saved reference."""
     import numpy as np
     import torch
     import torch.nn.functional as functional
@@ -139,29 +120,35 @@ def quail() -> dict:
     from quail.backends.quail.executor.stages import Stage
     from quail.backends.quail.worker import checkpoint_arena_args
     from quail.common import budgets
+    from quail.common.tokens import model_answers
     from quail.specs import H100_SXM, MODELS
 
-    spec = MODELS[MODEL]
+    spec = MODELS[model_name]
     results.reload()
-    with open(f"/results/ablations/{MODEL}-agreement-reference.json") as f:
+    with open(f"/results/ablations/{model_name}-agreement-reference.json") as f:
         reference_record = json.load(f)
     tokenizer = AutoTokenizer.from_pretrained(spec.hf_name,
                                               revision=spec.revision or None)
-    prompts = _prompts(spec, tokenizer)
-    loaded = load_model(spec.hf_name, spec.revision or None,
-                        max_batched_tokens=BUDGET,
-                        text_only=spec.vision_tower, num_layers=spec.layers)
+    prompts = _prompts(tokenizer)
+    budget = min(8192, budgets.chunk_budget(spec, H100_SXM))
+    yes, no, _ = model_answers(
+        spec, lambda text: tokenizer.encode(text, add_special_tokens=False))
+    loaded = load_model(
+        spec.hf_name, spec.revision, answer_token_ids=yes | no,
+        max_batched_tokens=budget, moe_backend=spec.moe_backend,
+        text_only=spec.vision_tower, num_layers=spec.layers)
     model_memory_bytes = torch.cuda.memory_allocated()
-    full_pages, sliding = budgets.arena_pages(spec, H100_SXM, BUDGET)
+    full_pages, sliding = budgets.arena_pages(spec, H100_SXM, budget)
     arena = KVArena(
         num_layers=spec.layers, num_pages=full_pages,
-        page_tokens=budgets.PAGE_TOKENS, num_kv_heads=spec.num_kv_heads,
+        page_tokens=H100_SXM.page_tokens, num_kv_heads=spec.num_kv_heads,
         d_head=spec.d_head, dtype=torch.bfloat16, layer_kv=spec.kv_shapes,
         sliding_layers=spec.sliding_layer_set,
         sliding_window=spec.sliding_window, num_sliding_pages=sliding,
-        **checkpoint_arena_args(spec, H100_SXM, BUDGET, full_pages))
+        **checkpoint_arena_args(spec, H100_SXM, budget, full_pages))
     pipeline = build_pipeline(spec, loaded, arena)
     encoder = SaeEncoder.load(torch, functional, spec)
+    encoder_bytes = (encoder.weight.nbytes + encoder.bias.nbytes)
     hidden = spec.hidden
 
     class Recording(SaeFeaturesReadout):
@@ -185,7 +172,7 @@ def quail() -> dict:
     stage_answers, _, _ = StageExecutor(
         torch, arena, pipeline, [stage],
         [list(document) for document, _ in prompts],
-        BUDGET, anchor_keys=[("sae", index) for index in range(len(prompts))],
+        budget, anchor_keys=[("sae", index) for index in range(len(prompts))],
         attention_mode="unified", default_attention="unified").run()
     keep = encoder.keep
 
@@ -219,8 +206,9 @@ def quail() -> dict:
             len(reference_torch & reference_set)
             / max(len(reference_set), 1))
     record = {
-        "model": MODEL, "prompts": len(prompts),
+        "model": model_name, "prompts": len(prompts),
         "model_memory_bytes": model_memory_bytes,
+        "encoder_bytes": encoder_bytes,
         "hidden_relative_error_median": float(np.median(errors)),
         "hidden_relative_error_max": float(np.max(errors)),
         "top_feature_set_match_share": matches / len(prompts),
@@ -228,15 +216,19 @@ def quail() -> dict:
         "quail_encoder_on_reference_hidden_overlap": float(
             np.mean(torch_against_reference)),
     }
-    with open(f"/results/ablations/{MODEL}-agreement-quail.json", "w") as out:
+    with open(f"/results/ablations/{model_name}-agreement-quail.json", "w") as out:
         json.dump(record, out)
     results.commit()
     return record
 
 
 @app.local_entrypoint()
-def main(reuse_reference: bool = False):
-    if not reuse_reference:
-        print("reference:", reference.remote())
-    record = quail.remote()
-    print(json.dumps(record, indent=2))
+def main(model: str = "qwen3.5-9b-sae-bf16", reuse_reference: bool = False):
+    from quail.specs import MODELS
+
+    if MODELS[model].sae is None:
+        raise ValueError(f"{model} has no SAE")
+    for step in ([quail] if reuse_reference else [reference, quail]):
+        call = step.spawn(model)
+        print(call.object_id, flush=True)
+        print(modal.FunctionCall.from_id(call.object_id).get(), flush=True)

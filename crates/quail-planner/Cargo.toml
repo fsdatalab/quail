@@ -7,9 +7,9 @@ description = "Quail's planner of one model region: its operators, cost model, s
 repository = "https://github.com/fsdatalab/quail"
 
 [dependencies]
-arrow = { version = "59.3.2", default-features = false, features = [] }
-arrow-ipc = "59.3"
-arrow-schema = "59.3"
+arrow = { version = "60.2.0", default-features = false, features = [] }
+arrow-ipc = "60.2"
+arrow-schema = "60.2"
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

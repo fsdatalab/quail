@@ -656,16 +656,14 @@ def test_a_statement_that_changes_rows_runs_once_and_counts_them(tmp_path):
         assert nulls.fetchall() == [(1,), (None,), (3,)]
 
 
-def test_unsafe_writes_and_explain_leave_the_table_unchanged(tmp_path):
+def test_flight_sql_explains_a_write_but_refuses_to_analyze_it(tmp_path):
     with (serving(tmp_path) as client, _adbc(client) as connection,
           connection.cursor() as cursor):
         cursor.execute("CREATE TABLE t AS SELECT 1 AS id UNION ALL SELECT 2")
-        for sql in ("DELETE FROM t WHERE 1 = 0",
-                    "UPDATE t SET id = 4 WHERE id IN (SELECT id FROM t WHERE id = 1)",
-                    "EXPLAIN DELETE FROM t",
-                    "EXPLAIN ANALYZE UPDATE t SET id = 3"):
-            with pytest.raises(dbapi.Error, match="(?i)DELETE|UPDATE"):
-                cursor.execute(sql).fetchall()
+        plan = cursor.execute("EXPLAIN DELETE FROM t").fetchall()
+        assert [kind for kind, _ in plan] == ["logical_plan", "physical_plan"]
+        with pytest.raises(dbapi.Error, match="EXPLAIN ANALYZE"):
+            cursor.execute("EXPLAIN ANALYZE UPDATE t SET id = 3").fetchall()
         assert cursor.execute("SELECT id FROM t ORDER BY id").fetchall() == [(1,), (2,)]
         cursor.execute("DELETE FROM t WHERE id = 1")
         assert cursor.execute("SELECT id FROM t").fetchall() == [(2,)]

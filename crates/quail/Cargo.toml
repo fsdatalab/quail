@@ -16,9 +16,9 @@ async-trait = "0.1"
 futures = "0.3"
 # maps a table another process wrote, to read it over the same pages
 memmap2 = "0.9"
-datafusion = { version = "55.2.0", default-features = false, features = ["sql", "nested_expressions"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions"] }
 # the same features as quail-python, so both build Arrow once
-arrow = { version = "59.3.2", default-features = false, features = ["ffi", "ipc"] }
+arrow = { version = "60.2.0", default-features = false, features = ["ffi", "ipc"] }
 quail-datafusion.workspace = true
 quail-planner.workspace = true
 serde = { version = "1", features = ["derive"] }

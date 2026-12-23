@@ -1,0 +1,27 @@
+base = "qwen3.5-27b-bf16"
+name = "qwen3.5-27b-sae-bf16"
+params = 12_176_261_120
+layers = 32
+checkpoint_layers = 64
+w_mem_bytes = 54_765_570_560
+vision_mem_bytes = 0
+turn_prefix = ""
+turn_suffix = ""
+prompt_format = "raw-v1"
+layer_kinds = [
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+]
+
+[sae]
+hf_name = "Qwen/SAE-Res-Qwen3.5-27B-W80K-L0_100"
+revision = "82852e98c9b33d02194e92dd514b12fafd09ed25"
+file = "layer31.sae.pt"
+num_features = 81_920
+keep = 100

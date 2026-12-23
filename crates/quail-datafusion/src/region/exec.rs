@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,13 +9,12 @@ use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result, exec_err, internal_err};
+use datafusion::common::{DataFusionError, Result, exec_err, internal_err, plan_err};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode, WriteOp};
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
-use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::distribution_requirements::InputDistributionRequirements;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, EvaluationType};
@@ -73,7 +71,6 @@ pub struct ModelRegionExec {
     inputs: Vec<Arc<dyn ExecutionPlan>>,
     fetch: Option<usize>,
     hint: RegionHint,
-    filter_columns: Option<BTreeSet<String>>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -99,7 +96,6 @@ impl ModelRegionExec {
             inputs,
             fetch: None,
             hint: RegionHint::default(),
-            filter_columns: None,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -110,17 +106,6 @@ impl ModelRegionExec {
         let mut exec = Self::new(self.region.clone(), Arc::clone(&self.runner), inputs);
         exec.fetch = self.fetch;
         exec.hint = self.hint.clone();
-        exec.filter_columns = self.filter_columns.clone();
-        exec
-    }
-
-    pub(crate) fn with_filter_columns(
-        &self,
-        columns: BTreeSet<String>,
-        inputs: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> Self {
-        let mut exec = self.with_inputs(inputs);
-        exec.filter_columns = Some(columns);
         exec
     }
 
@@ -223,13 +208,6 @@ impl ExecutionPlan for ModelRegionExec {
             .filter(|test| {
                 test.exists(|expr| Ok(expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()))
                     .unwrap_or(false)
-            })
-            .filter(|test| {
-                self.filter_columns.as_ref().is_some_and(|safe| {
-                    collect_columns(test)
-                        .iter()
-                        .all(|column| safe.contains(column.name()))
-                })
             })
             .collect();
         let propagation = FilterPushdownPropagation::with_parent_pushdown_result(filters);
@@ -447,48 +425,6 @@ impl ExtensionPlanner for ModelRegionPlanner {
     }
 }
 
-fn check_write(plan: &LogicalPlan) -> Result<()> {
-    use datafusion::common::plan_err;
-
-    if matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_))
-        && plan.exists(|node| {
-            Ok(matches!(node, LogicalPlan::Dml(write)
-            if !matches!(write.op, WriteOp::Insert(_) | WriteOp::Ctas)))
-        })?
-    {
-        return plan_err!("EXPLAIN cannot safely plan a DELETE, UPDATE, TRUNCATE or MERGE");
-    }
-    let LogicalPlan::Dml(write) = plan else {
-        return Ok(());
-    };
-    if !matches!(write.op, WriteOp::Delete | WriteOp::Update) {
-        return Ok(());
-    }
-    let mut input = write.input.as_ref();
-    if let LogicalPlan::Projection(projection) = input {
-        input = &projection.input;
-    }
-    if let LogicalPlan::Filter(filter) = input {
-        for column in filter.predicate.column_refs() {
-            if column
-                .relation
-                .as_ref()
-                .is_some_and(|name| !name.resolved_eq(&write.table_name))
-            {
-                return plan_err!("the WHERE of a DELETE or UPDATE must refer to the target table");
-            }
-        }
-        input = &filter.input;
-    }
-    if !matches!(input, LogicalPlan::TableScan(scan) if scan.table_name.resolved_eq(&write.table_name))
-    {
-        return plan_err!(
-            "Quail cannot safely apply the WHERE of a DELETE or UPDATE without a single target scan"
-        );
-    }
-    Ok(())
-}
-
 #[derive(Debug)]
 pub struct QuailQueryPlanner {
     runner: Arc<dyn RegionRunner>,
@@ -511,7 +447,16 @@ impl QueryPlanner for QuailQueryPlanner {
             ModelRegionPlanner::new(Arc::clone(&self.runner)),
         )]);
         let claimed = crate::claim_model_regions(logical_plan.clone(), session)?;
-        check_write(&claimed)?;
+        if matches!(claimed, LogicalPlan::Analyze(_))
+            && claimed.exists(|node| {
+                Ok(matches!(node, LogicalPlan::Dml(write)
+                    if !matches!(write.op, WriteOp::Insert(_) | WriteOp::Ctas)))
+            })?
+        {
+            return plan_err!(
+                "EXPLAIN ANALYZE would execute the DELETE, UPDATE, TRUNCATE or MERGE"
+            );
+        }
         planner.create_physical_plan(&claimed, session).await
     }
 }

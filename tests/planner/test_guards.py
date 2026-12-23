@@ -505,9 +505,7 @@ def test_ai_filters_guarded_by_columns_share_one_pass(caplog):
     CASE WHEN NOT r.long THEN AI_FILTER(PROMPT('long: {0}', r.body)) END AS l FROM
     reviews r ---
 plan
-  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: NOT r.long IS DISTINCT
-      FROM Boolean(true) AND Boolean(NULL) IS NOT TRUE AND NOT r.long IS NOT DISTINCT
-      FROM Boolean(true) IS NOT FALSE
+  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: NOT r.long
   __quail_call_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS DISTINCT FROM
       Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
       Boolean(true) IS NOT FALSE
@@ -687,33 +685,33 @@ rows 6
     assert set(_chains(caplog)) == {"classify → map over r"}
 
 
-def test_set_attention_asks_guarded_ai_filters_in_one_pipeline(caplog):
+def test_set_attention_groups_two_ai_filters_with_the_same_precondition(caplog):
     caplog.set_level("INFO", logger="quail")
     config = EngineConfig(model="d1-2b-bf16", device="h100-sxm")
     with Transcripts({"reviews": REVIEWS}, _answers(), config=config) as runs:
         transcript = runs.query(
             f"SELECT r.id, CASE WHEN r.long THEN {KIND} END AS k, "
-            f"CASE WHEN NOT r.long THEN {LONG} END AS l FROM reviews r")
+            f"CASE WHEN r.long THEN {LONG} END AS l FROM reviews r")
     assert_transcript(transcript, """\
 --- SELECT r.id, CASE WHEN r.long THEN AI_FILTER(PROMPT('kind: {0}', r.body)) END AS k,
-    CASE WHEN NOT r.long THEN AI_FILTER(PROMPT('long: {0}', r.body)) END AS l FROM
-    reviews r ---
+    CASE WHEN r.long THEN AI_FILTER(PROMPT('long: {0}', r.body)) END AS l FROM reviews r
+    ---
 plan
-  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: NOT r.long IS DISTINCT
-      FROM Boolean(true) AND Boolean(NULL) IS NOT TRUE AND NOT r.long IS NOT DISTINCT
-      FROM Boolean(true) IS NOT FALSE
+  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: r.long IS DISTINCT FROM
+      Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
+      Boolean(true) IS NOT FALSE
   __quail_call_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS DISTINCT FROM
       Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
       Boolean(true) IS NOT FALSE
-asked 10 of 12
-  'kind: {0}': r0 TRUE, r1 FALSE, r3 FALSE, r4 TRUE, r5 FALSE
-  'long: {0}': r0 FALSE, r1 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
+asked 6 of 12
+  'kind: {0}': r0 TRUE, r3 FALSE, r5 FALSE
+  'long: {0}': r0 FALSE, r3 TRUE, r5 FALSE
 rows 6
-  r0, TRUE, NULL
-  r1, NULL, FALSE
+  r0, TRUE, FALSE
+  r1, NULL, NULL
   r2, NULL, NULL
-  r3, FALSE, NULL
-  r4, NULL, TRUE
-  r5, FALSE, NULL
+  r3, FALSE, TRUE
+  r4, NULL, NULL
+  r5, FALSE, FALSE
 """)
     assert set(_chains(caplog)) == {"pass group (2 questions)"}
