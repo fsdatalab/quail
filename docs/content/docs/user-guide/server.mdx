@@ -2,172 +2,29 @@
 title: Quail Server
 ---
 
-Quail Server runs your queries on a remote GPU. To connect to a server, pass
-its address as `endpoint` when you create a session:
-
-```python
-session = quail.Session(config=config, endpoint="grpc://my-gpu-machine:50051")
-```
-
-The rest of your code stays the same. The server keeps the model loaded in
-memory between queries, so only the first query has a cold start.
+You can use Quail Server to run SQL queries on a remote GPU.
+You write the same SQL as you would locally and pass the server's address
+to `quail.Session`. You can also connect with [ADBC](#connect-with-adbc).
 
 ## Start the server
 
-To start the server, run the following on a machine with a
-[supported GPU](/docs/user-guide/models):
+On a machine with a [supported GPU](/docs/user-guide/models), install Quail
+and start the server.
 
 ```bash
 uv pip install quail-engine
 quail-server --model qwen3-4b-fp8 --device h100-sxm
 ```
 
-By default, the server listens on `127.0.0.1:50051` and only accepts local
-connections. To accept remote connections, set up
-[authentication and TLS](#authentication-and-tls), then pass
-`--listen 0.0.0.0:50051`.
+By default, Quail Server listens on `127.0.0.1:50051`. If you're running
+the client on the same machine, use `grpc://127.0.0.1:50051` as your endpoint.
+For connections from another machine, enable authentication and TLS.
 
-## Query a table
+### Authentication and TLS
 
-To query a table, register it with `session.register`. The session uploads
-the table to the server:
-
-```python
-import pyarrow as pa
-import quail
-
-reviews = pa.table({
-    "id": ["r1", "r2"],
-    "body": ["The ending was excellent.", "I liked the soundtrack."],
-})
-config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
-
-with quail.Session(config=config, endpoint="grpc://my-gpu-machine:50051") as session:
-    session.register("reviews", reviews, id_col="id")
-    query = session.sql("""
-        SELECT r.id
-        FROM reviews r
-        WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
-    """)
-    rows = query.collect()
-```
-
-`collect()` blocks until the query finishes. If the client disconnects, the
-server cancels the query.
-
-Registered tables are session-scoped: other sessions cannot query them. The
-server deletes the tables when the session closes, or after 24 hours of
-inactivity.
-
-### Run a query in the background
-
-To run a query in the background, use `submit()`. It immediately returns a run
-with an ID:
-
-```python
-    run = query.submit()
-    print(run.id)
-```
-
-You can disconnect after submission, and the query continues to run. To
-retrieve the result later, look up the run by ID:
-
-```python
-with quail.Session(config=config, endpoint="grpc://my-gpu-machine:50051") as session:
-    run = session.get_run(run_id)
-    rows = run.collect()
-```
-
-## Query a database
-
-To query an existing database, e.g., PostgreSQL, attach it with
-`session.attach`. The server reads directly from the database, so there is
-nothing to upload:
-
-```python
-import quail
-
-config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
-shop = quail.ADBC(driver="postgresql", uri="postgresql://db.example.com:5432/shop")
-
-with quail.Session(config=config, endpoint="grpc://my-gpu-machine:50051") as session:
-    session.attach("shop", shop)
-    query = session.sql("""
-        SELECT r.id
-        FROM shop.reviews r
-        WHERE r.rating <= 2
-          AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
-    """)
-    rows = query.collect()
-```
-
-The server opens the database connection, so install the database driver on
-the server and use a `uri` that the server can reach. For drivers and
-credentials, see [Attaching external databases](/docs/user-guide/databases).
-
-Attached databases are shared across all sessions on the server.
-
-### Run a database query in the background
-
-`submit()` and `get_run()` work the same way with an attached database:
-
-```python
-    run = query.submit()
-    print(run.id)
-```
-
-```python
-with quail.Session(config=config, endpoint="grpc://my-gpu-machine:50051") as session:
-    run = session.get_run(run_id)
-    rows = run.collect()
-```
-
-## Monitor a query
-
-To check the status of a query, call `run.status()`:
-
-```python
-with quail.Session(config=config, endpoint="grpc://my-gpu-machine:50051") as session:
-    run = session.get_run(run_id)
-    print(run.status().state)
-```
-
-| State | Description |
-| --- | --- |
-| `queued` | The query is waiting for another query to finish. |
-| `running` | The query is running. |
-| `succeeded` | The query finished, and the result is available. |
-| `failed` | The query failed. See `run.status().error` for details. |
-| `cancelled` | The query was cancelled. |
-
-If the query failed or was cancelled, `run.collect()` raises
-`quail.QueryFailedError`.
-
-| Method | Description |
-| --- | --- |
-| `query.submit(timeout_s=600)` | Submit a query with a timeout, in seconds. |
-| `run.cancel()` | Cancel the query. |
-| `run.answers()` | Get the model's answers so far. |
-| `run.report()` | Get the query's [metrics](/docs/user-guide/metrics) after the query succeeds. |
-
-## Concurrent queries
-
-The server runs one query at a time and queues the rest.
-
-## Restart the server
-
-Results of submitted queries persist across restarts in the
-`quail-server-data` directory. To use a different directory, pass `--data`.
-
-Registered tables and attached databases do not persist. After a restart,
-create a new session, then register and attach them again. Queries that were
-queued or running fail and must be resubmitted.
-
-## Authentication and TLS
-
-By default, the server does not require authentication or encrypt connections.
-To require a token, set `QUAIL_SERVER_TOKEN`. To enable TLS, pass a
-certificate and a private key:
+Quail Server doesn't require a token or encrypt traffic by default.
+Set `QUAIL_SERVER_TOKEN` to require a token, and pass a certificate and
+private key to enable TLS.
 
 ```bash
 export QUAIL_SERVER_TOKEN="<token>"
@@ -175,66 +32,211 @@ quail-server --model qwen3-4b-fp8 --device h100-sxm --listen 0.0.0.0:50051 \
   --tls-cert server.pem --tls-key server-key.pem
 ```
 
-On the client, set the same `QUAIL_SERVER_TOKEN` and use the `grpc+tls://`
-scheme:
+Set `QUAIL_SERVER_TOKEN` to the same value on the client. Keep the token
+secret. Anyone with the token can run queries and attach databases from
+the server.
 
-```python
-session = quail.Session(config=config, endpoint="grpc+tls://my-gpu-machine:50051")
-```
-
-For a self-signed certificate, copy `server.pem` to the client and set
+The examples below use `grpc+tls://gpu.example.com:50051`. Replace
+`gpu.example.com` with the hostname on your certificate. If you're using
+a self-signed certificate, copy `server.pem` to the client and set
 `QUAIL_SERVER_CA` to its path.
 
-Anyone with the token can attach a database from the server, so keep the token
-secret.
+## Query a table
 
-## Connect with ADBC
-
-Quail Server is an [Arrow Flight](https://arrow.apache.org/docs/format/Flight.html)
-server that implements
-[Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html). If you cannot
-install `quail`, connect with [ADBC](https://arrow.apache.org/adbc/current/index.html)
-instead. Install the
-[ADBC Flight SQL driver](https://arrow.apache.org/adbc/current/driver/flight_sql.html):
-
-```bash
-uv pip install adbc-driver-flightsql pyarrow
-```
-
-### Query a table with ADBC
-
-To query a table, upload it with `adbc_ingest`:
+You can query a local Arrow table on a remote GPU by passing `endpoint`
+to `quail.Session`. Calling `session.register()` uploads the table to the
+server.
 
 ```python
-from adbc_driver_flightsql import dbapi
+import pyarrow as pa
+import quail
 
+endpoint = "grpc+tls://gpu.example.com:50051"
+config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
+reviews = pa.table({
+    "id": ["r1", "r2"],
+    "body": ["The ending was excellent.", "I liked the soundtrack."],
+})
 sql = """
     SELECT r.id
     FROM reviews r
     WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
 """
 
-with dbapi.connect("grpc://my-gpu-machine:50051", autocommit=True) as conn:
+with quail.Session(config=config, endpoint=endpoint) as session:
+    session.register("reviews", reviews, id_col="id")
+    rows = session.sql(sql).collect()
+    print(rows)
+```
+
+`collect()` waits for the query to finish and returns a PyArrow table.
+If you disconnect while the query is running, the server cancels it.
+
+Registered tables are private to your session. When you close the session,
+the server drops the tables once any [background queries](#run-a-query-in-the-background)
+using them finish.
+
+When a new session starts, the server also checks for sessions idle for at
+least 24 hours. It removes them if no queries are using them.
+
+## Query a database
+
+Quail Server can read directly from your database. You'll need to
+[install the driver](/docs/user-guide/databases#configure-a-driver)
+on the server and use a database URI the server can reach.
+
+For example, you can attach a PostgreSQL database as `shop` and query
+its `reviews` table as `shop.reviews`. The example uses `config` and
+`endpoint` from [Query a table](#query-a-table).
+
+```python
+shop = quail.ADBC(driver="postgresql", uri="postgresql://db.example.com:5432/shop")
+refunds_sql = """
+    SELECT r.id
+    FROM shop.reviews r
+    WHERE r.rating <= 2
+      AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
+"""
+
+with quail.Session(config=config, endpoint=endpoint) as session:
+    session.attach("shop", shop)
+    rows = session.sql(refunds_sql).collect()
+```
+
+All sessions on the server share attached databases, so you only need to
+attach `shop` once.
+
+## Run a query in the background
+
+You can use `submit()` to run a query in the background. It returns a run
+immediately. For example, you can submit the [query on `reviews`](#query-a-table)
+and save the run ID.
+
+```python
+with quail.Session(config=config, endpoint=endpoint) as session:
+    session.register("reviews", reviews, id_col="id")
+    run = session.sql(sql).submit()
+    run_id = run.id
+    print(run_id)
+```
+
+The query keeps running after the session closes, even if your Python
+process exits. You can retrieve the result in a new session on the same
+server by passing the saved ID to `session.get_run()`.
+
+```python
+with quail.Session(config=config, endpoint=endpoint) as session:
+    run = session.get_run(run_id)
+    print(run.status().state)
+    rows = run.collect()
+```
+
+If the query is still running, `run.collect()` will wait for it to finish.
+If the query failed or was cancelled, `run.collect()` raises
+`quail.QueryFailedError`.
+
+You can also call `session.sql(refunds_sql).submit()` to query
+[the attached database](#query-a-database). You can skip `session.register()`
+because the server already has access to `shop.reviews`.
+
+### Monitor a query
+
+You can check whether a query is `queued`, `running`, `succeeded`,
+`failed`, or `cancelled` with `run.status().state`. If the query failed,
+`run.status().error` contains the error message.
+
+You can cancel a queued or running query with `run.cancel()`. To limit
+execution time to 10 minutes, call `query.submit(timeout_s=600)`. Time
+spent in the queue doesn't count toward the timeout.
+
+You can inspect the model's answers as they arrive. Call `page = run.answers()`
+to get up to 1,000 answer events, then `run.answers(after=page["next"])`
+to get the next page. Once the query succeeds, `run.report()` returns
+[metrics](/docs/user-guide/metrics) for each model region.
+
+## Concurrent queries
+
+Quail Server runs one query at a time and queues the rest. You can still
+attach a database or get an estimated plan while a query is running.
+
+The server normally keeps the model loaded between queries. Cancelling a
+query while the model is running can stop the GPU workers. The next query
+will reload the model if the workers need to restart.
+
+## Restart the server
+
+Quail Server saves the results of submitted queries in `quail-server-data`
+by default. You can change the directory with `--data`. If you restart the
+server with the same directory, you can still retrieve completed results
+by ID.
+
+You'll need to register tables and attach databases again after a restart.
+The server marks queued and running queries as failed. You can resubmit
+them once their tables are available.
+
+## Connect with ADBC
+
+Quail Server implements [Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html)
+over [Apache Arrow Flight](https://arrow.apache.org/docs/format/Flight.html).
+You can use the [ADBC Flight SQL driver](https://arrow.apache.org/adbc/current/driver/flight_sql.html)
+to run queries without installing Quail on the client.
+
+```bash
+uv pip install adbc-driver-flightsql pyarrow
+```
+
+To connect to the [server you started above](#authentication-and-tls),
+pass the server token as the password. Set `autocommit=True` since
+Quail Server doesn't support transactions.
+
+```python
+import os
+from pathlib import Path
+
+import pyarrow as pa
+from adbc_driver_flightsql import DatabaseOptions, dbapi
+
+endpoint = "grpc+tls://gpu.example.com:50051"
+options = {"username": "quail", "password": os.environ["QUAIL_SERVER_TOKEN"]}
+if ca := os.environ.get("QUAIL_SERVER_CA"):
+    options[DatabaseOptions.TLS_ROOT_CERTS.value] = Path(ca).read_text()
+```
+
+### Query a table with ADBC
+
+You can upload an Arrow table with `adbc_ingest()`. Choose an unused table
+name. All sessions on the server can query the new table.
+
+```python
+reviews = pa.table({
+    "id": ["r1", "r2"],
+    "body": ["The ending was excellent.", "I liked the soundtrack."],
+})
+sql = """
+    SELECT r.id
+    FROM reviews r
+    WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
+"""
+
+with dbapi.connect(endpoint, db_kwargs=options, autocommit=True) as conn:
     with conn.cursor() as cursor:
-        cursor.adbc_ingest("reviews", reviews, mode="replace")
+        cursor.adbc_ingest("reviews", reviews, mode="create")
         cursor.execute(sql)
         rows = cursor.fetch_arrow_table()
 ```
 
-Tables uploaded with `adbc_ingest` are shared across all sessions, as are
-tables created with `CREATE TABLE`.
-
 ### Query a database with ADBC
 
-`session.attach` is part of `quail`, and ADBC has no equivalent method. To
-attach a database with ADBC, run the SQL statement `ATTACH`:
+You can also attach a database by running `ATTACH` in SQL.
+`IF NOT EXISTS` lets you reuse `shop` if another session has already
+attached it.
 
 ```python
-from adbc_driver_flightsql import dbapi
-
-with dbapi.connect("grpc://my-gpu-machine:50051", autocommit=True) as conn:
+with dbapi.connect(endpoint, db_kwargs=options, autocommit=True) as conn:
     with conn.cursor() as cursor:
-        cursor.execute("ATTACH 'postgresql://db.example.com:5432/shop' AS shop")
+        cursor.execute(
+            "ATTACH IF NOT EXISTS 'postgresql://db.example.com:5432/shop' AS shop"
+        )
         cursor.execute("""
             SELECT r.id
             FROM shop.reviews r
@@ -244,28 +246,20 @@ with dbapi.connect("grpc://my-gpu-machine:50051", autocommit=True) as conn:
         rows = cursor.fetch_arrow_table()
 ```
 
-Attached databases are shared across all sessions, so attach each database
-once.
-
 ### Run an ADBC query in the background
 
-To run a query in the background, enable
-[incremental execution](https://arrow.apache.org/adbc/current/driver/flight_sql.html#incremental-execution)
-and call `adbc_execute_partitions` with the same `sql`:
+You can submit the same query against `reviews` by enabling
+[incremental execution](https://arrow.apache.org/adbc/current/driver/flight_sql.html#incremental-execution).
+`adbc_execute_partitions()` returns a single partition you can save and
+pass to `adbc_read_partition()` on another connection.
 
 ```python
-with dbapi.connect("grpc://my-gpu-machine:50051", autocommit=True) as conn:
+with dbapi.connect(endpoint, db_kwargs=options, autocommit=True) as conn:
     with conn.cursor() as cursor:
         cursor.adbc_statement.set_options(**{"adbc.statement.exec.incremental": "true"})
-        partitions, _ = cursor.adbc_execute_partitions(sql)
-        partition = partitions[0]
-```
+        (partition,), _ = cursor.adbc_execute_partitions(sql)
 
-The partition identifies the result. To retrieve the result later, pass the
-partition to `adbc_read_partition`:
-
-```python
-with dbapi.connect("grpc://my-gpu-machine:50051", autocommit=True) as conn:
+with dbapi.connect(endpoint, db_kwargs=options, autocommit=True) as conn:
     with conn.cursor() as cursor:
         cursor.adbc_read_partition(partition)
         rows = cursor.fetch_arrow_table()
@@ -273,20 +267,19 @@ with dbapi.connect("grpc://my-gpu-machine:50051", autocommit=True) as conn:
 
 ### Connection options
 
-Pass options to `dbapi.connect` with `db_kwargs`:
+You can pass additional options to `dbapi.connect()` in `db_kwargs`.
 
 | Option | Description |
 | --- | --- |
 | `username`, `password` | Set `password` to the server's token. `username` can be any value. |
 | `adbc.flight.sql.client_option.tls_root_certs` | The contents of `server.pem`, for a self-signed certificate. |
-| `adbc.flight.sql.client_option.with_max_msg_size` | The maximum message size in bytes. The default is 16 MiB. |
+| `adbc.flight.sql.client_option.with_max_msg_size` | The largest message the driver accepts from the server, in bytes. The default is 16 MiB. |
 | `adbc.flight.sql.rpc.call_header.x-quail-dialect` | The SQL dialect, e.g., `bq` for BigQuery. The default is `snowflake`. |
 | `adbc.flight.sql.rpc.call_header.x-quail-id-column` | The ID column of the tables you upload. |
 
-The driver supports more options, e.g.,
+You can also configure
 [timeouts](https://arrow.apache.org/adbc/current/driver/flight_sql.html#timeouts)
 and [tracing](https://arrow.apache.org/adbc/current/driver/flight_sql.html#opentelemetry-tracing).
-To learn more, see:
 
 - [Flight SQL driver options](https://arrow.apache.org/adbc/current/driver/flight_sql.html)
 - [Flight SQL recipes in Python](https://arrow.apache.org/adbc/current/python/recipe/flight_sql.html)
@@ -303,5 +296,5 @@ To learn more, see:
 | `--backend` | Execution backend. | `quail` |
 | `--listen` | Address used by the gRPC server. | `127.0.0.1:50051` |
 | `--data` | Directory for query records and results. | `quail-server-data` |
-| `--tls-cert`, `--tls-key` | PEM files of the certificate and private key. Enables TLS. | No TLS |
+| `--tls-cert`, `--tls-key` | PEM files of the certificate and private key. Pass both to enable TLS. | No TLS |
 | `--idle-timeout` | Seconds the server waits for a client to read the next rows before it cancels the query. | `300` |
