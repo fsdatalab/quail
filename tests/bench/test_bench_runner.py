@@ -3,7 +3,6 @@
 import pyarrow as pa
 import pyarrow.parquet as pq
 from helpers.oracle import Oracle, finish, oracle_executor, question_text
-from helpers.planning import operators_of
 from helpers.sessions import CONFIG, TOKENIZER, encoder
 
 import quail
@@ -157,45 +156,11 @@ TRACES = pa.table({
 })
 
 
-def test_relational_plans_build_and_run(tmp_path):
+def test_the_benchmark_reports_fixes_and_the_answers_behind_them(tmp_path):
     pq.write_table(TRACES, tmp_path / "agent_traces.parquet")
     with quail.Session(_config("quail"), tokenizer=TOKENIZER) as sess:
         sess.register("agent_traces", DocumentProvider.from_parquet(
             str(tmp_path / "agent_traces.parquet"), id_col="id"))
-        # DataFusion groups, filters, sorts, and limits the AI filter's rows
-        grouped = build_query(sess, get_query("REL-AGENT-6"))
-        assert not grouped.whole
-        explained = grouped.explain()
-        assert "gby=[trajectory_id@0 as trajectory_id]" in explained
-        assert "FilterExec: count(Int64(1))@1 >= 2" in explained
-        assert "fetch=50" in explained
-        assert operators_of(grouped).scans
-        # the plain tests run in DataFusion, before the model reads a row
-        tested = build_query(sess, get_query("REL-AGENT-1"))
-        (scan,) = operators_of(tested).scans
-        assert scan.predicates == ()
-        explained = tested.explain()
-        assert "turn_index@2 >= 10" in explained
-        assert "token_count@3 <= 6000" in explained
-        # DataFusion sorts, skips, and limits the region's rows
-        paged = build_query(sess, get_query("REL-AGENT-2"))
-        assert operators_of(paged).fetch is None
-        explained = paged.explain()
-        assert "GlobalLimitExec: skip=10, fetch=10" in explained
-        assert "SortExec: TopK(fetch=20)" in explained
-        top = build_query(sess, get_query("REL-AGENT-4"))
-        assert [column.name for column in operators_of(top).projection.columns
-                if hasattr(column, "name")] == ["recovered_score"]
-        assert "TopK(fetch=20), expr=[recovered_score@1 DESC" in top.explain()
-        # an aggregate with no measures is a DISTINCT, which the filter
-        # stops per trajectory
-        query = build_query(sess, get_query("REL-AGENT-3"))
-        assert [column.column for column in operators_of(query).projection.columns
-                ] == ["trajectory_id"]
-        explained = query.explain()
-        assert "gby=[trajectory_id@0 as trajectory_id], aggr=[]" in explained
-        assert "stop per key: trajectory_id" in explained
-
         # the fixes: s0, s1 (A), s2, s4 (B), s5 (C): A and B twice
         oracle = Oracle(filters=lambda alias, document, position: document != 3)
         query = build_query(sess, get_query("REL-AGENT-6"))

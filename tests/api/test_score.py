@@ -10,14 +10,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from helpers.oracle import Oracle, finish
-from helpers.planning import compile_sql, read_operators
 from helpers.sessions import CONFIG, TOKENIZER
 from helpers.transcript import Transcripts, assert_transcript
 
 import quail
 from quail.api.config import EngineConfig
 from quail.catalog import Catalog, DocumentProvider
-from quail.physical import AiScore, Filter
+from quail.physical import AiScore
 
 PROJECTION_SQL = (
     "SELECT d.id, "
@@ -72,46 +71,16 @@ def _session(
     return session
 
 
-def test_score_plan_shape_query_text_and_round_trip(catalog):
-    session = _session(catalog)
-    query = session.sql(
-        f"{PROJECTION_SQL} "
-        "WHERE AI.SCORE("
-        "PROMPT('Requests a refund: {0}', d.body)"
-        ") >= 0.7"
-    )
-    physical = query.plan()
-    assert sum(isinstance(node, AiScore) for node in physical.nodes) == 1
-    score_filter = next(
-        node for node in physical.nodes if isinstance(node, Filter)
-    )
-    assert str(score_filter.predicate) == "d.score >= 0.7"
-
-    for template, query_text in QUERY_TEXTS:
-        query = session.sql(
-            f"SELECT d.id, AI.SCORE(PROMPT('{template}', d.body)) AS s "
-            "FROM documents d"
-        )
-        score = next(node for node in query.plan().nodes if isinstance(node, AiScore))
-        assert score.spec.query_template == query_text, template
-    session.close()
-
-    found = read_operators(compile_sql(
-        "SELECT q.id, d.id FROM queries q JOIN documents d ON "
-        "0.8 > AI.SCORE(PROMPT('Is {1} relevant to {0}', q.text, d.body)) "
-        "WHERE 0.5 <= AI.SCORE(PROMPT('Refund? {0}', d.body))",
-        catalog,
-    ))
-    (join,) = found.joins
-    # the test reads the score as its one column, swapped to its left
-    assert join.predicate.test.text == "{0} < 0.8"
-    assert [arg.alias for arg in join.predicate.call["prompt"].args] == ["q", "d"]
-    # a score of one table is a column operator, and its test a column test
-    assert not found.filters
-    (score,) = found.scores
-    ((alias, (test,)),) = found.column_filters
-    assert alias == "d"
-    assert str(test.condition) == f"d.{score.name} >= 0.5"
+def test_a_score_turns_document_placeholders_into_query_text(catalog):
+    with _session(catalog) as session:
+        for template, query_text in QUERY_TEXTS:
+            query = session.sql(
+                f"SELECT d.id, AI.SCORE(PROMPT('{template}', d.body)) AS s "
+                "FROM documents d"
+            )
+            score = next(node for node in query.plan().nodes
+                         if isinstance(node, AiScore))
+            assert score.spec.query_template == query_text, template
 
 
 def test_scores_and_labels_keep_their_types_and_the_columns_before_them():

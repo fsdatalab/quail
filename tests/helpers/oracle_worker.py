@@ -21,13 +21,21 @@ from helpers.sessions import CONFIG, TOKENIZER  # noqa: E402
 from quail.api.engine import Engine, engine_description  # noqa: E402
 
 
+def _record(event):
+    if path := os.environ.get("QUAIL_ORACLE_LOG"):
+        with open(path, "a") as log:
+            print(event, file=log)
+
+
 def _keeps(alias, document, position) -> bool:
     """Keep a document at an even position, after the delay a test set."""
     time.sleep(float(os.environ.get("QUAIL_ORACLE_DELAY", "0")))
+    _record(f"answered {document}")
     return document % 2 == 0
 
 
 if __name__ == "__main__":
+    _record(f"worker {os.getpid()}")
     oracle = Oracle(
         filters=_keeps,
         joins=lambda node, assignment: sum(assignment.values()) % 2 == 0,

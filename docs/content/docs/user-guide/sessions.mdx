@@ -82,7 +82,7 @@ r.id: string
 r.id: [["r1","r2"]]
 ```
 
-`sql()` returns a [`Query`](/docs/user-guide/results#read-the-results).
+`sql()` returns a [`Query`](/docs/user-guide/results#run-the-query).
 `run()` runs the query and returns a `QueryResult`. `result.collect()`
 returns the rows as an Arrow table without running the query again.
 
@@ -160,15 +160,14 @@ measurement.
 
 ## Run on Quail Server
 
-Pass `endpoint` to submit queries to
-[Quail Server](/docs/user-guide/server). Set `endpoint` to the server's
-address when you create the session. For example, use
-`grpc://127.0.0.1:50051` for a server on the same computer.
+You can run queries on [Quail Server](/docs/user-guide/server) by passing
+`endpoint` to `quail.Session`. Use `grpc://127.0.0.1:50051` for the default
+local server or `grpc+tls://gpu.example.com:50051` for a
+[remote server with TLS](/docs/user-guide/server#authentication-and-tls).
 
-`sql()` returns a [`RemoteQuery`](/docs/user-guide/server#submit-a-query),
-which represents a query on Quail Server. The server keeps an accepted
-query running after the client exits. Save the query ID from `submit()`
-to read the query from another client.
+`query.collect()` waits for the result. If you want to disconnect and
+retrieve the result later, you can [run the query in the background](/docs/user-guide/server#run-a-query-in-the-background)
+with `query.submit()`.
 
 ## Use several GPUs
 

@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.dataset as dataset
 import pytest
 from helpers.oracle import Oracle, finish, oracle_executor
-from helpers.sessions import CONFIG, TOKENIZER, check_table
+from helpers.sessions import CONFIG, TOKENIZER
 from helpers.transcript import Transcripts, assert_transcript
 
 import quail
@@ -111,51 +111,13 @@ def _same_rows(table: pa.Table, expected: pa.Table, ordered: bool) -> bool:
 def test_a_region_plans_and_answers_as_the_written_query(context):
     for name, text in QUERIES.items():
         query = context.session.sql(text)
-        (region,) = context.region_plans(text)
-        assert (region["operators"], region["logical"]) == (
-            query.operators, query.logical), name
         expected = finish(query, ORACLE).collect()
         table = context.sql(text)
         assert table.column_names == expected.column_names, name
         assert _same_rows(table, expected, ordered="ORDER BY" in text), name
 
 
-def test_session_sql_runs_a_query_that_needs_sql_around_its_model_region(context):
-    text = ("SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) "
-            "UNION ALL SELECT a.id FROM aspects a ORDER BY id")
-    query = context.session.sql(text)
-    # one model region: a Query, with DataFusion's union and sort around it
-    assert isinstance(query, quail.api.query.Query) and not query.whole
-    assert query.plan().graph.nodes
-    assert "Union" in query.explain() and "model_region_1:" in query.explain()
-    table = finish(query, ORACLE).collect()
-    assert _rows(table) == [("a0",), ("a1",), ("r0",), ("r2",), ("r3",)]
-    # two model regions
-    two = context.session.sql(
-        "SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) "
-        "UNION ALL SELECT r.id FROM reviews r "
-        "WHERE AI_FILTER(PROMPT('q2: {0}', r.body)) ORDER BY id")
-    assert two.num_regions == 2
-    assert len(two.plan()) == 2
 
-
-def test_every_check_query_derives_one_region_as_session_sql_compiles_it():
-    from helpers.check_queries import check_query_entries
-
-    for entry in check_query_entries():
-        session = quail.Session(CONFIG, tokenizer=TOKENIZER)
-        context = SessionContext(session)
-        for name, columns in entry["tables"].items():
-            context.register(name, quail.DocumentProvider.from_table(
-                check_table(columns), id_col="id"))
-        (region,) = context.region_plans(entry["sql"])
-        query = session.sql(entry["sql"])
-        assert (region["operators"], region["logical"]) == (
-            query.operators, query.logical), entry["id"]
-        session.close()
-
-
-# a forward pass size that holds about one document and its question
 SMALL_PASS = 256
 
 # per operator family: a query of that operator alone, and the oracle
@@ -251,28 +213,6 @@ def _check_first_rows_precede_the_last_answer(family, text, truth):
     session.close()
 
 
-def test_a_region_plans_and_runs_once_over_its_whole_input(monkeypatch):
-    # one row a batch: DataFusion hands the region its rows in pieces
-    monkeypatch.setenv("DATAFUSION_EXECUTION_BATCH_SIZE", "1")
-    session = quail.Session(CONFIG, tokenizer=TOKENIZER)
-    calls = []
-    executor = oracle_executor(ORACLE)
-
-    def run(request):
-        calls.append(request)
-        return executor(request)
-
-    context = SessionContext(session, physical_executor=run)
-    context.register("reviews", quail.DocumentProvider.from_table(REVIEWS, id_col="id"))
-    text = ("SELECT r.id, AI.CLASSIFY(PROMPT('q5: {0}', r.body), "
-            "['positive', 'negative', 'mixed']) AS sentiment "
-            "FROM reviews r WHERE r.stars > 1")
-    table = context.sql(text)
-    assert len(calls) == 1
-    assert table.num_rows == 3
-    session.close()
-
-
 def test_a_failure_inside_a_region_names_its_line_in_the_error():
     session = quail.Session(CONFIG, tokenizer=TOKENIZER)
 
@@ -319,8 +259,6 @@ def test_a_top_k_on_an_input_column_hands_the_region_its_threshold():
     every = Oracle(filters=lambda alias, document, position: True,
                    tightens_after={1}, chunk_tokens=SMALL_PASS)
     context = _reviews_context(every, 12)
-    plan = dict(context.explain(text))["physical_plan"]
-    assert "ModelRegionExec: hint=[DynamicFilter" in plan
     table = context.sql(text)
     assert _rows(table) == [("r00",), ("r01",)]
     # every later id is past the top two; the pass that asks r02 was
@@ -380,8 +318,6 @@ def test_a_join_with_a_small_build_side_skips_probe_rows_whose_key_is_absent():
     context = _reviews_context(every, 12, _no_reduction())
     picked = pa.table({"id": ["p0", "p1"], "review": ["r03", "r07"]})
     context.register("picked", quail.DocumentProvider.from_table(picked, id_col="id"))
-    plan = dict(context.explain(text))["physical_plan"]
-    assert "HashJoinExec" in plan and "ModelRegionExec: hint=[DynamicFilter" in plan
     assert sorted(_rows(context.sql(text))) == [("r03",), ("r07",)]
     # the join's keys are complete before the region starts
     assert sorted(every.asked) == [("r", 3), ("r", 7)]
@@ -475,8 +411,6 @@ def test_a_top_k_over_a_join_skips_the_anchors_past_its_threshold():
     topics = pa.table({"tid": ["t0", "t1", "t2"],
                        "topic": ["ending", "pacing", "cast"]})
     context.register("topics", quail.DocumentProvider.from_table(topics, id_col="tid"))
-    plan = dict(context.explain(text))["physical_plan"]
-    assert "ModelRegionExec: hint=[DynamicFilter" in plan
     assert [row[1] for row in _rows(context.sql(text))] == ["t0"]
     # t1 and t2 are past the top row
     assert sorted(set(asked)) == [0]

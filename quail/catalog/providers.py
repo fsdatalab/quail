@@ -52,6 +52,23 @@ class ODBC:
     connection_string: str = field(repr=False)
 
 
+def attach_statement(name: str, database: ADBC | ODBC) -> str:
+    """Return the ``ATTACH`` statement that attaches ``database`` as ``name``."""
+    def quoted(text: str, mark: str = "'") -> str:
+        return mark + text.replace(mark, mark * 2) + mark
+
+    if isinstance(database, ODBC):
+        uri, options = database.connection_string, {"type": "odbc"}
+    else:
+        uri, options = database.uri or "", dict(database.db_kwargs or {})
+        if database.driver is not None:
+            options["type"] = database.driver
+    listed = ", ".join(f"{quoted(option, chr(34))} {quoted(value)}"
+                       for option, value in options.items())
+    return (f"ATTACH {quoted(uri)} AS {quoted(name, chr(34))}"
+            + (f" ({listed})" if listed else ""))
+
+
 def table_name(provider: str) -> str:
     """Return the registered table a scanned provider reads."""
     return provider.split(INPUT_SEPARATOR, 1)[0]

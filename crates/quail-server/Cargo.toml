@@ -8,12 +8,21 @@ publish = false
 
 [dependencies]
 arrow = { version = "60.2.0", default-features = false, features = ["ffi", "ipc"] }
-arrow-flight = "60.2.0"
+# flight-sql: the messages of a Flight SQL statement, which an ADBC client sends
+arrow-flight = { version = "60.2.0", features = ["flight-sql"] }
 datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions"] }
+# decodes the user and password of basic authentication
+base64 = "0.22"
 futures = "0.3"
+getrandom = "0.3"
+# decodes the name of an id column, which a call header carries as ASCII
+percent-encoding = "2"
+# decodes a Flight SQL message
+prost = "0.14"
 quail = { package = "quail-engine", path = "../quail" }
 quail-database = { path = "../quail-database" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
-tonic = "0.14"
+# tls-ring: serves over TLS when the server is given a certificate
+tonic = { version = "0.14", features = ["tls-ring"] }

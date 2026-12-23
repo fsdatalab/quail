@@ -73,7 +73,7 @@ Run every check before you push:
     cargo fmt --check
     cargo clippy --all-targets --locked
     cargo test --locked
-    deslop-please
+    deslop-please --lang rust
 
 - CI runs the checks on every push to `main`. On a pull request, CI
   runs when you add the label `run-ci`; remove and add the label after
@@ -95,7 +95,7 @@ Run every check before you push:
   two.
 - [`deslop-please`](https://github.com/deterministic-machines/deslop-please)
   checks the Rust structure: deep modules, narrow interfaces. Install
-  it with `cargo install deslop-please --version 0.1.3 --locked`. Fix
+  it with `cargo install deslop-please --version 0.3.0 --locked`. Fix
   an error from first principles, never with a mechanical move that
   hides it:
   - `module-cycle` and `tangle`: decide which module belongs at which

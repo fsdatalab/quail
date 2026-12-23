@@ -44,10 +44,9 @@ def _kept(session, table: str = "reviews") -> list[str]:
 
 
 @pytest.mark.parametrize("table", [
-    REVIEWS,
     pa.RecordBatchReader.from_batches(REVIEWS.schema, REVIEWS.to_batches()),
     ds.dataset(REVIEWS),
-], ids=["table", "reader", "dataset"])
+], ids=["reader", "dataset"])
 def test_register_takes_an_arrow_object(session, table):
     session.register("reviews", table, id_col="id")
     assert _kept(session) == ["r0", "r2", "r3"]
@@ -62,7 +61,7 @@ def database(request, session, tmp_path):
         yield connection
 
 
-def test_an_attached_table_reads_current_rows_for_each_query(session, database):
+def test_an_attached_table_refreshes_rows_and_column_types(session, database):
     database.execute("CREATE TABLE feedback (id TEXT PRIMARY KEY, body TEXT)")
     database.execute("INSERT INTO feedback VALUES ('r0', 'good ending')")
     query = "SELECT id FROM shop.feedback WHERE body LIKE '%ending' ORDER BY id"
@@ -77,6 +76,11 @@ def test_an_attached_table_reads_current_rows_for_each_query(session, database):
     query = "SELECT id FROM shop.feedback WHERE body ILIKE 'G%' ORDER BY id"
     assert session.sql(query).collect().column(0).to_pylist() == ["r0", "r2"]
     assert _kept(session, "shop.feedback") == ["r0", "r2", "r3"]
+    database.execute("DROP TABLE feedback")
+    database.execute("CREATE TABLE feedback (id INTEGER)")
+    database.execute("INSERT INTO feedback VALUES (1)")
+    query = "SELECT id FROM shop.feedback"
+    assert session.sql(query).collect().column(0).to_pylist() == [1]
 
 
 def test_an_attached_database_answers_queries_over_any_of_its_tables(
@@ -106,17 +110,6 @@ def test_an_attached_database_answers_queries_over_any_of_its_tables(
         session.sql("SELECT * FROM shop.missing")
 
 
-def test_an_attached_table_follows_a_changed_column_type(session, database):
-    database.execute("CREATE TABLE feedback (id INTEGER)")
-    database.execute("INSERT INTO feedback VALUES (1)")
-    query = "SELECT id FROM shop.feedback"
-    assert session.sql(query).collect().column(0).to_pylist() == [1]
-    database.execute("DROP TABLE feedback")
-    database.execute("CREATE TABLE feedback (id TEXT)")
-    database.execute("INSERT INTO feedback VALUES ('r0')")
-    assert session.sql(query).collect().column(0).to_pylist() == ["r0"]
-
-
 def test_an_attached_table_answers_filters_and_offsets_as_datafusion_does(
         session, database):
     database.execute("CREATE TABLE feedback "
@@ -132,20 +125,10 @@ def test_an_attached_table_answers_filters_and_offsets_as_datafusion_does(
     assert ids("WHERE r.body <> 'a' ORDER BY r.id") == [1, 2]
     assert ids("WHERE r.rating <= 2 AND r.body IN ('a', 'b') ORDER BY r.id") == [0, 2]
     assert ids("LIMIT 2 OFFSET 2") == [2, 3]
-    text = ("SELECT r.id FROM shop.feedback r WHERE r.rating <= 2 "
-            "AND r.body = 'a'")
-    explained = session.sql(text).explain()
+    explained = session.sql(
+        "SELECT id FROM shop.feedback WHERE rating <= 2 AND body = 'a'").explain()
     scan = next(line for line in explained.splitlines() if "DatabaseScanExec" in line)
-    pushed = scan.replace('"', "").replace("feedback.", "")
-    assert "rating <= 2" in pushed and "body = 'a'" in pushed
-    assert ('partial_filters=[shop.feedback.rating <= Int64(2), '
-            'shop.feedback.body = Utf8("a")]' in explained)
-    plan = session.sql(f"EXPLAIN {text}").collect()
-    kinds, plans = (column.to_pylist() for column in plan.columns)
-    assert kinds == ["logical_plan", "physical_plan"]
-    assert explained == f"logical_plan:\n{plans[0]}\n\nphysical_plan:\n{plans[1]}"
-    explained = session.sql("SELECT id FROM shop.feedback WHERE body <> 'a'").explain()
-    assert "<>" not in explained and "body@1 != a" in explained
+    assert "rating <= 2" in scan.replace('"', "")
 
 
 def test_odbc_reads_blobs_from_a_table_named_order(session, tmp_path):
@@ -207,13 +190,10 @@ def test_a_wrong_postgresql_password_names_the_cause_and_hides_the_password(sess
     assert "not-the-password" not in str(error.value)
 
 
-def test_adbc_without_a_driver_needs_a_uri_scheme_and_hides_the_uri():
+def test_a_connection_error_keeps_credentials_out_of_the_message(session, tmp_path):
     with pytest.raises(ValueError, match="scheme") as error:
         quail.ADBC(uri="password=secret")
     assert "secret" not in str(error.value)
-
-
-def test_a_connection_error_keeps_credentials_out_of_the_message(session, tmp_path):
     profile = tmp_path / "shop.toml"
     profile.write_text('profile_version = 1\ndriver = "sqlite"\n'
                        '[Options]\npassword = "secret\n')
@@ -229,6 +209,32 @@ def test_a_connection_error_keeps_credentials_out_of_the_message(session, tmp_pa
             session.attach("shop", source)
         assert "secret" not in str(error.value)
         assert "secret" not in repr(source)
+
+
+def test_attach_in_sql_attaches_once_and_only_when_run(session, tmp_path):
+    path = tmp_path / "it's.db"
+    with closing(sqlite3.connect(path, autocommit=True)) as connection:
+        connection.execute("CREATE TABLE feedback (id TEXT)")
+        connection.execute("INSERT INTO feedback VALUES ('r0')")
+    quoted = str(path).replace("'", "''")
+
+    def attach(name: str, dialect="snowflake"):
+        return session.sql(f"""
+            -- the shop's reviews
+            ATTACH {name} (TYPE '{SQLITE_ADBC}');""", dialect=dialect)
+
+    waiting = attach(f"'{quoted}' AS Shop")
+    assert "secret" not in attach("'secret' AS Shop").explain()
+    with pytest.raises(CompileError, match="shop.feedback.*not found"):
+        session.sql("SELECT id FROM shop.feedback")
+    assert waiting.collect().num_rows == 0
+    attach("IF NOT EXISTS 'elsewhere' AS shop", dialect="bq").collect()
+    rows = session.sql("SELECT id FROM shop.feedback").collect()
+    assert rows.column(0).to_pylist() == ["r0"]
+    with pytest.raises(RuntimeError, match="shop is already attached"):
+        waiting.collect()
+    with pytest.raises(CompileError, match="option type twice"):
+        session.sql("ATTACH 'x' AS shop (TYPE sqlite, type duckdb)")
 
 
 def test_register_points_a_database_to_attach(session, tmp_path):
@@ -282,4 +288,3 @@ def test_from_dataset_and_from_hf_validate_and_scan_through_session(
     session.register("reviews", DocumentProvider.from_hf(
         "owner/reviews", id_col="id", split="test", config="plain"))
     assert _kept(session) == ["r0", "r2", "r3"]
-

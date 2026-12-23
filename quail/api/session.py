@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-import json
 import os
-from dataclasses import asdict
 
 import _quail_native
 
-from quail.api.compile import SQLDialect
+from quail.api.compile import SQLDialect, compile_message
 from quail.api.config import EngineConfig, resolve_model
 from quail.api.context import as_provider, register_provider
 from quail.api.query import QueryLike
 from quail.builtins import built_in_registry
-from quail.catalog import ADBC, ODBC, ArrowDatasetProvider, Catalog
+from quail.catalog import (
+    ADBC,
+    ODBC,
+    ArrowDatasetProvider,
+    Catalog,
+    attach_statement,
+)
 from quail.common.expressions import CompileError
 from quail.common.tokens import Tokenizer
 from quail.extensions import ExtensionRegistry
@@ -84,9 +88,9 @@ class Session:
     def close(self):
         """Release the local tables and their database connections.
 
-        Closing a remote session closes its connection only; the
-        server keeps its tables, its attached databases, and every
-        submitted query.
+        Closing a remote session drops the tables it registered. The
+        server keeps the attached databases and every submitted query,
+        and a submitted query still reads the session's tables.
         """
         if self._remote is not None:
             self._remote.close()
@@ -112,7 +116,8 @@ class Session:
                 is not a ``TableProvider``; Quail numbers the rows
                 without one.
 
-        A remote session uploads the table's rows to the server.
+        A remote session uploads the table's rows to the server, where
+        only the session's queries read them.
         """
         if isinstance(table, ADBC | ODBC):
             raise TypeError(
@@ -147,10 +152,7 @@ class Session:
             name: The database's name in SQL.
             database: A ``quail.ADBC`` or ``quail.ODBC``.
         """
-        if self._remote is not None:
-            self._remote.attach(name, database)
-        else:
-            self.datafusion.attach_database(name, json.dumps(asdict(database)))
+        self.sql(attach_statement(name, database)).collect()
 
     def register_parquet(self, name: str, path: str, id_col: str = "") -> None:
         """Register the Parquet file or folder at ``path``.
@@ -196,6 +198,7 @@ class Session:
             endpoint.
 
         Raises:
+            CompileError: The SQL does not plan, here or on the server.
             ValueError: ``order`` is given on a remote session; the
                 server chooses each query's order.
         """
@@ -204,7 +207,12 @@ class Session:
 
             if order is not None:
                 raise ValueError("a remote session does not take order")
-            return RemoteQuery(self, text, dialect=SQLDialect(dialect).value)
+            query = RemoteQuery(self, text, dialect=SQLDialect(dialect).value)
+            try:
+                _ = query.schema
+            except CompileError as error:
+                raise CompileError(compile_message(error, text)) from None
+            return query
         from quail.api.query import Query
 
         query = Query(self, text, SQLDialect(dialect).value, order=order)

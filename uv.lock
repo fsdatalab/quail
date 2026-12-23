@@ -15,6 +15,23 @@ overrides = [
 ]
 
 [[package]]
+name = "adbc-driver-flightsql"
+version = "1.13.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "adbc-driver-manager" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e2/9c/a2dfca043e473cb95d4db32d6f37ee4c1c65bf22c84fb77526c4b698a47a/adbc_driver_flightsql-1.13.0.tar.gz", hash = "sha256:b067abf364e5253c033ce86dd1f8319eb4780d266eddc9b366cb1a1149daf9c1", size = 21808, upload-time = "2026-10-26T06:33:34.782Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2b/2c/8de9331757d5bb8c5bdaf8cb3221d4adf34c2f56d593dcaeb399c012d972/adbc_driver_flightsql-1.13.0-py3-none-macosx_10_15_x86_64.whl", hash = "sha256:e73d8e456805b8fae8274e84772864d06481b41a9969c5ea2aed74893f31fc8d", size = 8326058, upload-time = "2026-10-26T06:31:19.469Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/3d/217cec4923d82310dde0dfc3b9cb853a1178503b5ac690190ac8450f5236/adbc_driver_flightsql-1.13.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:0a6e7edee439e35490d2ec49dea7463635a9985e0dba6b61fd78f42cda776fa1", size = 7715852, upload-time = "2026-10-26T06:31:25.073Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/af/5d0ec5ebf52478728e775be4e36ccf3c605cce719b2478facad4e92663d0/adbc_driver_flightsql-1.13.0-py3-none-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:1199552b5cfe3349554a972c372fcaa2ecfdfac27b942c8ddf8c3bf798690c31", size = 15275335, upload-time = "2026-10-26T06:31:31.03Z" },
+    { url = "https://files.pythonhosted.org/packages/13/2e/89d9c4fa900bd7f8d1ab0443e24fad1e301820f4219ed7eb5277fa202181/adbc_driver_flightsql-1.13.0-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:38886f49e3504c0b226796bcae914cf32293b79104c273459510c36592880749", size = 13974565, upload-time = "2026-10-26T06:31:37.661Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/d6/5e5606bd95e6c87ba4c86e0dfcf41e1ad2300abd7b9e7cf2501e51d4ad1c/adbc_driver_flightsql-1.13.0-py3-none-win_amd64.whl", hash = "sha256:6f11164214d979abb61600d96479781c7c47ea79f4f1c843837faeb772724f25", size = 15019143, upload-time = "2026-10-26T06:31:43.191Z" },
+    { url = "https://files.pythonhosted.org/packages/4b/a0/3e792af07fe018f0cf640b7b036e54eb5133d81a0c08b554d6feb3c57734/adbc_driver_flightsql-1.13.0-py3-none-win_arm64.whl", hash = "sha256:ea5e26a4a9df4da69c9a39cd90a5475eaf084a5f2b52fc3e8fe68b1d54a290dc", size = 13686797, upload-time = "2026-10-26T06:31:48.625Z" },
+]
+
+[[package]]
 name = "adbc-driver-manager"
 version = "1.13.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2760,6 +2777,7 @@ dependencies = [
 name = "quail-engine"
 source = { editable = "." }
 dependencies = [
+    { name = "adbc-driver-flightsql" },
     { name = "datasets" },
     { name = "gigatoken" },
     { name = "huggingface-hub" },
@@ -2792,6 +2810,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "adbc-driver-flightsql", specifier = "==1.13.0" },
     { name = "datasets", specifier = "==5.0.1" },
     { name = "gigatoken", specifier = "==0.10.0" },
     { name = "huggingface-hub", specifier = "==1.28.0" },

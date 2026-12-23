@@ -325,40 +325,13 @@ impl WorkerEnd {
     }
 }
 
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new() -> Result<Self> {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let memory = Path::new("/dev/shm");
-        let parent = if memory.is_dir() {
-            memory.to_path_buf()
-        } else {
-            std::env::temp_dir()
-        };
-        let name = format!(
-            "quail-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = parent.join(name);
-        std::fs::create_dir(&path)?;
-        Ok(Directory(path))
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 pub struct Workers {
-    directory: Directory,
+    directory: tempfile::TempDir,
     listeners: Vec<UnixListener>,
     paths: Vec<PathBuf>,
     processes: Arc<Mutex<Vec<Child>>>,
     interrupted: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
     command: Option<Vec<String>>,
     connections: Vec<Arc<Mutex<Connection>>>,
     num_regions: usize,
@@ -366,9 +339,17 @@ pub struct Workers {
 
 impl Workers {
     pub fn bind(gpus: usize) -> Result<Self> {
-        let directory = Directory::new()?;
+        let memory = Path::new("/dev/shm");
+        let parent = if memory.is_dir() {
+            memory.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let directory = tempfile::Builder::new()
+            .prefix("quail-")
+            .tempdir_in(parent)?;
         let paths: Vec<PathBuf> = (0..gpus)
-            .map(|gpu| directory.0.join(format!("gpu{gpu}.sock")))
+            .map(|gpu| directory.path().join(format!("gpu{gpu}.sock")))
             .collect();
         let listeners = paths
             .iter()
@@ -384,6 +365,7 @@ impl Workers {
             paths,
             processes: Arc::new(Mutex::new(Vec::new())),
             interrupted: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicBool::new(false)),
             command: None,
             connections: Vec::new(),
             num_regions: 0,
@@ -453,14 +435,17 @@ impl Workers {
         Interrupter {
             processes: Arc::clone(&self.processes),
             interrupted: Arc::clone(&self.interrupted),
+            busy: Arc::clone(&self.busy),
         }
     }
 
-    pub fn check_interrupted(&self) -> Result<()> {
-        match self.interrupted.load(Ordering::SeqCst) {
-            true => Err(failure("the query was stopped")),
-            false => Ok(()),
+    pub fn enter(&self) -> Result<Busy> {
+        let _processes = self.processes.lock().expect("the processes lock");
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Err(failure("the query was stopped"));
         }
+        self.busy.store(true, Ordering::SeqCst);
+        Ok(Busy(Arc::clone(&self.busy)))
     }
 
     pub fn revive(&mut self) -> Result<()> {
@@ -519,7 +504,10 @@ impl Workers {
         let mut shared = Vec::with_capacity(tables.len());
         let mut ran = Ok(());
         for (index, (name, table)) in tables.iter().enumerate() {
-            let path = (self.directory.0).join(format!("region{}.{index}", self.num_regions));
+            let path = self
+                .directory
+                .path()
+                .join(format!("region{}.{index}", self.num_regions));
             ran = write_table(&path, table);
             shared.push((name.clone(), path.to_string_lossy().into_owned()));
             if ran.is_err() {
@@ -550,22 +538,32 @@ impl Workers {
     }
 }
 
+#[derive(Debug)]
+pub struct Busy(Arc<AtomicBool>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Interrupter {
     processes: Arc<Mutex<Vec<Child>>>,
     interrupted: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
 }
 
 impl Interrupter {
     pub fn interrupt(&self) {
+        let mut processes = self.processes.lock().expect("the processes lock");
         self.interrupted.store(true, Ordering::SeqCst);
-        for process in self
-            .processes
-            .lock()
-            .expect("the processes lock")
-            .iter_mut()
-        {
+        if !self.busy.load(Ordering::SeqCst) {
+            return;
+        }
+        for process in processes.iter_mut() {
             let _ = process.kill();
+            let _ = process.wait();
         }
     }
 

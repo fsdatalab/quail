@@ -37,6 +37,21 @@ with quail.Session(config=config) as session:
 | `shop.sales.reviews` | `reviews` in the `sales` schema |
 | `shop.sales."Reviews"` | `Reviews` (double-quote mixed-case names) |
 
+You can also attach a database by running `ATTACH` in SQL.
+
+```sql
+ATTACH 'postgresql://localhost:5432/shop' AS shop (TYPE postgresql)
+```
+
+- `TYPE` names the ADBC driver. Leave `TYPE` out when the scheme of the URI
+  names the driver.
+- Add the driver's other options after `TYPE`, as in
+  `(TYPE postgresql, username 'reader')`. Double-quote option names containing
+  a dot.
+- `TYPE odbc` attaches through ODBC, with the connection string in place of
+  the URI.
+- `ATTACH IF NOT EXISTS` does nothing when the name is already attached.
+
 ## Configure a driver
 
 <Tabs items={['ADBC', 'ODBC']} groupId="database-driver" className="quail-code-tabs">
@@ -121,21 +136,28 @@ calls; [Query results and plans](/docs/user-guide/results) explains them.
 
 ## Quail Server
 
-`session.attach` also works with [Quail Server](/docs/user-guide/server). Add
-`endpoint` to the session:
+You can use `session.attach()` with [Quail Server](/docs/user-guide/server).
+For example, you can query the same PostgreSQL database from a remote
+session. Set up [authentication and TLS](/docs/user-guide/server#authentication-and-tls)
+before connecting from another machine.
 
 ```python
-with quail.Session(config=config, endpoint="grpc://127.0.0.1:50051") as session:
+endpoint = "grpc+tls://gpu.example.com:50051"
+
+with quail.Session(config=config, endpoint=endpoint) as session:
     session.attach("shop", shop)
+    rows = session.sql("SELECT r.id FROM shop.reviews r WHERE r.rating <= 2").collect()
 ```
 
-The server machine connects to the database, not your machine.
+The server opens the connection to the database. Install the driver on
+the server and use a URI the server can reach. For example, `localhost`
+in the URI for `shop` refers to the server. If you use
+`uri="profile://shop.toml"`, the server reads `shop.toml` from its working
+directory.
 
-- Make sure to install the driver on the server machine.
-- In `uri`, `localhost` means the server machine.
-- Quail Server does not encrypt network traffic. You can instead keep the
-  password in a profile in the server's working directory and pass
-  `uri="profile://shop.toml"`.
+All sessions on the server share attached databases. Once you've attached
+`shop`, you can [run queries in the background](/docs/user-guide/server#run-a-query-in-the-background)
+and retrieve the results from another session.
 
 ## Known issues/caveats with specific drivers
 

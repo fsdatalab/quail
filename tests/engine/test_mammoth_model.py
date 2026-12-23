@@ -105,12 +105,13 @@ def test_each_document_ends_with_the_close_tokens():
     assert close_documents(plain, ()) is plain
 
 
-def test_vllm_loads_mammoth_in_its_text_dtype(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({
-        "model_type": "qwen3_5", "dtype": "float32",
-        "text_config": {"dtype": "bfloat16"}}))
-    assert model_loading.engine_args(tmp_path) == {
-        "model": str(tmp_path), "dtype": "bfloat16"}
+def test_quail_chooses_the_text_dtype_and_limits_float32_to_bfloat16(tmp_path):
+    for dtype in ("float16", "float32"):
+        (tmp_path / "config.json").write_text(json.dumps({
+            "model_type": "qwen3_5", "dtype": "float32",
+            "text_config": {"dtype": dtype}}))
+        expected = "bfloat16" if dtype == "float32" else dtype
+        assert model_loading.engine_args(tmp_path)["dtype"] == expected
 
 
 def _checkpoint(path, torch):
@@ -155,14 +156,6 @@ def test_the_readout_reads_a_tied_head_from_the_embedding(tmp_path):
     readout = LetterReadout.load(torch, torch.nn.functional, tmp_path,
                                ["A", "B"], device="cpu")
     assert torch.equal(readout.weight, head[ids[:2]])
-
-
-def test_vllm_loads_a_float32_config_in_bfloat16(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({
-        "model_type": "qwen3_5", "dtype": "float32",
-        "text_config": {"dtype": "float32"}}))
-    assert model_loading.engine_args(tmp_path) == {
-        "model": str(tmp_path), "dtype": "bfloat16"}
 
 
 def test_onejev_runs_mammoths_prompt_and_readout_under_the_causal_mask():

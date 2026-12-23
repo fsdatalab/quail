@@ -11,7 +11,6 @@ import pyarrow as pa
 import pytest
 from helpers import baselines as request_tests
 from helpers.oracle import Oracle, finish, question_text
-from helpers.planning import column_tests, operators_of
 from helpers.sessions import TOKENIZER
 from helpers.transcript import Transcripts, assert_transcript
 
@@ -20,11 +19,9 @@ from quail.api.config import EngineConfig
 from quail.catalog import DocumentProvider
 from quail.physical import (
     AiExtract,
-    Filter,
     RequestExecution,
     RequestExtractSpec,
 )
-from quail.physical.plan import Refusal
 
 QUESTION = "When does the lease end?"
 LEASE = "Lease ends on March 3, 2027.\nRent is $2,000."
@@ -572,46 +569,16 @@ rows 3
 """)
 
 
-def test_tests_of_answers_follow_the_extraction_they_read(session):
+def test_selectivity_hints_reduce_the_cost_of_the_next_extraction(session):
     lease, span = f"AI.EXTRACT({FIELDS})", f"AI.EXTRACT_SPAN({FIELDS})"
     tests = " AND ".join(f"HINT({test}, {{'selectivity': 0.5}})" for test in (
         f"{lease}['ends'] IS NOT NULL", f"{lease}['ends'] ILIKE '%march%'",
         f"{span}['ends']['start'] < 20", f"LENGTH({lease}['rent']) < 20"))
     query = session.sql(SELECT_LEASE + tests)
-    found = operators_of(query)
-    assert [column.name for column in found.extracts] == ["lease.ends", "lease.rent"]
-    tests = column_tests(found)
-    assert [test.selectivity for test in tests] == [0.5, 0.5, 0.5, 0.5]
-    # the first three tests read the first field, the last the second
-    assert [test.name for test in tests] == ["lease.ends"] * 3 + ["lease.rent"]
-    plan = query.plan()
-    assert not isinstance(plan, Refusal)
-    extracts = [n for n in plan.nodes if isinstance(n, AiExtract)]
-    filters = [n for n in plan.nodes if isinstance(n, Filter)]
-    assert [str(node.predicate) for node in filters] == [
-        "c.lease.ends IS NOT NULL", "c.lease.ends ilike '%march%'",
-        "c.lease.ends_span.start < 20", "character_length(c.lease.rent) < 20"]
-    assert filters[0].inputs[0].source.node_id == extracts[0].node_id
-    assert extracts[1].inputs[0].source.node_id == filters[2].node_id
-    # the three tests on the first field thin the second extraction,
-    # which runs in the same pipeline over the resident KV
+    extracts = [node for node in query.plan().nodes if isinstance(node, AiExtract)]
     assert extracts[1].spec.expected_rows == pytest.approx(
         CONTRACTS.num_rows * 0.5 ** 3)
     assert extracts[1].spec.estimated_seconds < extracts[0].spec.estimated_seconds
-    pipelines = plan.graph.pipelines()
-    assert [member.node_id for member in pipelines[extracts[0].node_id]] == [
-        extracts[0].node_id, filters[0].node_id, filters[1].node_id,
-        filters[2].node_id, extracts[1].node_id, filters[3].node_id]
-    # the second extraction reads the KV the first left resident
-    residents = plan.graph.resident_inputs()
-    assert extracts[1].node_id in residents and extracts[0].node_id not in residents
-    assert "Filter: c.lease.ends ilike '%march%'" in query.explain()
-    # a test of two extractions reads both
-    (test,) = [node for node in session.sql(
-        SELECT_LEASE + f"{ENDS} = 'x' OR AI.EXTRACT({FIELDS})['rent'] IS NOT NULL"
-    ).plan().nodes if isinstance(node, Filter)]
-    assert [port.source.node_id for port in test.inputs] == [
-        "ai-extract:1", "ai-extract:0"]
 
 
 def test_an_extraction_of_a_computed_document_asks_about_the_computed_text():

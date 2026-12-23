@@ -120,6 +120,15 @@ Matching reviews: 81143
 <Tab value="rust" id="run-rust">
 
 ```rust title="crates/quail/examples/imdb_filter.rs"
+const SQL: &str = r#"
+SELECT r.id
+FROM reviews AS r
+WHERE AI.IF(PROMPT(
+    'Does this review mention a positive aspect of the movie? {0}',
+    r.body
+))
+"#;
+
 use std::fs::File;
 use std::sync::Arc;
 
@@ -128,15 +137,6 @@ use datafusion::arrow::util::pretty::print_batches;
 use datafusion::common::Result;
 use datafusion::datasource::MemTable;
 use quail::{EngineConfig, Session};
-
-const SQL: &str = r#"
-SELECT r.id
-FROM reviews r
-WHERE AI.IF(PROMPT(
-    'Does this review mention a positive aspect of the movie? {0}',
-    r.body
-))
-"#;
 
 fn main() -> Result<()> {
     let path = std::env::args()
@@ -150,7 +150,7 @@ fn main() -> Result<()> {
     let config = EngineConfig::new("qwen3-4b-fp8", "h100-sxm");
     let session = Session::new(&config)?;
     session.register_table("reviews", Arc::new(reviews))?;
-    let (_, batches) = session.sql_in_dialect(SQL, Some("BigQuery"))?;
+    let (_, batches) = session.sql_in_dialect(SQL, Some("BigQuery"), &[])?;
 
     let num_reviews: usize = batches.iter().map(|batch| batch.num_rows()).sum();
     println!("Matching reviews: {num_reviews}");
@@ -162,7 +162,7 @@ fn main() -> Result<()> {
 ```
 
 ```bash
-cargo run -p quail-engine --example imdb_filter -- reviews.arrow
+cargo run --example imdb_filter -- reviews.arrow
 ```
 
 ```text title="Output"
@@ -198,6 +198,6 @@ Matching reviews: 81143
 
 ## Run on Modal
 
-Use the complete
-[Modal example](/docs/user-guide/models#no-local-gpu-use-modal) when you
-have no local GPU.
+You can run Quail on a Modal GPU if you don't have a local GPU.
+The [support requests demo](https://github.com/fsdatalab/quail/blob/main/demos/support_intents_modal.py)
+shows how to run a query on an H100 and save the results to a Modal Volume.

@@ -13,6 +13,8 @@ dependencies = [
     "numpy==2.3.5; sys_platform != 'emscripten' and sys_platform != 'win32'",
     "numpy==2.5.2; sys_platform == 'emscripten' or sys_platform == 'win32'",
     "gigatoken==0.10.0",
+    # a remote session is an ADBC client of Quail Server
+    "adbc-driver-flightsql==1.13.0",
     "datasets==5.0.1",
     # progress bars on a terminal and aligned log lines elsewhere
     "rich==15.0.0",

@@ -12,6 +12,7 @@ from .providers import (
     ScanRequest,
     TableProvider,
     TableStatistics,
+    attach_statement,
     table_name,
 )
 
@@ -27,5 +28,6 @@ __all__ = [
     "ScanRequest",
     "TableProvider",
     "TableStatistics",
+    "attach_statement",
     "table_name",
 ]

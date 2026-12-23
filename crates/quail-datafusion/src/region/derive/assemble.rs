@@ -1,24 +1,23 @@
-use super::binding::{Binder, check_labels, unsupported};
-use super::placement::{PlacedConditions, Term};
-use super::relation::{JoinSpec, Relation, check_calls, check_joins, key_joins};
+use super::binding::{Binder, unsupported};
+use super::placement::PlacedConditions;
+use super::relation::Relation;
 use super::walk::{Kind, Walk};
 use super::{ByAlias, lookup, note, push};
 use crate::ai::AiNode;
 use crate::rules::preconditions::precondition_selectivity;
 use quail_planner::error::CompileError;
 use quail_planner::expressions::{
-    aliased_call, asked_call, asked_refs, call_aliases, call_refs, column_name, column_references,
-    condition_text, equality_refs, value_refs,
+    asked_call, asked_refs, call_aliases, call_refs, column_references, condition_text,
+    equality_refs, value_refs,
 };
 use quail_planner::operators::{Operators, Scan, SemanticColumn, SemanticJoin, source_columns};
-use quail_planner::physical::{ColumnRef, FilterPredicate, ModelCall, Projected, ValueExpression};
-use std::collections::{BTreeMap, BTreeSet};
+use quail_planner::physical::{ColumnRef, ModelCall, Projected, ValueExpression};
+use std::collections::BTreeSet;
 
 pub(super) struct Assembly<'w, 'a> {
     walk: &'w Walk<'a>,
     binder: &'w mut Binder,
-    filters: ByAlias<FilterPredicate>,
-    joins: BTreeMap<usize, JoinSpec>,
+    relation: Relation,
     conditions: PlacedConditions,
     pub(super) found: Operators,
     placed: ByAlias<(&'static str, usize)>,
@@ -32,49 +31,12 @@ impl<'w, 'a> Assembly<'w, 'a> {
         relation: Relation,
         columns: &[ValueExpression],
     ) -> Result<Self, CompileError> {
-        let Relation {
-            filters,
-            joins,
-            label_tests,
-            mut conditions,
-            equalities,
-            join_filters,
-            tables,
-            ..
-        } = relation;
-        let projected: Vec<(&ModelCall, String)> = columns
-            .iter()
-            .filter_map(|column| Some((aliased_call(column, &[])?, column_name(column, true))))
-            .collect();
-        let specs: Vec<&JoinSpec> = joins.values().collect();
-        let key_joins = key_joins(&equalities, &join_filters, &projected, binder)?;
-        check_joins(&tables, &specs, &projected)?;
-        check_calls(&filters, &specs)?;
-        let (names, computed) = binder.column_operators();
-        let mut terms: Vec<Term> = conditions
-            .drain(..)
-            .map(|(condition, selectivity)| Term::new(condition, selectivity, None))
-            .collect();
-        for (alias, found) in &label_tests {
-            for (name, labels, selectivity) in found {
-                let (call, _) = names
-                    .iter()
-                    .find(|(_, found)| found == name)
-                    .expect("a named label");
-                check_labels(name, labels, call)?;
-                terms.push(Term::new(
-                    binder.label_condition(alias, name, labels)?,
-                    *selectivity,
-                    Some(labels.clone()),
-                ));
-            }
-        }
-        let conditions = PlacedConditions::place(terms, &computed)?;
+        let key_joins = relation.key_joins(columns, binder)?;
+        let conditions = relation.placed_conditions(binder)?;
         Ok(Self {
             walk,
             binder,
-            filters,
-            joins,
+            relation,
             conditions,
             found: Operators {
                 key_joins,
@@ -186,7 +148,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
                 _ => {}
             }
         }
-        if self.found.joins.len() != self.joins.len() {
+        if self.found.joins.len() != self.relation.num_joins() {
             return None;
         }
         self.place_tests()
@@ -201,7 +163,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
             below = self.walk.get(below).inputs[0];
         }
         let [alias] = <[String; 1]>::try_from(read.into_iter().collect::<Vec<_>>()).ok()?;
-        let predicates = lookup(&self.filters, &alias).to_vec();
+        let predicates = self.relation.filters(&alias).to_vec();
         if predicates.len() != run.len() {
             return None;
         }
@@ -232,7 +194,7 @@ impl<'w, 'a> Assembly<'w, 'a> {
     }
 
     fn place_join(&mut self, id: usize) -> Option<()> {
-        let spec = self.joins.get(&id)?;
+        let spec = self.relation.join(id)?;
         let read: BTreeSet<String> = call_aliases(asked_call(&spec.predicate))
             .into_iter()
             .collect();

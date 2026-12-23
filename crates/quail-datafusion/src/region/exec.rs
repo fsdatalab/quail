@@ -9,11 +9,11 @@ use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result, exec_err, internal_err};
+use datafusion::common::{DataFusionError, Result, exec_err, internal_err, plan_err};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode};
+use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode, WriteOp};
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::distribution_requirements::InputDistributionRequirements;
@@ -447,6 +447,16 @@ impl QueryPlanner for QuailQueryPlanner {
             ModelRegionPlanner::new(Arc::clone(&self.runner)),
         )]);
         let claimed = crate::claim_model_regions(logical_plan.clone(), session)?;
+        if matches!(claimed, LogicalPlan::Analyze(_))
+            && claimed.exists(|node| {
+                Ok(matches!(node, LogicalPlan::Dml(write)
+                    if !matches!(write.op, WriteOp::Insert(_) | WriteOp::Ctas)))
+            })?
+        {
+            return plan_err!(
+                "EXPLAIN ANALYZE would execute the DELETE, UPDATE, TRUNCATE or MERGE"
+            );
+        }
         planner.create_physical_plan(&claimed, session).await
     }
 }

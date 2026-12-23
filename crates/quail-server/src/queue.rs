@@ -5,7 +5,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arrow::array::RecordBatch;
+use crate::statement::{plain_batch, plain_schema};
+use arrow_flight::CancelStatus;
 use quail::shared::{Table, read_table, write_table};
 use quail::{Observer, RegionEvent, Session};
 use serde::{Deserialize, Serialize};
@@ -67,10 +68,9 @@ fn now() -> f64 {
 #[derive(Default)]
 struct State {
     submissions: BTreeMap<String, Submission>,
-    waiting: VecDeque<String>,
+    waiting: VecDeque<(String, Arc<Session>)>,
     running: Option<(String, Option<String>)>,
     answers: BTreeMap<String, Arc<Vec<Value>>>,
-    streaming: BTreeMap<String, Table>,
     closed: bool,
 }
 
@@ -121,26 +121,17 @@ impl Queue {
 
     pub fn submit(
         &self,
+        session: Arc<Session>,
         sql: &str,
         dialect: Option<String>,
-        id: Option<String>,
         timeout_s: Option<f64>,
-    ) -> Result<Submission, String> {
-        let mut state = self.state.lock().expect("the queue lock");
-        let id = id.unwrap_or_else(|| {
-            let count = self.num_submitted.fetch_add(1, Ordering::Relaxed);
-            format!("q{:.0}-{count}", now() * 1000.0)
-        });
-        if id.is_empty() || id.contains(['/', '\\', '.']) {
-            return Err(format!("{id:?} is not a submission id"));
+    ) -> Result<String, String> {
+        if session.attaches(sql) {
+            return Err("the server saves a submitted query; run ATTACH without submit".into());
         }
-        if let Some(found) = state.submissions.get(&id) {
-            return match found.sql == sql && found.dialect == dialect {
-                true => Ok(found.clone()),
-                false => Err(format!("the id {id} names another query")),
-            };
-        }
-        let found = Submission {
+        let count = self.num_submitted.fetch_add(1, Ordering::Relaxed);
+        let id = format!("q{:.0}-{count}", now() * 1000.0);
+        let mut found = Submission {
             id: id.clone(),
             sql: sql.to_string(),
             dialect,
@@ -157,12 +148,12 @@ impl Queue {
             num_answers: 0,
             tables: Vec::new(),
         };
-        let mut found = found;
         save(&self.directory, &mut found).map_err(|error| error.to_string())?;
-        state.submissions.insert(id.clone(), found.clone());
-        state.waiting.push_back(id);
+        let mut state = self.state.lock().expect("the queue lock");
+        state.submissions.insert(id.clone(), found);
+        state.waiting.push_back((id.clone(), session));
         self.changed.notify_all();
-        Ok(found)
+        Ok(id)
     }
 
     pub async fn turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
@@ -312,19 +303,23 @@ impl Queue {
         found
     }
 
-    pub fn cancel(&self, id: &str) -> Result<Submission, String> {
+    pub fn cancel(&self, id: &str) -> Option<CancelStatus> {
         let mut state = self.state.lock().expect("the queue lock");
-        let unknown = || format!("no submission {id}");
-        if state.submissions.get(id).ok_or_else(unknown)?.state == "queued" {
-            state.waiting.retain(|waiting| waiting != id);
-            let found = state.submissions.get_mut(id).ok_or_else(unknown)?;
-            found.state = "cancelled".into();
-            found.error = Some("cancelled before it ran".into());
-            found.finished_at = Some(now());
-            let _ = save(&self.directory, found);
+        let found = state.submissions.get_mut(id)?;
+        if found.finished() {
+            return Some(CancelStatus::NotCancellable);
         }
-        self.stop(&mut state, id, "cancelled");
-        state.submissions.get(id).cloned().ok_or_else(unknown)
+        if found.state == "running" {
+            self.stop(&mut state, id, "cancelled");
+            return Some(CancelStatus::Cancelling);
+        }
+        found.state = "cancelled".into();
+        found.error = Some("cancelled before it ran".into());
+        found.finished_at = Some(now());
+        let _ = save(&self.directory, found);
+        state.waiting.retain(|(waiting, _)| waiting != id);
+        self.changed.notify_all();
+        Some(CancelStatus::Cancelled)
     }
 
     fn stop(&self, state: &mut State, id: &str, reason: &str) {
@@ -349,69 +344,6 @@ impl Queue {
         read_table(&path, false).map_err(|error| error.to_string())
     }
 
-    pub fn rows_after(
-        &self,
-        id: &str,
-        after: usize,
-        wait: Duration,
-    ) -> Result<(Option<arrow::datatypes::SchemaRef>, Vec<RecordBatch>, bool), String> {
-        let deadline = std::time::Instant::now() + wait;
-        let mut state = self.state.lock().expect("the queue lock");
-        loop {
-            let found = (state.submissions.get(id)).ok_or_else(|| format!("no submission {id}"))?;
-            if let Some((schema, batches)) = state.streaming.get(id) {
-                let rows = rows_past(batches, after);
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if !rows.is_empty() || left.is_zero() {
-                    return Ok((Some(Arc::clone(schema)), rows, false));
-                }
-            } else if found.state == "succeeded" {
-                break;
-            } else if found.finished() {
-                let error = found.error.clone().unwrap_or_default();
-                return Err(format!("the submission {id} is {}: {error}", found.state));
-            }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return Ok((None, Vec::new(), false));
-            }
-            state = (self.changed.wait_timeout(state, left))
-                .expect("the queue lock")
-                .0;
-        }
-        drop(state);
-        let (schema, batches) = self.rows(id)?;
-        Ok((Some(schema), rows_past(&batches, after), true))
-    }
-
-    fn run_rows(
-        &self,
-        id: &str,
-        sql: &str,
-        dialect: Option<&str>,
-    ) -> datafusion::common::Result<Table> {
-        let rows = self.session.sql_stream(sql, dialect)?;
-        let mut state = self.state.lock().expect("the queue lock");
-        state
-            .streaming
-            .insert(id.to_string(), (rows.schema(), Vec::new()));
-        drop(state);
-        self.changed.notify_all();
-        for batch in rows {
-            let batch = batch?;
-            let mut state = self.state.lock().expect("the queue lock");
-            if let Some((_, batches)) = state.streaming.get_mut(id) {
-                batches.push(batch);
-            }
-            drop(state);
-            self.changed.notify_all();
-        }
-        let state = self.state.lock().expect("the queue lock");
-        (state.streaming.get(id).cloned()).ok_or_else(|| {
-            datafusion::common::DataFusionError::Internal(format!("no rows of {id}"))
-        })
-    }
-
     pub fn close(&self) {
         {
             let mut state = self.state.lock().expect("the queue lock");
@@ -426,7 +358,7 @@ impl Queue {
         }
     }
 
-    fn next(&self) -> Option<(Submission, tokio::sync::OwnedMutexGuard<()>)> {
+    fn next(&self) -> Option<(Submission, Arc<Session>, tokio::sync::OwnedMutexGuard<()>)> {
         loop {
             {
                 let mut state = self.state.lock().expect("the queue lock");
@@ -442,7 +374,7 @@ impl Queue {
             if state.closed {
                 return None;
             }
-            let Some(id) = state.waiting.pop_front() else {
+            let Some((id, session)) = state.waiting.pop_front() else {
                 continue;
             };
             state.running = Some((id.clone(), None));
@@ -453,12 +385,12 @@ impl Queue {
             found.state = "running".into();
             found.started_at = Some(now());
             let _ = save(&self.directory, found);
-            return Some((found.clone(), turn));
+            return Some((found.clone(), session, turn));
         }
     }
 
     fn run(self: Arc<Self>) {
-        while let Some((found, _turn)) = self.next() {
+        while let Some((found, session, _turn)) = self.next() {
             let (done, finished) = std::sync::mpsc::channel::<()>();
             let watcher = found.timeout_s.map(|seconds| {
                 let (queue, id) = (Arc::clone(&self), found.id.clone());
@@ -476,15 +408,13 @@ impl Queue {
                 Arc::new(move |event| queue.observed(&id, event))
             };
             self.session.observe(Some(observer), true);
-            let ran = (self.run_rows(&found.id, &found.sql, found.dialect.as_deref())).and_then(
-                |table| {
-                    let rows: usize = table.1.iter().map(|batch| batch.num_rows()).sum();
-                    let path = self.directory.join(&found.id).join("result.arrow");
-                    let _ = std::fs::remove_file(&path);
-                    write_table(&path, &table)?;
-                    Ok((rows, self.save_regions(&found.id)?))
-                },
-            );
+            let ran = run_rows(&session, &found.sql, found.dialect.as_deref()).and_then(|table| {
+                let rows: usize = table.1.iter().map(|batch| batch.num_rows()).sum();
+                let path = self.directory.join(&found.id).join("result.arrow");
+                let _ = std::fs::remove_file(&path);
+                write_table(&path, &table)?;
+                Ok((rows, self.save_regions(&found.id)?))
+            });
             self.session.observe(None, false);
             self.session.discard_regions();
             drop(done);
@@ -493,7 +423,6 @@ impl Queue {
             }
             let mut state = self.state.lock().expect("the queue lock");
             let stopped = state.running.take().and_then(|(_, stopped)| stopped);
-            state.streaming.remove(&found.id);
             let answers = state.answers.remove(&found.id).unwrap_or_default();
             let _ = std::fs::write(
                 self.directory.join(&found.id).join("answers.json"),
@@ -530,17 +459,17 @@ impl Queue {
     }
 }
 
-fn rows_past(batches: &[RecordBatch], after: usize) -> Vec<RecordBatch> {
-    let mut skipped = 0;
-    let mut rows = Vec::new();
-    for batch in batches {
-        let start = after.saturating_sub(skipped).min(batch.num_rows());
-        skipped += batch.num_rows();
-        if start < batch.num_rows() {
-            rows.push(batch.slice(start, batch.num_rows() - start));
-        }
-    }
-    rows
+fn run_rows(
+    session: &Session,
+    sql: &str,
+    dialect: Option<&str>,
+) -> datafusion::common::Result<Table> {
+    let rows = session.sql_stream(sql, dialect, &[])?;
+    let schema = plain_schema(&rows.schema(), false);
+    let batches = rows
+        .map(|batch| plain_batch(&schema, batch?))
+        .collect::<datafusion::common::Result<_>>()?;
+    Ok((schema, batches))
 }
 
 fn save(directory: &Path, found: &mut Submission) -> std::io::Result<()> {

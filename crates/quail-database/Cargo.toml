@@ -26,5 +26,4 @@ odbc-sys = { version = "0.31", features = ["vendored-unix-odbc"] }
 # the same features as quail-python, so both build Arrow once
 arrow = { version = "60.2.0", default-features = false, features = ["ffi", "ipc"] }
 quail = { package = "quail-engine", path = "../quail" }
-serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }

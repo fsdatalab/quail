@@ -20,6 +20,7 @@ type PrefixTree = (Vec<usize>, Vec<Option<usize>>, Vec<i64>);
 type AnswerTable = (String, Py<PyAny>, Py<PyAny>);
 type NamedTable = (String, Py<PyAny>);
 type IndexedTable = (i64, Py<PyAny>);
+type TableName = (Option<String>, Option<String>, String);
 type CollectedAnswers = (Vec<AnswerTable>, Vec<NamedTable>, Vec<IndexedTable>, String);
 
 fn python_error(error: DataFusionError) -> PyErr {
@@ -38,6 +39,7 @@ impl DataFusionContext {
     fn new() -> PyResult<Self> {
         let state = quail_datafusion::base_state().map_err(python_error)?;
         let context = datafusion::prelude::SessionContext::new_with_state(state);
+        quail::open_databases_with(&context, quail_database::open);
         Ok(Self {
             tasks: std::sync::Arc::new(context.clone()),
             context,
@@ -113,16 +115,6 @@ impl DataFusionContext {
                 id_column,
                 identity,
             )
-        })
-        .map_err(python_error)
-    }
-
-    fn attach_database(&self, py: Python<'_>, name: &str, source: &str) -> PyResult<()> {
-        let source: quail_database::Source = serde_json::from_str(source)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        py.detach(|| {
-            let (tables, schemas) = source.open()?;
-            quail::attach_database(&self.context, name, tables, schemas)
         })
         .map_err(python_error)
     }
@@ -298,7 +290,7 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (schema, batches) = py
-            .detach(|| self.session.sql_in_dialect(query, dialect.as_deref()))
+            .detach(|| self.session.sql_in_dialect(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         to_pyarrow(py, schema, batches)
     }
@@ -313,7 +305,7 @@ impl NativeSession {
         let session = slf.borrow(py);
         let inner = &session.session;
         let rows = py
-            .detach(|| inner.sql_stream(query, dialect.as_deref()))
+            .detach(|| inner.sql_stream(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         drop(session);
         Ok(RowStream {
@@ -332,13 +324,15 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<(Vec<DerivedRegion>, bool)> {
         py.detach(|| {
-            let plan = self.session.optimized_plan(query, dialect.as_deref())?;
+            let plan = self
+                .session
+                .optimized_plan(query, dialect.as_deref(), &[])?;
             let whole = matches!(&plan, LogicalPlan::Extension(_));
             let mut derived = Vec::new();
             if matches!(&plan, LogicalPlan::Explain(_)) {
                 return Ok((derived, whole));
             }
-            for region in self.session.regions(query, dialect.as_deref())? {
+            for region in self.session.regions(query, dialect.as_deref(), &[])? {
                 derived.push(match derive::derive_region(&region, &turn, layout) {
                     Ok((operators, plan)) => {
                         (Some(crate::region_json(&operators, &plan)?), None, false)
@@ -362,7 +356,7 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<Vec<(String, Option<PyPlan<'py>>)>> {
         let found = py
-            .detach(|| self.session.plans(query, dialect.as_deref()))
+            .detach(|| self.session.plans(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         found
             .into_iter()
@@ -385,7 +379,7 @@ impl NativeSession {
         dialect: Option<String>,
     ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
         let regions = py
-            .detach(|| self.session.region_inputs(query, dialect.as_deref()))
+            .detach(|| self.session.region_inputs(query, dialect.as_deref(), &[]))
             .map_err(python_error)?;
         regions
             .into_iter()
@@ -410,6 +404,21 @@ impl NativeSession {
             .map_err(python_error)
     }
 
+    #[pyo3(signature = (query, dialect=None))]
+    fn schema<'py>(
+        &self,
+        py: Python<'py>,
+        query: &str,
+        dialect: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (_, schema) = py
+            .detach(|| self.session.describe(query, dialect.as_deref(), &[]))
+            .map_err(python_error)?;
+        let schema = schema
+            .unwrap_or_else(|| std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty()));
+        to_pyarrow(py, schema, Vec::new())
+    }
+
     #[pyo3(signature = (query, dialect=None, verbose=false, regions=true))]
     fn explain(
         &self,
@@ -420,7 +429,9 @@ impl NativeSession {
         regions: bool,
     ) -> PyResult<Vec<(String, String)>> {
         py.detach(|| match regions {
-            true => self.session.explain(query, dialect.as_deref(), verbose),
+            true => self
+                .session
+                .explain(query, dialect.as_deref(), &[], verbose),
             false => self
                 .session
                 .explain_plan(query, dialect.as_deref(), verbose),
@@ -1258,6 +1269,25 @@ fn region_stages(graph: &str, gpus: usize) -> PyResult<String> {
     serde_json::to_string(&cut).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+#[pyfunction]
+fn is_explain(query: &str, dialect: &str) -> PyResult<bool> {
+    let state = quail_datafusion::base_state().map_err(python_error)?;
+    quail::explain_statement(state, query, Some(dialect))
+        .map(|options| options.is_some())
+        .map_err(python_error)
+}
+
+#[pyfunction]
+fn table_name(sql: &str) -> TableName {
+    let name = datafusion::common::TableReference::from(sql);
+    let part = |part: Option<&str>| part.map(str::to_string);
+    (
+        part(name.catalog()),
+        part(name.schema()),
+        name.table().to_string(),
+    )
+}
+
 #[pymodule]
 pub fn _quail_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     physical::register(module)?;
@@ -1280,6 +1310,8 @@ pub fn _quail_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(explain_plan, module)?)?;
     module.add_function(wrap_pyfunction!(image_size, module)?)?;
     module.add_function(wrap_pyfunction!(serve, module)?)?;
+    module.add_function(wrap_pyfunction!(table_name, module)?)?;
+    module.add_function(wrap_pyfunction!(is_explain, module)?)?;
     module.add_function(wrap_pyfunction!(parse_expression, module)?)?;
     module.add_function(wrap_pyfunction!(model_answers, module)?)?;
     module.add_function(wrap_pyfunction!(first_documents, module)?)?;
