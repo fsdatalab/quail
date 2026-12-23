@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
-use datafusion::arrow::datatypes::{DataType, Field, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Metadata, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{
@@ -29,10 +29,7 @@ use futures::{StreamExt, stream};
 pub const ROW_COLUMN: &str = "__quail_row";
 
 pub(crate) fn row_field() -> Field {
-    Field::new(ROW_COLUMN, DataType::Int64, false).with_metadata(HashMap::from([(
-        "quail.row_identity".to_string(),
-        "true".to_string(),
-    )]))
+    Field::new(ROW_COLUMN, DataType::Int64, false).with_metadata([("quail.row_identity", "true")])
 }
 
 static NEXT_KEY: AtomicU64 = AtomicU64::new(0);
@@ -60,7 +57,7 @@ impl SharedInput {
     ) -> Result<Self> {
         let mut schema = input.schema().as_ref().clone();
         if numbered {
-            let row = DFSchema::from_unqualified_fields(vec![row_field()].into(), HashMap::new())?;
+            let row = DFSchema::from_unqualified_fields(vec![row_field()].into(), Metadata::new())?;
             schema.merge(&row);
             if schema.fields().len() != input.schema().fields().len() + 1 {
                 return internal_err!("the input already has a column {ROW_COLUMN}");

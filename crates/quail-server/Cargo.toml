@@ -7,9 +7,9 @@ description = "Quail Server: Quail's session over Arrow Flight"
 publish = false
 
 [dependencies]
-arrow = { version = "59.3.2", default-features = false, features = ["ffi", "ipc"] }
-arrow-flight = "59.3.2"
-datafusion = { version = "55.2.0", default-features = false, features = ["sql", "nested_expressions"] }
+arrow = { version = "60.2.0", default-features = false, features = ["ffi", "ipc"] }
+arrow-flight = "60.2.0"
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions"] }
 futures = "0.3"
 quail = { package = "quail-engine", path = "../quail" }
 quail-database = { path = "../quail-database" }

@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +15,6 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode};
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
-use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::distribution_requirements::InputDistributionRequirements;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, EvaluationType};
@@ -73,7 +71,6 @@ pub struct ModelRegionExec {
     inputs: Vec<Arc<dyn ExecutionPlan>>,
     fetch: Option<usize>,
     hint: RegionHint,
-    filter_columns: Option<BTreeSet<String>>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -99,7 +96,6 @@ impl ModelRegionExec {
             inputs,
             fetch: None,
             hint: RegionHint::default(),
-            filter_columns: None,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -110,17 +106,6 @@ impl ModelRegionExec {
         let mut exec = Self::new(self.region.clone(), Arc::clone(&self.runner), inputs);
         exec.fetch = self.fetch;
         exec.hint = self.hint.clone();
-        exec.filter_columns = self.filter_columns.clone();
-        exec
-    }
-
-    pub(crate) fn with_filter_columns(
-        &self,
-        columns: BTreeSet<String>,
-        inputs: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> Self {
-        let mut exec = self.with_inputs(inputs);
-        exec.filter_columns = Some(columns);
         exec
     }
 
@@ -223,13 +208,6 @@ impl ExecutionPlan for ModelRegionExec {
             .filter(|test| {
                 test.exists(|expr| Ok(expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()))
                     .unwrap_or(false)
-            })
-            .filter(|test| {
-                self.filter_columns.as_ref().is_some_and(|safe| {
-                    collect_columns(test)
-                        .iter()
-                        .all(|column| safe.contains(column.name()))
-                })
             })
             .collect();
         let propagation = FilterPushdownPropagation::with_parent_pushdown_result(filters);

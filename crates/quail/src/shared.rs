@@ -5,7 +5,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use arrow::buffer::Buffer;
-use arrow::ipc::convert::fb_to_schema;
+use arrow::ipc::convert::try_fb_to_schema;
 use arrow::ipc::reader::{FileDecoder, read_footer_length};
 use arrow::ipc::writer::{FileWriter, IpcWriteOptions};
 use arrow::ipc::{MetadataVersion, root_as_footer};
@@ -50,7 +50,7 @@ pub fn read_table(path: &Path, remove: bool) -> Result<Table> {
     let footer_length = read_footer_length(buffer[trailer..].try_into().map_err(|_| malformed())?)?;
     let footer_start = trailer.checked_sub(footer_length).ok_or_else(malformed)?;
     let footer = root_as_footer(&buffer[footer_start..trailer]).map_err(failure)?;
-    let schema = Arc::new(fb_to_schema(footer.schema().ok_or_else(malformed)?));
+    let schema = Arc::new(try_fb_to_schema(footer.schema().ok_or_else(malformed)?)?);
     let mut decoder =
         FileDecoder::new(Arc::clone(&schema), footer.version()).with_require_alignment(true);
     let block = |offset: i64, metadata: i32, body: i64| -> Result<Buffer> {
