@@ -475,13 +475,15 @@ fn table_input(
     } else if let Some(read) = &mut projection {
         read.push(schema.fields().len());
     }
-    let read = LogicalPlanBuilder::scan_with_filters(
-        scan.table_name.clone(),
-        provider_as_source(Arc::new(placeholder)),
-        projection,
-        scan.filters.clone(),
-    )?
-    .build()?;
+    let read = LogicalPlan::TableScan(
+        TableScanBuilder::new(
+            scan.table_name.clone(),
+            provider_as_source(Arc::new(placeholder)),
+        )
+        .with_projection(projection)
+        .with_filters(scan.filters.clone())
+        .build()?,
+    );
     if !inputs.iter().any(|(found, _)| *found == name) {
         let body =
             LogicalPlanBuilder::scan(scan.table_name.clone(), Arc::clone(&scan.source), None)?

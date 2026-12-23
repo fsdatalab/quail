@@ -9,22 +9,22 @@ publish = false
 [dependencies]
 async-trait = "0.1"
 futures = "0.3"
-datafusion = { version = "55.2.0", default-features = false, features = ["sql", "nested_expressions"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions"] }
 # the SQL and the connections of a table DataFusion reads from another
 # database
-datafusion-table-providers-adbc = { version = "0.15.1", default-features = false }
-datafusion-table-providers-common = "0.15.1"
-datafusion-table-providers-odbc = { version = "0.15.1", default-features = false }
+datafusion-table-providers-adbc = { version = "0.16.0", default-features = false }
+datafusion-table-providers-common = "0.16.0"
+datafusion-table-providers-odbc = { version = "0.16.0", default-features = false }
 # loads the driver a quail.ADBC names
 adbc_core = "0.25"
 adbc_driver_manager = "0.25"
 # reads an ODBC cursor as Arrow batches
-arrow-odbc = "25.3"
+arrow-odbc = "26.0"
 # builds the unixODBC driver manager into the library, so loading
 # Quail needs no libodbc
 odbc-sys = { version = "0.31", features = ["vendored-unix-odbc"] }
 # the same features as quail-python, so both build Arrow once
-arrow = { version = "59.3.2", default-features = false, features = ["ffi", "ipc"] }
+arrow = { version = "60.2.0", default-features = false, features = ["ffi", "ipc"] }
 quail = { package = "quail-engine", path = "../quail" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }

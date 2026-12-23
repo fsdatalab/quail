@@ -64,10 +64,9 @@ enough(node, required_rows):
     choose prefix sharing, attention path, and KV retention
 
   return the candidate with the lowest estimated GPU time`,
-  execute: `guard_region_filters(physical_plan):
-  follow each dynamic filter from its join or sort to a model region
-  map each filter column by name through the physical operators
-  accept the filter only when every column reaches the right region column
+  execute: `push_down_filters(physical_plan):
+  DataFusion maps each filter column by position through joins and projections
+  the model region uses the filter to skip rows before inference
 
 run_pipeline(operators, rows):
   for each row, while fewer than row_limit rows have passed:

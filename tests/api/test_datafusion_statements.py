@@ -53,6 +53,17 @@ def test_create_table_as_registers_its_rows_only_when_run(context):
         context.sql("SELECT * FROM planned")
 
 
+def test_explaining_a_write_and_matching_no_rows_leave_the_table_unchanged(context):
+    context.sql("CREATE TABLE t AS SELECT 1 AS id UNION ALL SELECT 2")
+    context.sql("EXPLAIN DELETE FROM t")
+    context.sql("EXPLAIN UPDATE t SET id = 3")
+    deleted = context.sql("DELETE FROM t WHERE 1 = 0")
+    assert deleted.column(0).to_pylist() == [0]
+    with pytest.raises(RuntimeError, match="subquery"):
+        context.sql("UPDATE t SET id = 4 WHERE id IN (SELECT id FROM t WHERE id = 1)")
+    assert context.sql("SELECT id FROM t ORDER BY id").column(0).to_pylist() == [1, 2]
+
+
 def test_create_view_and_set_use_the_same_session(context):
     context.sql("CREATE VIEW all_reviews AS SELECT id FROM reviews")
     result = context.sql("SELECT COUNT(*) AS n FROM all_reviews")

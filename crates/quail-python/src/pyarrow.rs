@@ -1,7 +1,7 @@
 use std::ffi::CStr;
 
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
-use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, RecordBatchIterator};
 use datafusion::arrow::datatypes::SchemaRef;
 use pyo3::exceptions::PyRuntimeError;
@@ -38,11 +38,11 @@ pub fn array_to_pyarrow<'py>(py: Python<'py>, array: &ArrayRef) -> PyResult<Boun
         .call_method1("_import_from_c_capsule", (schema, data))
 }
 
-pub fn stream_from_pyarrow(value: &Bound<'_, PyAny>) -> PyResult<ArrowArrayStreamReader> {
+pub fn stream_from_pyarrow(value: &Bound<'_, PyAny>) -> PyResult<RecordBatchStreamReader> {
     let capsule = value.call_method0("__arrow_c_stream__")?;
     let capsule = capsule.cast::<PyCapsule>()?;
     let pointer = capsule.pointer_checked(Some(ARROW_STREAM))?;
-    unsafe { ArrowArrayStreamReader::from_raw(pointer.as_ptr().cast()) }
+    unsafe { RecordBatchStreamReader::from_raw(pointer.as_ptr().cast()) }
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))
 }
 
