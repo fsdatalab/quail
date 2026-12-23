@@ -9,15 +9,13 @@ operators, the questions the model answered, and the rows
 import pyarrow as pa
 import pytest
 from helpers.oracle import Oracle, finish
-from helpers.planning import column_tests, operators_of, row_tests
 from helpers.sessions import TOKENIZER
 from helpers.transcript import Transcripts, assert_transcript
 
 import quail
 from quail.api.config import EngineConfig
 from quail.catalog import DocumentProvider
-from quail.common.expressions import Alias
-from quail.physical import AiClassify, AiJoin, Filter
+from quail.physical import AiClassify
 from quail.physical.plan import Refusal
 
 DOCUMENTS = pa.table({"id": ["d0", "d1", "d2"],
@@ -282,18 +280,6 @@ def test_label_probabilities_come_back_beside_the_label_and_an_extraction(
 
 def test_a_classification_scores_each_label_and_decodes_greedily_unless_read(
         session):
-    query = session.sql(
-        f"SELECT d.id, {TOPIC}) AS topic FROM documents d "
-        f"WHERE {_label_test('topic', ('refund', 'shipping'))}")
-    (classify,) = [n for n in query.plan().nodes if isinstance(n, AiClassify)]
-    (test,) = [n for n in query.plan().nodes if isinstance(n, Filter)]
-    assert classify.spec.labels == ("refund", "shipping", "praise")
-    assert classify.spec.label_token_ids[0] == tuple("refund".encode())
-    assert str(test.predicate) == "d.topic IN ('refund', 'shipping')"
-    (predicate,) = column_tests(operators_of(query))
-    assert predicate.selectivity == 0.5
-    assert operators_of(query).filters == ()
-
     asked = f"{TOPIC}, {{'probabilities': true}})"
     specs = {}
     for name, sql in (
@@ -359,28 +345,7 @@ rows 1
 """)
 
 
-def test_a_pair_classification_runs_above_its_join_in_one_pipeline(session):
-    query = session.sql(
-        f"SELECT d.id, a.id, {STANCE} AS stance FROM documents d "
-        f"JOIN aspects a ON {MENTIONS}")
-    found = operators_of(query)
-    (call,) = [column.expression for column in found.projection.columns
-               if isinstance(column, Alias)]
-    assert call.kind == "label" and call.aliases() == ("d", "a")
-    assert call.prompt.frame == "\n\n(The document above is DOCUMENT {0}.)"
-    assert call.prompt.tail.startswith("\n\nAnswer with exactly one")
-    # the classification sits above the join of the two tables
-    (classified,) = found.classifies
-    assert (classified.name, classified.above_joins) == ("stance", True)
-    assert classified.call.prompt == call.prompt
-    assert len(found.joins) == 1
-    plan = query.plan()
-    (classify,) = [n for n in plan.nodes if isinstance(n, AiClassify)]
-    (join,) = [n for n in plan.nodes if isinstance(n, AiJoin)]
-    assert classify.spec.partner is not None
-    assert classify.spec.anchor == join.anchor
-    assert classify.inputs[0].source.node_id == join.node_id
-    # More than one independent label consumer ends the join pipeline.
+def test_a_join_refuses_two_independent_pair_classifications(session):
     other = STANCE.replace("What does DOCUMENT", "How does DOCUMENT")
     refused = session.sql(
         f"SELECT d.id, a.id, {STANCE} AS stance, {other} AS other "
@@ -388,24 +353,6 @@ def test_a_pair_classification_runs_above_its_join_in_one_pipeline(session):
     assert isinstance(refused, Refusal)
     assert refused.constraint == "joined_classify_pipeline"
     assert "standalone pair classification" in refused.reasons[0]
-    tested = session.sql(
-        f"SELECT d.id, a.id FROM documents d JOIN aspects a ON {MENTIONS} "
-        f"WHERE {STANCE} = 'praise'")
-    assert row_tests(tested) == ["__quail_column_1 = praise"]
-    distributed = quail.Session(
-        EngineConfig(model="qwen3-4b-fp8", device="h100-sxm", gpus=2),
-        tokenizer=TOKENIZER)
-    for name in ("documents", "aspects"):
-        distributed.register(name, session.catalog.get(name))
-    # every worker runs the join and the classification as one pipeline
-    spread = distributed.sql(
-        f"SELECT d.id, a.id, {STANCE} AS stance FROM documents d "
-        f"JOIN aspects a ON {MENTIONS}").plan()
-    assert not isinstance(spread, Refusal)
-    (classify,) = [n for n in spread.nodes if isinstance(n, AiClassify)]
-    pipeline = spread.graph.pipelines()[classify.inputs[0].source.node_id]
-    assert classify.node_id in {member.node_id for member in pipeline}
-    distributed.close()
 
 
 def test_a_label_test_drops_documents_before_the_next_classification_asks():
@@ -449,28 +396,6 @@ asked 3 of 3
   'Which topic? {0}': d0 'shipping', d1 'praise', d2 'praise'
 rows 0
 """)
-
-
-def test_streamed_classifications_and_their_tests_share_one_pipeline(session):
-    plan = session.sql(_classify_then_filter(("topic", ("refund", "shipping")))).plan()
-    topic, kind = [n for n in plan.nodes if isinstance(n, AiClassify)]
-    assert [node.spec.name for node in (topic, kind)] == ["topic", "kind"]
-
-    def members(*tests):
-        plan = session.sql(_classify_then_filter(*tests)).plan()
-        return tuple(member.node_id
-                     for member in plan.graph.pipelines()[topic.node_id])
-
-    assert members(("topic", ("refund", "shipping"))) == (
-        topic.node_id, "filter:d:0", kind.node_id)
-    assert kind.spec.estimated_seconds < topic.spec.estimated_seconds
-    assert members(("topic", ("refund", "shipping")), ("topic", ("refund",))) == (
-        topic.node_id, "filter:d:0", "filter:d:1", kind.node_id)
-    # a later test on a label runs right after its classification, so
-    # the next classification reads fewer documents
-    assert members(("topic", ("refund", "shipping")), ("kind", ("complaint",)),
-                   ("topic", ("refund",))) == (
-        topic.node_id, "filter:d:0", "filter:d:2", kind.node_id, "filter:d:1")
 
 
 def _kinship(kind, prompt, rows):

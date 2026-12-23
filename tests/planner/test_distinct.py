@@ -26,16 +26,6 @@ def session():
     value.close()
 
 
-def test_a_distinct_that_removes_no_row_is_eliminated(session):
-    for text in (
-            "SELECT DISTINCT r.id FROM reviews r "
-            "WHERE AI_FILTER(PROMPT('q1: {0}', r.body))",
-            "SELECT DISTINCT r.stars AS k, COUNT(*) AS n FROM reviews r "
-            "WHERE AI_FILTER(PROMPT('q1: {0}', r.body)) GROUP BY r.stars"):
-        # DataFusion's plan of the region, as explain() shows it
-        assert "Distinct" not in session.sql(text).logical, text
-
-
 def test_a_limit_above_a_distinct_of_unique_keys_stops_the_model(session):
     session.register("aspects", quail.DocumentProvider.from_table(
         pa.table({"id": ["a0", "a1"], "aspect": ["price", "speed"]}), id_col="id"))

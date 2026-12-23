@@ -81,19 +81,7 @@ fn a_rust_program_creates_a_table_from_model_results() -> Result<()> {
          WHERE AI.IF(PROMPT('q1: {0}', r.body))",
     )?;
     let batches = session.sql("SELECT id FROM kept ORDER BY id")?;
-    let ids: Vec<&str> = batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("string ids")
-                .iter()
-                .flatten()
-        })
-        .collect();
-    assert_eq!(ids, ["r0", "r2", "r3"]);
+    assert_eq!(strings(&batches, 0), ["r0", "r2", "r3"]);
     session.sql("DROP TABLE kept")?;
     assert!(session.sql("SELECT * FROM kept").is_err());
     Ok(())
@@ -220,25 +208,5 @@ fn a_rust_program_runs_multi_gpu_joins_and_ai_columns_end_to_end() -> Result<()>
             .sql("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('bad {2}', r.body))")
             .is_err()
     );
-    Ok(())
-}
-
-#[test]
-fn a_rust_program_runs_an_ai_filter_over_its_own_table() -> Result<()> {
-    let session = quail_python::session_with_engine(engine())?;
-    session.register_table("reviews", Arc::new(reviews()?))?;
-    let batches =
-        session.sql("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q1: {0}', r.body))")?;
-    let mut ids: Vec<String> = Vec::new();
-    for batch in &batches {
-        let column = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("string ids");
-        ids.extend(column.iter().flatten().map(str::to_string));
-    }
-    ids.sort();
-    assert_eq!(ids, ["r0", "r2", "r3"]);
     Ok(())
 }

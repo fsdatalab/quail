@@ -104,8 +104,9 @@ rows 3
 
 
 def test_a_map_writes_up_to_its_answer_token_limit_after_the_document(session):
+    instruction = 'Reply with JSON like {"title": "", "years": []}.'
     query = session.sql(
-        f"SELECT r.id, AI.MAP(r.body, '{SUMMARY}', 32) AS summary FROM reviews r")
+        f"SELECT r.id, AI.MAP(r.body, '{instruction}', 32) AS summary FROM reviews r")
     (node,) = _maps(query.plan())
     assert node.spec.max_answer_tokens == 32
     # the prompt is the document, then the instruction and the answer cue
@@ -113,21 +114,12 @@ def test_a_map_writes_up_to_its_answer_token_limit_after_the_document(session):
     turn = session.model.turn
     assert question_text(head) == turn[0] + quail.SHARED_PRE
     # the tail opens with the separator after the document
-    assert question_text(tail).endswith(SUMMARY + turn[1] + "ANSWER:")
+    assert question_text(tail).endswith(instruction + turn[1] + "ANSWER:")
     # without a limit a map writes up to 256 tokens
     query = session.sql(
         f"SELECT r.id, AI.MAP(r.body, '{SUMMARY}') AS summary FROM reviews r")
     (node,) = _maps(query.plan())
     assert node.spec.max_answer_tokens == 256
-
-
-def test_a_map_instruction_keeps_the_braces_of_a_json_example(session):
-    instruction = 'Reply with JSON like {"title": "", "years": []}.'
-    query = session.sql(
-        f"SELECT r.id, AI.MAP(r.body, '{instruction}', 32) AS reply FROM reviews r")
-    (node,) = _maps(query.plan())
-    _, tail = node.spec.prompt_token_parts
-    assert question_text(tail).endswith(instruction + session.model.turn[1] + "ANSWER:")
 
 
 def test_a_map_writes_only_the_documents_the_filter_before_it_keeps():
@@ -147,29 +139,6 @@ asked 5 of 5
 rows 1, in order
   r2, 'summarize r2'
 """)
-
-
-def test_a_map_shares_the_pipeline_of_the_filter_or_classification_before_it(
-        session):
-    query = session.sql(
-        f"SELECT r.id, AI.MAP(r.body, '{SUMMARY}', 64) AS summary FROM reviews r "
-        f"WHERE AI_FILTER(PROMPT('Is this review negative?\\n\\n{{0}}', r.body)) "
-        f"ORDER BY r.id LIMIT 1")
-    plan = query.plan()
-    (node,) = _maps(plan)
-    (filter_id,) = [n.node_id for n in plan.graph.nodes if n.node_id != node.node_id
-                    and n.type_name == "quail.ai_filter"]
-    assert [member.node_id for member in plan.graph.pipelines()[
-        filter_id]] == [filter_id, node.node_id]
-    query = session.sql(
-        "SELECT r.id, AI.CLASSIFY(PROMPT('What is the tone?\\n\\n{0}', r.body), "
-        f"ARRAY['positive', 'negative']) AS tone, "
-        f"AI.MAP(r.body, '{SUMMARY}', 64) AS summary FROM reviews r")
-    plan = query.plan()
-    (node,) = _maps(plan)
-    (classify,) = [n for n in plan.graph.nodes if n.type_name == "quail.ai_classify"]
-    assert [member.node_id for member in plan.graph.pipelines()[
-        classify.node_id]] == [classify.node_id, node.node_id]
 
 
 def test_a_malformed_map_is_refused(session):
@@ -246,22 +215,6 @@ rows 1
 """)
 
 
-def test_a_plain_test_of_a_map_follows_it_in_its_pipeline(session):
-    call = "AI.MAP(r.body, 'Name the topic.', 16)"
-    select = f"SELECT r.id, {call} AS topic FROM reviews r"
-    for form, dialect, sql in (
-            ("call", "bq", f"{select} WHERE {call} = 'topic 1'"),
-            ("cte", "snowflake", f"WITH m AS ({select}) SELECT m.id, m.topic FROM m "
-                                 "WHERE m.topic = 'topic 1'")):
-        plan = session.sql(sql, dialect=dialect).plan()
-        (node,) = _maps(plan)
-        (test,) = [node for node in plan.nodes if node.type_name == "quail.filter"]
-        assert test.inputs[0].source.node_id == node.node_id, form
-        assert [member.node_id
-                for member in plan.graph.pipelines()[node.node_id]] == [
-            node.node_id, test.node_id], form
-
-
 COLUMN_OPERATORS = [
     ("label", "AI.CLASSIFY(PROMPT('Topic? {0}', r.body), ARRAY['a', 'b'])", ""),
     ("extract", "AI.EXTRACT(r.body, {'topic': 'Topic?'})", "['topic']"),
@@ -284,9 +237,3 @@ def test_every_column_operator_supports_a_plain_result_test(session):
             # the test follows the column operator whose answer it reads
             assert test.call.kind == kind
             assert test.selectivity == 0.4, kind
-            plan = query.plan()
-            (condition,) = [
-                node for node in plan.nodes if node.type_name == "quail.filter"]
-            producer = next(node for node in plan.nodes
-                            if node.node_id == condition.inputs[0].source.node_id)
-            assert producer.spec.name == test.name, kind

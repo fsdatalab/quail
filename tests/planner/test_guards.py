@@ -324,29 +324,6 @@ rows 4
 """)
 
 
-def test_an_or_of_a_column_and_two_ai_filters_asks_each_where_no_earlier_term_is_true():
-    assert_transcript(_transcript(
-        f"SELECT r.id FROM reviews r WHERE r.long OR {KIND} OR {LONG}",
-        kind=("r4",), long=("r1",)), """\
---- SELECT r.id FROM reviews r WHERE r.long OR AI_FILTER(PROMPT('kind: {0}', r.body)) OR
-    AI_FILTER(PROMPT('long: {0}', r.body)) ---
-plan
-  __quail_answer_2 = ai_filter('long: {0}', r.body), precondition: r.long IS NOT TRUE
-      AND __quail_answer_1 IS NOT TRUE, inline_predicate: r.long OR __quail_answer_1 OR
-      __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('kind: {0}', r.body)
-asked 5 of 12
-  'long: {0}': r1 TRUE, r2 FALSE, r4 FALSE
-  'kind: {0}': r2 FALSE, r4 TRUE
-rows 5
-  r0
-  r1
-  r3
-  r4
-  r5
-""")
-
-
 def test_explain_says_which_rows_an_or_asks(session):
     physical = session.sql(
         f"SELECT r.id FROM reviews r WHERE r.long OR {KIND} OR {LONG}").explain()

@@ -5,6 +5,7 @@ use datafusion::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::catalog::Session;
 use datafusion::common::Result;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::QueryPlanner;
@@ -55,7 +56,7 @@ fn reviews() -> Result<MemTable> {
 }
 
 const QUERY: &str = "SELECT COUNT(*) AS n FROM reviews r \
-    WHERE ai_filter(prompt('Is this review negative? {0}', r.body))";
+    WHERE AI.IF(PROMPT('Is this review negative? {0}', r.body))";
 
 async fn count(context: &SessionContext) -> Result<i64> {
     context.register_table("reviews", Arc::new(reviews()?))?;
@@ -73,6 +74,33 @@ async fn a_host_session_with_quail_runs_ai_functions_in_its_own_sql() -> Result<
     let state = SessionStateBuilder::new().with_default_features().build();
     let state = QuailExtension::new(Arc::new(KeepsFirstReview)).register(state)?;
     assert_eq!(count(&SessionContext::new_with_state(state)).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn claiming_model_calls_preserves_output_names_types_and_order() -> Result<()> {
+    let context = quail_datafusion::session_context(Arc::new(KeepsFirstReview))?;
+    context.register_table("reviews", Arc::new(reviews()?))?;
+    for query in [
+        "SELECT AI.IF(PROMPT('Keep {0}?', r.body)), r.id, \
+         AI.CLASSIFY(PROMPT('Tone of {0}?', r.body), ['good', 'bad']) FROM reviews r",
+        "SELECT ai_classify(PROMPT('Tone of {0}?', r.body), ['good', 'bad']), \
+         ai_filter(PROMPT('Keep {0}?', r.body)) AS keep FROM reviews r",
+        "SELECT r.id, a.body, AI.CLASSIFY(PROMPT('q: {0}', r.body), ['x', 'y']) AS c0 \
+         FROM reviews r LEFT JOIN reviews a ON r.id = a.id \
+         WHERE AI.MAP(r.body, 'Name it.', 8) NOT ILIKE '%o%'",
+    ] {
+        let frame = context.sql(query).await?;
+        let expected = frame.schema().clone();
+        let plan =
+            quail_datafusion::claim_model_regions(frame.into_optimized_plan()?, &context.state())?;
+        assert!(
+            plan.exists(|node| Ok(matches!(node, LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<ModelRegion>())))?,
+            "{query}"
+        );
+        assert_eq!(plan.schema().fields(), expected.fields(), "{query}");
+    }
     Ok(())
 }
 
@@ -223,26 +251,6 @@ async fn a_host_with_its_own_json_function_keeps_it_and_gets_none_of_quails() ->
         .downcast_ref::<StringArray>()
         .expect("text");
     assert_eq!(titles.value(0), "the host's");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_host_writes_ai_functions_by_their_dotted_names() -> Result<()> {
-    let state = SessionStateBuilder::new().with_default_features().build();
-    let state = QuailExtension::new(Arc::new(KeepsFirstReview)).register(state)?;
-    let context = SessionContext::new_with_state(state);
-    context.register_table("reviews", Arc::new(reviews()?))?;
-    let batches = context
-        .sql("SELECT COUNT(*) AS n FROM reviews r WHERE AI.IF(PROMPT('Negative? {0}', r.body))")
-        .await?
-        .collect()
-        .await?;
-    let counts = batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("a count");
-    assert_eq!(counts.value(0), 1);
     Ok(())
 }
 

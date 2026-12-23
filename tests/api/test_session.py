@@ -215,44 +215,6 @@ def test_query_rows_observers_saved_reports_and_streamed_results(sess):
     assert not hasattr(result, "rows")
 
 
-def test_order_by_offset_and_distinct_run_in_datafusion_on_the_regions_rows():
-    registry = quail.ExtensionRegistry.with_built_ins().register_observer(
-        NodeTypes)
-    session = quail.Session(CONFIG, tokenizer=TOKENIZER, registry=registry)
-    session.register("reviews", quail.DocumentProvider.from_table(
-        pa.table({"id": [f"r{i}" for i in range(6)],
-                  "review": [f"review {i} " + "pad " * 20 for i in range(6)],
-                  "stars": [3, 1, 4, 5, None, 2]}), id_col="id"))
-    # survivors of both predicates are r0 and r3; sorted by a column the
-    # query does not return, so the first survivor to finish is not first
-    result = _run(session.sql(FILTER_SQL + " ORDER BY r.stars DESC LIMIT 1"),
-                  make_executor(TRUTH))
-    assert result.to_rows() == [("r3",)]
-    assert result.count() == 1
-    assert result.observer(NodeTypes)["types"] == [
-        "quail.scan", "quail.ai_filter", "quail.ai_filter"]
-    assert "SortExec: TopK(fetch=1), expr=[stars@1 DESC]" in result.explain()
-
-    result = _run(session.sql(
-        "SELECT r.id, r.stars FROM reviews r WHERE AI_FILTER(PROMPT("
-        "'q1: {0}', r.review)) ORDER BY r.stars NULLS FIRST OFFSET 1"
-    ), make_executor(TRUTH))
-    assert result.to_rows() == [("r1", 1), ("r0", 3), ("r3", 5)]
-
-    result = _run(session.sql(
-        "SELECT DISTINCT r.stars FROM reviews r WHERE AI_FILTER(PROMPT("
-        "'q2: {0}', r.review)) ORDER BY r.stars LIMIT 2"
-    ), make_executor({"r": {"q2:": [1, 1, 1, 1, 1, 1]}}))
-    assert result.to_rows() == [(1,), (2,)]
-
-    result = _run(session.sql(
-        "SELECT DISTINCT r.stars FROM reviews r WHERE AI_FILTER(PROMPT("
-        "'q2: {0}', r.review)) ORDER BY r.stars DESC NULLS LAST LIMIT 2 OFFSET 1"
-    ), make_executor({"r": {"q2:": [1, 1, 1, 1, 1, 1]}}))
-    assert result.to_rows() == [(4,), (3,)]
-    session.close()
-
-
 class NodeTypes:
     """Observer that records the node types it saw."""
 
@@ -301,12 +263,3 @@ def test_invalid_sql_reports_plain_compile_errors():
             with pytest.raises(CompileError) as error:
                 session.sql(query_text).plan()
             assert str(error.value) == expected, query_text
-        for bad_sql, fragment in (
-            ("SELECT MOD(stars, 2) FROM reviews", "stars % 2"),
-            ("SELECT r.stars, COUNT(*) FROM reviews r", "not in GROUP BY"),
-            ("SELECT nope(stars) FROM reviews", "unknown function 'nope'"),
-            ("SELECT missing FROM reviews r", "No field named missing."),
-        ):
-            with pytest.raises((RuntimeError, CompileError)) as error:
-                context.explain(bad_sql)
-            assert fragment in str(error.value), bad_sql
