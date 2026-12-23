@@ -447,8 +447,8 @@ def test_an_adbc_client_reads_a_dictionary_a_large_list_and_a_union_column(tmp_p
 def test_an_adbc_client_logs_in_with_a_password_and_chooses_a_dialect(tmp_path):
     nulls = "SELECT x FROM (VALUES (1), (NULL)) AS t(x) ORDER BY x"
     header = "adbc.flight.sql.rpc.call_header.x-quail-dialect"
-    with serving(tmp_path, token="secret") as client:
-        login = {"username": "quail", "password": "secret"}
+    with serving(tmp_path, token="test-token") as client:
+        login = {"username": "quail", "password": "test-token"}
         with _adbc(client, **login) as connection, connection.cursor() as cursor:
             assert cursor.execute(nulls).fetchall() == [(1,), (None,)]
         with (_adbc(client, **login, **{header: "bq"}) as connection,
@@ -459,7 +459,7 @@ def test_an_adbc_client_logs_in_with_a_password_and_chooses_a_dialect(tmp_path):
             with pytest.raises(dbapi.Error, match="(?i)dialect"):
                 cursor.execute(nulls)
         with pytest.raises(dbapi.Error, match="(?i)unauthenticated"), _adbc(
-                client, username="quail", password="wrong"):
+                client, username="quail", password="wrong-pass"):
             pytest.fail("the server accepted a wrong password")
 
 

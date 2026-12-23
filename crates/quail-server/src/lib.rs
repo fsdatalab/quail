@@ -28,6 +28,7 @@ use arrow_flight::{
     PutResult, Ticket,
 };
 use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
 use futures::stream::{self, BoxStream};
@@ -243,8 +244,9 @@ fn sent_token<T>(request: &Request<T>) -> Option<String> {
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
-    let pair = base64::engine::general_purpose::STANDARD
+    let pair = STANDARD
         .decode(sent)
+        .or_else(|_| STANDARD_NO_PAD.decode(sent))
         .ok()?;
     let (_, password) = std::str::from_utf8(&pair).ok()?.split_once(':')?;
     Some(password.to_string())
