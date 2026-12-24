@@ -387,6 +387,14 @@ def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
 
         register_qwen4()
     args = {"dtype": "auto", "enforce_eager": True} | engine_args(model_path)
+    if (Path(model_path) / "locate-span/locate_config.json").is_file():
+        from vllm import ModelRegistry
+
+        name = "DeciderForLocate"
+        if name not in ModelRegistry.get_supported_archs():
+            module = "quail.backends.quail.executor.models.decider"
+            ModelRegistry.register_model(name, f"{module}:{name}")
+        args["hf_overrides"] = {"architectures": [name]}
     if not deep_gemm_supported(torch.cuda.get_device_capability()):
         args.setdefault("linear_backend", "triton")
     if max_batched_tokens is not None:

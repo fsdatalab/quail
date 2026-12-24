@@ -7,7 +7,7 @@ from typing import Literal, get_args
 import _quail_native
 
 Precision = Literal["fp4", "fp8", "bf16", "fp32"]
-Role = Literal["generative", "reranker", "decision"]
+Role = Literal["generative", "reranker", "decision", "extractor"]
 LayerKind = Literal[
     "full_attention", "sliding_attention", "gated_delta_net", "short_conv"]
 

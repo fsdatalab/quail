@@ -70,6 +70,9 @@ the `model` values. "filters" means `AI.IF` in a filter and not in a join.
 
 | Model and `model` value | IF | SCORE | CLASSIFY | EXTRACT | MAP |
 | --- | --- | --- | --- | --- | --- |
+| Perplexity Decider Flash v1.3 4B<br />`pplx-decider-flash-v1.3-bf16` | no | no | no | yes | no |
+| Perplexity Decider v1.3 27B<br />`pplx-decider-v1.3-bf16`<br />`pplx-decider-v1.3-fp8` | no | no | no | yes | no |
+| Cloudflare Clairic<br />`clairic-27b-bf16` | no | no | no | yes | no |
 | Gemma 4 31B<br />`gemma-4-31b-fp8` | yes | yes | yes | no | yes |
 | d1-2B<br />`d1-2b-bf16`<br />`d1-2b-fp8` | yes | yes | yes | yes | no |
 | DiffusionGemma 26B-A4B<br />`diffusion-gemma-26b-a4b-fp8` | yes | yes | yes | no | no |
@@ -97,6 +100,69 @@ bytes.
 Decision 2.0 Kai and the Qwen3 rerankers score supplied answers instead of
 writing text. Check their scores against labeled examples before choosing a
 threshold.
+
+### Decider and Clairic
+
+Use `AI.EXTRACT` and `AI.EXTRACT_SPAN` with any of the extraction models.
+Quail loads the checkpoint, plans the query and batches the surviving rows
+on the GPU. Requesting the same field as text and offsets shares one
+extraction. Offsets count characters from zero and exclude the end.
+
+```python
+import pyarrow as pa
+import quail
+
+config = quail.EngineConfig(model="pplx-decider-flash-v1.3-bf16", device="h100-sxm")
+traces = pa.table({"body": ["User: Go ahead.", "User: Go ahead.", "Tool: error"]})
+with quail.Session(config) as session:
+    session.register("traces", traces)
+    result = session.sql("""
+        SELECT AI.EXTRACT(t.body, {'reply': 'What did the user say?'}) AS quote,
+               AI.EXTRACT_SPAN(t.body, {'reply': 'What did the user say?'}) AS bounds
+        FROM traces t WHERE t.body LIKE 'User:%'
+    """).run()
+    print(result.collect())
+    print(result.report["fresh_tokens"])
+```
+
+[Decider Flash 4B](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3)
+and [Decider 27B](https://huggingface.co/perplexity-ai/pplx-decider-v1.3)
+use the Locate adapter and span head. Set `model="pplx-decider-v1.3-bf16"`
+to run the larger checkpoint or `model="pplx-decider-v1.3-fp8"` for
+[ragarwal's community FP8 conversion](https://huggingface.co/ragarwal/pplx-decider-v1.3-fp8).
+Quail merges the adapter once at load time. For FP8, Quail rescales each
+updated 128 × 128 block. Rounding can change the selected span or turn
+an answer into a null.
+
+Fields in a single extraction share the document pass. Each field returns
+the highest scoring span above the Locate cutoff, up to 128 tokens.
+Each question reads the document and its question tokens.
+The document reads all questions, so changing one field can affect another.
+Quail cannot reuse document KV across different sets of questions.
+Keep the document, prompt and questions within a single batch
+(up to 32,768 tokens). Quail rejects oversized inputs.
+
+Set `model="clairic-27b-bf16"` to use
+[Clairic](https://huggingface.co/Cloudflare/clairic). Quail runs Clairic's
+text prompt and JSON string or null grammar. For documents up to 4,096
+characters the grammar limits strings to source substrings. For longer
+documents Quail checks the decoded string against the source. Unless the
+question requires exact spacing, a match can collapse whitespace. Quail
+returns the original text and offsets. A null or unmatched string triggers
+one retry with Clairic's alternate instruction when the retry fits.
+
+Quail shares complete KV pages of identical prompt prefixes within a batch.
+After Clairic starts a string, Quail proposes a continuation from the
+document. Quail estimates the draft length from answer lengths and accepted
+drafts for the field during the query. Clairic checks each proposed token
+against the grammar and model scores. Small differences in BF16 scores can
+change an answer when the batch or draft length changes.
+
+Keep the prompt within the GPU batch budget. Quail rejects oversized
+prompts and limits each generation to 256 tokens. All extraction models return SQL
+`NULL` for a missing span. Clairic also returns `NULL` for unfinished or
+unmatched answers. The query report counts them under `incomplete` and
+`ungrounded` in the extraction node metrics.
 
 ### mammoth-1 and elephant-1
 

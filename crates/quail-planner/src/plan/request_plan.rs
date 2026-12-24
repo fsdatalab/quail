@@ -188,6 +188,13 @@ fn refusal(
     decides: bool,
 ) -> Result<Option<Refusal>, CompileError> {
     let backend = &settings.backend_name;
+    if context.model.role == "extractor" {
+        return Ok(refuse(
+            format!("{} runs on the Quail backend only", context.model.name),
+            "extractor_needs_quail_backend".into(),
+            "backends",
+        ));
+    }
     let tests = || found.column_filters.iter().flat_map(|(_, tests)| tests);
     if tests().any(|test| test.call.kind == "label" && test.labels.is_none()) {
         return Ok(refuse(

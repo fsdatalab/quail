@@ -123,12 +123,13 @@ class LoadedGpu:
                 self.decision_head = DecisionHead.load(torch, F, path)
                 self.decision_offsets = decision_offsets(spec, path)
         self.pipeline = build_pipeline(spec, self.model, self.arena)
-        self.pipeline.piecewise_graphs = PiecewiseGraphs.for_specs(
-            self.pipeline, spec, device)
+        self.pipeline.piecewise_graphs = (
+            None if spec.readout == "locate"
+            else PiecewiseGraphs.for_specs(self.pipeline, spec, device))
         self.pipeline_s = time.perf_counter() - t0
 
         tokenizer = None
-        if spec.role not in ("reranker", "decision"):
+        if spec.role not in ("reranker", "decision", "extractor"):
             say(f"loading the tokenizer of {spec.name} for AI.MAP and AI.EXTRACT")
             tokenizer = model_tokenizer(spec, model_path)
         self.execution = backend.start(context)
@@ -160,6 +161,15 @@ class LoadedGpu:
         """
         use_graphs = writes_answers or self.spec.arch == "qwen4"
         if arena_pages is not None:
+            if self.spec.readout == "locate":
+                pages = self.arena.pages_needed(chunk_tokens) + 2 * self.spec.set_size
+                arena_pages = min(pages, arena_pages[0]), arena_pages[1]
+            elif self.spec.readout == "clairic":
+                from quail.backends.quail.executor.clairic import LIMIT, MAX_BATCH
+
+                capacity = chunk_tokens + MAX_BATCH * (LIMIT + self.arena.page_tokens)
+                pages = min(self.arena.pages_needed(capacity), arena_pages[0])
+                arena_pages = pages, arena_pages[1]
             slots = checkpoint_arena_args(
                 self.spec, self.device, chunk_tokens, arena_pages[0],
                 writes_answers)

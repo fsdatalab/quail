@@ -30,6 +30,7 @@ from quail.backends.quail.executor.models.qwen3_5_kernels import (
     sigmoid_gate,
     silu_mul,
 )
+from quail.backends.quail.executor.models.set_attention import set_attention
 from quail.backends.quail.executor.moe import init_moe_workspace
 from quail.common.budgets import kernel_index_cap
 
@@ -164,12 +165,13 @@ class Qwen35Pipeline(ModelPipeline):
     def _attention_core(self, attn, inputs, meta, output=None):
         """Paged attention over the rows and the arena, as (rows, heads * dim)."""
         rows = inputs["q"].shape[0]
+        q = inputs["q"].view(rows, attn.num_heads, attn.head_dim)
+        k = inputs["k"].view(rows, attn.num_kv_heads, attn.head_dim)
+        v = inputs["v"].view(rows, attn.num_kv_heads, attn.head_dim)
+        if "set_rows" in meta:
+            return set_attention(self.engine, q, k, v, meta).reshape(rows, -1)
         return self.engine.attention_unified(
-            inputs["q"].view(rows, attn.num_heads, attn.head_dim),
-            inputs["k"].view(rows, attn.num_kv_heads, attn.head_dim),
-            inputs["v"].view(rows, attn.num_kv_heads, attn.head_dim),
-            meta, output=None if output is None else output.view(
-                rows, attn.num_heads, attn.head_dim))
+            q, k, v, meta, output=None if output is None else output.view_as(q))
 
     def _attention_output(self, attn, out, gate):
         """Scale attention by sigmoid of its gate, then project it out."""
@@ -290,6 +292,8 @@ class Qwen35Pipeline(ModelPipeline):
                                      residual, inplace_x=True)
             hidden = self.feed_forwards[index](x)
         final = chunk.final_indices
+        if final is None:
+            return self._norm(self.final_norm, hidden, residual)[0]
         if self.spec.sae is not None:
             if self.forward_hook is not None:
                 stream = hidden + residual

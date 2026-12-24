@@ -212,6 +212,14 @@ class RegionExecution:
         query = self.query
         if query is not None:
             query.gpu_timing = bool(self.context.state.get("gpu_timing", False))
+            if query.loaded_model.model_spec.readout == "clairic":
+                from quail.backends.quail.executor.clairic import execute_clairic
+
+                return execute_clairic(query, nodes, inputs, self.context)
+            if query.loaded_model.model_spec.readout == "locate":
+                from quail.backends.quail.executor.locate import execute_locate
+
+                return execute_locate(query, nodes, inputs, self.context)
             if (query.loaded_model.pipeline.whole_sequences
                     and nodes[0].document_aliases):
                 return SetChain(query, nodes, inputs, self.context).execute()

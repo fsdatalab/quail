@@ -365,6 +365,21 @@ pub fn validate_query(
         return Ok(Some(refused));
     }
     let labels = label_calls(found);
+    if model.role == "extractor"
+        && (scored
+            || !labels.is_empty()
+            || !found.maps.is_empty()
+            || !found.filters.is_empty()
+            || !found.joins.is_empty())
+    {
+        return Ok(Some(refusal(
+            format!(
+                "{} supports only AI.EXTRACT and AI.EXTRACT_SPAN",
+                model.name
+            ),
+            "unsupported_extractor_query",
+        )));
+    }
     if !labels.is_empty() {
         let constraint = "unsupported_classify_query";
         if labels
