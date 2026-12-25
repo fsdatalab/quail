@@ -1,4 +1,4 @@
-"""Qwen4 MoE forward pass over the vendored vLLM model weights.
+"""Qwen4 MoE forward pass over vLLM's loaded model weights.
 
 Layers alternate three Gated DeltaNet layers and one Qwen Sparse
 Attention (QSA) layer across four HyperConnection (HC) residual streams,
@@ -57,6 +57,26 @@ from quail.common.budgets import kernel_index_cap
 _HC_TRITON_UP_MIN_ROWS = 512
 _B200_SHARED_OVERLAP_MIN_ROWS = 8192
 _H100_GROUPED_QSA_MAX_SEQ_LEN = 65536
+
+
+def _hc_streams(hc) -> int:
+    streams = getattr(hc, "hc_count", None)
+    return int(hc.num_streams if streams is None else streams)
+
+
+def _hc_eps(hc) -> float:
+    eps = getattr(hc, "rms_norm_eps", None)
+    return float(hc.config.rms_norm_eps if eps is None else eps)
+
+
+def _norm_eps(norm) -> float:
+    eps = getattr(norm, "variance_epsilon", None)
+    return float(norm.eps if eps is None else eps)
+
+
+def _indexer_heads(indexer) -> int:
+    heads = getattr(indexer, "index_n_heads", None)
+    return int(indexer.index_num_heads if heads is None else heads)
 
 
 def _gemma_norm_cpu(x, weight, eps: float):
@@ -292,7 +312,7 @@ class Qwen4Pipeline(ModelPipeline):
         self.layers = text.model.layers
         self.embed = text.model.embed_tokens
         self.final_mixer = text.model.hyper_connection_mixer
-        self.num_streams = self.final_mixer.num_streams
+        self.num_streams = _hc_streams(self.final_mixer)
         self.attention_layer = next(
             layer for layer in self.layers if hasattr(layer, "self_attn")
         )
@@ -438,10 +458,13 @@ class Qwen4Pipeline(ModelPipeline):
 
         for index in self.qsa_slots:
             attn = self.layers[index].self_attn
+            if getattr(attn, "fuse_indexer_projection", False):
+                continue
             qkv = attn.qkv_proj
-            index_proj = attn.indexer.index_qk_proj
+            index_proj = getattr(attn.indexer, "index_qk_proj", None)
             if (
-                getattr(qkv, "weight", None) is not None
+                index_proj is not None
+                and getattr(qkv, "weight", None) is not None
                 and getattr(index_proj, "weight", None) is not None
                 and qkv.weight.dtype == torch.bfloat16
                 and index_proj.weight.dtype == torch.bfloat16
@@ -542,65 +565,70 @@ class Qwen4Pipeline(ModelPipeline):
         return F.linear(x, module.weight, bias)
 
     def _hc_down_and_inject(self, hc, xn):
+        streams = _hc_streams(hc)
         if not hc.use_combine:
             lowrank = self._linear(xn, hc.input_mix_weight_down)
             if xn.is_cuda:
-                return hc_silu(lowrank, hc.num_streams), None
+                return hc_silu(lowrank, streams), None
             import torch.nn.functional as F
 
-            return F.silu(lowrank.float() / hc.num_streams).to(xn.dtype), None
+            return F.silu(lowrank.float() / streams).to(xn.dtype), None
         down_inj = self._linear(xn, hc.input_mix_weight_down_block_inject)
         lowrank, injection = down_inj.split(
-            [hc.hc_lowrank, hc.num_streams], dim=-1
+            [hc.hc_lowrank, streams], dim=-1
         )[:2] if hc.pad_size == 0 else down_inj.split(
-            [hc.hc_lowrank, hc.num_streams, hc.pad_size], dim=-1
+            [hc.hc_lowrank, streams, hc.pad_size], dim=-1
         )[:2]
         if xn.is_cuda:
-            return hc_silu(lowrank, hc.num_streams), injection
+            return hc_silu(lowrank, streams), injection
         import torch.nn.functional as F
 
-        return F.silu(lowrank.float() / hc.num_streams).to(xn.dtype), injection
+        return F.silu(lowrank.float() / streams).to(xn.dtype), injection
 
     def _hc_up_gate_mix(self, hc, lowrank, xn):
+        streams = _hc_streams(hc)
         if xn.is_cuda:
             w_up = hc.input_mix_weight_up.weight
             if (
                 not self._is_blackwell
                 and xn.shape[0] >= _HC_TRITON_UP_MIN_ROWS
-                and hc.num_streams == 4
+                and streams == 4
                 and w_up.dtype == xn.dtype
                 and w_up.shape[1] % 32 == 0
                 and w_up.shape[0] % 128 == 0
             ):
-                return hc_up_gate_mix_triton(lowrank, xn, w_up, hc.num_streams)
+                return hc_up_gate_mix_triton(lowrank, xn, w_up, streams)
             gate = self._linear(lowrank, hc.input_mix_weight_up)
-            return hc_gate_mix(xn, gate, hc.num_streams)
+            return hc_gate_mix(xn, gate, streams)
         import torch
 
         gate = torch.sigmoid(self._linear(lowrank, hc.input_mix_weight_up).float())
         mixed = (
-            gate.unflatten(-1, (hc.num_streams, hc.hidden_size))
-            * xn.float().unflatten(-1, (hc.num_streams, hc.hidden_size))
+            gate.unflatten(-1, (streams, hc.hidden_size))
+            * xn.float().unflatten(-1, (streams, hc.hidden_size))
         ).mean(dim=-2)
         return mixed.to(xn.dtype)
 
     def _hc_mix(self, hc, hidden):
+        streams = _hc_streams(hc)
+        eps = _hc_eps(hc)
         if hidden.is_cuda:
             xn = grouped_gemma_rmsnorm(
-                hidden, hc.hc_norm.weight, hc.rms_norm_eps, hc.num_streams
+                hidden, hc.hc_norm.weight, eps, streams
             )
         else:
             xn = _gemma_norm_cpu(
-                hidden.unflatten(-1, (hc.num_streams, hc.hidden_size)),
-                hc.hc_norm.weight.view(hc.num_streams, hc.hidden_size),
-                hc.rms_norm_eps,
+                hidden.unflatten(-1, (streams, hc.hidden_size)),
+                hc.hc_norm.weight.view(streams, hc.hidden_size),
+                eps,
             ).flatten(-2)
         lowrank, injection = self._hc_down_and_inject(hc, xn)
         return hidden, self._hc_up_gate_mix(hc, lowrank, xn), injection
 
     def _hc_combine(self, hc, hidden, block_output, injection):
+        streams = _hc_streams(hc)
         if hidden.is_cuda:
-            return hc_combine(hidden, block_output, injection, hc.num_streams)
+            return hc_combine(hidden, block_output, injection, streams)
         import torch
 
         if isinstance(block_output, GatedSharedMoEOutput):
@@ -608,9 +636,9 @@ class Qwen4Pipeline(ModelPipeline):
             block = block_output.routed.float() + gate * block_output.shared.float()
         else:
             block = block_output.float()
-        res = hidden.float().unflatten(-1, (hc.num_streams, hc.hidden_size))
+        res = hidden.float().unflatten(-1, (streams, hc.hidden_size))
         if injection is not None:
-            inj = 2.0 * torch.sigmoid(injection.float() / hc.num_streams)
+            inj = 2.0 * torch.sigmoid(injection.float() / streams)
             block = block.unsqueeze(-2) * inj.unsqueeze(-1)
         else:
             block = block.unsqueeze(-2)
@@ -619,23 +647,25 @@ class Qwen4Pipeline(ModelPipeline):
     def _hc_combine_and_mix(
         self, hc, hidden, block_output, injection, *, inplace: bool = False
     ):
+        streams = _hc_streams(hc)
+        eps = _hc_eps(hc)
         if hidden.is_cuda:
             hidden, xn = hc_combine_norm(
                 hidden,
                 block_output,
                 injection,
                 hc.hc_norm.weight,
-                hc.rms_norm_eps,
-                hc.num_streams,
+                eps,
+                streams,
                 inplace=inplace,
                 num_warps=4 if self._is_blackwell else 8,
             )
         else:
             hidden = self._hc_combine(hc, hidden, block_output, injection)
             xn = _gemma_norm_cpu(
-                hidden.unflatten(-1, (hc.num_streams, hc.hidden_size)),
-                hc.hc_norm.weight.view(hc.num_streams, hc.hidden_size),
-                hc.rms_norm_eps,
+                hidden.unflatten(-1, (streams, hc.hidden_size)),
+                hc.hc_norm.weight.view(streams, hc.hidden_size),
+                eps,
             ).flatten(-2)
         lowrank, next_injection = self._hc_down_and_inject(hc, xn)
         return hidden, self._hc_up_gate_mix(hc, lowrank, xn), next_injection
@@ -701,7 +731,11 @@ class Qwen4Pipeline(ModelPipeline):
         for index, ple in self.ple_layers.items():
             ngram_ids = self._compute_ple_ngram_ids(index, input_ids, phases)
             table = ple.ple_embedding.ngram_embedding
-            if input_ids.is_cuda and getattr(table, "uva_weight", None) is not None:
+            uva_weight = getattr(table, "_uva_weight", None)
+            if uva_weight is None:
+                uva_weight = getattr(table, "uva_weight", None)
+            weight_scale = getattr(table, "weight_scale", None)
+            if input_ids.is_cuda and uva_weight is not None:
                 if self._ple_stream is None:
                     self._ple_stream = torch.cuda.Stream(device=input_ids.device)
                 stream = self._ple_stream
@@ -709,20 +743,23 @@ class Qwen4Pipeline(ModelPipeline):
                 ngram_ids.record_stream(stream)
                 with torch.cuda.stream(stream):
                     embeddings = ple_lookup_uva(
-                        table.uva_weight,
+                        uva_weight,
                         ngram_ids,
-                        table.weight_scale,
+                        weight_scale,
                         ple.ple_embedding.head_dim,
                     )
                     done = torch.cuda.Event()
                     done.record(stream)
                 prefetched[index] = (embeddings, done)
             else:
-                rows = table.host_weight[ngram_ids.cpu()].to(
+                host_weight = getattr(table, "host_weight", None)
+                if host_weight is None:
+                    host_weight = table.weight
+                rows = host_weight[ngram_ids.cpu()].to(
                     device=input_ids.device, dtype=torch.bfloat16
                 )
-                if table.weight_scale is not None:
-                    rows = rows * table.weight_scale.to(
+                if weight_scale is not None:
+                    rows = rows * weight_scale.to(
                         device=input_ids.device, dtype=torch.bfloat16
                     )
                 prefetched[index] = (rows.flatten(-2), None)
@@ -737,6 +774,7 @@ class Qwen4Pipeline(ModelPipeline):
             torch.cuda.current_stream().wait_event(done)
         kv = self._linear(embeddings, ple.kv_proj)
         key, value = kv.split([ple.hc_hidden_size, ple.hidden_size], dim=-1)
+        ple_eps = _norm_eps(ple.norm_key)
         if hidden.is_cuda:
             gated, conv_input = ple_gate(
                 key,
@@ -745,7 +783,7 @@ class Qwen4Pipeline(ModelPipeline):
                 ple.norm_key.weight,
                 ple.norm_query.weight,
                 ple.norm_conv.weight,
-                ple.norm_key.variance_epsilon,
+                ple_eps,
             )
             conv_weight = self._ple_conv_weights.get(index)
             if conv_weight is None:
@@ -770,7 +808,7 @@ class Qwen4Pipeline(ModelPipeline):
             ple.norm_key.weight,
             ple.norm_query.weight,
             ple.norm_conv.weight,
-            ple.norm_key.variance_epsilon,
+            ple_eps,
         )
         conv_weight = ple.conv1d.weight.squeeze(1).contiguous()
         conv_state = self.ple_conv_state[index]
@@ -1381,15 +1419,19 @@ class Qwen4Pipeline(ModelPipeline):
     def _qsa_project(self, index: int, attn, x, positions, *, targets=None):
         rows = x.shape[0]
         indexer = attn.indexer
+        index_heads = _indexer_heads(indexer)
         qkv_width = attn.q_size * 2 + attn.kv_size * 2
         index_width = (
-            indexer.index_num_heads + indexer.index_kv_heads
+            index_heads + indexer.index_kv_heads
         ) * indexer.index_head_dim
         fused_w = self.qkv_index_weights.get(index)
         if fused_w is not None:
             import torch.nn.functional as F
 
             combined = F.linear(x, fused_w)
+            qkv, index_qk = combined.split([qkv_width, index_width], dim=-1)
+        elif getattr(attn, "fuse_indexer_projection", False):
+            combined = self._linear(x, attn.qkv_proj)
             qkv, index_qk = combined.split([qkv_width, index_width], dim=-1)
         else:
             qkv = self._linear(x, attn.qkv_proj)
@@ -1462,15 +1504,16 @@ class Qwen4Pipeline(ModelPipeline):
                 return output
             return gated
 
+        index_heads = _indexer_heads(indexer)
         index_q_raw, index_k_raw = index_qk.split(
             [
-                indexer.index_num_heads * indexer.index_head_dim,
+                index_heads * indexer.index_head_dim,
                 indexer.index_kv_heads * indexer.index_head_dim,
             ],
             dim=-1,
         )
         index_q_raw = index_q_raw.view(
-            rows, indexer.index_num_heads, indexer.index_head_dim
+            rows, index_heads, indexer.index_head_dim
         )
         slot = self.qsa_slots[index]
         if q3.is_cuda:
@@ -1693,7 +1736,7 @@ class Qwen4Pipeline(ModelPipeline):
         q_width = attn.q_size
         kv_width = attn.kv_size
         index_width = (
-            indexer.index_num_heads + indexer.index_kv_heads
+            _indexer_heads(indexer) + indexer.index_kv_heads
         ) * indexer.index_head_dim
         value_width = gdn.value_dim
         hidden = torch.zeros(

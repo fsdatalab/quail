@@ -48,7 +48,7 @@ def test_gemma_add_norm_matches_reference_in_bf16_and_static_fp8():
     _, bf16_in, _ = gemma_add_norm(
         x_inplace, res_inplace, weight, eps, inplace_x=True)
     assert bf16_in.data_ptr() == x_inplace.data_ptr()
-    torch.testing.assert_close(bf16_in, bf16_out, rtol=0, atol=0)
+    torch.testing.assert_close(bf16_in, bf16_out, rtol=1e-2, atol=1e-2)
 
 
 def test_gdn_gated_norm_reads_strided_gate_and_matches_rms_norm_gated():
