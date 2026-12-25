@@ -212,6 +212,10 @@ class RegionExecution:
         query = self.query
         if query is not None:
             query.gpu_timing = bool(self.context.state.get("gpu_timing", False))
+            if query.loaded_model.model_spec.readout == "clairic":
+                from quail.backends.quail.executor.clairic import execute_clairic
+
+                return execute_clairic(query, nodes, inputs, self.context)
             spec = query.loaded_model.model_spec
             if spec.is_decider:
                 if isinstance(nodes[0], AiExtract):

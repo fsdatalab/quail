@@ -133,9 +133,16 @@ class LoadedGpu:
             None if spec.is_decider
             else PiecewiseGraphs.for_specs(self.pipeline, spec, device))
         self.pipeline_s = time.perf_counter() - t0
+        if spec.readout == "clairic":
+            from types import SimpleNamespace
+
+            from quail.backends.quail.executor.clairic import Clairic
+
+            self.model.clairic = Clairic(
+                SimpleNamespace(model=self.model, model_spec=spec))
 
         tokenizer = None
-        if spec.role not in ("reranker", "decision"):
+        if spec.role not in ("reranker", "decision", "extractor"):
             say(f"loading the tokenizer of {spec.name} for AI.MAP and AI.EXTRACT")
             tokenizer = model_tokenizer(spec, model_path)
         self.execution = backend.start(context)
