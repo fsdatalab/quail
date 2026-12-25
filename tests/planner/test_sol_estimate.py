@@ -359,3 +359,63 @@ def test_every_quail_b_query_gets_an_estimate_or_names_what_it_cannot_price():
             assert estimate.seconds > 0 or empty
             estimated += 1
     assert estimated >= 40, (estimated, sorted(refused))
+
+
+@pytest.mark.parametrize("gpu", ["h100-sxm", "b200"])
+@pytest.mark.parametrize("name", [
+    "pplx-decider-flash-v1.3-bf16", "pplx-decider-v1.3-bf16", "pplx-decider-v1.3-fp8",
+    "clairic-27b-bf16"])
+def test_extraction_uses_published_peaks_and_counts_the_packed_projections(gpu, name):
+    from quail.specs import DEVICES
+
+    model, device = MODELS[name], DEVICES[gpu]
+    locate = model.readout == "locate"
+    group = quail.ExtractionPass(17, (3, 5), document=13) if locate else (
+        quail.ExtractionPass(17, (8,), cached=42))
+    args = dict(readout_rows=0 if locate else 6)
+    estimate = quail.extraction_speed_of_light(model, device, [group], **args)
+    calibrated = replace(device, mamf_bf16_flops=1, mamf_fp8_flops=1)
+    assert estimate == quail.extraction_speed_of_light(
+        model, calibrated, [group], **args)
+    assert estimate.work.tokens == 25
+    n = len(model.gdn_layers)
+    params = model.params - n * model.conv_width * model.conv_channels
+    projections = ["mlp.up", "mlp.down", "attention_in", "attention_out",
+                   "gdn_in.qkvz", "gdn_in.ba", "gdn_out"]
+    assert sum(estimate.component(k).flops for k in projections) == 50 * params
+    assert estimate.component("gdn_in.ba").precision == "bf16"
+    for part in estimate.components:
+        assert part.compute_seconds == part.flops / device.arithmetic_bandwidth(
+            part.precision)
+        assert part.seconds == max(
+            part.compute_seconds, part.bytes_moved / device.hbm_bw)
+    if locate:
+        assert estimate.work.pairs == 17 * 25 + 3 * 20 + 5 * 22
+        assert estimate.component("gdn_core.checkpoint").bytes_moved == (
+            3 * model.checkpoint_bytes)
+        assert estimate.component("span").flops > 0
+        merged = quail.extraction_speed_of_light(
+            model, device, [group], adapter_rank=0)
+        separate = quail.extraction_speed_of_light(
+            model, device, [group], adapter_rank=64)
+        assert separate.seconds > merged.seconds
+        assert estimate == (separate if model.weight_precision == "fp8" else merged)
+        assert separate.component("mlp.up.adapter").precision == "bf16"
+    else:
+        assert estimate.work.pairs == 25 * 42 + 25 * 26 / 2
+        assert estimate.work.kv_written == 20
+        assert estimate.component("vocab").flops == 12 * model.hidden * model.vocab
+
+
+def test_single_question_needs_no_checkpoint_and_invalid_shapes_fail():
+    from quail.specs import B200
+
+    model = MODELS["pplx-decider-v1.3-bf16"]
+    group = quail.ExtractionPass(180, (5,), document=135)
+    estimate = quail.extraction_speed_of_light(model, B200, [group])
+    assert estimate.work.pairs == 185**2
+    assert estimate.component("gdn_core.checkpoint").bytes_moved == 0
+    for invalid in (replace(group, cached=1), replace(group, document=181),
+                    replace(group, suffixes=()), replace(group, suffixes=(0,))):
+        with pytest.raises(ValueError):
+            quail.extraction_speed_of_light(model, B200, [invalid])

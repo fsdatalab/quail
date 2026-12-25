@@ -4,4 +4,5 @@ hf_name = "ragarwal/pplx-decider-v1.3-fp8"
 revision = "959cc34cf5f678079e32bddff9a499e59318515c"
 weight_precision = "fp8"
 w_bytes = 1.0
-w_mem_bytes = 27_849_826_184
+# Include 933,822,464 bytes for the rank-64 BF16 adapter.
+w_mem_bytes = 28_783_648_648

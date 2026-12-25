@@ -130,9 +130,16 @@ and [Decider 27B](https://huggingface.co/perplexity-ai/pplx-decider-v1.3)
 use the Locate adapter and span head. Set `model="pplx-decider-v1.3-bf16"`
 to run the larger checkpoint or `model="pplx-decider-v1.3-fp8"` for
 [ragarwal's community FP8 conversion](https://huggingface.co/ragarwal/pplx-decider-v1.3-fp8).
-Quail merges the adapter once at load time. For FP8, Quail rescales each
-updated 128 × 128 block. Rounding can change the selected span or turn
-an answer into a null.
+Quail merges the adapter into BF16 weights at load time. The FP8 model
+keeps the rank-64 adapter in BF16 and adds each update during inference.
+On B200, FlashInfer multiplies the FP8 matrices with FP32 block scales.
+H100 uses the projection kernels selected by the model loader. Both GPUs
+keep the recurrent gates in BF16.
+
+Set `QUAIL_LOCATE_ADAPTER=merged` before starting a session to trade
+accuracy for less work on the FP8 model. Quail then rounds each updated
+128 × 128 block back to FP8, which can change a quote or turn it into a
+null. Set `QUAIL_LOCATE_FP8=vllm` to use the loader's FP8 kernels on B200.
 
 Fields in a single extraction share the document pass. Each field returns
 the highest scoring span above the Locate cutoff, up to 128 tokens.
@@ -148,8 +155,10 @@ text prompt and JSON string or null grammar. For documents up to 4,096
 characters the grammar limits strings to source substrings. For longer
 documents Quail checks the decoded string against the source. Unless the
 question requires exact spacing, a match can collapse whitespace. Quail
-returns the original text and offsets. A null or unmatched string triggers
-one retry with Clairic's alternate instruction when the retry fits.
+returns the original text and offsets. An unmatched string triggers one
+retry with Clairic's alternate instruction when the retry fits. Quail
+accepts a valid JSON null immediately. Set `QUAIL_CLAIRIC_RETRY=all`
+before starting a session to retry null answers too.
 
 Quail shares complete KV pages of identical prompt prefixes within a batch.
 After Clairic starts a string, Quail proposes a continuation from the

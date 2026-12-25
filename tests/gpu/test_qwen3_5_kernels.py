@@ -552,3 +552,56 @@ def test_short_query_paged_attention_and_shared_reads_match_dense():
             scale))
     torch.testing.assert_close(out.view(3, heads, dim).float(),
                                torch.stack(expected), rtol=2e-2, atol=2e-2)
+
+
+def test_clairic_picks_the_first_allowed_token_across_tiles_and_partial_words():
+    import xgrammar as xgr
+
+    from quail.backends.quail.executor.masked_argmax import masked_argmax
+
+    width = 8195
+    logits = torch.randn((5, width), device="cuda", dtype=torch.bfloat16)
+    bits = torch.zeros((5, (width + 31) // 32), dtype=torch.int32, device="cuda")
+    bits[0, 0], bits[0, 1], bits[0, -1] = -(2**31), 1, 4
+    logits[0, 31] = logits[0, 32] = logits[0, -1] = 2
+    bits[1, -1] = 4
+    bits[2] = -1
+    bits[3, 0] = 1
+    expected = logits.float()
+    xgr.apply_token_bitmask_inplace(expected, bits, backend="triton")
+    actual = masked_argmax(logits, bits)
+    assert actual.tolist() == expected.argmax(-1).tolist()
+    assert actual.tolist()[:2] == [31, width - 1]
+
+
+@pytest.mark.parametrize("hv", [32, 48])
+def test_decider_preparation_resets_convolution_at_each_document(hv):
+    from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
+
+    from quail.backends.quail.executor import gdn
+    from quail.backends.quail.executor.gdn_prepare import prepare
+    from quail.backends.quail.executor.models.lfm3_kernels import sequence_starts
+
+    torch.manual_seed(407)
+    lengths = (1, 2, 3, 25, 1, 31, 37, 129)
+    n, hk = sum(lengths), 16
+    width = (2 * hk + hv) * 128
+
+    def random(*shape):
+        return torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+
+    starts = sequence_starts(torch, lengths, "cuda")
+    bounds = torch.tensor([0, *lengths], device="cuda").cumsum(0, dtype=torch.int32)
+    phase = gdn.GdnPhase(torch.arange(n, device="cuda"), bounds, lengths)
+    x = random(n, width + hv * 128)[:, :width]
+    w = random(width, 4)
+    b, a = random(n, hv * 2).chunk(2, -1)
+    log_a, bias = random(hv).float(), random(hv)
+    mixed = gdn.causal_conv_kernel(x, w, phase, None)[0]
+    expected = fused_post_conv_prep(
+        conv_output=mixed, a=a, b=b, A_log=log_a, dt_bias=bias,
+        num_k_heads=hk, head_k_dim=128, head_v_dim=128, apply_l2norm=True,
+        output_g_exp=True)
+    actual = prepare(x, w, a, b, log_a, bias, starts, hk, hv, 32)
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, atol=0, rtol=0)

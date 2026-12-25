@@ -56,6 +56,8 @@ class Qwen35Pipeline(ModelPipeline):
         self.arena = arena
         self.vllm_config = getattr(model, "quail_vllm_config", None)
         self.layers = text.model.layers
+        if hasattr(model, "locate_linear"):
+            self._linear = model.locate_linear
         self.embed = text.model.embed_tokens
         self.final_norm = text.model.norm
         self.attention_layer = next(

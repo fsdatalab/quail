@@ -82,8 +82,8 @@ class Locate:
         return Document(row, text, tokens.ids + [self.separator], positions, offsets,
                         fields, [questions[i] for i in fields])
 
-    def predict(self, document, markers):
-        """Return inclusive document token pairs, or a negative start for NULL."""
+    def score(self, document, markers):
+        """Return the candidate token pairs and margins above the learned cutoff."""
         weights = self.weights
 
         def project(name, x):
@@ -104,7 +104,13 @@ class Locate:
                   + weights["width_bias.weight"][buckets, 0])
         scores.masked_fill_((widths <= 0) | (widths > self.limit), -torch.inf)
         cutoff = project("thresholds", markers)[:, 2, None, None]
-        confidence = (scores - cutoff).sigmoid()
+        return si, ei, scores - cutoff
+
+    def predict(self, document, markers):
+        """Return inclusive document token pairs, or a negative start for NULL."""
+        si, ei, margin = self.score(document, markers)
+        k = si.shape[1]
+        confidence = margin.sigmoid()
         best, index = confidence.flatten(1).max(dim=1, keepdim=True)
         a = si.gather(1, index // k).masked_fill(best < self.threshold, -1)
         return torch.cat((a, ei.gather(1, index % k)), dim=1)

@@ -5,6 +5,7 @@ Prompt and grounding rules adapted from Cloudflare/clairic, Apache-2.0.
 
 import hashlib
 import json
+import os
 import re
 import time
 from collections import Counter
@@ -220,6 +221,10 @@ class Clairic:
     """The tokenizer and grammar compiler shared by a worker's text fields."""
 
     def __init__(self, loaded):
+        retry = os.environ.get("QUAIL_CLAIRIC_RETRY", "ungrounded")
+        if retry not in ("all", "ungrounded"):
+            raise ValueError(f"Unknown Clairic retry policy {retry!r}")
+        self.retry_null = retry == "all"
         model = loaded.model
         self.spec = loaded.model_spec
         self.tokenizer = AutoTokenizer.from_pretrained(
@@ -297,7 +302,8 @@ class Clairic:
                     span = source_span(item.text, value, item.normalized)
                     if span:
                         yield item, span
-                    elif not retry and len(item.retry) <= limit:
+                    elif (not retry and (value is not None or self.retry_null)
+                          and len(item.retry) <= limit):
                         item.prompt, item.prefix = item.retry, item.retry_prefix
                         again.append(item)
                         stats["retries"] += 1
@@ -354,6 +360,18 @@ class Clairic:
             return [], num_streams
         return self.encode(rest, split_special_tokens=True)[:cap], num_streams
 
+    def project(self, hidden):
+        """Produce one vocabulary row per greedy or speculative check."""
+        return torch.nn.functional.linear(hidden, self.output)
+
+    def choose(self, logits, checks):
+        """Select the highest scoring token allowed by each matcher."""
+        from quail.backends.quail.executor.masked_argmax import masked_argmax
+
+        mask = xgr.allocate_token_bitmask(len(checks), len(self.output))
+        self.matcher.batch_fill_next_token_bitmask(checks, mask)
+        return masked_argmax(logits, mask.to(logits.device)).tolist()
+
     def decode(self, loaded, batch, groups, stats, policy, budget):
         active = list(range(len(batch)))
         matchers = [xgr.GrammarMatcher(item.grammar) for item in batch]
@@ -408,12 +426,7 @@ class Clairic:
                 hidden = forward_chunk(loaded.pipeline, loaded.arena, chunk)
                 stats["chunks"] += 1
                 stats["fresh_tokens"] += chunk.tokens
-                logits = torch.nn.functional.linear(hidden, self.output).float()
-                mask = xgr.allocate_token_bitmask(len(checks), len(self.output))
-                self.matcher.batch_fill_next_token_bitmask(checks, mask)
-                xgr.apply_token_bitmask_inplace(logits, mask.to(logits.device),
-                                                backend="triton")
-                chosen = logits.argmax(dim=1).tolist()
+                chosen = self.choose(self.project(hidden), checks)
             groups = []
             remaining = []
             cursor = 0
@@ -487,7 +500,7 @@ def record_failure(item, reason):
 
 @torch.inference_mode()
 def execute_clairic(state, nodes, inputs, context):
-    """Extract grounded text with one retry for null or ungrounded values."""
+    """Extract grounded text with one retry for ungrounded output."""
     loaded = state.loaded_model
     if not hasattr(loaded.model, "clairic"):
         loaded.model.clairic = Clairic(loaded)

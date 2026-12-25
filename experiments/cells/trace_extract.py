@@ -163,21 +163,25 @@ def native_benchmark(directory, model, repeat):
             return run_queries(session, target, inputs, trace)
 
 
-def run_queries(session, target, inputs, trace):
+def run_queries(session, target, inputs, trace, *, before_query=None, run=0):
     import hashlib
 
     import pyarrow as pa
 
     model = session.model.name
     summary = {}
-    session.register("warmup", pa.table({"id": ["warm"], "body": ["Alex asked."]}))
-    session.sql(extract_sql("warmup", "EXTRACT", {"who": "Who asked?"})).collect()
+    warmup = f"warmup_{run}"
+    session.register(warmup, pa.table({"id": ["warm"], "body": ["Alex asked."]}))
+    session.sql(extract_sql(warmup, "EXTRACT", {"who": "Who asked?"})).collect()
+    if before_query is not None and session.model.readout == "locate":
+        questions = {"who": "Who asked?", "how": "Which verb describes Alex?"}
+        session.sql(extract_sql(warmup, "EXTRACT", questions)).collect()
     for index, (name, sample) in enumerate(inputs.items()):
         path = target / f"{name}.json"
         if path.exists():
             continue
         documents, questions = sample["documents"], sample["questions"]
-        table = f"traces_{index}"
+        table = f"traces_{run}_{index}"
         batch = pa.table({"id": list(documents), "body": list(documents.values())})
         session.register(table, batch, id_col="id")
         text = extract_expression("EXTRACT", questions)
@@ -187,6 +191,8 @@ def run_queries(session, target, inputs, trace):
         print(planned.explain(), flush=True)
         logical = prompt_tokens(planned, questions, documents) if model == QUAIL else 0
         trace.write_text("")
+        if before_query is not None:
+            before_query(name)
         started = time.perf_counter()
         result = session.sql(sql).run()
         rows = result.collect()
@@ -210,10 +216,15 @@ def run_queries(session, target, inputs, trace):
         if answers.keys() != documents.keys() or len(answers) != len(rows):
             raise ValueError("SQL returned different rows")
         fresh, cached = report["fresh_tokens"], report["cached_tokens"]
+        if session.model.readout == "locate":
+            suffixes = sum(m.get("suffix_tokens", 0)
+                           for m in report["node_metrics"].values())
+            logical = (fresh - suffixes) * len(questions) + suffixes
         tokens = logical or sum(m.get("input_tokens", 0)
                                 for m in report["node_metrics"].values())
         tokens = tokens or fresh + cached
-        metrics = dict(query=name, model=model, revision=session.model.revision,
+        metrics = dict(query=name, model=model, device=session.device.name,
+                       revision=session.model.revision,
                        seconds=seconds, rows=len(rows), fields=len(questions),
                        fresh_tokens=fresh, cached_tokens=cached,
                        input_tokens=tokens, input_tokens_per_second=tokens / seconds,

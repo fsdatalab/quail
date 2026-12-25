@@ -5,6 +5,7 @@ import _quail_native
 from quail.api import Query, RefusalError, Session
 from quail.api.compile import SQLDialect
 from quail.api.config import EngineConfig
+from quail.api.extract_sol import ExtractionPass, extraction_speed_of_light
 from quail.api.prompts import bind_join_prompt, bind_prompt
 from quail.api.sol import SpeedOfLightEstimate, speed_of_light_estimate
 from quail.catalog import ADBC, ODBC, DocumentProvider, ScanRequest, TableProvider
@@ -24,6 +25,7 @@ __all__ = [
     "ColumnRef",
     "DocumentProvider",
     "EngineConfig",
+    "ExtractionPass",
     "ExtensionNode",
     "ExtensionRegistry",
     "PhysicalGraph",
@@ -41,6 +43,7 @@ __all__ = [
     "TableProvider",
     "bind_join_prompt",
     "bind_prompt",
+    "extraction_speed_of_light",
     "lower_prompt",
     "speed_of_light_estimate",
 ]

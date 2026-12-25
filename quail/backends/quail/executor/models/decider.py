@@ -1,6 +1,7 @@
-"""Load Decider's text weights and merge its pinned Locate adapter."""
+"""Load Decider's text weights and its pinned Locate adapter."""
 
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -41,6 +42,71 @@ def merge_projection(weight, scales, a, b, scale):
     return merged.bfloat16(), None
 
 
+def blackwell_linear(x, module):
+    """Run block FP8 with FP32 scales on B200, preserving the BF16 gates."""
+    bias = getattr(module, "bias", None)
+    if module.weight.dtype != torch.float8_e4m3fn:
+        return module.quant_method.apply(module, x, bias)
+    from flashinfer.gemm import gemm_fp8_nt_groupwise
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+    )
+
+    m = x.shape[0]
+    if m % 4:
+        x = torch.nn.functional.pad(x, (0, 0, 0, -m % 4))
+    a, scales = per_token_group_quant_fp8(x.contiguous(), 128, use_ue8m0=False)
+    result = gemm_fp8_nt_groupwise(
+        a, module.weight, scales, module.weight_scale_inv,
+        scale_major_mode="K", mma_sm=2, backend="cutlass")[:m]
+    if bias is not None:
+        result.add_(bias)
+    return result
+
+
+def separate_adapter(layers, adapter, scale, *, fused, base):
+    """Keep BF16 factors beside each packed projection, in vLLM shard order."""
+    sites = {}
+
+    def bind(module, prefix, *names):
+        keys = [prefix + name for name in names]
+        a = torch.cat([adapter.pop(k + ".lora_a").bfloat16() for k in keys])
+        b = tuple(adapter.pop(k + ".lora_b").bfloat16() for k in keys)
+        if (sum(part.shape[0] for part in b), a.shape[1]) != tuple(module.weight.shape):
+            raise ValueError(f"Unexpected packed projection shape for {keys}")
+        sites[module] = a, b, [part.shape[0] for part in b]
+
+    for index, layer in enumerate(layers):
+        root = f"language_model.layers.{index}."
+        if hasattr(layer, "linear_attn"):
+            mixer = layer.linear_attn
+            prefix = root + "linear_attn."
+            bind(mixer.in_proj_qkvz, prefix, "in_proj_qkv", "in_proj_z")
+            bind(mixer.in_proj_ba, prefix, "in_proj_b", "in_proj_a")
+            bind(mixer.out_proj, prefix, "out_proj")
+        else:
+            prefix = root + "self_attn."
+            bind(layer.self_attn.qkv_proj, prefix, "q_proj", "k_proj", "v_proj")
+            bind(layer.self_attn.o_proj, prefix, "o_proj")
+        bind(layer.mlp.gate_up_proj, root + "mlp.", "gate_proj", "up_proj")
+        bind(layer.mlp.down_proj, root + "mlp.", "down_proj")
+
+    def apply(x, module):
+        result = (base(x, module) if base else
+                  module.quant_method.apply(module, x, getattr(module, "bias", None)))
+        a, b, sizes = sites[module]
+        low = torch.nn.functional.linear(x, a).chunk(len(b), dim=-1)
+        parts = result.split(sizes, dim=-1)
+        for out, values, weight in zip(parts, low, b, strict=True):
+            if fused:
+                out.addmm_(values, weight.T, alpha=scale)
+            else:
+                out.add_(torch.nn.functional.linear(values, weight), alpha=scale)
+        return result
+
+    return apply
+
+
 class DeciderForLocate(Qwen3_5ForCausalLM):
     """Map the bare text backbone into Quail's fused Qwen projections."""
 
@@ -54,6 +120,7 @@ class DeciderForLocate(Qwen3_5ForCausalLM):
             mixer = getattr(layer, "linear_attn", None)
             if mixer is not None and mixer.in_proj_ba.weight.dtype != torch.bfloat16:
                 raise ValueError("Decider needs BF16 recurrent gates")
+        self.fp8 = vllm_config.quant_config is not None
         self.directory = Path(vllm_config.model_config.model)
 
     def load_weights(self, weights):
@@ -65,6 +132,24 @@ class DeciderForLocate(Qwen3_5ForCausalLM):
             raise ValueError("Unsupported Locate checkpoint")
         adapter = load_file(str(directory / "adapter.safetensors"), device="cuda")
         scale = config["lora"]["alpha"] / config["lora"]["rank"]
+        mode = os.environ.get("QUAIL_LOCATE_ADAPTER", "addmm" if self.fp8 else "merged")
+        backend = os.environ.get("QUAIL_LOCATE_FP8", "auto")
+        if backend not in ("auto", "vllm", "flashinfer"):
+            raise ValueError(f"Unknown Locate FP8 backend {backend!r}")
+        linear = None
+        if self.fp8 and backend != "vllm":
+            if torch.cuda.get_device_capability() == (10, 0):
+                linear = blackwell_linear
+            elif backend == "flashinfer":
+                raise ValueError("FlashInfer Locate FP8 requires SM100")
+        if mode in ("separate", "addmm"):
+            self.locate_adapter = config["lora"]["rank"]
+            linear = separate_adapter(
+                self.model.layers, adapter, scale, fused=mode == "addmm", base=linear)
+        elif mode != "merged":
+            raise ValueError(f"Unknown Locate adapter mode {mode!r}")
+        if linear is not None:
+            self.locate_linear = linear
 
         def adapted():
             for name, weight, scales in projections(weights):
