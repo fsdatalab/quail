@@ -846,7 +846,15 @@ def _kernels() -> dict:
         tl.store(out_base + rot_offs, r1, mask=rot_mask)
         tl.store(out_base + HALF_ROT + rot_offs, r2, mask=rot_mask)
 
-    @triton.jit(do_not_specialize=["num_rows", "query_offset"])
+    @triton.jit(
+        do_not_specialize=[
+            "stride_table_req",
+            "stride_logits_row",
+            "num_rows",
+            "query_offset",
+            "page_table_width",
+        ]
+    )
     def qsa_mqa_paged_prefill_kernel(
         q_ptr,
         k_cache_ptr,
@@ -946,7 +954,16 @@ def _kernels() -> dict:
                 mask=store_mask,
             )
 
-    @triton.jit(do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"])
+    @triton.jit(
+        do_not_specialize=[
+            "stride_table_req",
+            "num_rows",
+            "num_requests",
+            "num_cache_blocks",
+            "page_table_width",
+            "num_splits",
+        ]
+    )
     def qsa_sparse_paged_gqa_splitk_kernel(
         q_ptr,
         k_cache_ptr,
@@ -977,14 +994,15 @@ def _kernels() -> dict:
         num_rows,
         num_cache_blocks,
         num_requests,
+        page_table_width,
+        num_splits,
         BLOCK_TOPK: tl.constexpr,
         COMPRESS_RATIO: tl.constexpr,
         PAGE_SIZE: tl.constexpr,
-        PAGE_TABLE_WIDTH: tl.constexpr,
         GROUP_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         NUM_QUERY_HEADS: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
+        IS_SPLIT: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCKS_PER_TILE: tl.constexpr,
         NUM_STAGES: tl.constexpr,
@@ -1025,7 +1043,7 @@ def _kernels() -> dict:
         PAGE_BLOCKS: tl.constexpr = PAGE_SIZE // COMPRESS_RATIO
         TILE_TOKENS: tl.constexpr = BLOCKS_PER_TILE * COMPRESS_RATIO
         req_valid = (request >= 0) & (request < num_requests)
-        for tile in tl.range(split_id, tile_end, NUM_SPLITS, num_stages=NUM_STAGES):
+        for tile in tl.range(split_id, tile_end, num_splits, num_stages=NUM_STAGES):
             b_position = tile * BLOCKS_PER_TILE + blk_offs
             b_valid = req_valid & (b_position < num_sel_blocks)
             blk_id = tl.load(index_row_base + b_position, mask=b_valid, other=-1)
@@ -1033,9 +1051,9 @@ def _kernels() -> dict:
             safe_blk = tl.maximum(blk_id, 0)
             logical_page = safe_blk // PAGE_BLOCKS
             page_blk_off = (safe_blk % PAGE_BLOCKS) * COMPRESS_RATIO
-            b_valid &= logical_page < PAGE_TABLE_WIDTH
+            b_valid &= logical_page < page_table_width
             physical_page = tl.load(
-                req_table_base + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                req_table_base + tl.minimum(logical_page, page_table_width - 1),
                 mask=b_valid,
                 other=-1,
             )
@@ -1093,9 +1111,9 @@ def _kernels() -> dict:
             t_token = tail_start + t_offs
             t_page_l = t_token // PAGE_SIZE
             t_page_off = t_token % PAGE_SIZE
-            t_valid &= t_page_l < PAGE_TABLE_WIDTH
+            t_valid &= t_page_l < page_table_width
             t_phys = tl.load(
-                req_table_base + tl.minimum(t_page_l, PAGE_TABLE_WIDTH - 1),
+                req_table_base + tl.minimum(t_page_l, page_table_width - 1),
                 mask=t_valid,
                 other=-1,
             )
@@ -1132,7 +1150,7 @@ def _kernels() -> dict:
             )
             normalizer = normalizer * alpha + tl.sum(weights, axis=1)
             max_value = new_max
-        if NUM_SPLITS == 1:
+        if not IS_SPLIT:
             safe_norm = tl.where(normalizer[:, None] > 0.0, normalizer[:, None], 1.0)
             result = tl.where(
                 normalizer[:, None] > 0.0,
@@ -1171,7 +1189,7 @@ def _kernels() -> dict:
             )
             head_ids = first_head + head_offsets
             split_base = (
-                (row * NUM_QUERY_HEADS + head_ids) * NUM_SPLITS + split_id
+                (row * NUM_QUERY_HEADS + head_ids) * num_splits + split_id
             )
             tl.store(
                 partial_lse_ptr + split_base,
@@ -1186,7 +1204,7 @@ def _kernels() -> dict:
                 mask=head_offsets[:, None] < GROUP_SIZE,
             )
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["num_splits"])
     def qsa_sparse_paged_gqa_reduce_kernel(
         partial_output_ptr,
         partial_lse_ptr,
@@ -1196,27 +1214,30 @@ def _kernels() -> dict:
         stride_output_head,
         stride_gate_row,
         stride_gate_head,
+        num_splits,
         NUM_QUERY_HEADS: tl.constexpr,
         HEAD_DIM: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
+        MAX_SPLITS: tl.constexpr,
         HAS_GATE: tl.constexpr,
         PDL: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         head = tl.program_id(1)
         dim_offsets = tl.arange(0, HEAD_DIM)
-        splits = tl.arange(0, NUM_SPLITS)
-        base = (row * NUM_QUERY_HEADS + head) * NUM_SPLITS
-        lse = tl.load(partial_lse_ptr + base + splits)
+        splits = tl.arange(0, MAX_SPLITS)
+        in_range = splits < num_splits
+        base = (row * NUM_QUERY_HEADS + head) * num_splits
+        lse = tl.load(partial_lse_ptr + base + splits, mask=in_range, other=-1.0e20)
         max_lse = tl.max(lse, axis=0)
-        valid = lse > -1.0e19
+        valid = in_range & (lse > -1.0e19)
         weights = tl.where(valid, tl.math.exp2(lse - max_lse), 0.0)
         denom = tl.sum(weights, axis=0)
         acc = tl.zeros((HEAD_DIM,), dtype=tl.float32)
-        for s in tl.static_range(0, NUM_SPLITS):
+        for s in range(0, num_splits):
+            lse_s = tl.load(partial_lse_ptr + base + s)
             w_s = tl.where(
-                tl.load(partial_lse_ptr + base + s) > -1.0e19,
-                tl.math.exp2(tl.load(partial_lse_ptr + base + s) - max_lse),
+                lse_s > -1.0e19,
+                tl.math.exp2(lse_s - max_lse),
                 0.0,
             )
             part = tl.load(
@@ -1684,6 +1705,8 @@ def _kernels() -> dict:
         V_DIM: tl.constexpr,
         BV: tl.constexpr,
         HAS_ROWS: tl.constexpr,
+        WRITE_STATE: tl.constexpr,
+        WRITE_OUT: tl.constexpr,
     ):
         seq_head = tl.program_id(0)
         seq = (seq_head // H_V).to(tl.int64)
@@ -1757,24 +1780,110 @@ def _kernels() -> dict:
                 * tl.load(conv_w_ptr + cv * 4 + 3).to(tl.float32)
             )
             v = (v_acc * tl.sigmoid(v_acc)).to(tl.bfloat16).to(tl.float32)
-            state = tl.load(gs_base + ov[:, None] * K_DIM + offs_k[None, :]) * decay
+            state = (
+                tl.load(gs_base + ov[:, None] * K_DIM + offs_k[None, :]).to(tl.float32)
+                * decay
+            )
             dv = (v - tl.sum(state * k[None, :], axis=1)) * beta
             state = state + dv[:, None] * k[None, :]
-            o_blk = tl.sum(state * q[None, :], axis=1).to(tl.bfloat16)
-            tl.store(out_ptr + row * stride_out + hv * V_DIM + ov, o_blk)
-            of = o_blk.to(tl.float32)
-            sum_sq += tl.sum(of * of, axis=0)
-        offs_v = tl.arange(0, V_DIM)
-        o_full = tl.load(out_ptr + row * stride_out + hv * V_DIM + offs_v).to(
-            tl.float32
-        )
-        z_full = tl.load(z_ptr + row * stride_z + hv * V_DIM + offs_v).to(tl.float32)
-        nw = tl.load(norm_w_ptr + offs_v).to(tl.float32)
-        rrms = tl.rsqrt(sum_sq / V_DIM + eps)
-        gated = (o_full * rrms * nw * tl.sigmoid(z_full)).to(out_ptr.dtype.element_ty)
-        tl.store(out_ptr + row * stride_out + hv * V_DIM + offs_v, gated)
+            if WRITE_STATE:
+                tl.store(
+                    gs_base + ov[:, None] * K_DIM + offs_k[None, :],
+                    state.to(gdn_state_ptr.dtype.element_ty),
+                )
+            if WRITE_OUT:
+                o_blk = tl.sum(state * q[None, :], axis=1).to(tl.bfloat16)
+                tl.store(out_ptr + row * stride_out + hv * V_DIM + ov, o_blk)
+                of = o_blk.to(tl.float32)
+                sum_sq += tl.sum(of * of, axis=0)
+        if WRITE_OUT:
+            offs_v = tl.arange(0, V_DIM)
+            o_full = tl.load(out_ptr + row * stride_out + hv * V_DIM + offs_v).to(
+                tl.float32
+            )
+            z_full = tl.load(z_ptr + row * stride_z + hv * V_DIM + offs_v).to(
+                tl.float32
+            )
+            nw = tl.load(norm_w_ptr + offs_v).to(tl.float32)
+            rrms = tl.rsqrt(sum_sq / V_DIM + eps)
+            gated = (o_full * rrms * nw * tl.sigmoid(z_full)).to(
+                out_ptr.dtype.element_ty
+            )
+            tl.store(out_ptr + row * stride_out + hv * V_DIM + offs_v, gated)
 
     @triton.jit
+    def gdn_conv_state_shift_kernel(
+        qkv_ptr,
+        rows_ptr,
+        slots_ptr,
+        conv_state_ptr,
+        stride_qkv,
+        stride_cs_slot,
+        stride_cs_t,
+        stride_cs_c,
+        C: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        HAS_ROWS: tl.constexpr,
+    ):
+        seq = tl.program_id(0).to(tl.int64)
+        blk = tl.program_id(1)
+        offs = blk * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask = offs < C
+        row = tl.load(rows_ptr + seq).to(tl.int64) if HAS_ROWS else seq
+        slot = tl.load(slots_ptr + seq).to(tl.int64)
+        cs_base = conv_state_ptr + slot * stride_cs_slot
+        c1 = tl.load(cs_base + 1 * stride_cs_t + offs * stride_cs_c, mask=mask)
+        c2 = tl.load(cs_base + 2 * stride_cs_t + offs * stride_cs_c, mask=mask)
+        c_new = tl.load(qkv_ptr + row * stride_qkv + offs, mask=mask)
+        tl.store(cs_base + 0 * stride_cs_t + offs * stride_cs_c, c1, mask=mask)
+        tl.store(cs_base + 1 * stride_cs_t + offs * stride_cs_c, c2, mask=mask)
+        tl.store(cs_base + 2 * stride_cs_t + offs * stride_cs_c, c_new, mask=mask)
+
+    @triton.jit
+    def gdn_decode_conv_silu_kernel(
+        qkv_ptr,
+        rows_ptr,
+        slots_ptr,
+        conv_w_ptr,
+        conv_state_ptr,
+        out_ptr,
+        stride_qkv,
+        stride_out,
+        stride_cs_slot,
+        stride_cs_t,
+        stride_cs_c,
+        C: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        HAS_ROWS: tl.constexpr,
+    ):
+        seq = tl.program_id(0).to(tl.int64)
+        blk = tl.program_id(1)
+        offs = blk * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask = offs < C
+        row = tl.load(rows_ptr + seq).to(tl.int64) if HAS_ROWS else seq
+        slot = tl.load(slots_ptr + seq).to(tl.int64)
+        cs_base = conv_state_ptr + slot * stride_cs_slot
+        c0 = tl.load(cs_base + 0 * stride_cs_t + offs * stride_cs_c, mask=mask)
+        c1 = tl.load(cs_base + 1 * stride_cs_t + offs * stride_cs_c, mask=mask)
+        c2 = tl.load(cs_base + 2 * stride_cs_t + offs * stride_cs_c, mask=mask)
+        c_new = tl.load(qkv_ptr + row * stride_qkv + offs, mask=mask)
+        w0 = tl.load(conv_w_ptr + offs * 4 + 0, mask=mask).to(tl.float32)
+        w1 = tl.load(conv_w_ptr + offs * 4 + 1, mask=mask).to(tl.float32)
+        w2 = tl.load(conv_w_ptr + offs * 4 + 2, mask=mask).to(tl.float32)
+        w3 = tl.load(conv_w_ptr + offs * 4 + 3, mask=mask).to(tl.float32)
+        acc = (
+            c0.to(tl.float32) * w0
+            + c1.to(tl.float32) * w1
+            + c2.to(tl.float32) * w2
+            + c_new.to(tl.float32) * w3
+        )
+        y = (acc * tl.sigmoid(acc)).to(out_ptr.dtype.element_ty)
+        tl.store(cs_base + 0 * stride_cs_t + offs * stride_cs_c, c1, mask=mask)
+        tl.store(cs_base + 1 * stride_cs_t + offs * stride_cs_c, c2, mask=mask)
+        tl.store(cs_base + 2 * stride_cs_t + offs * stride_cs_c, c_new, mask=mask)
+        tl.store(out_ptr + seq * stride_out + offs, y, mask=mask)
+
+    @triton.jit(do_not_specialize=["stride_bitmap", "max_blocks"])
     def qsa_group_union_mark_kernel(
         indices_ptr,
         positions_ptr,
@@ -1783,9 +1892,9 @@ def _kernels() -> dict:
         bitmap_ptr,
         stride_indices,
         stride_bitmap,
+        max_blocks,
         BLOCK_TOPK: tl.constexpr,
         COMPRESS_RATIO: tl.constexpr,
-        MAX_BLOCKS: tl.constexpr,
     ):
         group_id = tl.program_id(0).to(tl.int64)
         q_local = tl.program_id(1)
@@ -1804,12 +1913,12 @@ def _kernels() -> dict:
             k = start + offs
             valid = k < num_selected
             block_id = tl.load(indices_base + k, mask=valid, other=-1)
-            valid &= (block_id >= 0) & (block_id < MAX_BLOCKS)
+            valid &= (block_id >= 0) & (block_id < max_blocks)
             tl.atomic_or(
                 bitmap_base + tl.where(valid, block_id, 0), bit, mask=valid
             )
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["stride_bitmap", "stride_out", "max_blocks"])
     def qsa_group_union_compact_kernel(
         bitmap_ptr,
         union_ids_ptr,
@@ -1817,7 +1926,7 @@ def _kernels() -> dict:
         union_counts_ptr,
         stride_bitmap,
         stride_out,
-        MAX_BLOCKS: tl.constexpr,
+        max_blocks,
         TILE_B: tl.constexpr,
     ):
         group_id = tl.program_id(0).to(tl.int64)
@@ -1826,9 +1935,9 @@ def _kernels() -> dict:
         mask_base = union_masks_ptr + group_id * stride_out
         offs = tl.arange(0, TILE_B)
         cursor = tl.zeros((), dtype=tl.int32)
-        for start in range(0, MAX_BLOCKS, TILE_B):
+        for start in range(0, max_blocks, TILE_B):
             b = start + offs
-            valid = b < MAX_BLOCKS
+            valid = b < max_blocks
             entry = tl.load(bitmap_base + b, mask=valid, other=0)
             nonzero = valid & (entry != 0)
             nonzero_i = nonzero.to(tl.int32)
@@ -1841,7 +1950,15 @@ def _kernels() -> dict:
                 tl.store(bitmap_base + b, 0, mask=nonzero)
         tl.store(union_counts_ptr + group_id, cursor)
 
-    @triton.jit(do_not_specialize=["num_cache_blocks", "num_requests"])
+    @triton.jit(
+        do_not_specialize=[
+            "stride_union",
+            "stride_table_req",
+            "num_cache_blocks",
+            "num_requests",
+            "page_table_width",
+        ]
+    )
     def qsa_grouped_sparse_gqa_kernel(
         q_ptr,
         k_cache_ptr,
@@ -1873,9 +1990,9 @@ def _kernels() -> dict:
         stride_gate_head,
         num_cache_blocks,
         num_requests,
+        page_table_width,
         COMPRESS_RATIO: tl.constexpr,
         PAGE_SIZE: tl.constexpr,
-        PAGE_TABLE_WIDTH: tl.constexpr,
         GROUP_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         G: tl.constexpr,
@@ -1930,8 +2047,8 @@ def _kernels() -> dict:
             logical_page = blk_id // PAGE_BLOCKS
             page_blk_off = (blk_id % PAGE_BLOCKS) * COMPRESS_RATIO
             phys_page = tl.load(
-                req_table_base + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-                mask=b_valid & (logical_page < PAGE_TABLE_WIDTH),
+                req_table_base + tl.minimum(logical_page, page_table_width - 1),
+                mask=b_valid & (logical_page < page_table_width),
                 other=0,
             ).to(tl.int64)
             token_page = tl.reshape(
@@ -1998,9 +2115,9 @@ def _kernels() -> dict:
         t_in_range = t_token <= last_position
         t_page_l = t_token // PAGE_SIZE
         t_page_off = t_token % PAGE_SIZE
-        t_valid = t_in_range & (t_page_l < PAGE_TABLE_WIDTH)
+        t_valid = t_in_range & (t_page_l < page_table_width)
         t_phys = tl.load(
-            req_table_base + tl.minimum(t_page_l, PAGE_TABLE_WIDTH - 1),
+            req_table_base + tl.minimum(t_page_l, page_table_width - 1),
             mask=t_valid,
             other=0,
         ).to(tl.int64)
@@ -2087,6 +2204,8 @@ def _kernels() -> dict:
         gdn_fused_gather_conv_prep=gdn_fused_gather_conv_prep_kernel,
         gdn_scatter_gated_norm=gdn_scatter_gated_norm_kernel,
         gdn_suffix1_readonly=gdn_suffix1_readonly_kernel,
+        gdn_conv_state_shift=gdn_conv_state_shift_kernel,
+        gdn_decode_conv_silu=gdn_decode_conv_silu_kernel,
     )
     return _KERNELS
 
@@ -2747,6 +2866,17 @@ def _select_topk_blocks(
     import torch
 
     rows, cols = logits.shape
+    if logits.is_cuda:
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
+            _gvr2_topk,
+            init_gvr2,
+            use_gvr2_topk,
+        )
+
+        if use_gvr2_topk("auto", block_topk, cols):
+            init_gvr2(max(rows, 32768))
+            _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill=True)
+            return
     if (
         logits.is_cuda
         and hasattr(torch.ops, "_C")
@@ -2995,16 +3125,17 @@ def qsa_sparse_paged_attention(
             rows,
             num_blocks,
             block_table.shape[0],
+            block_table.shape[1],
+            num_splits,
         ),
         key=(
             block_topk,
             compress_ratio,
             page_size,
-            block_table.shape[1],
             group_size,
             head_dim,
             num_q_heads,
-            num_splits,
+            num_splits > 1,
             block_m,
             blocks_per_tile,
             num_stages,
@@ -3016,11 +3147,10 @@ def qsa_sparse_paged_attention(
             BLOCK_TOPK=block_topk,
             COMPRESS_RATIO=compress_ratio,
             PAGE_SIZE=page_size,
-            PAGE_TABLE_WIDTH=block_table.shape[1],
             GROUP_SIZE=group_size,
             HEAD_DIM=head_dim,
             NUM_QUERY_HEADS=num_q_heads,
-            NUM_SPLITS=num_splits,
+            IS_SPLIT=num_splits > 1,
             BLOCK_M=block_m,
             BLOCKS_PER_TILE=blocks_per_tile,
             NUM_STAGES=num_stages,
@@ -3043,12 +3173,13 @@ def qsa_sparse_paged_attention(
                 out.stride(1),
                 gate_3d.stride(0),
                 gate_3d.stride(1),
+                num_splits,
             ),
-            key=(num_q_heads, head_dim, num_splits, has_gate, pdl),
+            key=(num_q_heads, head_dim, 64, has_gate, pdl),
             kwargs=dict(
                 NUM_QUERY_HEADS=num_q_heads,
                 HEAD_DIM=head_dim,
-                NUM_SPLITS=num_splits,
+                MAX_SPLITS=64,
                 HAS_GATE=has_gate,
                 PDL=pdl,
                 num_warps=4,
@@ -3298,12 +3429,12 @@ def qsa_grouped_sparse_paged_attention(
             bitmap,
             block_indices.stride(0),
             bitmap.stride(0),
+            max_blocks,
         ),
-        key=(block_topk, compress_ratio, max_blocks, group_size),
+        key=(block_topk, compress_ratio, group_size),
         kwargs=dict(
             BLOCK_TOPK=block_topk,
             COMPRESS_RATIO=compress_ratio,
-            MAX_BLOCKS=max_blocks,
             num_warps=4,
         ),
     )
@@ -3317,9 +3448,10 @@ def qsa_grouped_sparse_paged_attention(
             union_counts,
             bitmap.stride(0),
             union_ids.stride(0),
+            max_blocks,
         ),
-        key=(max_blocks,),
-        kwargs=dict(MAX_BLOCKS=max_blocks, TILE_B=256, num_warps=4),
+        key=(256,),
+        kwargs=dict(TILE_B=256, num_warps=4),
     )
     has_gate = gate is not None
     gate_3d = gate.view(rows, num_q_heads, head_dim) if has_gate else out
@@ -3357,11 +3489,11 @@ def qsa_grouped_sparse_paged_attention(
             gate_3d.stride(1),
             num_blocks,
             block_table.shape[0],
+            block_table.shape[1],
         ),
         key=(
             compress_ratio,
             page_size,
-            block_table.shape[1],
             head_group,
             head_dim,
             group_size,
@@ -3370,7 +3502,6 @@ def qsa_grouped_sparse_paged_attention(
         kwargs=dict(
             COMPRESS_RATIO=compress_ratio,
             PAGE_SIZE=page_size,
-            PAGE_TABLE_WIDTH=block_table.shape[1],
             GROUP_SIZE=head_group,
             HEAD_DIM=head_dim,
             G=group_size,
@@ -3578,7 +3709,7 @@ def gdn_suffix1_readonly(
             scale,
             eps,
         ),
-        key=(num_k_heads, num_v_heads, head_k_dim, head_v_dim, has_rows),
+        key=(num_k_heads, num_v_heads, head_k_dim, head_v_dim, has_rows, False, True),
         kwargs=dict(
             H_K=num_k_heads,
             H_V=num_v_heads,
@@ -3586,10 +3717,158 @@ def gdn_suffix1_readonly(
             V_DIM=head_v_dim,
             BV=16,
             HAS_ROWS=has_rows,
+            WRITE_STATE=False,
+            WRITE_OUT=True,
             num_warps=4,
         ),
     )
     return out
+
+
+def gdn_decode_fused(
+    qkv,
+    a,
+    b,
+    phase,
+    conv_weight,
+    conv_state_pool,
+    a_log,
+    dt_bias,
+    gdn_state_pool,
+    z,
+    norm_weight,
+    out,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    eps: float,
+):
+    """Run in-place 1-token GDN decode conv, recurrence, gated norm, and conv shift."""
+    num_seqs = len(phase.lengths)
+    if num_seqs == 0:
+        return out
+    has_rows = not phase.contiguous_from_zero
+    rows_arg = phase.rows if has_rows else phase.write_slots
+    z_2d = z.view(z.shape[0], num_v_heads * head_v_dim)
+    scale = head_k_dim**-0.5
+    cs_slot, cs_t, cs_c = conv_state_pool.stride()
+    write_out = bool(phase.output)
+    launch_triton(
+        _kernels()["gdn_suffix1_readonly"],
+        (num_seqs * num_v_heads,),
+        (
+            qkv,
+            a,
+            b,
+            rows_arg,
+            phase.write_slots,
+            conv_weight,
+            conv_state_pool,
+            a_log,
+            dt_bias,
+            gdn_state_pool,
+            z_2d,
+            norm_weight,
+            out,
+            qkv.stride(0),
+            a.stride(0),
+            b.stride(0),
+            z_2d.stride(0),
+            out.stride(0),
+            cs_slot,
+            cs_t,
+            cs_c,
+            gdn_state_pool.stride(0),
+            scale,
+            eps,
+        ),
+        key=(
+            num_k_heads,
+            num_v_heads,
+            head_k_dim,
+            head_v_dim,
+            has_rows,
+            True,
+            write_out,
+        ),
+        kwargs=dict(
+            H_K=num_k_heads,
+            H_V=num_v_heads,
+            K_DIM=head_k_dim,
+            V_DIM=head_v_dim,
+            BV=16,
+            HAS_ROWS=has_rows,
+            WRITE_STATE=True,
+            WRITE_OUT=write_out,
+            num_warps=4,
+        ),
+    )
+    channels = qkv.shape[1]
+    block_c = 256
+    launch_triton(
+        _kernels()["gdn_conv_state_shift"],
+        (num_seqs, (channels + block_c - 1) // block_c),
+        (
+            qkv,
+            rows_arg,
+            phase.write_slots,
+            conv_state_pool,
+            qkv.stride(0),
+            cs_slot,
+            cs_t,
+            cs_c,
+        ),
+        key=(channels, block_c, has_rows),
+        kwargs=dict(
+            C=channels,
+            BLOCK_C=block_c,
+            HAS_ROWS=has_rows,
+            num_warps=4,
+        ),
+    )
+    return out
+
+
+def gdn_decode_conv_silu(qkv, phase, conv_weight, conv_state_pool):
+    """Run in-place 1-token GDN causal conv1d + SiLU and shift conv_state."""
+    import torch
+
+    num_seqs = len(phase.lengths)
+    channels = qkv.shape[1]
+    mixed = torch.empty((num_seqs, channels), dtype=qkv.dtype, device=qkv.device)
+    if num_seqs == 0:
+        return mixed
+    has_rows = not phase.contiguous_from_zero
+    rows_arg = phase.rows if has_rows else phase.write_slots
+    cs_slot, cs_t, cs_c = conv_state_pool.stride()
+    block_c = 256
+    launch_triton(
+        _kernels()["gdn_decode_conv_silu"],
+        (num_seqs, (channels + block_c - 1) // block_c),
+        (
+            qkv,
+            rows_arg,
+            phase.write_slots,
+            conv_weight,
+            conv_state_pool,
+            mixed,
+            qkv.stride(0),
+            mixed.stride(0),
+            cs_slot,
+            cs_t,
+            cs_c,
+        ),
+        key=(channels, block_c, has_rows),
+        kwargs=dict(
+            C=channels,
+            BLOCK_C=block_c,
+            HAS_ROWS=has_rows,
+            num_warps=4,
+        ),
+    )
+    return mixed
 
 
 def qsa_store_nvfp4_cache(cache, slot_mapping, rows) -> None:

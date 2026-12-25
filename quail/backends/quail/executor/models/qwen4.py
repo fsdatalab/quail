@@ -16,8 +16,10 @@ from contextlib import ExitStack
 
 from quail.backends.quail.executor.attention import Engine
 from quail.backends.quail.executor.gdn import (
+    _move_states,
     _pool_delta_rule,
     gdn_core,
+    gdn_decode_step,
     gdn_prefill_backend,
 )
 from quail.backends.quail.executor.models.base import ModelPipeline, overlaid_rows
@@ -31,6 +33,8 @@ from quail.backends.quail.executor.models.qwen3_5_kernels import (
 )
 from quail.backends.quail.executor.models.qwen4_kernels import (
     GatedSharedMoEOutput,
+    gdn_decode_conv_silu,
+    gdn_decode_fused,
     gdn_fused_gather_conv_prep,
     gdn_scatter_gated_norm,
     gdn_suffix1_readonly,
@@ -55,8 +59,9 @@ from quail.backends.quail.executor.moe import init_moe_workspace
 from quail.common.budgets import kernel_index_cap
 
 _HC_TRITON_UP_MIN_ROWS = 512
+_HC_VLLM_SMALL_M_MAX = 48
 _B200_SHARED_OVERLAP_MIN_ROWS = 8192
-_H100_GROUPED_QSA_MAX_SEQ_LEN = 65536
+_H100_GROUPED_QSA_MAX_SEQ_LEN = 131072
 
 
 def _hc_streams(hc) -> int:
@@ -565,6 +570,13 @@ class Qwen4Pipeline(ModelPipeline):
         return F.linear(x, module.weight, bias)
 
     def _hc_down_and_inject(self, hc, xn):
+        if (
+            xn.is_cuda
+            and xn.shape[0] > 0
+            and hasattr(hc, "_down_and_inject")
+            and (self._is_blackwell or xn.shape[0] <= _HC_VLLM_SMALL_M_MAX)
+        ):
+            return hc._down_and_inject(xn)
         streams = _hc_streams(hc)
         if not hc.use_combine:
             lowrank = self._linear(xn, hc.input_mix_weight_down)
@@ -586,6 +598,13 @@ class Qwen4Pipeline(ModelPipeline):
         return F.silu(lowrank.float() / streams).to(xn.dtype), injection
 
     def _hc_up_gate_mix(self, hc, lowrank, xn):
+        if (
+            xn.is_cuda
+            and xn.shape[0] > 0
+            and hasattr(hc, "_up_gate_mix")
+            and (self._is_blackwell or xn.shape[0] <= _HC_VLLM_SMALL_M_MAX)
+        ):
+            return hc._up_gate_mix(lowrank, xn)
         streams = _hc_streams(hc)
         if xn.is_cuda:
             w_up = hc.input_mix_weight_up.weight
@@ -865,6 +884,10 @@ class Qwen4Pipeline(ModelPipeline):
                     phase.read_slots is not None
                     and phase.write_slots is None
                 )
+                or (
+                    phase.state_rows is not None
+                    and phase.write_slots_i32 is not None
+                )
                 for phase in active
             ):
                 import torch
@@ -890,6 +913,78 @@ class Qwen4Pipeline(ModelPipeline):
                 )
                 for phase in active:
                     if (
+                        phase.state_rows is not None
+                        and phase.write_slots_i32 is not None
+                    ):
+                        _move_states(self.arena, phase, slot)
+                        if len(phase.lengths) <= 128:
+                            gdn_decode_fused(
+                                qkv,
+                                a,
+                                b,
+                                phase,
+                                conv_w2d,
+                                conv_pool,
+                                mixer.A_log,
+                                mixer.dt_bias,
+                                gdn_pool,
+                                z,
+                                mixer.norm.weight,
+                                gated,
+                                num_k_heads=self.spec.gdn_key_heads,
+                                num_v_heads=self.spec.gdn_value_heads,
+                                head_k_dim=self.spec.gdn_key_dim,
+                                head_v_dim=self.spec.gdn_value_dim,
+                                eps=mixer.norm.eps,
+                            )
+                        else:
+                            mixed = gdn_decode_conv_silu(
+                                qkv, phase, conv_w2d, conv_pool
+                            )
+                            span = phase.contiguous_span
+                            if phase.contiguous_from_zero and span is not None:
+                                a_in = a[: span[1]]
+                                b_in = b[: span[1]]
+                            elif span is not None:
+                                a_in = a[span[0] : span[1]]
+                                b_in = b[span[0] : span[1]]
+                            else:
+                                a_in = a.index_select(0, phase.rows)
+                                b_in = b.index_select(0, phase.rows)
+                            core = torch.empty(
+                                (
+                                    len(phase.lengths),
+                                    self.spec.gdn_value_heads,
+                                    self.spec.gdn_value_dim,
+                                ),
+                                dtype=qkv.dtype,
+                                device=qkv.device,
+                            )
+                            gdn_decode_step(
+                                mixed,
+                                a_in,
+                                b_in,
+                                mixer.A_log,
+                                mixer.dt_bias,
+                                self.arena.gdn_state_rows[:, slot],
+                                phase.state_rows,
+                                core,
+                                num_key_heads=self.spec.gdn_key_heads,
+                                scale=self.spec.gdn_key_dim**-0.5,
+                            )
+                            if phase.output:
+                                row_arg = (
+                                    None if phase.contiguous_from_zero else phase.rows
+                                )
+                                gdn_scatter_gated_norm(
+                                    core,
+                                    row_arg,
+                                    z,
+                                    mixer.norm.weight,
+                                    mixer.norm.eps,
+                                    gated,
+                                )
+                    elif (
                         phase.read_slots is not None
                         and phase.write_slots is None
                         and phase.output
