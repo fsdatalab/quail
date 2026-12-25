@@ -105,6 +105,9 @@ class LoadedGpu:
                              sliding_layers=spec.sliding_layer_set,
                              sliding_window=spec.sliding_window,
                              num_sliding_pages=sliding_pages,
+                             gdn_state_dtype=(torch.bfloat16
+                                              if spec.arch == "qwen4"
+                                              else None),
                              **checkpoint_arena_args(spec, device, budget,
                                                      full_pages))
         self.arena_s = time.perf_counter() - t0

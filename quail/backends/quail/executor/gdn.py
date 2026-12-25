@@ -376,14 +376,15 @@ def gdn_prefill_backend():
 def _flashinfer_delta_rule(q, k, v, g, beta, state, cu_seqlens,
                            output_final_state, *, g_is_exp=False,
                            output=None, output_state=None, state_indices=None,
-                           cu_seqlens_cpu=None):
+                           output_state_indices=None, cu_seqlens_cpu=None):
     """The same rule through FlashInfer's prefill kernel."""
     import torch
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
     decay = g.float().contiguous() if g_is_exp else torch.exp(g.float()).contiguous()
     initial = None if state is None else (
-        state if state.dtype == torch.float32 else state.float())
+        state if state.dtype in (torch.float32, torch.bfloat16)
+        else state.float())
     kwargs = {}
     if output is not None:
         kwargs["output"] = output
@@ -391,6 +392,8 @@ def _flashinfer_delta_rule(q, k, v, g, beta, state, cu_seqlens,
         kwargs["output_state"] = output_state
     if state_indices is not None:
         kwargs["state_indices"] = state_indices
+    if output_state_indices is not None:
+        kwargs["output_state_indices"] = output_state_indices
     if cu_seqlens_cpu is not None:
         kwargs["cu_seqlens_cpu"] = cu_seqlens_cpu
     major = torch.cuda.get_device_capability(q.device)[0] if q.is_cuda else 0
@@ -556,12 +559,19 @@ def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
     count = len(phase.lengths)
     has_reads = phase.read_slots is not None
     has_writes = phase.write_slots is not None
-    is_sm100 = q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 10
-    direct_write = (is_sm100 and not has_reads
-                    and (not has_writes or phase.unique_writes))
-    direct_read = (is_sm100 and has_reads and not has_writes
+    cap = torch.cuda.get_device_capability(q.device) if q.is_cuda else (0, 0)
+    is_sm90 = cap == (9, 0)
+    is_sm100 = cap[0] == 10
+    direct_write = ((is_sm100 or is_sm90) and not has_reads
+                    and (not has_writes or (phase.unique_writes
+                                            and phase.write_slots_i32 is not None)))
+    direct_read = ((is_sm100 or is_sm90) and has_reads and not has_writes
                    and phase.read_slots_i32 is not None)
-    direct = direct_write or direct_read
+    direct_rw = ((is_sm100 or is_sm90) and has_reads and has_writes
+                 and phase.same_unique_slots
+                 and phase.read_slots_i32 is not None
+                 and phase.write_slots_i32 is not None)
+    direct = direct_write or direct_read or direct_rw
     per_launch = max(
         1,
         GRID_LIMIT // spec.gdn_value_heads if direct
@@ -583,12 +593,20 @@ def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
         if direct_write:
             indices = (phase.write_slots_i32[first:last]
                        if has_writes else None)
-            _flashinfer_delta_rule(
-                q[low:high], k[low:high], v[low:high], g[low:high],
-                beta[low:high], None, bounds, has_writes, g_is_exp=True,
-                output=target[low:high],
-                output_state=pool if has_writes else None,
-                state_indices=indices, cu_seqlens_cpu=cu_cpu)
+            if has_writes:
+                neg = torch.full((last - first,), -1, dtype=torch.int32,
+                                 device=q.device)
+                _flashinfer_delta_rule(
+                    q[low:high], k[low:high], v[low:high], g[low:high],
+                    beta[low:high], pool, bounds, True, g_is_exp=True,
+                    output=target[low:high], output_state=pool,
+                    state_indices=neg, output_state_indices=indices,
+                    cu_seqlens_cpu=cu_cpu)
+            else:
+                _flashinfer_delta_rule(
+                    q[low:high], k[low:high], v[low:high], g[low:high],
+                    beta[low:high], None, bounds, False, g_is_exp=True,
+                    output=target[low:high], cu_seqlens_cpu=cu_cpu)
         elif direct_read:
             _flashinfer_delta_rule(
                 q[low:high], k[low:high], v[low:high], g[low:high],
@@ -596,13 +614,29 @@ def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
                 output=target[low:high],
                 state_indices=phase.read_slots_i32[first:last],
                 cu_seqlens_cpu=cu_cpu)
+        elif direct_rw:
+            _flashinfer_delta_rule(
+                q[low:high], k[low:high], v[low:high], g[low:high],
+                beta[low:high], pool, bounds, True, g_is_exp=True,
+                output=target[low:high], output_state=pool,
+                state_indices=phase.read_slots_i32[first:last],
+                output_state_indices=phase.write_slots_i32[first:last],
+                cu_seqlens_cpu=cu_cpu)
         else:
-            initial = pool[phase.read_slots[first:last]] if has_reads else None
+            initial = (pool[phase.read_slots[first:last]].float()
+                       if has_reads else None)
+            out_state = (torch.empty(
+                (last - first, spec.gdn_value_heads, spec.gdn_value_dim,
+                 spec.gdn_key_dim),
+                dtype=torch.float32, device=q.device) if has_writes else None)
             _, final = _flashinfer_delta_rule(
                 q[low:high], k[low:high], v[low:high], g[low:high],
                 beta[low:high], initial, bounds, has_writes, g_is_exp=True,
-                output=target[low:high], cu_seqlens_cpu=cu_cpu)
+                output=target[low:high], output_state=out_state,
+                cu_seqlens_cpu=cu_cpu)
             if has_writes:
+                if final.dtype != pool.dtype:
+                    final = final.to(pool.dtype)
                 copy_slots(final, torch.arange(last - first, device=q.device),
                            phase.write_slots[first:last], dst_pool=pool)
         low = high
@@ -721,13 +755,13 @@ def _gdn_kernels() -> dict:
                             tl.log(1.0 + tl.exp(x)))
         g = -tl.exp(a_log) * tl.where(x <= 20.0, softplus, x)
         beta = tl.sigmoid(tl.load(b_ptr + seq * stride_b + hv).to(tl.float32))
-        state = tl.load(p_state) * tl.exp(g)
+        state = tl.load(p_state).to(tl.float32) * tl.exp(g)
         v = (v - tl.sum(state * k[None, :], 1)) * beta
         state += v[:, None] * k[None, :]
         o = tl.sum(state * q[None, :], 1)
         if PDL:
             tl.extra.cuda.gdc_launch_dependents()
-        tl.store(p_state, state)
+        tl.store(p_state, state.to(state_ptr.dtype.element_ty))
         tl.store(out_ptr + out_row * stride_out + hv * V + offs_v,
                  o.to(out_ptr.dtype.element_ty))
 
@@ -1006,7 +1040,9 @@ def gdn_core(geometry, tensors, phases, arena, layer_slot, *, output=None):
             return arena.gdn_state[phase.read_slots[first:last], layer_slot]
 
         def store(first, last, state, phase=phase):
-            arena.gdn_state[phase.write_slots[first:last], layer_slot] = state
+            pool = arena.gdn_state
+            arena.gdn_state[phase.write_slots[first:last], layer_slot] = (
+                state if state.dtype == pool.dtype else state.to(pool.dtype))
 
         core = _kernel_in_batches(
             spec, q, k, v, g, b, load,

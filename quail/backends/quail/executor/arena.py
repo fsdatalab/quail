@@ -55,10 +55,11 @@ class KVArena:
                  num_kv_heads: int, d_head: int, dtype=None, device="cuda",
                  layer_kv=None, sliding_layers=(), sliding_window=0,
                  num_sliding_pages=0, num_state_slots=0, gdn_state_shape=None,
-                 conv_state_shape=None):
+                 conv_state_shape=None, gdn_state_dtype=None):
         import torch
         self.torch = torch
         self.dtype = dtype or torch.bfloat16
+        self.gdn_state_dtype = gdn_state_dtype or torch.float32
         self.device = device
         self.pinned = str(device).startswith("cuda")
         shapes = ([(num_kv_heads, d_head)] * num_layers if layer_kv is None
@@ -117,7 +118,7 @@ class KVArena:
         if num_state_slots:
             self.gdn_state_rows = torch.zeros(
                 (num_state_slots + 1, *self.gdn_state_shape),
-                dtype=torch.float32, device=self.device)
+                dtype=self.gdn_state_dtype, device=self.device)
             self.gdn_state = self.gdn_state_rows[1:]
             self.conv_state = torch.zeros(
                 (num_state_slots, *self.conv_state_shape),
