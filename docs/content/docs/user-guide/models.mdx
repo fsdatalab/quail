@@ -2,9 +2,8 @@
 title: Models and GPUs
 ---
 
-Choose a model for the AI functions in your query, then choose a GPU able to
-run the model. Start with Qwen3 4B on an H100 unless your query needs a
-specialized model.
+Start with **Perplexity Decider 27B** on an H100 SXM or B200. You can
+filter, classify, score, and extract text from one document at a time.
 
 <Tabs items={['Python', 'Rust']} groupId="models-language" className="quail-code-tabs">
 <Tab value="python" id="configure-python">
@@ -12,10 +11,7 @@ specialized model.
 ```python
 import quail
 
-config = quail.EngineConfig(
-    model="qwen3-4b-fp8",
-    device="h100-sxm",
-)
+config = quail.EngineConfig(model="pplx-decider-v1.3-bf16", device="h100-sxm")
 ```
 
 </Tab>
@@ -24,54 +20,33 @@ config = quail.EngineConfig(
 ```rust
 use quail::EngineConfig;
 
-let config = EngineConfig::new("qwen3-4b-fp8", "h100-sxm");
+let config = EngineConfig::new("pplx-decider-v1.3-bf16", "h100-sxm");
 ```
 
 </Tab>
 </Tabs>
 
-Quail downloads missing model files when a session first runs a query.
+Set `device="b200"` for a B200. Quail downloads the model on your first query.
 
-## General-purpose models
+## When to use another model
 
-Every model in the table supports `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`,
-`AI.EXTRACT`, `AI.EXTRACT_SPAN`, and `AI.MAP`.
+- Use **Qwen3 4B** (`qwen3-4b-fp8`) to generate text with `AI.MAP` or
+  join two tables with an AI function. It runs on every supported GPU.
+- Try **Decider Flash 4B** (`pplx-decider-flash-v1.3-bf16`) for lower latency.
+- Use **Qwen3.5 4B** (`qwen3.5-4b-fp8`) for
+  [images and PDF pages](/docs/user-guide/multimodal-data).
 
-| Model family | `model` value | Precision |
-| --- | --- | --- |
-| Qwen3 | `qwen3-4b-fp8`<br />`qwen3-32b-fp8` | FP8<br />FP8 |
-| Qwen3.5 | `qwen3.5-4b-bf16`<br />`qwen3.5-4b-fp8`<br />`qwen3.5-9b-bf16`<br />`qwen3.5-27b-fp8`<br />`qwen3.5-27b-bf16` | BF16<br />FP8 and BF16<br />BF16<br />FP8<br />BF16 |
-| Qwen3.6 | `qwen3.6-35b-a3b-fp8` | FP8 |
-| Qwen3.8 | `qwen3.8-27b-fp8`<br />`qwen3.8-27b-nvfp4` | FP8<br />NVFP4 and FP8; B200 only |
-| Qwen4 | `qwen4-35b-a3b-fp8`<br />`qwen4-35b-a3b-nvfp4` | FP8 and BF16<br />NVFP4, FP8 and BF16 (B200 only) |
-| LFM2 | `lfm2-2.6b-bf16` | BF16 |
+<details id="models-with-limited-functions">
+<summary>Supported models and AI functions</summary>
 
-Each `model` value names the model's size: `qwen3.5-27b-fp8` is Qwen3.5 27B.
-
-FP8 stores each model weight as an 8-bit floating-point number. BF16 stores
-each model weight as a 16-bit floating-point number. NVFP4 stores each
-weight as a 4-bit floating-point number, with one FP8 scale for each group of
-16 weights. `qwen3.8-27b-nvfp4` is
-[NVIDIA's checkpoint](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4) of
-Qwen3.8 27B: NVFP4 MLP weights and FP8 attention weights. It needs the FP4
-tensor cores of a B200.
-
-Use `model="qwen4-35b-a3b-nvfp4"` with `device="b200"` to run
-[RadixArk’s Qwen4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4).
-The routed experts use NVFP4, the n-gram embedding table uses FP8, and
-the shared experts and attention layers use BF16.
-
-## Models with limited functions
-
-Find the functions your query calls, then choose a model with "yes" in
-each of their columns. Each column names one function without `AI.`, and the
-EXTRACT column also covers `AI.EXTRACT_SPAN`. Each row gives the model, then
-the `model` values. "filters" means `AI.IF` in a filter and not in a join.
+Each column names an [AI function](/docs/user-guide/sql/ai-functions).
+EXTRACT includes `AI.EXTRACT_SPAN`. “Filters” means `AI.IF` can filter
+rows but cannot join tables.
 
 | Model and `model` value | IF | SCORE | CLASSIFY | EXTRACT | MAP |
 | --- | --- | --- | --- | --- | --- |
-| [Perplexity Decider Flash v1.3 4B](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3)<br />`pplx-decider-flash-v1.3-bf16` | filters | yes | yes | yes | no |
 | [Perplexity Decider v1.3 27B](https://huggingface.co/perplexity-ai/pplx-decider-v1.3)<br />`pplx-decider-v1.3-bf16`<br />`pplx-decider-v1.3-fp8` ([community FP8](https://huggingface.co/ragarwal/pplx-decider-v1.3-fp8)) | filters | yes | yes | yes | no |
+| [Perplexity Decider Flash v1.3 4B](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3)<br />`pplx-decider-flash-v1.3-bf16` | filters | yes | yes | yes | no |
 | [Cloudflare Clairic](https://huggingface.co/Cloudflare/clairic)<br />`clairic-27b-bf16` | no | no | no | yes | no |
 | Gemma 4 31B<br />`gemma-4-31b-fp8` | yes | yes | yes | no | yes |
 | d1-2B<br />`d1-2b-bf16`<br />`d1-2b-fp8` | yes | yes | yes | yes | no |
@@ -83,169 +58,38 @@ the `model` values. "filters" means `AI.IF` in a filter and not in a join.
 | Base Labs elephant-1<br />`elephant-1-bf16` | filters | yes | yes | no | no |
 | Qwen3 Reranker<br />`qwen3-reranker-0.6b-bf16`<br />`qwen3-reranker-4b-bf16` | no | yes | no | no | no |
 
-The d1-2B models run `AI.SCORE` over one table only. The FP8 d1-2B model
-converts the published BF16 weights to FP8 while loading them.
+Quail runs each Decider filter separately and groups independent `AI.CLASSIFY`
+and `AI.SCORE` calls on matching rows. Keep the default `decider_attention="native"`
+or set `decider_attention="two_block"` in `EngineConfig` to reuse document KV
+after filtering. The experimental `two_block` mode can change answers.
+Extraction runs separately in both modes.
 
-DiffusionGemma needs a Hugging Face token with access to the
-[`RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic`](https://huggingface.co/RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic)
-weights. Set the token in `HF_TOKEN` before Quail loads the model.
+d1-2B supports `AI.SCORE` on one table only. For DiffusionGemma, set
+`HF_TOKEN` to a token with access to the
+[model weights](https://huggingface.co/RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic).
 
-`gemma-4-31b-fp8` is
-[Red Hat's FP8 checkpoint](https://huggingface.co/RedHatAI/gemma-4-31B-it-FP8-dynamic)
-of Google's Gemma 4 31B. Quail reads only text with Gemma 4, and Gemma 4
-cannot run `AI.EXTRACT` or `AI.EXTRACT_SPAN`: both functions copy the
-document's text by token, and Gemma 4's tokens do not keep the document's
-bytes.
+The following models support all five columns.
 
-Decision 2.0 Kai and the Qwen3 rerankers score supplied answers instead of
-writing text. Check their scores against labeled examples before choosing a
-threshold.
+| Model family | `model` value |
+| --- | --- |
+| Qwen3 | `qwen3-4b-fp8`<br />`qwen3-32b-fp8` |
+| Qwen3.5 | `qwen3.5-4b-bf16`<br />`qwen3.5-4b-fp8`<br />`qwen3.5-9b-bf16`<br />`qwen3.5-27b-fp8`<br />`qwen3.5-27b-bf16` |
+| Qwen3.6 | `qwen3.6-35b-a3b-fp8` |
+| Qwen3.8 | `qwen3.8-27b-fp8`<br />`qwen3.8-27b-nvfp4` |
+| Qwen4 | `qwen4-35b-a3b-fp8`<br />`qwen4-35b-a3b-nvfp4` |
+| LFM2 | `lfm2-2.6b-bf16` |
 
-### Decider and Clairic
+NVFP4 models require a B200.
 
-You can extract text from agent traces with Decider or Clairic.
-Decider can also filter, classify, and score traces in the same query.
+</details>
 
-#### Quickstart
-
-Let's use Decider Flash on an H100 to check whether an agent carried
-out the actions a user approved.
-
-```python
-import pyarrow as pa
-import quail
-
-traces = pa.table({"body": [
-    "User: Yes, cancel order 42. Tool: Order 42 canceled.",
-    "User: Don't refund order 17. Agent: OK, no refund.",
-]})
-
-config = quail.EngineConfig(model="pplx-decider-flash-v1.3-bf16", device="h100-sxm")
-with quail.Session(config) as session:
-    session.register("traces", traces)
-    rows = session.sql("""
-        SELECT AI.EXTRACT(t.body, {'id': 'What is the order number?'})['id'] AS order_id,
-               AI.CLASSIFY(PROMPT('Which action was approved? {0}', t.body),
-                           ['cancel', 'refund']) AS action,
-               AI.SCORE(PROMPT('Was the action completed? {0}', t.body)) AS p_completed
-        FROM traces t
-        WHERE AI.IF(PROMPT('Did the user approve an action? {0}', t.body))
-    """).collect()
-    print(rows.to_pylist())
-```
-
-You should see one row for order `42` with the action `cancel`.
-`p_completed` is the probability Decider assigns to “yes”.
-
-#### Reusing traces after filtering
-
-Quail runs `AI.IF` first. In the default `native` mode, Decider reads
-each matching trace again to run `AI.CLASSIFY` and `AI.SCORE` together.
-
-Set `decider_attention="two_block"` in `quail.EngineConfig` to reuse
-the trace's KV for both questions. The setting is experimental and can
-change answers. Extraction runs separately in both modes.
-
-#### Extracting text with Clairic
-
-Clairic supports extraction only. To get both order numbers, set
-`model="clairic-27b-bf16"` and replace the SQL above with the following query.
-
-```sql
-SELECT AI.EXTRACT(t.body, {'id': 'What is the order number?'})['id'] AS order_id
-FROM traces t
-```
-
-Use [`AI.EXTRACT_SPAN`](/docs/user-guide/sql/ai-functions#aiextract_spaninput-questions)
-with either model to get the character offsets instead of the text.
-
-### mammoth-1 and elephant-1
-
-mammoth-1 and elephant-1 are Base Labs' decision models, fine-tunes of
-Qwen3.5 27B and Qwen3.5 9B. They answer a question about a document with a
-probability for every option, read from the output head's logits of the
-option letters.
-
-Full-attention layers read each prompt as two blocks. Block one holds the
-system turn and the document, and reads every token in block one in both
-directions. Block two holds the question and its options, and reads every
-token in both blocks. Quail runs the two-block mask directly: each document
-and its system turn are computed once, and every question about the document
-reads the saved KV. Documents cannot share KV with one another because each
-document's block includes the system turn.
-
-They run on H100 SXM and B200 and read one document per prompt, so Quail refuses
-joins and prompts over two tables.
-
-```python
-config = quail.EngineConfig(model="mammoth-1-bf16", device="h100-sxm")
-```
-
-### OneJev
-
-OneJev 1.6 and OneJev 1.7g are OmniJev's decision models. Quail reads only
-text with OneJev; an image or a video needs a general-purpose model.
-
-[OneJev 1.6](https://github.com/OmniJev/OneJev) models are fine-tunes of
-Qwen3.5 0.8B, 4B, and 9B and of Qwen3.8 27B. OneJev 1.6 reads the same
-prompt as mammoth-1 and answers the same way, from the output head's logits
-of the option letters. OneJev 1.6 runs the causal mask instead of the
-two-block mask: each token reads only the tokens before it. Documents with a
-shared beginning therefore share KV, and every question about a document
-reads the document's saved KV.
-
-```python
-config = quail.EngineConfig(model="onejev-1.6-4b-bf16", device="h100-sxm")
-```
-
-OneJev 1.7g 31B is OmniJev's fine-tune of Gemma 4 31B. OmniJev publishes
-BF16 weights, and Quail converts the linear weights to FP8 while loading
-them. Gemma 4 caps each logit at 30 * tanh(logit / 30), and Quail reads the
-option letters' logits after the cap.
-
-OmniJev's engine, Flide, starts each OneJev 1.7g prompt with header
-lines, one line for every question of a request. Quail leaves the header
-lines out and puts the document first, so Quail computes each document once,
-every question reads the document's saved KV, and documents with a shared
-beginning share KV. Quail sends the prompt:
-
-```text
-<the document>
-
-Question: Does the review praise the acting?
-Options:
-A. yes: the statement is true / the answer is yes
-B. no: the statement is false / the answer is no
-Answer with one letter.
-```
-
-Accuracy without the header lines stays within sampling noise of accuracy
-with the question's header line, on 300 rows of each of three labeled
-sets:
-
-| Labeled set | Without header lines | With the question's header line |
-| --- | --- | --- |
-| IMDB sentiment, 2 labels | 96.3% | 96.3% |
-| AG News topic, 4 labels | 91.7% | 92.3% |
-| Emotion, 6 labels | 56.3% | 58.0% |
-
-```python
-config = quail.EngineConfig(model="onejev-1.7g-31b-fp8", device="h100-sxm")
-```
-
-## Qwen-Scope
+<details id="qwen-scope">
+<summary>Qwen-Scope models for AI.SAE_FEATURES</summary>
 
 Start with Qwen3.5 9B Base for
 [`AI.SAE_FEATURES`](/docs/user-guide/sql/ai-functions#aisae_featuresprompt-options).
-
-```python
-config = quail.EngineConfig(model="qwen3.5-9b-sae-bf16", device="h100-sxm")
-```
-
-Quail runs the first half of the model. The [Qwen-Scope sparse
-autoencoder (SAE)](https://huggingface.co/collections/Qwen/qwen-scope)
-reads the output of the layer in the table and keeps up to 100 features
-per token. Feature IDs refer to one model and layer.
+Feature IDs refer to a specific model and layer. Use a separate session
+for other AI functions.
 
 | Model | `model` value | Layer (zero-based) | Features |
 | --- | --- | ---: | ---: |
@@ -254,47 +98,23 @@ per token. Feature IDs refer to one model and layer.
 | Qwen3.5 27B Instruct | `qwen3.5-27b-sae-bf16` | 31 | 81,920 |
 | Qwen3.5 35B-A3B Base | `qwen3.5-35b-a3b-sae-bf16` | 19 | 131,072 |
 
-SAE models run only `AI.SAE_FEATURES`. Use a separate session for other
-AI functions.
+</details>
 
-## GPUs
-
-Set `device` to the value for your GPU:
+<details id="gpus">
+<summary>Supported GPUs</summary>
 
 | GPU | `device` value | Model support |
 | --- | --- | --- |
 | NVIDIA H100 SXM | `h100-sxm` | All supported models except NVFP4 models |
 | NVIDIA B200 | `b200` | All supported models |
-| NVIDIA RTX PRO 6000 Blackwell Server Edition | `rtx-pro-6000-blackwell-server` | All supported models except NVFP4 models, mammoth-1, and elephant-1 |
+| NVIDIA RTX PRO 6000 Blackwell Server Edition | `rtx-pro-6000-blackwell-server` | All supported models except NVFP4 models, Decider, Decider Flash, mammoth-1, and elephant-1 |
 | NVIDIA L40S | `l40s` | Qwen3, Qwen3 rerankers, Decision 2.0 Kai, LFM2, and d1-2B |
 | NVIDIA GeForce RTX 4090 | `rtx-4090` | Qwen3 4B, Qwen3 rerankers, Decision 2.0 Kai, LFM2, d1-2B, Qwen3.5 (up to 4B), and OneJev 1.6 (up to 4B) |
 
-The L40S does not yet enable DiffusionGemma, Gemma 4, OneJev, or the Qwen3.5,
-Qwen3.6, Qwen3.8, and Qwen4 models. The RTX 4090 refuses DiffusionGemma and
-Gemma 4 (including OneJev 1.7g) because their 512-wide attention heads require
-FlashAttention 4, which does not run on Ada Lovelace (`sm_89`). Quail also
-checks whether the selected model fits in GPU memory when it plans a query.
+Set `gpus` to `1`, `2`, `4`, or `8`. Quail splits rows across GPUs.
+Each GPU needs enough memory for a full copy of the model.
 
-Choose a B200 for long documents with either 31B model, Gemma 4 or OneJev
-1.7g. An H100 holds about 40,000 tokens of KV beside the weights, and a B200
-holds about 158,000.
+You can also run queries remotely with [Quail Server](/docs/user-guide/server)
+or [Modal](/docs/user-guide/quickstart#run-on-modal).
 
-## Use more than one GPU
-
-Set `gpus` to `1`, `2`, `4`, or `8`. Each GPU holds one complete model copy,
-and each copy runs part of the input rows. Quail does not split one model copy
-across several GPUs.
-
-```python
-config = quail.EngineConfig(
-    model="qwen3-4b-fp8",
-    device="h100-sxm",
-    gpus=4,
-)
-```
-
-## Use a remote GPU
-
-Run [Quail Server](/docs/user-guide/server) on a machine with a supported GPU
-when your local machine has no supported GPU. Your local client can submit a
-query and reconnect while the server continues the run.
+</details>
