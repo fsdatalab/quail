@@ -41,6 +41,12 @@ def test_clairic_plans_extraction_and_refuses_non_extraction_queries():
             "WHERE AI_FILTER(PROMPT('Is {0} approved?', t.body))").plan()
         assert isinstance(refused, Refusal)
         assert refused.constraint == "unsupported_extractor_query"
+        wrapped = session.sql(
+            "SELECT CASE WHEN t.id > 0 THEN "
+            "AI.CLASSIFY(PROMPT('Kind? {0}', t.body), ['a', 'b']) END AS kind "
+            "FROM traces t").plan()
+        assert isinstance(wrapped, Refusal)
+        assert wrapped.constraint == "unsupported_extractor_query"
 
 
 def test_clairic_sizes_kv_and_caps_gdn_slots_on_h100_and_b200():
@@ -57,7 +63,10 @@ def test_clairic_sizes_kv_and_caps_gdn_slots_on_h100_and_b200():
 
 
 def test_clairic_refuses_oversized_prompts_at_plan_time():
-    traces = pa.table({"body": ["word " * 30000]})
+    spec = MODELS[CLAIRIC]
+    chunk = budgets.chunk_budget(spec, DEVICES["h100-sxm"])
+    near_limit = "a " * (chunk - 60)
+    traces = pa.table({"body": [near_limit]})
     config = EngineConfig(model=CLAIRIC, device="h100-sxm")
     with Session(config, tokenizer=TOKENIZER) as session:
         session.register("traces", traces)

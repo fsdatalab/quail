@@ -599,6 +599,35 @@ def test_clairic_source_matcher_keeps_escaped_quotes_and_matches_trie_fallback()
     logits[1, ord('"')] = 2.0
     assert decoder.choose(logits, checks) == [256, ord('"')]
 
+    for blank in ("   ", "\n\t "):
+        blank_matcher = SourceMatcher(vocab, (encode_source(blank),))
+        assert not blank_matcher.allows(ord('"'))
+        assert blank_matcher.allows(256)
+        assert vocab.allowed_tokens(blank_matcher) == [
+            t for t in range(len(token_bytes)) if blank_matcher.allows(t)
+        ]
+
+    for trailing in ("hello\n", "hello\n\n", "hello   "):
+        trailing_encoded = (encode_source(trailing),)
+        matcher = SourceMatcher(vocab, trailing_encoded)
+        assert matcher.accept_string('"')
+        assert not matcher.allows(ord(" "))
+        assert not matcher.allows(ord("\\"))
+        assert vocab.allowed_tokens(matcher) == [
+            t for t in range(len(token_bytes)) if matcher.allows(t)
+        ]
+        assert vocab.allowed_tokens(matcher)
+
+    interior = (encode_source("a\nb\n"),)
+    matcher = SourceMatcher(vocab, interior)
+    assert matcher.accept_string('"\\n')
+    assert not matcher.allows(ord('"'))
+    assert vocab.allowed_tokens(matcher) == [
+        t for t in range(len(token_bytes)) if matcher.allows(t)
+    ]
+    assert matcher.accept_string('b"')
+    assert matcher.done and matcher.accept_token(eos)
+
 
 def test_clairic_reserves_an_extra_checkpoint_only_for_a_shared_prefix():
     import pytest

@@ -470,8 +470,7 @@ def warm_kernels(torch, arena, pipeline, async_ans, budget, *,
             logger.info("loading the compiled kernels from the cache")
             touch_kernels(torch, arena, pipeline, async_ans, budget)
         if model is not None:
-            head = full_output_head(model)
-            warm_label_readout(torch, head)
+            warm_label_readout(torch, full_output_head(model))
             if getattr(model, "locate", None) is not None:
                 _warm_locate(torch, arena, model.locate, budget)
         torch.cuda.synchronize()

@@ -59,13 +59,13 @@ EXACT = re.compile(
 _NEEDS_ESCAPE = re.compile(r'[\x00-\x1f"\\\x80-\U0010ffff]')
 
 
-def encode_source(text: str) -> tuple[bytes, bytearray]:
-    """JSON-escape text to UTF-8 bytes and mark valid character boundaries."""
+def encode_source(text: str) -> tuple[bytes, bytearray, int]:
+    """JSON-escape text to UTF-8 bytes with character boundaries and nonblank end."""
     if not text:
-        return b"", bytearray(b"\x01")
+        return b"", bytearray(b"\x01"), 0
     if not _NEEDS_ESCAPE.search(text):
         raw = text.encode("ascii")
-        return raw, bytearray(b"\x01") * (len(raw) + 1)
+        return raw, bytearray(b"\x01") * (len(raw) + 1), len(text.rstrip())
     escaped = {}
     parts = []
     for char in text:
@@ -77,11 +77,14 @@ def encode_source(text: str) -> tuple[bytes, bytearray]:
     raw = b"".join(parts)
     boundaries = bytearray(len(raw) + 1)
     offset = 0
+    nonblank_end = 0
     boundaries[0] = 1
-    for part in parts:
+    for char, part in zip(text, parts, strict=True):
         offset += len(part)
         boundaries[offset] = 1
-    return raw, boundaries
+        if not char.isspace():
+            nonblank_end = offset
+    return raw, boundaries, nonblank_end
 
 
 def _closing_quote_index(prefix: bytes, piece: bytes) -> int:
@@ -104,11 +107,13 @@ def _closing_quote_index(prefix: bytes, piece: bytes) -> int:
 
 
 def _has_boundary_match(sources, needle: bytes, need_end: bool) -> bool:
-    """Return whether needle matches at a valid character boundary in sources."""
+    """Return whether needle matches at a live character boundary in sources."""
     length = len(needle)
-    for source, boundaries in sources:
+    for source, boundaries, nonblank_end in sources:
+        if nonblank_end <= 0:
+            continue
         position = source.find(needle)
-        while position >= 0:
+        while 0 <= position < nonblank_end:
             if boundaries[position] and (not need_end or boundaries[position + length]):
                 return True
             position = source.find(needle, position + 1)
@@ -136,7 +141,7 @@ def _transition(sources, raw: bytes, piece: bytes) -> tuple[bool, bytes, bool]:
             return False, raw, False
         rest = piece[1:]
         if not rest:
-            if any(source for source, _ in sources):
+            if any(nonblank_end > 0 for _, _, nonblank_end in sources):
                 return True, b'"', False
             return False, raw, False
         prefix = b""
@@ -230,12 +235,12 @@ class SourceVocabulary:
         raw = matcher.raw
         if not raw:
             allowed = set(self.null_tokens[b""])
-            if any(source for source, _ in matcher.sources):
+            if any(nonblank_end > 0 for _, _, nonblank_end in matcher.sources):
                 allowed.update(self.open_quote_tokens)
                 quote_root = self.trie.get(34)
                 if quote_root is not None:
-                    for source, boundaries in matcher.sources:
-                        for position in range(len(source)):
+                    for source, boundaries, nonblank_end in matcher.sources:
+                        for position in range(nonblank_end):
                             if boundaries[position]:
                                 self._walk_trie(
                                     quote_root, source, boundaries,
@@ -247,8 +252,8 @@ class SourceVocabulary:
         prefix_len = len(prefix)
         allowed = set()
         if not prefix_len:
-            for source, boundaries in matcher.sources:
-                for position in range(len(source)):
+            for source, boundaries, nonblank_end in matcher.sources:
+                for position in range(nonblank_end):
                     if boundaries[position]:
                         self._walk_trie(
                             self.trie, source, boundaries, position, 0, allowed)
@@ -256,9 +261,11 @@ class SourceVocabulary:
             close_root = self.trie.get(34)
             close_entries = (None if close_root is None
                              else close_root.get(-1))
-            for source, boundaries in matcher.sources:
+            for source, boundaries, nonblank_end in matcher.sources:
+                if nonblank_end <= 0:
+                    continue
                 position = source.find(prefix)
-                while position >= 0:
+                while 0 <= position < nonblank_end:
                     if boundaries[position]:
                         end = position + prefix_len
                         if boundaries[end] and close_entries is not None:

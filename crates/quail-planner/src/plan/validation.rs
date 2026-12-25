@@ -357,6 +357,14 @@ fn bidirectional_refusal(
     Ok(None)
 }
 
+const CLAIRIC_EXTRACT_PROMPT: &str = "Extract the requested value from the supplied input, \
+    following the field instructions and scope.";
+const CLAIRIC_FIELD_TEMPLATE: &str = " Return exactly one JSON scalar matching the field schema: \
+    quote and escape strings, write numbers without digit-group separators, and use null only \
+    when the value is unavailable and null is allowed. Zero is a present number. Preserve \
+    repeated source words and list entries. End immediately after the value.\nField: ";
+const CLAIRIC_SCHEMA_TEMPLATE: &str = "\nSchema: {\"type\":[\"string\",\"null\"]}\nInstructions: ";
+
 fn clairic_prompt_refusal(
     found: &Operators,
     context: &PlanningContext,
@@ -365,7 +373,6 @@ fn clairic_prompt_refusal(
     if model.readout != "clairic" || found.extracts.is_empty() {
         return Ok(None);
     }
-    let prefix_tokens = (context.tokenizer)(&model.turn_prefix)?.len() as i64;
     let suffix_tokens = (context.tokenizer)(&model.turn_suffix)?.len() as i64;
     let limit = chunk_budget(model, device).min(65_273);
     let mut longest = 0_i64;
@@ -378,8 +385,17 @@ fn clairic_prompt_refusal(
             .get(&alias)
             .and_then(|lengths| lengths.iter().copied().max())
             .unwrap_or(0);
-        let question_tokens = (context.tokenizer)(&column.call.question)?.len() as i64;
-        longest = longest.max(prefix_tokens + suffix_tokens + document + question_tokens);
+        let field_name = column
+            .name
+            .split_once('.')
+            .map_or(column.name.as_str(), |(_, field)| field);
+        let header = format!(
+            "{}{CLAIRIC_EXTRACT_PROMPT}{CLAIRIC_FIELD_TEMPLATE}{field_name}\
+             {CLAIRIC_SCHEMA_TEMPLATE}{}\n\nDocument:\n",
+            model.turn_prefix, column.call.question
+        );
+        let header_tokens = (context.tokenizer)(&header)?.len() as i64;
+        longest = longest.max(header_tokens + document + suffix_tokens);
     }
     if longest > limit {
         return Ok(Some(Refusal::new(
@@ -430,6 +446,7 @@ pub fn validate_query(
     if model.role == "extractor"
         && (scored
             || !labels.is_empty()
+            || !found.classifies.is_empty()
             || !found.maps.is_empty()
             || !found.filters.is_empty()
             || !found.joins.is_empty())
