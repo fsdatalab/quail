@@ -1162,6 +1162,8 @@ pub(super) fn physical_tree(
                 } else {
                     "isolated questions within a pass, recompute after filters"
                 }
+            } else if spec.is_some_and(|s| s["readout"] == "clairic") {
+                "shared prefix KV per field"
             } else {
                 "each document runs every operator with its KV resident"
             };

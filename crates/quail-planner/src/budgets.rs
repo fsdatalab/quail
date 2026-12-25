@@ -193,6 +193,10 @@ pub fn hybrid_pool_pages(
     floor_divide(free, page_bytes) as i64 - execution_pages(chunk_tokens, device.page_tokens)
 }
 
+pub const CLAIRIC_MAX_ANSWER_TOKENS: i64 = 256;
+const CLAIRIC_MAX_BATCH: i64 = 16;
+const CLAIRIC_MAX_STATE_SLOTS: i64 = 24;
+
 pub fn checkpoint_slots(
     model: &ModelSpec,
     device: &DeviceSpec,
@@ -204,12 +208,16 @@ pub fn checkpoint_slots(
     if checkpoint == 0.0 {
         return 0;
     }
-    if !model.uses_kv_arena() {
+    if !model.uses_kv_arena() || model.readout == "clairic" {
         let free = arena_bytes(model, device, chunk_tokens, writes_answers)
             - checkpoint_pass_bytes(model, CHECKPOINT_PASS_QUESTIONS, chunk_tokens) as f64
             - kv_pages as f64 * model.kappa() * device.page_tokens as f64;
         let slots = 0_i64.max(floor_divide(free, model.checkpoint_bytes() as f64) as i64 - 1);
-        let cap = (chunk_tokens / 64).clamp(64, 256);
+        let cap = if model.readout == "clairic" {
+            CLAIRIC_MAX_STATE_SLOTS
+        } else {
+            (chunk_tokens / 64).clamp(64, 256)
+        };
         return slots.min(cap);
     }
     let retained = kv_pages - execution_pages(chunk_tokens, device.page_tokens);
@@ -301,16 +309,19 @@ pub fn device_arena_pages(
         None => chunk_budget(model, device),
     };
     if !model.state_layers().is_empty() {
-        return Ok((
-            hybrid_arena_pages(
-                model,
-                device,
-                chunk_tokens,
-                mean_document_tokens,
-                writes_answers,
-            )?,
-            0,
-        ));
+        let mut full = hybrid_arena_pages(
+            model,
+            device,
+            chunk_tokens,
+            mean_document_tokens,
+            writes_answers,
+        )?;
+        if model.readout == "clairic" {
+            let capacity =
+                chunk_tokens + CLAIRIC_MAX_BATCH * (CLAIRIC_MAX_ANSWER_TOKENS + device.page_tokens);
+            full = full.min(pages(capacity, device.page_tokens));
+        }
+        return Ok((full, 0));
     }
     let free = arena_bytes(model, device, chunk_tokens, writes_answers);
     let page_bytes_full = model.kappa_full() * device.page_tokens as f64;

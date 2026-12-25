@@ -214,25 +214,35 @@ def plan_phases(arena, groups, stage):
                 raise ValueError(
                     f"group {key!r}: follows a group of its key whose "
                     f"suffix runs before its checkpoint extends")
-        pure = bool(kept) and len(begins) == 1 and kept == ends[0] - begins[0]
         if kept:
-            target = accounting.ext_slots[key]
-            if pure and target == source and source in suffix_slots:
-                raise ValueError(
-                    f"group {key!r}: advances a checkpoint in place that "
-                    f"a question of this chunk reads at {group['f']} tokens")
-            extensions[key] = group["f"] + kept
-            head = np.arange(begins[0], begins[0] + kept, dtype=np.int64)
-            if pure:
+            has_ext = key in accounting.ext_slots
+            target = accounting.ext_slots[key] if has_ext else accounting.slots[key]
+            if len(begins) == 1:
+                if target == source and source in suffix_slots:
+                    raise ValueError(
+                        f"group {key!r}: advances a checkpoint in place that "
+                        f"a question of this chunk reads at {group['f']} tokens")
+                if has_ext:
+                    extensions[key] = group["f"] + kept
+                else:
+                    checkpoints[key] = group["f"] + kept
+                head = np.arange(begins[0], begins[0] + kept, dtype=np.int64)
                 segment(head, source, target)
+                if ends[0] > begins[0] + kept:
+                    tail = np.arange(begins[0] + kept, ends[0], dtype=np.int64)
+                    add("suffix", tail, target)
+                    suffix_slots.add(target)
+                continue
+            if has_ext:
+                extensions[key] = group["f"] + kept
             else:
-                rows_list, lengths, slots = lists["extension"]
-                rows_list.append(head)
-                lengths.append(len(head))
-                slots.append((source, target))
-                extended_after.add(key)
-        if pure:
-            continue
+                checkpoints[key] = group["f"] + kept
+            head = np.arange(begins[0], begins[0] + kept, dtype=np.int64)
+            rows_list, lengths, slots = lists["extension"]
+            rows_list.append(head)
+            lengths.append(len(head))
+            slots.append((source, target))
+            extended_after.add(key)
         for begin, end in zip(begins, ends):
             if end <= begin:
                 raise ValueError(f"group {key!r}: a suffix holds no tokens")

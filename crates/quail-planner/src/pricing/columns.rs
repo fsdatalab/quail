@@ -165,6 +165,9 @@ fn extract_spec(
         spec.expected_answer_tokens = 0;
         return Ok(spec);
     }
+    if model.readout == "clairic" {
+        spec.max_answer_tokens = crate::budgets::CLAIRIC_MAX_ANSWER_TOKENS;
+    }
     let token_seconds = coefficients(model, device, false).linear_seconds;
     spec.round_cost_per_token = model.kappa() / device.hbm_bw / token_seconds;
     let alias = argument_alias(&call.prompt.args[0]);

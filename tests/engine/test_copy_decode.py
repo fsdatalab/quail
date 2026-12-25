@@ -548,6 +548,131 @@ def test_maps_and_extracts_share_branches_without_changing_results(monkeypatch):
             pages=pages)
 
 
+def test_clairic_source_matcher_grounds_chooses_and_never_dead_ends():
+    import json
+    import random
+    import re
+
+    from quail.backends.quail.executor.clairic import (
+        TOP_K,
+        Clairic,
+        SourceMatcher,
+        SourceVocabulary,
+        encode_source,
+        source_span,
+    )
+
+    alphabet = ["a", "b", " ", "\t", "\n", "\r", '"', "\\", "\x01",
+                "\u00a0", "\u2003", "→", "🚀"]
+    extra_tokens = [
+        b"null", b"nu", b"ll", b'"a', b'\\n', b'\\"', b'\\\\', b'\\u0001',
+        b"\xc2\xa0", b"\xe2\x86\x92", b"\xf0\x9f\x9a\x80", b'a"', b"  ",
+        b'""', b'" ', b'"\\n', b'"Meet',
+    ]
+    token_bytes = [bytes([i]) for i in range(256)] + extra_tokens + [None]
+    eos = len(token_bytes) - 1
+    vocab = SourceVocabulary(token_bytes, eos)
+    rng = random.Random(0)
+    samples = [
+        "", " ", "   \n\t\u00a0\u2003", 'Meet\n   → "Sue"', "hello\n\n",
+        "a\nb\n", '"\x01\\', "a🚀\n", "\u00a0a\u2003", 'a"\\b   ',
+    ]
+    samples.extend(
+        "".join(rng.choices(alphabet, k=rng.randint(0, 14))) for _ in range(30)
+    )
+    for text in samples:
+        normalized = re.sub(r"\s+", " ", text)
+        sources = (
+            (encode_source(text), encode_source(normalized))
+            if normalized != text else (encode_source(text),)
+        )
+        for _ in range(3):
+            matcher = SourceMatcher(vocab, sources)
+            for _ in range(64):
+                allowed = vocab.allowed_tokens(matcher)
+                brute = [t for t in range(len(token_bytes)) if matcher.allows(t)]
+                assert allowed == brute and allowed
+                if matcher.done:
+                    assert allowed == [eos] and matcher.accept_token(eos)
+                    value = json.loads(matcher.raw)
+                    assert (value is None
+                            or source_span(text, value, normalized) is not None)
+                    break
+                assert matcher.accept_token(rng.choice(allowed))
+
+    assert source_span("hello   world", "   ", "hello world") is None
+    assert source_span("hello   world", "hello world", "hello world") == (0, 13)
+    decoder = object.__new__(Clairic)
+    decoder.vocab, decoder.eos, decoder._topk_host = vocab, eos, None
+    encoded = (encode_source('Meet\n   → "Sue"'),)
+    checks = [SourceMatcher(vocab, encoded), SourceMatcher(vocab, encoded)]
+    checks[1].accept_string('"Meet')
+    logits = torch.full((2, len(token_bytes)), -10.0)
+    logits[0, 128:128 + TOP_K] = 5.0
+    logits[0, 256] = 1.0
+    logits[1, ord("S")] = 5.0
+    logits[1, ord('"')] = 2.0
+    assert decoder.choose(logits, checks) == [256, ord('"')]
+
+
+def test_clairic_batches_checkpoints_and_adaptive_drafts():
+    import pytest
+    from helpers.kv_checker import Setup, make_arena
+
+    from quail.backends.quail.executor.clairic import (
+        LIMIT,
+        Clairic,
+        DraftPolicy,
+        Field,
+        batches,
+        continuation,
+        verified,
+    )
+
+    def field(token):
+        return Field(0, 0, "a", "", [token] * 40, [9] * 48, 16, 32, ())
+
+    def state(slots):
+        arena = make_arena(Setup("unified", state_slots=slots))
+        return SimpleNamespace(loaded_model=SimpleNamespace(arena=arena),
+                               chunk_tokens=600)
+
+    a, b = field(1), field(2)
+    assert list(batches(state(1), [a, b])) == [[a], [b]]
+    assert list(batches(state(2), [a, b])) == [[a, b]]
+    for item in (a, b):
+        item.prompt, item.prefix = item.retry, item.retry_prefix
+    assert list(batches(state(2), [a, b])) == [[a], [b]]
+    assert list(batches(state(3), [a, b])) == [[a, b]]
+    small = state(1)
+    arena = small.loaded_model.arena
+    stats = dict.fromkeys(("batches", "max_batch", "input_tokens", "cached_tokens",
+                           "kv_hits"), 0)
+    with pytest.raises(RuntimeError, match="allocate"):
+        list(Clairic.generate(None, small, [field(1), field(2)], stats, None))
+    assert arena.free_pages == arena.num_pages
+    assert len(arena.accounting.free_slots) == 1
+
+    assert verified([1, 9, 3, 4], [1, 2, 3]) == [1, 9]
+    assert verified([1, 2, 3], [1, 2]) == [1, 2, 3]
+    assert continuation(("aaaa!",), '"aaa', 12) == ("a!", 2)
+    assert continuation(("null",), "null", 12) == ("", 0)
+    spec, _ = make_spec()
+    spec = spec.replace(draft_tokens=63, draft_policy="adaptive",
+                        round_cost_per_token=0.002, expected_answer_tokens=24)
+    policy = DraftPolicy([spec])
+    item = Field(0, 0, "a", "", [1] * 2000, [], 16, 16, ())
+    policy.observe(0, 3, True)
+    policy.observe(0, 3, False)
+    assert (policy.trials.sum(), policy.accepts.sum()) == (2, 1)
+    assert sum(policy.sizes([item, item], [2, 2], [1, 1], [60, 60], 7)) == 7
+    assert policy.sizes([item], [LIMIT - 1], [1], [12], 12)[0] == 0
+    assert policy.sizes([item], [4], [1], [4], 0)[0] == 0
+    short = spec.replace(round_cost_per_token=0.0003)
+    assert DraftPolicy([short]).sizes([item], [2], [3], [60], 60)[0] == 0
+    assert DraftPolicy([short], knee_rows=273).sizes([item], [2], [3], [60], 60)[0] > 0
+
+
 def test_a_whitespace_only_copy_returns_null_for_both_text_and_offsets():
     from quail.backends.quail.executor.extract.copy import STREAM_STRIDE, CopyConstraint
 

@@ -357,12 +357,70 @@ fn bidirectional_refusal(
     Ok(None)
 }
 
+const CLAIRIC_EXTRACT_PROMPT: &str = "Extract the requested value from the supplied input, \
+    following the field instructions and scope.";
+const CLAIRIC_FIELD_TEMPLATE: &str = " Return exactly one JSON scalar matching the field schema: \
+    quote and escape strings, write numbers without digit-group separators, and use null only \
+    when the value is unavailable and null is allowed. Zero is a present number. Preserve \
+    repeated source words and list entries. End immediately after the value.\nField: ";
+const CLAIRIC_SCHEMA_TEMPLATE: &str = "\nSchema: {\"type\":[\"string\",\"null\"]}\nInstructions: ";
+
+fn clairic_prompt_refusal(
+    found: &Operators,
+    context: &PlanningContext,
+) -> Result<Option<Refusal>, CompileError> {
+    let (model, device) = (&context.model, &context.device);
+    if model.readout != "clairic" || found.extracts.is_empty() {
+        return Ok(None);
+    }
+    let suffix_tokens = (context.tokenizer)(&model.turn_suffix)?.len() as i64;
+    let limit = chunk_budget(model, device).min(65_273);
+    let mut longest = 0_i64;
+    for column in &found.extracts {
+        let Some(alias) = call_aliases(&column.call).into_iter().next() else {
+            continue;
+        };
+        let document = context
+            .document_tokens
+            .get(&alias)
+            .and_then(|lengths| lengths.iter().copied().max())
+            .unwrap_or(0);
+        let field_name = column
+            .name
+            .split_once('.')
+            .map_or(column.name.as_str(), |(_, field)| field);
+        let header = format!(
+            "{}{CLAIRIC_EXTRACT_PROMPT}{CLAIRIC_FIELD_TEMPLATE}{field_name}\
+             {CLAIRIC_SCHEMA_TEMPLATE}{}\n\nDocument:\n",
+            model.turn_prefix, column.call.question
+        );
+        let header_tokens = (context.tokenizer)(&header)?.len() as i64;
+        longest = longest.max(header_tokens + document + suffix_tokens);
+    }
+    if longest > limit {
+        return Ok(Some(Refusal::new(
+            format!(
+                "{} needs {longest} prompt tokens, more than its {limit}-token batch budget",
+                model.name
+            ),
+            "clairic_document_exceeds_chunk",
+            longest as f64,
+            limit as f64,
+            "tokens",
+        )));
+    }
+    Ok(None)
+}
+
 pub fn validate_query(
     found: &Operators,
     context: &PlanningContext,
 ) -> Result<Option<Refusal>, CompileError> {
     let (model, device) = (&context.model, &context.device);
     if let Some(refused) = bidirectional_refusal(found, context)? {
+        return Ok(Some(refused));
+    }
+    if let Some(refused) = clairic_prompt_refusal(found, context)? {
         return Ok(Some(refused));
     }
     let scored = has_score(found);
@@ -385,6 +443,22 @@ pub fn validate_query(
         return Ok(Some(refused));
     }
     let labels = label_calls(found);
+    if model.role == "extractor"
+        && (scored
+            || !labels.is_empty()
+            || !found.classifies.is_empty()
+            || !found.maps.is_empty()
+            || !found.filters.is_empty()
+            || !found.joins.is_empty())
+    {
+        return Ok(Some(refusal(
+            format!(
+                "{} supports only AI.EXTRACT and AI.EXTRACT_SPAN",
+                model.name
+            ),
+            "unsupported_extractor_query",
+        )));
+    }
     if !labels.is_empty() {
         let constraint = "unsupported_classify_query";
         if labels
