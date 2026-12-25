@@ -36,7 +36,7 @@ def merge_projection(weight, scales, a, b, scale):
     if scales is not None:
         rows, cols = scales.shape
         merged.view(rows, 128, cols, 128).mul_(scales.to(a.device)[:, None, :, None])
-    merged.addmm_(b, a, alpha=scale)
+    merged.addmm_(b.float(), a.float(), alpha=scale)
     if scales is not None:
         return per_block_cast_to_fp8(merged, [128, 128])
     return merged.bfloat16(), None

@@ -63,7 +63,10 @@ reviews = pa.table({
     "id": ["r1", "r2"],
     "body": ["The acting was excellent.", "The plot was confusing."],
 })
-config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
+config = quail.EngineConfig(
+    model="qwen3.8-27b-fp8",
+    device="h100-sxm",
+)
 with quail.Session(config=config) as session:
     session.register("reviews", reviews, id_col="id")
     query = session.sql("""
@@ -79,7 +82,7 @@ with quail.Session(config=config) as session:
 pyarrow.Table
 r.id: string
 ----
-r.id: [["r1","r2"]]
+r.id: [["r1"]]
 ```
 
 `sql()` returns a [`Query`](/docs/user-guide/results#run-the-query).
@@ -88,75 +91,27 @@ returns the rows as an Arrow table without running the query again.
 
 ## Inspect a query
 
-`query.explain()` returns the estimated plan without running the model.
-`result.explain()` returns the measured plan after `query.run()` finishes.
-`result.report` holds the query time and token counts.
-Use the estimated plan to check the query before GPU work starts. Use the
-measured plan and report to find the most expensive query steps.
+Call `query.explain()` before `query.run()` to see the estimated plan
+without starting the model.
 
-```python title="Estimated plan"
+```python
 print(query.explain())
 ```
 
-```text title="Output"
-logical_plan:
-ModelRegion: calls=[ai_filter], tables=[reviews]
+After the query finishes, compare the estimates with the measured plan.
+Use `result.report` to check the query time, token count, and GPU cost.
 
-physical_plan:
-CooperativeExec
-  ModelRegionExec: calls=[ai_filter], tables=[reviews]
-
-model_region_1:
-logical:
-  Projection: r.id
-    AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("Is the following review positive? {0}"), r.body)), inline_predicate: __quail_answer_1, returns: []
-      SubqueryAlias: r
-        TableScan: reviews projection=[id, body]
-
-physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
-  architecture=qwen3 (36 layers), weights=fp8
-  kernels: linear layers: fp8 GEMM (DeepGEMM)
-
-                                                                  est. rows   est. pass   est. time
-  AiFilter: r                                                           0.4                 1.09 ms
-    KV: not stored
-    predicate 1  PROMPT('DOCUMENT:\n{0}\n\nIs the following …')           2        20%*
-    Scan reviews as r                                                     2
-      tokens=10, mean_document_tokens=5
-  * no selectivity was given; the planner assumes 20%
-  est. time is each node's work alone; node times do not add up to the plan estimate
-  because chunk packing shares forward passes across nodes
-```
-
-```python title="Measured plan"
+```python
 print(result.explain())
+report = result.report
+print(f"Query time: {report['wall_s']:.2f} s")
+print(f"Fresh tokens: {report['fresh_tokens']}")
+print(f"GPU cost: ${report['usd_per_query']:.6f}")
 ```
 
-```text title="Output"
-                    est. rows   rows   est. pass   pass      time   fresh tokens
-AiFilter: r                0.4      2                      11.3 ms            100
-  KV: not stored
-  predicate 1                2      2        20%*   100%
-  Scan: r                    2      2                      1.21 ms
-    tokens=10, mean_document_tokens=5
-* no selectivity was given; the planner assumes 20%
-```
-
-```python title="Report"
-print(f"Query time: {result.report['wall_s']:.2f} s")
-print(f"Fresh tokens: {result.report['fresh_tokens']}")
-print(f"GPU cost: ${result.report['usd_per_query']:.6f}")
-```
-
-```text title="Output"
-Query time: 0.02 s
-Fresh tokens: 100
-GPU cost: $0.000020
-```
-
-[Query results and plans](/docs/user-guide/results) explains each plan and
-measurement.
+[Query results and plans](/docs/user-guide/results) shows both plans for
+the two reviews. [Metrics](/docs/user-guide/metrics) explains each field in
+the report.
 
 ## Run on Quail Server
 
@@ -176,7 +131,7 @@ model. For example, the following configuration uses four GPUs:
 
 ```python
 config = quail.EngineConfig(
-    model="qwen3-4b-fp8",
+    model="qwen3.8-27b-fp8",
     device="h100-sxm",
     gpus=4,
 )

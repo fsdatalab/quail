@@ -312,7 +312,9 @@ fn decider_pass_groups(
                 };
             }
             set_pass_group(node, group);
-            has_resident_prefix = true;
+            if node.precondition().is_none() {
+                has_resident_prefix = true;
+            }
             count += 1;
             available -= size;
         }

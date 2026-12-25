@@ -25,7 +25,7 @@ fn main() -> Result<()> {
     let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
     let reviews = MemTable::try_new(schema, vec![batches])?;
 
-    let config = EngineConfig::new("qwen3-4b-fp8", "h100-sxm");
+    let config = EngineConfig::new("qwen3.8-27b-fp8", "h100-sxm");
     let session = Session::new(&config)?;
     session.register_table("reviews", Arc::new(reviews))?;
     let (_, batches) = session.sql_in_dialect(SQL, Some("BigQuery"), &[])?;

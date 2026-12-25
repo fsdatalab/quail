@@ -920,6 +920,8 @@ def gdn_core(geometry, tensors, phases, arena, layer_slot, *, output=None):
             and spec.gdn_key_dim == spec.gdn_value_dim == 128
             and qkv.shape[1] == (2 * spec.gdn_key_heads + spec.gdn_value_heads) * 128
             and qkv.dtype == torch.bfloat16 and tensors["conv_bias"] is None
+            and qkv.stride(1) == 1 and tensors["a"].stride(1) == 1
+            and tensors["b"].stride(1) == 1
             and tensors["conv_weight"].shape == (qkv.shape[1], 4)
             and tensors["conv_weight"].is_contiguous()):
         from quail.backends.quail.executor.gdn_prepare import prepare

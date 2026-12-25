@@ -97,7 +97,7 @@ class DeciderGroup:
         timed = (bool(getattr(self.state, "gpu_timing", False))
                  and torch.cuda.is_available())
         cursor = 0
-        total = len(prefixes)
+        total = 0 if limit is not None and limit <= 0 else len(prefixes)
         while cursor < total:
             if limit is not None:
                 remaining = max(1, limit - num_survivors)

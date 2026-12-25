@@ -354,3 +354,168 @@ def test_decider_native_warmup_runs_unpaged_passes_without_kv_arena():
     assert seen_questions == [1, 2]
     assert arena.free_pages == 1
 
+
+def test_decider_windowed_limit_merges_filter_answers_and_stops_early():
+    torch = pytest.importorskip("torch")
+    from helpers.kv_checker import Setup, make_arena
+
+    from quail.backends.quail.executor.pipeline import SetChain
+    from quail.execution.rows import Rows
+    from quail.execution.runner import ExecutionContext
+
+    config = EngineConfig(model=FLASH, device="h100-sxm")
+    total = 40
+    with Session(config, tokenizer=TOKENIZER) as session:
+        session.register(
+            "traces", pa.table({"body": [f"row {i}" for i in range(total)]}))
+        planned = session.sql("""
+            SELECT AI.CLASSIFY(PROMPT('Action? {0}', t.body),
+                               ['cancel', 'change']) AS category
+            FROM traces t
+            WHERE AI.IF(PROMPT('Keep? {0}', t.body))
+            LIMIT 2
+        """).plan()
+    nodes = [n for n in planned.nodes if isinstance(n, (AiFilter, AiClassify))]
+    assert len(nodes) == 2
+
+    arena = make_arena(Setup("unified", pages=1, state_slots=2))
+    evaluated = []
+
+    class _FakePipeline:
+        engine = SimpleNamespace(torch=torch)
+
+        def forward_chunk(self, chunk):
+            evaluated.append(len(chunk.layout))
+            return torch.zeros((len(chunk.final_indices), 8), dtype=torch.float32)
+
+    class _FakeHead:
+        def logits(self, hidden, width):
+            out = torch.zeros(len(hidden), width, dtype=torch.float32)
+            out[:, 1] = 2.0
+            return out
+
+    loaded = SimpleNamespace(
+        arena=arena, pipeline=_FakePipeline(), decision_head=_FakeHead(),
+        model_spec=MODELS[FLASH])
+    state = SimpleNamespace(loaded_model=loaded, chunk_tokens=65536)
+    ids = pa.array(list(range(total)), type=pa.int32())
+    rows = Rows({"t": ids})
+    inputs = {nodes[0].node_id: {nodes[0].inputs[0].name: rows}}
+    context = ExecutionContext({}, state={
+        "documents": {"t": [[1, 2, 3]] * total},
+        "filter_limit": 2,
+    })
+    results = SetChain(state, nodes, inputs, context).execute()
+    filter_result = results[nodes[0].node_id]
+    assert isinstance(filter_result.outputs["filter_answers:t"], pa.Table)
+    assert len(results[nodes[1].node_id].outputs["rows:t"]) == 2
+    assert sum(evaluated) < total * 2
+
+
+def test_decider_locate_split_pass_groups_read_lead_inputs():
+    torch = pytest.importorskip("torch")
+    from helpers.kv_checker import Setup, make_arena
+
+    from quail.backends.quail.executor.locate import Document, execute_locate
+    from quail.execution.rows import Rows
+    from quail.execution.runner import ExecutionContext
+
+    config = EngineConfig(model=FLASH, device="h100-sxm")
+    long_document = "a b " * 14000
+    long_question = "Find the exact span in the trace " * 200
+    with Session(config, tokenizer=TOKENIZER) as session:
+        session.register("traces", pa.table({"body": [long_document, long_document]}))
+        planned = session.sql(f"""
+            SELECT AI.EXTRACT(t.body, {{
+                'a': '{long_question} 1?',
+                'b': '{long_question} 2?',
+                'c': '{long_question} 3?'
+            }}) AS ev FROM traces t
+        """).plan()
+    extracts = [n for n in planned.nodes if isinstance(n, AiExtract)]
+    assert len({n.pass_group for n in extracts}) > 1
+
+    arena = make_arena(Setup("unified", pages=1, state_slots=2))
+
+    class _FakeLocatePipeline:
+        engine = SimpleNamespace(torch=torch)
+
+        def forward_chunk(self, chunk):
+            return torch.zeros((chunk.tokens, 4), dtype=torch.float32)
+
+    class _FakeLocate:
+        pipeline = _FakeLocatePipeline()
+
+        def question(self, text):
+            return [10, 11]
+
+        def documents(self, items, prefix, questions):
+            for rows, text, fields in items:
+                yield Document(
+                    rows[0], [1, 2, 3, 4], [questions[i] for i in fields],
+                    text, [0, 1], [(0, 4), (5, len(text))], fields, rows)
+
+        def predict_batch(self, hidden, labels, batch, spans):
+            return torch.tensor([[0, 0]] * len(labels), dtype=torch.int64)
+
+    locate_head = _FakeLocate()
+    loaded = SimpleNamespace(
+        arena=arena, pipeline=locate_head.pipeline,
+        model=SimpleNamespace(locate=locate_head),
+        model_spec=MODELS[FLASH])
+    state = SimpleNamespace(loaded_model=loaded, chunk_tokens=65536)
+    ids = pa.array([0, 1], type=pa.int32())
+    inputs = {extracts[0].node_id: {extracts[0].inputs[0].name: Rows({"t": ids})}}
+    context = ExecutionContext({}, state={
+        "texts": {"t": pa.array(["Alex Monday", "Jordan Tuesday"])},
+    })
+    results = execute_locate(state, extracts, inputs, context)
+    assert set(results) == {node.node_id for node in extracts}
+    for node in extracts:
+        column = results[node.node_id].outputs["rows:t"].column(node.spec.name)
+        assert column.to_pylist() == ["Alex", "Jord"]
+
+
+def test_decider_classify_beyond_26_labels_keeps_sequential_codes():
+    config = EngineConfig(model=FLASH, device="h100-sxm")
+    labels = [f"label_{i}" for i in range(30)]
+    label_sql = ", ".join(f"'{label}'" for label in labels)
+    with Session(config, tokenizer=TOKENIZER) as session:
+        session.register("traces", pa.table({"body": ["sample text"]}))
+        planned = session.sql(f"""
+            SELECT AI.CLASSIFY(PROMPT('Pick? {{0}}', t.body), [{label_sql}]) AS category
+            FROM traces t
+        """).plan()
+    classify = next(n for n in planned.nodes if isinstance(n, AiClassify))
+    tail = encoder().decode(classify.spec.prompt_token_parts[1]).decode("utf-8")
+    expected_codes = [chr(ord("A") + i) for i in range(26)] + ["AA", "AB", "AC", "AD"]
+    for code, label in zip(expected_codes, labels, strict=True):
+        assert f"\n{code}: {label}" in tail
+
+
+def test_decider_two_block_preconditioned_node_does_not_mark_prefix_resident():
+    config = EngineConfig(model=FLASH, device="h100-sxm",
+                          decider_attention="two_block")
+    long_document = "a b " * 15500
+    question = "Find the score for the trace " * 60
+    with Session(config, tokenizer=TOKENIZER) as session:
+        session.register("traces", pa.table({
+            "flag": [True, False],
+            "body": [long_document, long_document],
+        }))
+        unconditional = session.sql(f"""
+            SELECT AI.SCORE(PROMPT('{question} 1? {{0}}', t.body)) AS first,
+                   AI.SCORE(PROMPT('{question} 2? {{0}}', t.body)) AS second
+            FROM traces t WHERE AI.IF(PROMPT('Keep? {{0}}', t.body))
+        """).plan()
+        preconditioned = session.sql(f"""
+            SELECT AI.SCORE(PROMPT('{question} 1? {{0}}', t.body)) AS first,
+                   AI.SCORE(PROMPT('{question} 2? {{0}}', t.body)) AS second
+            FROM traces t WHERE t.flag OR AI.IF(PROMPT('Keep? {{0}}', t.body))
+        """).plan()
+    uncond_scores = [n for n in unconditional.nodes if isinstance(n, AiScore)]
+    cond_scores = [n for n in preconditioned.nodes if isinstance(n, AiScore)]
+    assert uncond_scores[0].pass_group == uncond_scores[1].pass_group
+    assert cond_scores[0].pass_group != cond_scores[1].pass_group
+
+

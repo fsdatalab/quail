@@ -281,8 +281,9 @@ def _merge_window_results(nodes, parts, context):
         node_parts = [part[node.node_id] for part in parts]
         outputs = {}
         for port in node_parts[0].outputs:
-            outputs[port] = Rows.concat(
-                [item.outputs[port] for item in node_parts])
+            values = [item.outputs[port] for item in node_parts]
+            outputs[port] = (Rows.concat(values) if isinstance(values[0], Rows)
+                             else pa.concat_tables(values))
         metrics = node_parts[0].metrics
         for item in node_parts[1:]:
             metrics = metrics + item.metrics

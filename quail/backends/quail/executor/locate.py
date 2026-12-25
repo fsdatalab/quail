@@ -388,7 +388,7 @@ def execute_locate(state, nodes, inputs, context):
     for _, group in groupby(nodes, key=lambda node: node.pass_group):
         members = list(group)
         ids, requested = extraction_inputs(
-            members, inputs, context, pipeline_size=len(nodes))
+            members, inputs, context, pipeline_size=len(nodes), lead=nodes[0])
         questions = [head.question(node.spec.question) for node in members]
         documents = _tokenized_documents(
             head, _deduplicated(requested), spec.turn_prefix, questions)
@@ -413,5 +413,8 @@ def execute_locate(state, nodes, inputs, context):
         if pending is not None:
             settle(pending)
         for node, read in zip(members, reads, strict=True):
-            results[node.node_id] = read_result(node, ids, read)
+            result = read_result(node, ids, read)
+            results[node.node_id] = result
+            if context is not None:
+                context.hold_answers(result.outputs)
     return results
