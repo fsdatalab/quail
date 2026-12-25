@@ -14,7 +14,7 @@ from quail.backends.quail.executor.cuda_graphs import (
     PiecewiseGraphs,
 )
 from quail.backends.quail.executor.gdn import GdnPhase
-from quail.backends.quail.executor.model_loading import engine_args, is_qwen4
+from quail.backends.quail.executor.model_loading import engine_args
 from quail.backends.quail.executor.models import qwen4
 from quail.backends.quail.executor.models.qwen4 import Qwen4Pipeline
 from quail.baselines.vllm import stock_vllm_backend
@@ -26,15 +26,14 @@ torch = pytest.importorskip("torch")
 F = torch.nn.functional
 
 
-def test_qwen4_spec_is_registered_and_accepted_by_quail_on_h100_and_b200():
+def test_qwen4_spec_is_registered_and_accepted_by_quail_and_vllm():
     assert MODELS["qwen4-35b-a3b-fp8"] == QWEN4_35B_A3B_FP8
     assert QWEN4_35B_A3B_FP8.arch == "qwen4"
     assert QWEN4_35B_A3B_FP8.hf_name == "Qwen/Qwen4-35B-A3B-FP8"
     assert QuailBackend().supports(QWEN4_35B_A3B_FP8, H100_SXM, 1).supported
     assert QuailBackend().supports(QWEN4_35B_A3B_FP8, B200, 1).supported
-    vllm_support = stock_vllm_backend().supports(QWEN4_35B_A3B_FP8, H100_SXM, 1)
-    assert not vllm_support.supported
-    assert "qwen4" in vllm_support.reason
+    assert stock_vllm_backend().supports(QWEN4_35B_A3B_FP8, H100_SXM, 1).supported
+    assert stock_vllm_backend().supports(QWEN4_35B_A3B_FP8, B200, 1).supported
     graphs = PiecewiseGraphs.for_specs(None, QWEN4_35B_A3B_FP8, H100_SXM)
     assert graphs is not None
     assert graphs.token_buckets[0] == 1
@@ -56,70 +55,8 @@ def test_qwen4_with_nvfp4_experts_requires_fp4_tensor_cores():
     model = MODELS["qwen4-35b-a3b-nvfp4"]
     assert QuailBackend().supports(model, B200, 1).supported
     assert not QuailBackend().supports(model, H100_SXM, 1).supported
-
-
-def test_vendored_qwen4_config_parses_checkpoint_fields_and_validates():
-    pytest.importorskip("vllm")
-    from quail.backends.quail.executor.models.vendor_qwen4.config import (
-        Qwen4MoeConfig,
-        Qwen4MoeTextConfig,
-    )
-
-    config = Qwen4MoeConfig(
-        text_config={
-            "model_type": "qwen4_moe_text",
-            "hidden_size": 2048,
-            "num_hidden_layers": 40,
-            "num_attention_heads": 16,
-            "num_key_value_heads": 2,
-            "head_dim": 256,
-            "hc_count": 4,
-            "hc_lowrank": 256,
-            "ple_layer_ids": [2],
-            "ple_embed_dim": 2048,
-            "ple_conv_kernel_size": 4,
-            "ngram_size": 3,
-            "heads_per_ngram": 8,
-            "ngram_vocab_size_base": 10_000_000,
-            "make_ngram_vocab_size_divisible_by": 512,
-            "indexer_n_heads": 4,
-            "indexer_kv_heads": 1,
-            "indexer_head_dim": 128,
-            "indexer_budget": 2048,
-            "indexer_compress_ratio": 4,
-            "output_gate_type": "sigmoid",
-            "eos_token_id": 248044,
-            "vocab_size": 248320,
-            "rope_parameters": {
-                "rope_theta": 10_000_000,
-                "partial_rotary_factor": 0.25,
-                "mrope_interleaved": True,
-                "mrope_section": [11, 11, 10],
-            },
-        },
-        vision_config={"model_type": "qwen4_moe_vision"},
-    )
-    text = config.text_config
-    assert isinstance(text, Qwen4MoeTextConfig)
-    assert text.hc_count == 4
-    assert text.hc_lowrank == 256
-    assert text.ple_layer_ids == [2]
-    assert text.short_conv_layer_ids == [1]
-    assert text.short_conv_state_shape == (8192, 9)
-    assert text.ngram_context_len == 2
-    assert text.output_gate_type == "sigmoid"
-    assert text.indexer_budget == 2048
-    assert text.indexer_compress_ratio == 4
-    with pytest.raises(ValueError, match="hc_count"):
-        Qwen4MoeTextConfig(hc_count=1)
-    with pytest.raises(ValueError, match="indexer_kv_heads"):
-        Qwen4MoeTextConfig(
-            indexer_n_heads=4,
-            indexer_kv_heads=2,
-            indexer_head_dim=128,
-            indexer_budget=2048,
-            indexer_compress_ratio=4,
-        )
+    assert stock_vllm_backend().supports(model, B200, 1).supported
+    assert not stock_vllm_backend().supports(model, H100_SXM, 1).supported
 
 
 def test_tokenizer_compat_fallback_and_qwen4_engine_args(tmp_path):
@@ -135,7 +72,6 @@ def test_tokenizer_compat_fallback_and_qwen4_engine_args(tmp_path):
             }
         )
     )
-    assert is_qwen4(tmp_path)
     assert tokenizer_file_in(tmp_path) == str(compat_file)
     args = engine_args(tmp_path)
     assert args["tokenizer"] == str(compat)
