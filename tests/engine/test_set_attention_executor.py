@@ -364,7 +364,7 @@ def test_a_later_step_asks_only_the_documents_the_step_before_kept(monkeypatch):
     assert second.tokens == 3 * (1 + 2)
 
 
-def test_grouped_followups_wait_for_room_for_every_question():
+def test_grouped_followups_wait_for_room_and_must_fit_one_pass():
     from quail.backends.quail.executor.admission import JoinAdmission
 
     scheduler = JoinAdmission([4, 4], [[1], [3, 3]], 16, 8, 4, together=[1],
@@ -378,11 +378,6 @@ def test_grouped_followups_wait_for_room_for_every_question():
     assert scheduler.next_chunk(2, room=6) == [(1, 1, 0, 2, False)]
     scheduler.report(1, 1, 0, 2, [True, True])
     assert scheduler.done()
-
-
-def test_grouped_questions_must_fit_one_pass():
-    from quail.backends.quail.executor.admission import JoinAdmission
-
     with pytest.raises(ValueError, match="chunk budget"):
         JoinAdmission([4], [[1], [3, 3]], 5, 8, 4, together=[1])
     with pytest.raises(ValueError, match="KV arena"):

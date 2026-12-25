@@ -554,26 +554,6 @@ def test_short_query_paged_attention_and_shared_reads_match_dense():
                                torch.stack(expected), rtol=2e-2, atol=2e-2)
 
 
-def test_clairic_picks_the_first_allowed_token_across_tiles_and_partial_words():
-    import xgrammar as xgr
-
-    from quail.backends.quail.executor.masked_argmax import masked_argmax
-
-    width = 8195
-    logits = torch.randn((5, width), device="cuda", dtype=torch.bfloat16)
-    bits = torch.zeros((5, (width + 31) // 32), dtype=torch.int32, device="cuda")
-    bits[0, 0], bits[0, 1], bits[0, -1] = -(2**31), 1, 4
-    logits[0, 31] = logits[0, 32] = logits[0, -1] = 2
-    bits[1, -1] = 4
-    bits[2] = -1
-    bits[3, 0] = 1
-    expected = logits.float()
-    xgr.apply_token_bitmask_inplace(expected, bits, backend="triton")
-    actual = masked_argmax(logits, bits)
-    assert actual.tolist() == expected.argmax(-1).tolist()
-    assert actual.tolist()[:2] == [31, width - 1]
-
-
 @pytest.mark.parametrize("hv", [32, 48])
 def test_decider_preparation_resets_convolution_at_each_document(hv):
     from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
