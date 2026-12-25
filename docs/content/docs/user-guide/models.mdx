@@ -2,8 +2,9 @@
 title: Models and GPUs
 ---
 
-Start with **Perplexity Decider 27B** on an H100 SXM or B200. You can
-filter, classify, score, and extract text from one document at a time.
+Start with **Qwen3.5 27B** on an H100 SXM or B200. It supports text
+queries, including `AI.MAP` and AI joins, and can also read
+[images and PDF pages](/docs/user-guide/multimodal-data).
 
 <Tabs items={['Python', 'Rust']} groupId="models-language" className="quail-code-tabs">
 <Tab value="python" id="configure-python">
@@ -11,7 +12,7 @@ filter, classify, score, and extract text from one document at a time.
 ```python
 import quail
 
-config = quail.EngineConfig(model="pplx-decider-v1.3-bf16", device="h100-sxm")
+config = quail.EngineConfig(model="qwen3.5-27b-fp8", device="h100-sxm")
 ```
 
 </Tab>
@@ -20,7 +21,7 @@ config = quail.EngineConfig(model="pplx-decider-v1.3-bf16", device="h100-sxm")
 ```rust
 use quail::EngineConfig;
 
-let config = EngineConfig::new("pplx-decider-v1.3-bf16", "h100-sxm");
+let config = EngineConfig::new("qwen3.5-27b-fp8", "h100-sxm");
 ```
 
 </Tab>
@@ -28,13 +29,15 @@ let config = EngineConfig::new("pplx-decider-v1.3-bf16", "h100-sxm");
 
 Set `device="b200"` for a B200. Quail downloads the model on your first query.
 
-## When to use another model
+## Using a decision model
 
-- Use **Qwen3 4B** (`qwen3-4b-fp8`) to generate text with `AI.MAP` or
-  join two tables with an AI function. It runs on every supported GPU.
-- Try **Decider Flash 4B** (`pplx-decider-flash-v1.3-bf16`) for lower latency.
-- Use **Qwen3.5 4B** (`qwen3.5-4b-fp8`) for
-  [images and PDF pages](/docs/user-guide/multimodal-data).
+If your query reads one text document at a time and doesn't use `AI.MAP`,
+try **Perplexity Decider 27B** (`pplx-decider-v1.3-bf16`).
+
+For lower latency, try **Decider Flash 4B** (`pplx-decider-flash-v1.3-bf16`).
+In our [benchmark on 200 support traces](https://github.com/fsdatalab/quail/issues/408),
+Flash ran nearly 6× as fast as Decider 27B with similar accuracy on
+`AI.CLASSIFY` and `AI.SCORE`. For `AI.EXTRACT`, prefer Decider 27B.
 
 <details id="models-with-limited-functions">
 <summary>Supported models and AI functions</summary>
