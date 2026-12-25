@@ -86,8 +86,9 @@ Quail splits the rows across GPUs. Each GPU holds a full copy of the model.
 
 ## Picking a model
 
-For most queries, we recommend starting with **Qwen3.8 27B**. It supports
-`AI.MAP`, AI joins, [images and PDF pages](/docs/user-guide/multimodal-data).
+Quail uses one model for the entire query. For most queries, we recommend
+**Qwen3.8 27B**. It supports `AI.MAP`, AI joins,
+[images and PDF pages](/docs/user-guide/multimodal-data).
 
 If your query doesn't use `AI.MAP`, try a decision model. Decision models
 are trained to score each possible answer, which can improve accuracy
@@ -96,10 +97,9 @@ when you filter or classify rows.
 We recommend using [Perplexity Decider](https://www.perplexity.ai/hub/blog/perplexity-decider)
 (benchmarks coming soon).
 
-For `AI.EXTRACT`, use **Decider 27B** (`pplx-decider-v1.3-bf16`).
-For `AI.CLASSIFY` and `AI.SCORE`, try **Decider Flash 4B**
-(`pplx-decider-flash-v1.3-bf16`). It's much faster than Decider 27B and
-can give you similar accuracy.
+Both sizes support the same AI functions. Start with **Decider 27B**
+(`pplx-decider-v1.3-bf16`). For lower latency, try running the same query
+with **Decider Flash 4B** (`pplx-decider-flash-v1.3-bf16`) and compare the answers.
 
 <details id="models-with-limited-functions">
 <summary>Supported models and AI functions</summary>
