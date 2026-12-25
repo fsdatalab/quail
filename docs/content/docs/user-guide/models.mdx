@@ -86,17 +86,16 @@ Quail splits the rows across GPUs. Each GPU holds a full copy of the model.
 
 ## Picking a model
 
-For most queries, we recommend **Qwen3.8 27B**. You can use it for
+For most queries, we recommend starting with **Qwen3.8 27B**. It supports
 `AI.MAP`, AI joins, [images and PDF pages](/docs/user-guide/multimodal-data).
 
 If your query reads one text document at a time and doesn't use `AI.MAP`,
-try **Perplexity Decider 27B** (`pplx-decider-v1.3-bf16`), especially for
-`AI.EXTRACT`.
+you can also use Perplexity's Decider models.
 
-For lower latency, try **Decider Flash 4B** (`pplx-decider-flash-v1.3-bf16`).
-On [200 support traces](https://github.com/fsdatalab/quail/issues/408),
-Flash ran nearly 6× as fast as Decider 27B with similar accuracy on
-`AI.CLASSIFY` and `AI.SCORE`.
+For `AI.EXTRACT`, we recommend **Decider 27B** (`pplx-decider-v1.3-bf16`).
+For `AI.CLASSIFY` and `AI.SCORE`, try **Decider Flash 4B**
+(`pplx-decider-flash-v1.3-bf16`). It's much faster than Decider 27B and
+can give you similar accuracy.
 
 <details id="models-with-limited-functions">
 <summary>Supported models and AI functions</summary>
