@@ -113,6 +113,11 @@ def _run_family(process_groups, result_name, model, scale_factor, query_ids_csv,
     family = query_family_name(query_ids)
     # every engine line names the family, as the families' logs interleave
     os.environ[LOG_TAG_ENV] = family
+    cute_cache = os.environ.get("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR")
+    if cute_cache and not cute_cache.rstrip("/").endswith(f"/{device}"):
+        os.environ["FLASH_ATTENTION_CUTE_DSL_CACHE_DIR"] = (
+            f"{cute_cache.rstrip('/')}/{device}"
+        )
     process_results = []
     suites = {}
     for methods in process_groups:

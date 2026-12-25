@@ -71,7 +71,7 @@ class Gemma4Pipeline(ModelPipeline):
         self.max_chunk_tokens = budgets.kernel_index_cap(spec)
         if spec.experts:
             init_moe_workspace()
-        self.experts = [FP8Experts(layer.moe.experts, self.engine)
+        self.experts = [FP8Experts(layer.experts, self.engine)
                         if layer.enable_moe_block else None
                         for layer in self.layers]
 

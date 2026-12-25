@@ -30,10 +30,17 @@ volumes = {
 
 @app.function(image=image, gpu="H100!", memory=98304, timeout=3600,
               volumes=volumes)
-def run_tests(keyword: str = "") -> int:
+def run_tests(keyword: str = "", device: str = "h100-sxm") -> int:
     """Run pytest over tests/gpu and return its exit code."""
+    import os
+
     import pytest
 
+    cute_cache = os.environ.get("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR")
+    if cute_cache:
+        os.environ["FLASH_ATTENTION_CUTE_DSL_CACHE_DIR"] = (
+            f"{cute_cache.rstrip('/')}/{device}"
+        )
     args = ["/root/tests/gpu", "-x", "-q", "-s", "-p", "no:cacheprovider"]
     if keyword:
         args += ["-k", keyword]
@@ -42,7 +49,8 @@ def run_tests(keyword: str = "") -> int:
 
 @app.local_entrypoint()
 def main(keyword: str = "", device: str = "h100-sxm"):
-    call = run_tests.with_options(gpu=modal_gpu_type(device)).spawn(keyword)
+    call = run_tests.with_options(gpu=modal_gpu_type(device)).spawn(
+        keyword, device)
     print(f"function call id: {call.object_id}", flush=True)
     code = call.get()
     print(f"pytest exit code: {code}", flush=True)

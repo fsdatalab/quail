@@ -32,13 +32,6 @@ def is_decision2(path) -> bool:
             and json.loads(config.read_text()).get("model_type") == "decision2")
 
 
-def is_qwen4(path) -> bool:
-    """Whether a checkpoint directory holds a Qwen4 MoE model."""
-    config = Path(path) / "config.json"
-    return (config.is_file()
-            and json.loads(config.read_text()).get("model_type") == "qwen4_moe")
-
-
 def _default_vision_rope(config):
     """Return config with its vision tower's rotary type named "default".
 
@@ -170,6 +163,8 @@ def _install_single_rank_groups(torch):
     ps._WORLD = group
     ps._INNER_DP_WORLD = group
     ps._TP = group
+    ps._ETP = group
+    ps._ENGRAM_DP = None
     ps._PP = group
     ps._DP = group
     ps._EP = group
@@ -380,12 +375,6 @@ def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
         )
 
         register_backbone()
-    if is_qwen4(model_path):
-        from quail.backends.quail.executor.models.vendor_qwen4 import (
-            register_qwen4,
-        )
-
-        register_qwen4()
     args = {"dtype": "auto", "enforce_eager": True} | engine_args(model_path)
     if (Path(model_path) / "locate-span/locate_config.json").is_file():
         from vllm import ModelRegistry

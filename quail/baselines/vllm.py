@@ -15,7 +15,7 @@ from quail.baselines.request_scheduling import (
 )
 from quail.common.budgets import GRAPH_TOKEN_BUCKETS, kv_pool_cap_tokens
 from quail.specs.base import DeviceSpec, ModelSpec
-from quail.specs.files import resolve_model_path
+from quail.specs.files import resolve_model_path, tokenizer_file_in
 
 GPU_MEMORY_UTILIZATION = 0.91
 MAX_MODEL_LEN = -1
@@ -84,7 +84,8 @@ class GigatokenVLLMTokenizer:
         truncation_side = kwargs.pop("truncation_side", "left")
         path = resolve_model_path(path_or_repo_id, kwargs.get("revision"),
                                   include_weights=False)
-        tokenizer = Tokenizer(path).as_hf()
+        tokenizer = Tokenizer(tokenizer_file_in(path)).as_hf()
+        tokenizer.name_or_path = path
         tokenizer.truncation_side = truncation_side
         vocab = tokenizer.get_vocab()
         tokenizer.max_token_id = max(vocab.values())
@@ -309,7 +310,7 @@ class VLLMEngine:
     kind = "vllm"
     label = "vLLM"
     reads_document_text = True
-    runtime_package = "vllm==0.29.0"
+    runtime_package = "vllm==0.36.0"
     scores_labels = True
     reads_logprobs = True
     roles = frozenset({"generative", "decision"})
