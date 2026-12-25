@@ -2,14 +2,14 @@
   "title": "User guide",
   "pages": [
     "quickstart",
+    "models",
     "sessions",
     "databases",
     "sql",
     "multimodal-data",
     "results",
     "metrics",
-    "server",
-    "models"
+    "server"
   ],
   "defaultOpen": true
 }

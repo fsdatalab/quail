@@ -520,6 +520,7 @@ struct TreeRows<'a> {
     visited: HashSet<String>,
     rows: Vec<(String, Cells)>,
     used_default: bool,
+    locate_readout: bool,
 }
 
 impl TreeRows<'_> {
@@ -708,11 +709,20 @@ impl TreeRows<'_> {
             },
             PhysicalNode::AiExtract(extract) => match &extract.attributes.spec {
                 Some(spec) => {
-                    details.push(format!(
-                        "question={}, up to {} answer tokens",
-                        repr_str(&spec.question),
-                        spec.max_answer_tokens
-                    ));
+                    let detail = if self.locate_readout {
+                        format!(
+                            "question={}, Locate span readout (up to {} tokens)",
+                            repr_str(&spec.question),
+                            spec.max_answer_tokens
+                        )
+                    } else {
+                        format!(
+                            "question={}, up to {} answer tokens",
+                            repr_str(&spec.question),
+                            spec.max_answer_tokens
+                        )
+                    };
+                    details.push(detail);
                     format!(
                         "AiExtract: {} over {}",
                         spec.name,
@@ -1004,6 +1014,7 @@ pub(super) fn physical_tree(
     found: Option<&Operators>,
     verbose: bool,
     run: Option<&RunRequest>,
+    spec: Option<&Value>,
     estimates: &[(String, Value)],
 ) -> String {
     let (scans, filters, joins) = match found {
@@ -1054,6 +1065,7 @@ pub(super) fn physical_tree(
         visited: HashSet::new(),
         rows: Vec::new(),
         used_default: false,
+        locate_readout: spec.is_some_and(|s| s["readout"] == "locate"),
     };
     let root = graph.by_id[&graph.root.node_id];
     let sinks = topological
@@ -1087,7 +1099,8 @@ pub(super) fn physical_tree(
             .and_then(|node| node.document_aliases().into_iter().next())
             .unwrap_or_default()
     };
-    if !passes.is_empty() {
+    let decider = spec.is_some_and(|s| s["readout"] == "locate");
+    if !passes.is_empty() && !decider {
         let mut aliases: Vec<String> = Vec::new();
         for members in &passes {
             let alias = first_alias(&members[0]);
@@ -1125,11 +1138,36 @@ pub(super) fn physical_tree(
                 .into_iter()
                 .next()
                 .unwrap_or_default();
-            let ids: Vec<&str> = members.iter().map(|member| known[*member].id()).collect();
+            let stages: Vec<_> = members
+                .chunk_by(|a, b| {
+                    let group = known[*a].pass_group();
+                    decider && group >= 0 && group == known[*b].pass_group()
+                })
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|i| known[*i].id())
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                })
+                .collect();
+            let detail = if decider {
+                if members
+                    .iter()
+                    .any(|i| matches!(known[*i], PhysicalNode::AiExtract(_)))
+                {
+                    "shared Locate pass"
+                } else if super::reuses_kv(spec) {
+                    "reuse document KV and recurrent state on surviving rows"
+                } else {
+                    "isolated questions within a pass, recompute after filters"
+                }
+            } else {
+                "each document runs every operator with its KV resident"
+            };
             lines.push(format!(
-                "Pipeline on {alias}: {} (each document runs every operator with its KV \
-                 resident)",
-                ids.join(" -> ")
+                "Pipeline on {alias}: {} ({detail})",
+                stages.join(" -> ")
             ));
         }
     }

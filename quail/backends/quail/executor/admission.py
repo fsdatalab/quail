@@ -243,6 +243,7 @@ class JoinAdmission:
             one suffix is written into the anchor's own pages.
         answer_dtype: The answer array type, one for every stage or a
             list per stage; None records 0/1 lists.
+        together: Stages that pack all of a document's suffixes in one pass.
         gated: The stages whose conditions decide the anchors entering
             them together. An anchor entering one waits in the ready
             queue, in its place, until decide_waiting runs the stage's
@@ -290,7 +291,8 @@ class JoinAdmission:
                  frame_writes=None, limit=None, survival=None, extra_tokens=None,
                  stop_groups=None, stop_width=1, reserve=None, dependencies=None,
                  gated=(), num_key_survivors=1, skip=None,
-                 chunked_prefill=False, start_stages=None, one_stage=False):
+                 chunked_prefill=False, start_stages=None, one_stage=False,
+                 together=()):
         k = len(stage_suffixes)
         self.answer_dtypes = (list(answer_dtype) if isinstance(answer_dtype, list)
                               else [answer_dtype] * k)
@@ -347,10 +349,13 @@ class JoinAdmission:
         self.arena_pages = arena_pages
         self.page_tokens = page_tokens
         k = len(self.stages)
+        self.together = frozenset(together)
         self._cum = []
         for j, (lens, frame) in enumerate(zip(self.stages, self.frame_rows)):
             self._cum.append(np.concatenate(([0], np.cumsum(lens))))
             longest = int(lens.max()) if len(lens) else 0
+            if j in self.together:
+                longest = int(self._cum[j][-1])
             if len(lens) and frame + longest > chunk_budget:
                 raise ValueError(
                     f"stage {j}: a {frame + longest}-token partner "
@@ -537,7 +542,7 @@ class JoinAdmission:
                 f"more than the {self.arena_pages} pages of the whole arena"))
         cum = self._cum[j] if lists[j] is None else cums[j]
         if resident_pages is None and len(cum) > 1 and not self.chunked_prefill:
-            first = self.frame_rows[j] + int(cum[1] - cum[0])
+            first = self.frame_rows[j] + int(cum[-1 if j in self.together else 1])
             if fresh + first > self.chunk_budget:
                 raise OversizedDocumentError(a, (
                     f"its {fresh}-token prefix and {first}-token first request "
@@ -560,7 +565,7 @@ class JoinAdmission:
                 "finished" if k == 1 or skipped else "dropped", a, skipped))
             self.borrowing.skip(a)
             return a
-        first = self.frame_rows[j] + self._suffix(a, j, 0)
+        first = self._first_cost(a, j, 0)
         if self.temporary_suffix_pages:
             largest = max(
                 (self._suffix_page_cost(a, j, i)
@@ -573,6 +578,8 @@ class JoinAdmission:
                     partner_pages(self.page_cost, self.page_tokens, prefix,
                                   self.frames[j], int(self.stages[j].max()))
                     for j in range(1, k) if len(self.stages[j])])
+            for stage in self.together:
+                largest = max(largest, self._request_pages(a, stage, 0))
             needed = self.page_cost(fresh + self._extra) + largest + reserve
             if needed > self.arena_pages:
                 raise ValueError("anchor and one suffix exceed the KV arena")
@@ -643,7 +650,15 @@ class JoinAdmission:
         return events
 
     def _first_cost(self, a, j, i):
+        if j in self.together:
+            return self.frame_rows[j] + int(self._cum_of(a, j)[-1])
         return self._suffix(a, j, i) + (self.frame_rows[j] if i == 0 else 0)
+
+    def _request_pages(self, a, j, i):
+        if j in self.together:
+            return sum(self._suffix_page_cost(a, j, p)
+                       for p in range(self.num_partners(a, j)))
+        return self._suffix_page_cost(a, j, i)
 
     def _suffix_page_cost(self, a, j, i):
         return partner_pages(self.page_cost, self.page_tokens, self.prefix[a],
@@ -665,6 +680,8 @@ class JoinAdmission:
             costs = self._page_cums[key]
             end = min(end, bisect_right(costs, costs[i] + page_room) - 1)
             pages = costs[end] - costs[i]
+        if j in self.together and end < self.num_partners(a, j):
+            return i, 0, 0
         return end, frame + cum[end] - cum[i], pages
 
     def _launch(self, a, j, end):
@@ -714,7 +731,7 @@ class JoinAdmission:
                 continue
             end, tokens, pages = self._take(a, j, i, room, free_pages)
             if end == i:
-                self.blocked_pages = self._suffix_page_cost(a, j, i) - free_pages
+                self.blocked_pages = self._request_pages(a, j, i) - free_pages
                 self.ready.appendleft(a)
                 break
             free_pages -= pages
@@ -802,7 +819,7 @@ class JoinAdmission:
                 if end == 0:
                     hold.append(a)
                     self.blocked_pages = (
-                        need + self._suffix_page_cost(a, j, 0) - free_pages)
+                        need + self._request_pages(a, j, 0) - free_pages)
                     break
             if self.reserve is not None and not self.reserve(
                     a, borrow, self.chunk_budget - room):

@@ -8,6 +8,35 @@ import pytest
 from quail.specs import D1_2B_BF16
 
 
+def test_locate_merges_the_adapter_at_each_projections_precision():
+    pytest.importorskip("vllm")
+    import torch
+
+    from quail.backends.quail.executor.models.decider import (
+        merge_projection,
+        projections,
+    )
+
+    name = "language_model.layers.0.mlp.up_proj.weight"
+    weight = torch.ones(256, 256).to(torch.float8_e4m3fn)
+    scales = torch.tensor([[1., 2.], [3., 4.]])
+    parts = [(name, weight), (name + "_scale_inv", scales)]
+    for pair in (parts, reversed(parts)):
+        [(key, matrix, factors)] = projections(pair)
+        assert key == name and matrix is weight and factors is scales
+    with pytest.raises(ValueError, match="Incomplete"):
+        list(projections(parts[:1]))
+    a, b = torch.ones(1, 256), torch.ones(256, 1)
+    quantized, updated = merge_projection(weight, scales, a, b, 2)
+    restored = quantized.float().view(2, 128, 2, 128) * updated[:, None, :, None]
+    expected = (scales + 2)[:, None, :, None].expand_as(restored)
+    torch.testing.assert_close(restored, expected)
+    gates = torch.ones(48, 256, dtype=torch.bfloat16)
+    merged, factors = merge_projection(gates, None, a, b[:48], 2)
+    assert factors is None
+    torch.testing.assert_close(merged, gates * 3)
+
+
 def test_an_anchor_without_partners_at_the_next_join_settles_unmatched():
     from quail.backends.quail.executor.operators.join import settled_rows
 
@@ -117,13 +146,33 @@ def merge_reference(out, rows, over_state, lse_state, own, lse_own):
     return out
 
 
+@pytest.mark.parametrize("heads", [16, 24])
+def test_decider_merges_every_attention_head_on_the_requested_rows(monkeypatch, heads):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    from quail.backends.quail.executor.models import lfm3_kernels
+
+    monkeypatch.setenv("TRITON_INTERPRET", "1")
+    monkeypatch.setattr(lfm3_kernels, "_KERNELS", {})
+    generator = torch.Generator().manual_seed(377)
+    rows = torch.tensor([5, 2, 1, 6])
+    out = torch.randn(8, heads, 256, generator=generator)
+    a, b = torch.randn(2, len(rows), heads, 256, generator=generator)
+    u, v = torch.randn(2, heads, len(rows), generator=generator)
+    expected = merge_reference(out.clone(), rows, a, u, b, v)
+    actual = lfm3_kernels.merge_questions(out, rows, a, u, b, v)
+    torch.testing.assert_close(actual, expected)
+
+
 def test_set_attention_lets_the_state_read_every_question_and_each_question_itself(
         monkeypatch):
     torch = pytest.importorskip("torch")
     from quail.backends.quail.executor.models import lfm3_kernels
-    from quail.backends.quail.executor.models.lfm3 import Lfm3Pipeline
+    from quail.backends.quail.executor.models.set_attention import (
+        plan_set_rows,
+        set_attention,
+    )
 
-    # the Triton merge needs a GPU; tests/gpu checks it against this one
     monkeypatch.setattr(lfm3_kernels, "merge_questions", merge_reference)
 
     torch.manual_seed(0)
@@ -135,13 +184,12 @@ def test_set_attention_lets_the_state_read_every_question_and_each_question_itse
     rows, heads, kv_heads, dim = 15, 4, 2, 8
     q = torch.randn(rows, heads, dim)
     k, v = torch.randn(rows, kv_heads, dim), torch.randn(rows, kv_heads, dim)
-    pipeline = Lfm3Pipeline.__new__(Lfm3Pipeline)
-    pipeline.engine = SimpleNamespace(torch=torch, _fa=_varlen_attention(torch))
+    engine = SimpleNamespace(torch=torch, _fa=_varlen_attention(torch))
     meta = dict(passes=passes, cu_a=torch.tensor([0, 11, 15]), max_a=11)
     chunk = SimpleNamespace(input_ids=torch.zeros(rows, dtype=torch.long))
-    meta["set_rows"] = pipeline._plan_set_rows(chunk, meta)
+    meta["set_rows"] = plan_set_rows(engine, chunk, meta)
 
-    out = pipeline._set_attention(q, k, v, meta)
+    out = set_attention(engine, q, k, v, meta)
 
     sees = torch.tensor([[sequence[i] == sequence[j] and (
         group[i] == -1 or group[j] == -1 or group[i] == group[j])
@@ -314,3 +362,24 @@ def test_a_later_step_asks_only_the_documents_the_step_before_kept(monkeypatch):
             zip(second.owners, second.values)} == {0: False, 2: True, 4: True}
     # each of the three kept documents' passes: one state token, two asked
     assert second.tokens == 3 * (1 + 2)
+
+
+def test_grouped_followups_wait_for_room_and_must_fit_one_pass():
+    from quail.backends.quail.executor.admission import JoinAdmission
+
+    scheduler = JoinAdmission([4, 4], [[1], [3, 3]], 16, 8, 4, together=[1],
+                              temporary_suffix_pages=True)
+    assert scheduler.next_chunk(8) == [(0, 0, 0, 1, True), (1, 0, 0, 1, True)]
+    scheduler.report(0, 0, 0, 1, [False])
+    scheduler.report(1, 0, 0, 1, [True])
+    assert scheduler.next_chunk(7, room=5) == []
+    assert scheduler.next_chunk(1) == []
+    assert scheduler.blocked_pages == 1
+    assert scheduler.next_chunk(2, room=6) == [(1, 1, 0, 2, False)]
+    scheduler.report(1, 1, 0, 2, [True, True])
+    assert scheduler.done()
+    with pytest.raises(ValueError, match="chunk budget"):
+        JoinAdmission([4], [[1], [3, 3]], 5, 8, 4, together=[1])
+    with pytest.raises(ValueError, match="KV arena"):
+        JoinAdmission([4], [[1], [3, 3]], 16, 2, 4, together=[1],
+                      temporary_suffix_pages=True)

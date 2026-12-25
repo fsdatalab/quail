@@ -73,6 +73,7 @@ pub fn explain_text(request: &ExplainRequest) -> Result<String, String> {
             None,
             request.verbose,
             request.run.as_ref(),
+            request.model_spec.as_ref(),
             &[],
         ));
     }
@@ -145,6 +146,7 @@ pub fn explain_text(request: &ExplainRequest) -> Result<String, String> {
         request.operators.as_ref(),
         request.verbose,
         request.run.as_ref(),
+        request.model_spec.as_ref(),
         &physical.estimates,
     );
     lines.extend(tree.lines().map(|line| format!("  {line}")));
@@ -311,7 +313,10 @@ fn rule_lines(rules: &[(String, String)]) -> Vec<String> {
 }
 
 fn reuses_kv(spec: Option<&Value>) -> bool {
-    spec.is_none_or(|spec| spec["attention_mask"].as_str() != Some("set"))
+    spec.is_none_or(|spec| {
+        spec["attention_mask"] != "set"
+            && (spec["readout"] != "locate" || spec["decider_attention"] == "two_block")
+    })
 }
 
 fn architecture_lines(spec: Option<&Value>) -> Vec<String> {
@@ -359,7 +364,15 @@ fn architecture_lines(spec: Option<&Value>) -> Vec<String> {
         }
     }
     let mut paths = vec![format!("linear layers: {gemm}")];
-    if spec["attention_mask"].as_str() == Some("set") {
+    if spec["readout"] == "locate" {
+        let mode = py_str(&spec["decider_attention"]);
+        let cache = if mode == "two_block" {
+            "paged document KV and recurrent checkpoints for decisions"
+        } else {
+            "no KV between passes"
+        };
+        paths.push(format!("attention: Decider {mode}, {cache}"));
+    } else if spec["attention_mask"].as_str() == Some("set") {
         paths.push(
             "attention: FlashAttention, set attention on the full layers as three calls \
              merged by log-sum-exp, no KV kept"

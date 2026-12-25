@@ -24,6 +24,9 @@ class EngineConfig:
 
     `model` and `device` have no defaults: they name the hardware and
     weights the query runs on. `gpus` counts model copies on one host.
+    `decider_attention` chooses how grouped follow-ups read surviving
+    documents. `native` recomputes them. `two_block` reuses document KV
+    and recurrent state from the filter.
     """
     model: str
     device: str
@@ -32,3 +35,4 @@ class EngineConfig:
     gpu_timing: bool = False
     canvas_draws: int = 4
     attention: str | None = None
+    decider_attention: str | None = None

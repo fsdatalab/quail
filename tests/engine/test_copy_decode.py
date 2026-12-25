@@ -548,6 +548,19 @@ def test_maps_and_extracts_share_branches_without_changing_results(monkeypatch):
             pages=pages)
 
 
+def test_a_whitespace_only_copy_returns_null_for_both_text_and_offsets():
+    from quail.backends.quail.executor.extract.copy import STREAM_STRIDE, CopyConstraint
+
+    texts = ["\nhi\n"]
+    spec, vocabulary = make_spec(*texts)
+    state = SimpleNamespace(loaded_model=SimpleNamespace(arena=SimpleNamespace()))
+    documents = ExtractionInputs(state, [spec], vocabulary, np.arange(1), None, texts)
+    copy = CopyConstraint(torch, "cpu", documents, spec)
+    values, spans = copy.output_answers([0, 0], [0, STREAM_STRIDE], [1, 1])
+    assert values == [None, "hi"]
+    assert spans == [None, (1, 3)]
+
+
 def test_copy_tables_match_each_documents_candidate_index():
     from quail.backends.quail.executor.extract.candidates import CandidateIndex
     from quail.backends.quail.executor.extract.copy import copy_tables

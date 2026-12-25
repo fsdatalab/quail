@@ -52,7 +52,7 @@ from quail.execution.precondition import (
     present_documents,
 )
 from quail.execution.rows import Rows
-from quail.physical import AiFilter, AiJoin
+from quail.physical import AiExtract, AiFilter, AiJoin
 
 
 @dataclass
@@ -212,6 +212,17 @@ class RegionExecution:
         query = self.query
         if query is not None:
             query.gpu_timing = bool(self.context.state.get("gpu_timing", False))
+            spec = query.loaded_model.model_spec
+            if spec.is_decider:
+                if isinstance(nodes[0], AiExtract):
+                    from quail.backends.quail.executor.locate import execute_locate
+
+                    return execute_locate(query, nodes, inputs, self.context)
+                if not hasattr(query.loaded_model.model, "locate_adapter"):
+                    raise ValueError(
+                        "Decider decisions require an unmerged Locate adapter")
+                if not spec.uses_kv_arena:
+                    return SetChain(query, nodes, inputs, self.context).execute()
             if (query.loaded_model.pipeline.whole_sequences
                     and nodes[0].document_aliases):
                 return SetChain(query, nodes, inputs, self.context).execute()
@@ -241,6 +252,11 @@ class RegionExecution:
                 operator.precondition_gate = PreconditionGate.build(
                     self, members[0], tuple(operators))
             operators.append(operator)
+        if (self.query is not None
+                and self.query.loaded_model.model_spec.is_decider):
+            from quail.backends.quail.executor.decider import group_columns
+
+            return group_columns(self.query, operators)
         return operators
 
     def _table(self) -> RegionDocuments:

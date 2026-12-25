@@ -140,6 +140,31 @@ fn extract_spec(
         )?;
         return Ok(spec);
     }
+    if model.is_decider() {
+        let alias = argument_alias(&call.prompt.args[0]);
+        let summary = AliasStats::summarize(context.lengths(&alias)?, model.sliding_window);
+        let head = (context.tokenizer)(&model.turn_prefix)?.len() as i64;
+        let close = prompt_layout(&model.prompt_layout)?.document_close;
+        let close_tokens = if close.is_empty() {
+            0
+        } else {
+            (context.tokenizer)(close)?.len() as i64
+        };
+        let question_prompt = crate::prompts::locate_question_prompt(&call.question);
+        let question_tokens = (context.tokenizer)(&question_prompt)?.len() as i64 + 1;
+        let work = packed(
+            &Quantity::Scalar(head as f64 + summary.mean() + close_tokens as f64),
+            &[question_tokens as f64],
+            model.sliding_window,
+        );
+        let work = &work * expected_rows;
+        spec.estimated_seconds = unrounded_seconds(&work, model, device, chunk);
+        spec.estimated_work = work.values();
+        spec.max_answer_tokens = 128;
+        spec.draft_tokens = 0;
+        spec.expected_answer_tokens = 0;
+        return Ok(spec);
+    }
     let token_seconds = coefficients(model, device, false).linear_seconds;
     spec.round_cost_per_token = model.kappa() / device.hbm_bw / token_seconds;
     let alias = argument_alias(&call.prompt.args[0]);

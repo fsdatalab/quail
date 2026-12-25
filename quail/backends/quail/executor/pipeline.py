@@ -33,6 +33,7 @@ from quail.backends.quail.executor.region import pipeline_ids, pipeline_rows
 from quail.common.tokens import DocumentPrefixes
 from quail.execution.finished import report_outputs
 from quail.execution.ids import id_positions
+from quail.execution.metrics import NodeResult
 from quail.execution.precondition import is_preconditioned, may_ask, preconditioned
 from quail.execution.rows import Rows
 from quail.execution.runtimes.filter import FilterRuntime
@@ -92,7 +93,7 @@ def _join_run(nodes, index) -> list:
 
 
 def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
-              context=None):
+              context=None, report=True):
     """Run a pipeline's steps under set attention, in order.
 
     The operators of one pass group (PackSetPasses) are asked in one
@@ -125,6 +126,7 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
         texts: The table's texts by document id, for extractions.
         inputs: Per node id, its input values from outside the pipeline.
         context: The execution context, for conditions and joins.
+        report: Whether to hold answers and report outputs as each node finishes.
 
     Returns:
         Node id -> NodeResult.
@@ -165,7 +167,8 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
                     node, dict(enumerate([int(bit)] for bit in passed)),
                     cost["tokens"], ids[asked], gpu_s=cost["gpu_s"],
                     chunks=cost["chunks"])
-                kept = _settled(node, found, results, ids, asked[passed], context)
+                kept = _settled(node, found, results, ids, asked[passed],
+                                context, report=report)
                 continue
             suffix_tokens = group.suffix_tokens[members.index(node)]
             priors = [] if kind == "extract" else [
@@ -194,7 +197,8 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
                 results[node.node_id] = read_result(node, ids[asked], SetReads(
                     answers, characters, list(read), suffix_tokens=suffix_tokens,
                     **cost))
-            kept = _settled(node, found, results, ids, asked, context)
+            kept = _settled(node, found, results, ids, asked, context,
+                            report=report)
             continue
         if kind == "condition":
             results[node.node_id] = FilterRuntime().execute(
@@ -206,11 +210,13 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
             join = ask.joins(run, ids[kept])
             for member in run:
                 results[member.node_id] = join.results()[member.node_id]
-                report_outputs(member, results[member.node_id])
+                if report:
+                    report_outputs(member, results[member.node_id])
             node = run[-1]
         else:
             results[node.node_id] = ask.joined(node, join)
-            report_outputs(node, results[node.node_id])
+            if report:
+                report_outputs(node, results[node.node_id])
             continue
         rows = results[node.node_id].outputs.get(f"rows:{alias}")
         if rows is not None:
@@ -227,7 +233,7 @@ def _may_ask(members, alias: str, documents, context) -> np.ndarray:
     return may
 
 
-def _settled(node, found, results, ids, kept, context) -> np.ndarray:
+def _settled(node, found, results, ids, kept, context, *, report=True) -> np.ndarray:
     """Finish a packed node's result; return the positions the node keeps.
 
     Args:
@@ -237,16 +243,56 @@ def _settled(node, found, results, ids, kept, context) -> np.ndarray:
         ids: The document ids the pipeline reads.
         kept: The positions the node keeps of the rows it asked.
         context: The execution context, or None.
+        report: Whether to hold answers and report outputs immediately.
     """
     if found is not None:
         results[node.node_id] = found.expanded(results[node.node_id])
         alias = node.document_aliases[0]
         rows = results[node.node_id].outputs[f"rows:{alias}"]
         kept = _positions(ids, id_positions(rows.ids[alias]))
-    if context is not None:
-        context.hold_answers(results[node.node_id].outputs)
-    report_outputs(node, results[node.node_id])
+    if report:
+        if context is not None:
+            context.hold_answers(results[node.node_id].outputs)
+        report_outputs(node, results[node.node_id])
     return kept
+
+
+class _WindowAsk:
+    """Shift SetChain pass groups onto a document window with remaining LIMIT."""
+
+    def __init__(self, chain, offset, limit):
+        self.chain = chain
+        self.offset = offset
+        self.limit = limit
+
+    def group(self, pass_group, kept):
+        group = self.chain.groups[pass_group]
+        prefixes = [self.chain.prefixes[self.offset + int(p)] for p in kept]
+        if group is not self.chain.ending:
+            return group.ask(prefixes)
+        return group.ask(prefixes, limit=self.limit,
+                         num_key_survivors=self.chain.num_key_survivors)
+
+
+def _merge_window_results(nodes, parts, context):
+    """Concatenate windowed NodeResults per node and publish once."""
+    merged = {}
+    for node in nodes:
+        node_parts = [part[node.node_id] for part in parts]
+        outputs = {}
+        for port in node_parts[0].outputs:
+            values = [item.outputs[port] for item in node_parts]
+            outputs[port] = (Rows.concat(values) if isinstance(values[0], Rows)
+                             else pa.concat_tables(values))
+        metrics = node_parts[0].metrics
+        for item in node_parts[1:]:
+            metrics = metrics + item.metrics
+        result = NodeResult(outputs, metrics)
+        merged[node.node_id] = result
+        if context is not None:
+            context.hold_answers(outputs)
+        report_outputs(node, result)
+    return merged
 
 
 class SetChain:
@@ -279,17 +325,27 @@ class SetChain:
             if _kind(node) in PACKED and node.pass_group not in self.groups:
                 members = [member for member in nodes if _kind(member) in PACKED
                            and member.pass_group == node.pass_group]
-                self.groups[node.pass_group] = PassGroup(
-                    state, [node_question(member) for member in members],
-                    self.prefixes, f"pass group ({len(members)} questions)")
+                if state.loaded_model.model_spec.is_decider:
+                    from quail.backends.quail.executor.decider import DeciderGroup
+
+                    self.groups[node.pass_group] = DeciderGroup(state, members)
+                else:
+                    self.groups[node.pass_group] = PassGroup(
+                        state, [node_question(member) for member in members],
+                        self.prefixes, f"pass group ({len(members)} questions)")
         last = self.nodes[-1]
         ending = (self.groups.get(last.pass_group) if _kind(last) in PACKED
                   else None)
         gated = len(nodes) > 1 and any(
             is_preconditioned(node) for node in nodes
             if _kind(node) in PACKED and node.pass_group == last.pass_group)
-        self.ending = (ending if ending and len(ending.passes) == 1 and not gated
-                       else None)
+        self.ending = (
+            ending
+            if ending is not None
+            and (not isinstance(ending, PassGroup) or len(ending.passes) == 1)
+            and not gated
+            else None
+        )
         first_filter = next((node for node in nodes if isinstance(node, AiFilter)),
                             None)
         self.stop_groups = (None if first_filter is None or self.ending is None
@@ -322,8 +378,47 @@ class SetChain:
         """Classify a join's kept pairs; return the NodeResult."""
         return joined_labels(self.state, node, join)
 
+    def _window_inputs(self, offset, end):
+        indices = np.arange(offset, end)
+        total = len(self.ids)
+        return {
+            node_id: {
+                port: (value.take(indices)
+                       if isinstance(value, Rows) and len(value) == total
+                       else value)
+                for port, value in ports.items()
+            }
+            for node_id, ports in self.inputs.items()
+        }
+
     def execute(self) -> dict:
         """Run the chain's steps; return node id -> NodeResult."""
+        limit = self.context.state.get("filter_limit")
+        if (limit is not None and limit > 0
+                and self.state.loaded_model.model_spec.is_decider
+                and len(self.groups) > 1 and self.stop_groups is None
+                and all(_kind(node) != "join" and not is_preconditioned(node)
+                        for node in self.nodes)):
+            window = max(limit * 4, 32)
+            total = len(self.ids)
+            if total > window:
+                alias = self.nodes[0].document_aliases[0]
+                last_id = self.nodes[-1].node_id
+                offset, found, parts = 0, 0, []
+                while offset < total and found < limit:
+                    end = min(total, offset + window)
+                    part = set_steps(
+                        self.state, self.nodes, self.ids[offset:end],
+                        [self.prefixes[i] for i in range(offset, end)],
+                        _WindowAsk(self, offset, limit - found),
+                        texts=self.texts, inputs=self._window_inputs(offset, end),
+                        context=self.context, report=False)
+                    parts.append(part)
+                    rows = part[last_id].outputs.get(f"rows:{alias}")
+                    found += len(rows) if rows is not None else 0
+                    offset = end
+                    window = min(total - offset, window * 2) if offset < total else 0
+                return _merge_window_results(self.nodes, parts, self.context)
         return set_steps(self.state, self.nodes, self.ids, self.prefixes, self,
                          texts=self.texts, inputs=self.inputs,
                          context=self.context)
