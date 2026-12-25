@@ -70,9 +70,9 @@ the `model` values. "filters" means `AI.IF` in a filter and not in a join.
 
 | Model and `model` value | IF | SCORE | CLASSIFY | EXTRACT | MAP |
 | --- | --- | --- | --- | --- | --- |
-| Perplexity Decider Flash v1.3 4B<br />`pplx-decider-flash-v1.3-bf16` | filters | yes | yes | yes | no |
-| Perplexity Decider v1.3 27B<br />`pplx-decider-v1.3-bf16`<br />`pplx-decider-v1.3-fp8` | filters | yes | yes | yes | no |
-| Cloudflare Clairic<br />`clairic-27b-bf16` | no | no | no | yes | no |
+| [Perplexity Decider Flash v1.3 4B](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3)<br />`pplx-decider-flash-v1.3-bf16` | filters | yes | yes | yes | no |
+| [Perplexity Decider v1.3 27B](https://huggingface.co/perplexity-ai/pplx-decider-v1.3)<br />`pplx-decider-v1.3-bf16`<br />`pplx-decider-v1.3-fp8` ([community FP8](https://huggingface.co/ragarwal/pplx-decider-v1.3-fp8)) | filters | yes | yes | yes | no |
+| [Cloudflare Clairic](https://huggingface.co/Cloudflare/clairic)<br />`clairic-27b-bf16` | no | no | no | yes | no |
 | Gemma 4 31B<br />`gemma-4-31b-fp8` | yes | yes | yes | no | yes |
 | d1-2B<br />`d1-2b-bf16`<br />`d1-2b-fp8` | yes | yes | yes | yes | no |
 | DiffusionGemma 26B-A4B<br />`diffusion-gemma-26b-a4b-fp8` | yes | yes | yes | no | no |
@@ -103,118 +103,61 @@ threshold.
 
 ### Decider and Clairic
 
-Use `AI.EXTRACT` and `AI.EXTRACT_SPAN` with any of the extraction models.
-Quail loads the checkpoint, plans the query and batches the surviving rows
-on the GPU. Requesting the same field as text and offsets shares one
-extraction. Offsets count characters from zero and exclude the end.
+You can extract text from agent traces with Decider or Clairic.
+Decider can also filter, classify, and score traces in the same query.
+
+#### Quickstart
+
+Let's use Decider Flash on an H100 to check whether an agent carried
+out the actions a user approved.
 
 ```python
 import pyarrow as pa
 import quail
 
+traces = pa.table({"body": [
+    "User: Yes, cancel order 42. Tool: Order 42 canceled.",
+    "User: Don't refund order 17. Agent: OK, no refund.",
+]})
+
 config = quail.EngineConfig(model="pplx-decider-flash-v1.3-bf16", device="h100-sxm")
-traces = pa.table({"body": ["User: Go ahead.", "User: Go ahead.", "Tool: error"]})
 with quail.Session(config) as session:
     session.register("traces", traces)
-    result = session.sql("""
-        SELECT AI.EXTRACT(t.body, {'reply': 'What did the user say?'}) AS quote,
-               AI.EXTRACT_SPAN(t.body, {'reply': 'What did the user say?'}) AS bounds
-        FROM traces t WHERE t.body LIKE 'User:%'
-    """).run()
-    print(result.collect())
-    print(result.report["fresh_tokens"])
+    rows = session.sql("""
+        SELECT AI.EXTRACT(t.body, {'id': 'What is the order number?'})['id'] AS order_id,
+               AI.CLASSIFY(PROMPT('Which action was approved? {0}', t.body),
+                           ['cancel', 'refund']) AS action,
+               AI.SCORE(PROMPT('Was the action completed? {0}', t.body)) AS p_completed
+        FROM traces t
+        WHERE AI.IF(PROMPT('Did the user approve an action? {0}', t.body))
+    """).collect()
+    print(rows.to_pylist())
 ```
 
-[Decider Flash 4B](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3)
-and [Decider 27B](https://huggingface.co/perplexity-ai/pplx-decider-v1.3)
-also run `AI.IF`, `AI.CLASSIFY`, and `AI.SCORE` on one document at a time.
-Set `model="pplx-decider-v1.3-bf16"`
-to run the larger checkpoint or `model="pplx-decider-v1.3-fp8"` for
-[ragarwal's community FP8 conversion](https://huggingface.co/ragarwal/pplx-decider-v1.3-fp8).
+You should see one row for order `42` with the action `cancel`.
+`p_completed` is the probability Decider assigns to “yes”.
 
-A query can use the same Decider checkpoint to filter traces, choose a
-category and score a yes/no question. Quail filters first and asks the
-remaining questions only on surviving rows.
+#### Reusing traces after filtering
+
+Quail runs `AI.IF` first. In the default `native` mode, Decider reads
+each matching trace again to run `AI.CLASSIFY` and `AI.SCORE` together.
+
+Set `decider_attention="two_block"` in `quail.EngineConfig` to reuse
+the trace's KV for both questions. The setting is experimental and can
+change answers. Extraction runs separately in both modes.
+
+#### Extracting text with Clairic
+
+Clairic supports extraction only. To get both order numbers, set
+`model="clairic-27b-bf16"` and replace the SQL above with the following query.
 
 ```sql
-SELECT t.id,
-       AI.CLASSIFY(PROMPT('Which action did the agent take? {0}', t.body),
-                   ['cancel', 'refund', 'change', 'other']) AS action,
-       AI.SCORE(PROMPT('Did the tool call include a payment ID? {0}', t.body)) AS payment
+SELECT AI.EXTRACT(t.body, {'id': 'What is the order number?'})['id'] AS order_id
 FROM traces t
-WHERE AI.IF(PROMPT('Did the user approve the action? {0}', t.body))
 ```
 
-Decider scores answer codes at the final marker using the checkpoint
-temperature. `AI.IF` keeps the row if Yes scores higher than No.
-`AI.SCORE` returns the probability of Yes. `AI.CLASSIFY` scores the labels
-in the supplied order.
-
-Quail evaluates each filter separately. For each surviving document,
-the planner groups independent `AI.CLASSIFY` and `AI.SCORE` questions
-that fit the model and token limits. A question that depends on another
-answer waits for it. The scheduler can pack work from different documents
-into one GPU batch.
-
-Set `decider_attention` in `quail.EngineConfig` on H100 SXM or B200.
-Quail keeps the selected mode regardless of filter selectivity.
-Both modes isolate sibling questions. Each question reads the document
-and itself.
-
-| Mode | How Quail processes the document |
-| --- | --- |
-| `native` (default) | The document reads the filter. On surviving rows Quail recomputes the document with all questions in the next group. |
-| `two_block` (experimental) | The document reads only itself. Quail retains document KV and recurrent state at the boundary and starts every follow-up from that checkpoint. |
-
-The masks affect the full attention layers. Gated DeltaNet stays causal.
-Changing the mask can change answers. In `two_block`, running a filter
-alone can also change borderline decisions because batch shapes and
-checkpoint writes differ. Check accuracy on representative traces.
-
-Extraction applies the rank-64 BF16 Locate adapter and span head.
-Quail keeps the adapter separate so a decision reads the unmodified model.
-
-On B200, FlashInfer multiplies the FP8 matrices with FP32 block scales.
-H100 uses the projection kernels selected by the model loader. Both GPUs
-keep the recurrent gates in BF16.
-
-For extraction-only runs, `QUAIL_LOCATE_ADAPTER=merged` folds the
-adapter into the weights at load time and disables decisions.
-Rounding each updated 128 × 128 block back to FP8 can change a quote
-or turn it into a null. Set `QUAIL_LOCATE_FP8=vllm` to use the loader's FP8 kernels on B200.
-
-Fields in a single extraction share the document pass. Each field returns
-the highest scoring span above the Locate cutoff, up to 128 tokens.
-Each question reads the document and its question tokens.
-In both modes Locate computes fresh document states with the adapter.
-The document reads all Locate questions, so changing one field can
-affect another. Locate never reads a decision checkpoint.
-Keep the document, prompt and questions within a single batch
-(up to 32,768 tokens). Quail rejects oversized inputs.
-
-Set `model="clairic-27b-bf16"` to use
-[Clairic](https://huggingface.co/Cloudflare/clairic). Quail runs Clairic's
-text prompt and JSON string or null grammar. For documents up to 4,096
-characters the grammar limits strings to source substrings. For longer
-documents Quail checks the decoded string against the source. Unless the
-question requires exact spacing, a match can collapse whitespace. Quail
-returns the original text and offsets. An unmatched string triggers one
-retry with Clairic's alternate instruction when the retry fits. Quail
-accepts a valid JSON null immediately. Set `QUAIL_CLAIRIC_RETRY=all`
-before starting a session to retry null answers too.
-
-Quail shares complete KV pages of identical prompt prefixes within a batch.
-After Clairic starts a string, Quail proposes a continuation from the
-document. Quail estimates the draft length from answer lengths and accepted
-drafts for the field during the query. Clairic checks each proposed token
-against the grammar and model scores. Small differences in BF16 scores can
-change an answer when the batch or draft length changes.
-
-Keep the prompt within the GPU batch budget. Quail rejects oversized
-prompts and limits each generation to 256 tokens. All extraction models return SQL
-`NULL` for a missing span. Clairic also returns `NULL` for unfinished or
-unmatched answers. The query report counts them under `incomplete` and
-`ungrounded` in the extraction node metrics.
+Use [`AI.EXTRACT_SPAN`](/docs/user-guide/sql/ai-functions#aiextract_spaninput-questions)
+with either model to get the character offsets instead of the text.
 
 ### mammoth-1 and elephant-1
 
