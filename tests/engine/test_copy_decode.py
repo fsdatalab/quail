@@ -629,6 +629,61 @@ def test_clairic_source_matcher_keeps_escaped_quotes_and_matches_trie_fallback()
     assert matcher.done and matcher.accept_token(eos)
 
 
+def test_clairic_source_matcher_random_walks_never_dead_end():
+    import json
+    import random
+    import re
+
+    from quail.backends.quail.executor.clairic import (
+        SourceMatcher,
+        SourceVocabulary,
+        encode_source,
+        source_span,
+    )
+
+    alphabet = ["a", "b", " ", "\t", "\n", "\r", '"', "\\", "\x01",
+                "\u00a0", "\u2003", "→", "🚀"]
+    extra_tokens = [
+        b"null", b"nu", b"ll", b'"a', b'\\n', b'\\"', b'\\\\', b'\\u0001',
+        b"\xc2\xa0", b"\xe2\x86\x92", b"\xf0\x9f\x9a\x80", b'a"', b"  ",
+        b'""', b'" ', b'"\\n',
+    ]
+    token_bytes = [bytes([i]) for i in range(256)] + extra_tokens + [None]
+    eos = len(token_bytes) - 1
+    vocab = SourceVocabulary(token_bytes, eos)
+    rng = random.Random(0)
+    samples = [
+        "", " ", "   \n\t\u00a0\u2003", "a\n\u00a0", '"\x01\\', "a🚀\n",
+        "\u00a0a\u2003", 'a"\\b   ', "\n\na\n\n", "→\u00a0→",
+    ]
+    samples.extend(
+        "".join(rng.choices(alphabet, k=rng.randint(0, 14)))
+        for _ in range(50)
+    )
+    for text in samples:
+        normalized = re.sub(r"\s+", " ", text)
+        sources = (
+            (encode_source(text), encode_source(normalized))
+            if normalized != text else (encode_source(text),)
+        )
+        for _ in range(4):
+            matcher = SourceMatcher(vocab, sources)
+            for _ in range(64):
+                allowed = vocab.allowed_tokens(matcher)
+                brute = [t for t in range(len(token_bytes)) if matcher.allows(t)]
+                assert allowed == brute
+                assert allowed, f"dead end at raw={matcher.raw!r} for text={text!r}"
+                if matcher.done:
+                    assert allowed == [eos]
+                    assert matcher.accept_token(eos)
+                    value = json.loads(matcher.raw)
+                    assert (value is None
+                            or source_span(text, value, normalized) is not None)
+                    break
+                token = rng.choice(allowed)
+                assert matcher.accept_token(token)
+
+
 def test_clairic_reserves_an_extra_checkpoint_only_for_a_shared_prefix():
     import pytest
     from helpers.kv_checker import Setup, make_arena
