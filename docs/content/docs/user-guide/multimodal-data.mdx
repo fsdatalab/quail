@@ -60,7 +60,10 @@ Register the table in a session so SQL can read the rows:
 ```python
 import quail
 
-config = quail.EngineConfig(model="qwen3.8-27b-fp8", device="h100-sxm")
+config = quail.EngineConfig(
+    model="qwen3.8-27b-fp8",
+    device="h100-sxm",
+)
 session = quail.Session(config=config)
 session.register("receipts", receipts, id_col="id")
 ```

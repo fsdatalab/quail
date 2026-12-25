@@ -31,7 +31,7 @@ the estimated plan with `query.explain()`. Neither operation runs the model.
 print(query.explain())
 ```
 
-```text title="Output"
+```text title="Output (excerpt)"
 logical_plan:
 ModelRegion: calls=[ai_filter], tables=[reviews]
 
@@ -46,13 +46,11 @@ logical:
       SubqueryAlias: r
         TableScan: reviews projection=[id, body]
 
-physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
-  architecture=qwen3 (36 layers), weights=fp8
-  kernels: linear layers: fp8 GEMM (DeepGEMM)
+physical: backend=quail, model=qwen3.8-27b-fp8, gpus=1
+  …
 
                                                                   est. rows   est. pass   est. time
-  AiFilter: r                                                           0.4                 1.09 ms
+  AiFilter: r                                                           0.4                 7.41 ms
     KV: not stored
     predicate 1  PROMPT('DOCUMENT:\n{0}\n\nIs the following …')           2        20%*
     Scan reviews as r                                                     2
@@ -110,7 +108,7 @@ print(result.collect().to_pydict())
 ```
 
 ```text title="Output"
-{'r.id': ['r1', 'r2']}
+{'r.id': ['r1']}
 ```
 
 `result.collect()` returns a PyArrow table without running the model again.
@@ -132,7 +130,7 @@ with result.execute_stream(batch_rows=1024) as reader:
 ```
 
 ```text title="Output"
-{'r.id': ['r1', 'r2']}
+{'r.id': ['r1']}
 ```
 
 `execute_stream()` returns rows while the model runs. A query with an AI
@@ -161,11 +159,11 @@ print(result.explain())
 ```
 
 ```text title="Output"
-                    est. rows   rows   est. pass   pass      time   fresh tokens
-AiFilter: r                0.4      2                      11.3 ms            100
+                                        est. rows   rows   est. pass   pass      time   fresh tokens
+AiFilter: r                                   0.4      1                       116 ms            104
   KV: not stored
-  predicate 1                2      2        20%*   100%
-  Scan: r                    2      2                      1.21 ms
+  predicate 1                                   2      2        20%*    50%
+  Scan: r                                       2      2                      3.78 ms
     tokens=10, mean_document_tokens=5
 * no selectivity was given; the planner assumes 20%
 ```
@@ -179,10 +177,12 @@ The measured columns mean:
 | `time` | Time spent in one operation. |
 | `fresh tokens` | Token positions computed by the model instead of read from KV. KV is the cached attention state. |
 
-Compare `rows` and `pass` with their estimates before you compare times.
-More passing rows give later operations more work. `result.report` holds
-the totals for the same run. [Metrics](/docs/user-guide/metrics) explains
-each total and the GPU cost.
+The planner used its default pass rate of 20%. Qwen3.8 kept one of the
+two reviews (50%). When more rows pass a filter, later operations have
+more work to do.
+
+`result.report` holds the totals for the same run.
+[Metrics](/docs/user-guide/metrics) explains each total and the GPU cost.
 
 `query.explain(analyze=True)` runs the query and returns the rows of SQL
 `EXPLAIN ANALYZE`: DataFusion's plan with each operator's metrics, then

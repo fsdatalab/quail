@@ -167,7 +167,10 @@ pages = pa.table({"id": [str(page["id"]) for page, _ in fetched],
                   "menu_id": [str(page["menu_id"]) for page, _ in fetched],
                   "image": pa.array([image for _, image in fetched], pa.binary())})
 
-config = quail.EngineConfig(model="qwen3.8-27b-fp8", device="h100-sxm")
+config = quail.EngineConfig(
+    model="qwen3.8-27b-fp8",
+    device="h100-sxm",
+)
 session = quail.Session(config=config)
 session.register("menus", menus, id_col="id")
 session.register("pages", pages, id_col="id")

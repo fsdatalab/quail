@@ -20,7 +20,10 @@ Here's how to configure Qwen3.8 27B on a single H100 SXM.
 ```python
 import quail
 
-config = quail.EngineConfig(model="qwen3.8-27b-fp8", device="h100-sxm")
+config = quail.EngineConfig(
+    model="qwen3.8-27b-fp8",
+    device="h100-sxm",
+)
 ```
 
 </Tab>
@@ -29,7 +32,10 @@ config = quail.EngineConfig(model="qwen3.8-27b-fp8", device="h100-sxm")
 ```rust
 use quail::EngineConfig;
 
-let config = EngineConfig::new("qwen3.8-27b-fp8", "h100-sxm");
+let config = EngineConfig::new(
+    "qwen3.8-27b-fp8",
+    "h100-sxm",
+);
 ```
 
 </Tab>
@@ -66,7 +72,11 @@ to use four H100s.
 ```python
 import quail
 
-config = quail.EngineConfig(model="qwen3.8-27b-fp8", device="h100-sxm", gpus=4)
+config = quail.EngineConfig(
+    model="qwen3.8-27b-fp8",
+    device="h100-sxm",
+    gpus=4,
+)
 ```
 
 </Tab>
@@ -75,7 +85,10 @@ config = quail.EngineConfig(model="qwen3.8-27b-fp8", device="h100-sxm", gpus=4)
 ```rust
 use quail::EngineConfig;
 
-let mut config = EngineConfig::new("qwen3.8-27b-fp8", "h100-sxm");
+let mut config = EngineConfig::new(
+    "qwen3.8-27b-fp8",
+    "h100-sxm",
+);
 config.gpus = 4;
 ```
 
