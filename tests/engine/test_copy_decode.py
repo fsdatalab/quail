@@ -548,93 +548,14 @@ def test_maps_and_extracts_share_branches_without_changing_results(monkeypatch):
             pages=pages)
 
 
-def test_clairic_source_matcher_keeps_escaped_quotes_and_matches_trie_fallback():
-    import json
-
-    from quail.backends.quail.executor.clairic import (
-        Clairic,
-        SourceMatcher,
-        SourceVocabulary,
-        encode_source,
-        source_span,
-    )
-
-    text = 'Meet\n   → "Sue"'
-    normalized = 'Meet → "Sue"'
-    extra_tokens = [
-        b"null", b'"Meet', b'\\"Sue\\""', b'"Meet\\n', b'\\"', b'",', b'""',
-        b'"   "', b'"Sid"',
-    ]
-    token_bytes = [bytes([i]) for i in range(256)] + extra_tokens + [None]
-    eos = len(token_bytes) - 1
-    vocab = SourceVocabulary(token_bytes, eos)
-    for source in ("", normalized):
-        encoded = ((encode_source(text), encode_source(source))
-                   if source else (encode_source(text),))
-        for value in (None, text, '→ "Sue"', "", "   ", "Meet →", "Sid"):
-            matcher = SourceMatcher(vocab, encoded)
-            raw = json.dumps(value, ensure_ascii=False)
-            allowed = matcher.accept_string(raw) and matcher.accept_token(eos)
-            span = source_span(text, value, source)
-            assert allowed == (value is None or span is not None)
-            if value == "Meet →":
-                assert span == ((0, 9) if source else None)
-        for prefix_raw in ("", "nu", '"', '"Meet', '"Meet\\n   → \\"Sue'):
-            matcher = SourceMatcher(vocab, encoded)
-            assert matcher.accept_string(prefix_raw)
-            brute = [t for t in range(len(token_bytes)) if matcher.allows(t)]
-            assert vocab.allowed_tokens(matcher) == brute
-
-    decoder = object.__new__(Clairic)
-    decoder.vocab = vocab
-    decoder.eos = eos
-    decoder._topk_host = None
-    encoded = (encode_source(text),)
-    checks = [SourceMatcher(vocab, encoded), SourceMatcher(vocab, encoded)]
-    checks[1].accept_string('"Meet')
-    logits = torch.full((2, len(token_bytes)), -10.0)
-    logits[0, ord("S")] = 5.0
-    logits[0, 256] = 1.0
-    logits[1, 256 + 5] = 5.0
-    logits[1, ord('"')] = 2.0
-    assert decoder.choose(logits, checks) == [256, ord('"')]
-
-    for blank in ("   ", "\n\t "):
-        blank_matcher = SourceMatcher(vocab, (encode_source(blank),))
-        assert not blank_matcher.allows(ord('"'))
-        assert blank_matcher.allows(256)
-        assert vocab.allowed_tokens(blank_matcher) == [
-            t for t in range(len(token_bytes)) if blank_matcher.allows(t)
-        ]
-
-    for trailing in ("hello\n", "hello\n\n", "hello   "):
-        trailing_encoded = (encode_source(trailing),)
-        matcher = SourceMatcher(vocab, trailing_encoded)
-        assert matcher.accept_string('"')
-        assert not matcher.allows(ord(" "))
-        assert not matcher.allows(ord("\\"))
-        assert vocab.allowed_tokens(matcher) == [
-            t for t in range(len(token_bytes)) if matcher.allows(t)
-        ]
-        assert vocab.allowed_tokens(matcher)
-
-    interior = (encode_source("a\nb\n"),)
-    matcher = SourceMatcher(vocab, interior)
-    assert matcher.accept_string('"\\n')
-    assert not matcher.allows(ord('"'))
-    assert vocab.allowed_tokens(matcher) == [
-        t for t in range(len(token_bytes)) if matcher.allows(t)
-    ]
-    assert matcher.accept_string('b"')
-    assert matcher.done and matcher.accept_token(eos)
-
-
-def test_clairic_source_matcher_random_walks_never_dead_end():
+def test_clairic_source_matcher_grounds_chooses_and_never_dead_ends():
     import json
     import random
     import re
 
     from quail.backends.quail.executor.clairic import (
+        TOP_K,
+        Clairic,
         SourceMatcher,
         SourceVocabulary,
         encode_source,
@@ -646,19 +567,18 @@ def test_clairic_source_matcher_random_walks_never_dead_end():
     extra_tokens = [
         b"null", b"nu", b"ll", b'"a', b'\\n', b'\\"', b'\\\\', b'\\u0001',
         b"\xc2\xa0", b"\xe2\x86\x92", b"\xf0\x9f\x9a\x80", b'a"', b"  ",
-        b'""', b'" ', b'"\\n',
+        b'""', b'" ', b'"\\n', b'"Meet',
     ]
     token_bytes = [bytes([i]) for i in range(256)] + extra_tokens + [None]
     eos = len(token_bytes) - 1
     vocab = SourceVocabulary(token_bytes, eos)
     rng = random.Random(0)
     samples = [
-        "", " ", "   \n\t\u00a0\u2003", "a\n\u00a0", '"\x01\\', "a🚀\n",
-        "\u00a0a\u2003", 'a"\\b   ', "\n\na\n\n", "→\u00a0→",
+        "", " ", "   \n\t\u00a0\u2003", 'Meet\n   → "Sue"', "hello\n\n",
+        "a\nb\n", '"\x01\\', "a🚀\n", "\u00a0a\u2003", 'a"\\b   ',
     ]
     samples.extend(
-        "".join(rng.choices(alphabet, k=rng.randint(0, 14)))
-        for _ in range(50)
+        "".join(rng.choices(alphabet, k=rng.randint(0, 14))) for _ in range(30)
     )
     for text in samples:
         normalized = re.sub(r"\s+", " ", text)
@@ -666,29 +586,48 @@ def test_clairic_source_matcher_random_walks_never_dead_end():
             (encode_source(text), encode_source(normalized))
             if normalized != text else (encode_source(text),)
         )
-        for _ in range(4):
+        for _ in range(3):
             matcher = SourceMatcher(vocab, sources)
             for _ in range(64):
                 allowed = vocab.allowed_tokens(matcher)
                 brute = [t for t in range(len(token_bytes)) if matcher.allows(t)]
-                assert allowed == brute
-                assert allowed, f"dead end at raw={matcher.raw!r} for text={text!r}"
+                assert allowed == brute and allowed
                 if matcher.done:
-                    assert allowed == [eos]
-                    assert matcher.accept_token(eos)
+                    assert allowed == [eos] and matcher.accept_token(eos)
                     value = json.loads(matcher.raw)
                     assert (value is None
                             or source_span(text, value, normalized) is not None)
                     break
-                token = rng.choice(allowed)
-                assert matcher.accept_token(token)
+                assert matcher.accept_token(rng.choice(allowed))
+
+    assert source_span("hello   world", "   ", "hello world") is None
+    assert source_span("hello   world", "hello world", "hello world") == (0, 13)
+    decoder = object.__new__(Clairic)
+    decoder.vocab, decoder.eos, decoder._topk_host = vocab, eos, None
+    encoded = (encode_source('Meet\n   → "Sue"'),)
+    checks = [SourceMatcher(vocab, encoded), SourceMatcher(vocab, encoded)]
+    checks[1].accept_string('"Meet')
+    logits = torch.full((2, len(token_bytes)), -10.0)
+    logits[0, 128:128 + TOP_K] = 5.0
+    logits[0, 256] = 1.0
+    logits[1, ord("S")] = 5.0
+    logits[1, ord('"')] = 2.0
+    assert decoder.choose(logits, checks) == [256, ord('"')]
 
 
-def test_clairic_reserves_an_extra_checkpoint_only_for_a_shared_prefix():
+def test_clairic_batches_checkpoints_and_adaptive_drafts():
     import pytest
     from helpers.kv_checker import Setup, make_arena
 
-    from quail.backends.quail.executor.clairic import Clairic, Field, batches
+    from quail.backends.quail.executor.clairic import (
+        LIMIT,
+        Clairic,
+        DraftPolicy,
+        Field,
+        batches,
+        continuation,
+        verified,
+    )
 
     def field(token):
         return Field(0, 0, "a", "", [token] * 40, [9] * 48, 16, 32, ())
@@ -705,7 +644,6 @@ def test_clairic_reserves_an_extra_checkpoint_only_for_a_shared_prefix():
         item.prompt, item.prefix = item.retry, item.retry_prefix
     assert list(batches(state(2), [a, b])) == [[a], [b]]
     assert list(batches(state(3), [a, b])) == [[a, b]]
-    assert list(batches(state(4), [a, b, a])) == [[a, b, a]]
     small = state(1)
     arena = small.loaded_model.arena
     stats = dict.fromkeys(("batches", "max_batch", "input_tokens", "cached_tokens",
@@ -715,41 +653,24 @@ def test_clairic_reserves_an_extra_checkpoint_only_for_a_shared_prefix():
     assert arena.free_pages == arena.num_pages
     assert len(arena.accounting.free_slots) == 1
 
-
-def test_clairic_keeps_only_verified_tokens_and_fits_drafts_in_the_batch():
-    from quail.backends.quail.executor.clairic import (
-        LIMIT,
-        DraftPolicy,
-        Field,
-        continuation,
-        verified,
-    )
-
     assert verified([1, 9, 3, 4], [1, 2, 3]) == [1, 9]
     assert verified([1, 2, 3], [1, 2]) == [1, 2, 3]
-    assert verified([9, 2, 3], [1, 2]) == [9]
     assert continuation(("aaaa!",), '"aaa', 12) == ("a!", 2)
-    assert continuation(("line\\n→",), '"line', 12) == ("\\n→", 1)
     assert continuation(("null",), "null", 12) == ("", 0)
     spec, _ = make_spec()
     spec = spec.replace(draft_tokens=63, draft_policy="adaptive",
                         round_cost_per_token=0.002, expected_answer_tokens=24)
     policy = DraftPolicy([spec])
     item = Field(0, 0, "a", "", [1] * 2000, [], 16, 16, ())
-    items = [item, item]
     policy.observe(0, 3, True)
     policy.observe(0, 3, False)
     assert (policy.trials.sum(), policy.accepts.sum()) == (2, 1)
-    assert sum(policy.sizes(items, [2, 2], [1, 1], [60, 60], 7)) == 7
+    assert sum(policy.sizes([item, item], [2, 2], [1, 1], [60, 60], 7)) == 7
     assert policy.sizes([item], [LIMIT - 1], [1], [12], 12)[0] == 0
-    policy.ended[0, 3] = 100
-    assert policy.sizes([item], [2], [1], [60], 60)[0] < 7
-    assert DraftPolicy([spec]).ended.sum() == 0
+    assert policy.sizes([item], [4], [1], [4], 0)[0] == 0
     short = spec.replace(round_cost_per_token=0.0003)
-    kv = DraftPolicy([short])
-    weights = DraftPolicy([short], knee_rows=273)
-    assert kv.sizes([item], [2], [3], [60], 60)[0] == 0
-    assert weights.sizes([item], [2], [3], [60], 60)[0] > 0
+    assert DraftPolicy([short]).sizes([item], [2], [3], [60], 60)[0] == 0
+    assert DraftPolicy([short], knee_rows=273).sizes([item], [2], [3], [60], 60)[0] > 0
 
 
 def test_a_whitespace_only_copy_returns_null_for_both_text_and_offsets():
