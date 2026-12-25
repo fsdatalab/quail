@@ -229,8 +229,100 @@ fn set_pass_group(node: &mut PhysicalNode, group: i64) {
     }
 }
 
+fn document_close_tokens(context: &PlanningContext) -> Result<i64, CompileError> {
+    let close = crate::prompts::prompt_layout(&context.model.prompt_layout)?.document_close;
+    if close.is_empty() {
+        Ok(0)
+    } else {
+        Ok((context.tokenizer)(close)?.len() as i64)
+    }
+}
+
+fn decider_pass_groups(
+    nodes: &mut [PhysicalNode],
+    context: &PlanningContext,
+) -> Result<(), CompileError> {
+    let chunk = chunk_budget(&context.model, &context.device);
+    let close_tokens = document_close_tokens(context)?;
+    let prefix_tokens = (context.tokenizer)(&context.model.turn_prefix)?.len() as i64;
+    let reuses_kv = context.model.reuses_kv();
+    let mut group = 0;
+    for pipeline in build_pipelines(nodes, &[]).members {
+        if pipeline
+            .iter()
+            .all(|i| matches!(nodes[*i], PhysicalNode::AiExtract(_)))
+        {
+            let mut available = 0;
+            let mut count = 0;
+            for index in pipeline {
+                let node = &mut nodes[index];
+                let question = match node {
+                    PhysicalNode::AiExtract(extract) => extract
+                        .attributes
+                        .spec
+                        .as_ref()
+                        .map(|spec| spec.question.as_str())
+                        .unwrap_or(""),
+                    _ => "",
+                };
+                let prompt = crate::prompts::locate_question_prompt(question);
+                let size = (context.tokenizer)(&prompt)?.len() as i64 + 1;
+                if count == 0 || available < size || count >= context.model.set_size {
+                    group += 1;
+                    count = 0;
+                    let alias = &node.document_aliases()[0];
+                    available = chunk
+                        - close_tokens
+                        - prefix_tokens
+                        - context.lengths(alias)?.iter().copied().max().unwrap_or(0);
+                }
+                set_pass_group(node, group);
+                count += 1;
+                available -= size;
+            }
+            continue;
+        }
+        let mut available = 0;
+        let mut count = 0;
+        let mut has_resident_prefix = false;
+        for index in pipeline {
+            let node = &mut nodes[index];
+            if packed_kind(node).is_none() {
+                available = 0;
+                continue;
+            }
+            let share = node.precondition().is_none()
+                && matches!(node, PhysicalNode::AiClassify(_) | PhysicalNode::AiScore(_));
+            let size = pass_question_tokens(node, 0);
+            if !share || available < size || count >= context.model.set_size {
+                group += 1;
+                count = 0;
+                available = if share {
+                    if reuses_kv && has_resident_prefix {
+                        chunk
+                    } else {
+                        let alias = &node.document_aliases()[0];
+                        chunk
+                            - close_tokens
+                            - head_tokens(node)
+                            - context.lengths(alias)?.iter().copied().max().unwrap_or(0)
+                    }
+                } else {
+                    0
+                };
+            }
+            set_pass_group(node, group);
+            has_resident_prefix = true;
+            count += 1;
+            available -= size;
+        }
+    }
+    Ok(())
+}
+
 fn pack_set_passes(graph: &PhysicalGraph, context: &PlanningContext) -> Rewrite {
-    if context.model.attention_mask != "set"
+    let decider = context.model.is_decider();
+    if (!decider && context.model.attention_mask != "set")
         || !graph
             .nodes
             .iter()
@@ -238,8 +330,12 @@ fn pack_set_passes(graph: &PhysicalGraph, context: &PlanningContext) -> Rewrite 
     {
         return Ok(None);
     }
-    let groups = set_pass_groups(&graph.nodes, context)?;
     let mut nodes = graph.nodes.clone();
+    if decider {
+        decider_pass_groups(&mut nodes, context)?;
+        return Ok(Some(with_nodes(graph, nodes)));
+    }
+    let groups = set_pass_groups(&graph.nodes, context)?;
     for node in &mut nodes {
         if let Some(group) = groups.get(node.id()) {
             set_pass_group(node, *group);

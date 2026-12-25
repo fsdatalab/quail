@@ -1,6 +1,7 @@
 pub mod lowering;
 
 use crate::constants::{LABEL_PREFIX, MAX_LETTERS};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::physical::{Prompt, ValueExpression};
@@ -79,6 +80,7 @@ impl PromptLayout {
         } else {
             question
         };
+        let question = self.content(question);
         let mut segments = if self.label_segment {
             vec![
                 format!("{separator}{}", self.question_label),
@@ -94,11 +96,51 @@ impl PromptLayout {
         segments
     }
 
+    fn content<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.name == "decider" {
+            decider_text(text)
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
     fn record(&self, name: &str) -> String {
         self.record_label
             .expect("a record layout")
             .replacen("{}", name, 1)
     }
+}
+
+pub fn decider_text(text: &str) -> Cow<'_, str> {
+    if !text.contains("<|") && !text.contains("<tts_") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive('>') {
+        if let Some((prefix, token)) = part.rsplit_once('<')
+            && let Some(name) = token.strip_suffix('>')
+            && ((name.len() >= 2 && name.starts_with('|') && name.ends_with('|'))
+                || name.starts_with("tts_"))
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'|'))
+        {
+            out.push_str(prefix);
+            out.push('＜');
+            out.push_str(name);
+            out.push('＞');
+        } else {
+            out.push_str(part);
+        }
+    }
+    Cow::Owned(out)
+}
+
+pub fn locate_question_prompt(question: &str) -> String {
+    format!(
+        "Question:\nLocate verbatim spans:\n{}",
+        decider_text(question)
+    )
 }
 
 pub fn code_candidates() -> Vec<String> {
@@ -169,6 +211,18 @@ pub fn prompt_layout(name: &str) -> Result<PromptLayout, CompileError> {
             read_end: Some("\n\nRead the text from the state, or nothing if it is absent."),
             read_slots: vec!["start", "end"],
             ..PromptLayout::plain("d1")
+        }),
+        "decider" => Ok(PromptLayout {
+            document_label: "",
+            document_close: "<|fim_middle|>",
+            question_label: "Question:\n",
+            question_end: "\nOptions:\nA: No / false\nB: Yes / true<|fim_suffix|>",
+            question_separator: Some(""),
+            choice_label: Some("Question:\n"),
+            options_label: Some("\nOptions:"),
+            empty_question: "Choose the best matching option.",
+            choice_closings: Some(("<|fim_suffix|>", "<|fim_suffix|>")),
+            ..PromptLayout::plain("decider")
         }),
         "mammoth" => Ok(PromptLayout {
             document_label: "<state>\n",
@@ -754,15 +808,16 @@ fn choice_segments(
         } else {
             letters.to_vec()
         };
+        let delimiter = if layout.name == "decider" { ":" } else { "." };
         let options: String = letters
             .iter()
             .zip(labels)
             .enumerate()
             .map(|(index, (letter, label))| match descriptions.get(index) {
                 Some(description) if !description.is_empty() => {
-                    format!("\n{letter}. {label}: {description}")
+                    format!("\n{letter}{delimiter} {label}: {description}")
                 }
-                _ => format!("\n{letter}. {label}"),
+                _ => format!("\n{letter}{delimiter} {label}"),
             })
             .collect();
         let (letter_closing, label_closing) = layout.choice_closings.expect("a coded layout");
@@ -776,6 +831,8 @@ fn choice_segments(
         } else {
             question
         };
+        let question = layout.content(question);
+        let options = layout.content(&options);
         return Ok(vec![format!(
             "{}{}{question}{options_label}{options}{}",
             layout.question_separator.unwrap_or(JOIN_QUESTION_SEP),

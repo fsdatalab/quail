@@ -30,6 +30,7 @@ from quail.backends.quail.executor.models.qwen3_5_kernels import (
     sigmoid_gate,
     silu_mul,
 )
+from quail.backends.quail.executor.models.set_attention import set_attention
 from quail.backends.quail.executor.moe import init_moe_workspace
 from quail.common.budgets import kernel_index_cap
 
@@ -45,9 +46,10 @@ class Qwen35Pipeline(ModelPipeline):
     masks = ("causal", "document_isolated")
     visual = None
     images = None
+    marker = None
 
     def __init__(self, model, arena, *, spec, kernels="quail",
-                 engine_class=Engine):
+                 engine_class=Engine, locate=False):
         self.mask = "document_isolated" if spec.bidirectional else "causal"
         text = getattr(model, "language_model", model)
         self.spec = spec
@@ -55,6 +57,11 @@ class Qwen35Pipeline(ModelPipeline):
         self.arena = arena
         self.vllm_config = getattr(model, "quail_vllm_config", None)
         self.layers = text.model.layers
+        linear = getattr(model, "locate_linear" if locate else "decision_linear", None)
+        if linear is not None:
+            self._linear = linear
+        if locate:
+            self.marker = model.locate_marker
         self.embed = text.model.embed_tokens
         self.final_norm = text.model.norm
         self.attention_layer = next(
@@ -164,12 +171,13 @@ class Qwen35Pipeline(ModelPipeline):
     def _attention_core(self, attn, inputs, meta, output=None):
         """Paged attention over the rows and the arena, as (rows, heads * dim)."""
         rows = inputs["q"].shape[0]
+        q = inputs["q"].view(rows, attn.num_heads, attn.head_dim)
+        k = inputs["k"].view(rows, attn.num_kv_heads, attn.head_dim)
+        v = inputs["v"].view(rows, attn.num_kv_heads, attn.head_dim)
+        if "set_rows" in meta:
+            return set_attention(self.engine, q, k, v, meta).reshape(rows, -1)
         return self.engine.attention_unified(
-            inputs["q"].view(rows, attn.num_heads, attn.head_dim),
-            inputs["k"].view(rows, attn.num_kv_heads, attn.head_dim),
-            inputs["v"].view(rows, attn.num_kv_heads, attn.head_dim),
-            meta, output=None if output is None else output.view(
-                rows, attn.num_heads, attn.head_dim))
+            q, k, v, meta, output=None if output is None else output.view_as(q))
 
     def _attention_output(self, attn, out, gate):
         """Scale attention by sigmoid of its gate, then project it out."""
@@ -278,6 +286,9 @@ class Qwen35Pipeline(ModelPipeline):
             hidden = self.images.embed(torch, self.visual, chunk, self.embed)
         else:
             hidden = self.embed(chunk.input_ids)
+        if self.marker is not None:
+            markers = chunk.meta["locate_markers"]
+            hidden.index_copy_(0, markers, self.marker.expand(markers.numel(), -1))
         rotary = getattr(chunk, "rotary", None)
         positions = chunk.positions if rotary is None else rotary
         residual = None
@@ -290,6 +301,8 @@ class Qwen35Pipeline(ModelPipeline):
                                      residual, inplace_x=True)
             hidden = self.feed_forwards[index](x)
         final = chunk.final_indices
+        if final is None:
+            return self._norm(self.final_norm, hidden, residual)[0]
         if self.spec.sae is not None:
             if self.forward_hook is not None:
                 stream = hidden + residual

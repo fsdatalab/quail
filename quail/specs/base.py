@@ -124,6 +124,7 @@ class ModelSpec:
     read_span_tokens: int = 0
     set_size: int = 0
     attention_mask: Literal["causal", "set", "document_isolated"] = "causal"
+    decider_attention: str = ""
     answer_spellings: tuple[tuple[str, ...], tuple[str, ...]] = ()
     prompt_format: str = "raw-v1"
     prompt_layout: str = "ai-if"
@@ -191,6 +192,16 @@ class ModelSpec:
         causal.
         """
         return self.attention_mask == "document_isolated"
+
+    @property
+    def is_decider(self) -> bool:
+        """Whether the model uses the Decider decision head and Locate adapter."""
+        return self._properties()["is_decider"]
+
+    @property
+    def uses_kv_arena(self) -> bool:
+        """Whether execution allocates and reads paged KV in the arena."""
+        return self._properties()["uses_kv_arena"]
 
     @property
     def reuses_kv(self) -> bool:

@@ -255,7 +255,7 @@ impl PlanPricer {
         nodes: &[PhysicalNode],
     ) -> Result<Priced, CompileError> {
         let mut out = self.each_priced(context, nodes)?;
-        if context.model.attention_mask == "set" {
+        if !context.model.reuses_kv() {
             for (node_id, price, entry) in self.set_passes(context, nodes)? {
                 set(&mut out, &node_id, price, entry);
             }
@@ -279,27 +279,60 @@ impl PlanPricer {
         nodes: &[PhysicalNode],
     ) -> Result<Priced, CompileError> {
         let model = &context.model;
-        let (state_tail, header) = set_pass_tokens(context)?;
+        let decider = model.is_decider();
+        let (state_tail, header) = if decider {
+            let close = crate::prompts::prompt_layout(&model.prompt_layout)?.document_close;
+            let close_tokens = if close.is_empty() {
+                0
+            } else {
+                (context.tokenizer)(close)?.len() as i64
+            };
+            (close_tokens, 0)
+        } else {
+            set_pass_tokens(context)?
+        };
+        let locate_head = if decider {
+            (context.tokenizer)(&model.turn_prefix)?.len() as i64
+        } else {
+            0
+        };
         let mut out = Priced::new();
         for members in pass_members(nodes) {
             let first = &nodes[members[0]];
+            let locate = decider && matches!(first, PhysicalNode::AiExtract(_));
             let alias = first.document_aliases()[0].clone();
             let summary = AliasStats::summarize(context.lengths(&alias)?, model.sliding_window);
-            let questions: Vec<f64> = members
-                .iter()
-                .enumerate()
-                .map(|(index, member)| {
-                    (pass_question_tokens(&nodes[*member], state_tail)
-                        + if index > 0 { header } else { 0 }) as f64
-                })
-                .collect();
+            let mut questions = Vec::with_capacity(members.len());
+            for (index, member) in members.iter().enumerate() {
+                let tokens = if locate {
+                    let question = match &nodes[*member] {
+                        PhysicalNode::AiExtract(extract) => extract
+                            .attributes
+                            .spec
+                            .as_ref()
+                            .map(|spec| spec.question.as_str())
+                            .unwrap_or(""),
+                        _ => "",
+                    };
+                    let prompt = crate::prompts::locate_question_prompt(question);
+                    (context.tokenizer)(&prompt)?.len() as i64 + 1
+                } else {
+                    pass_question_tokens(&nodes[*member], if decider { 0 } else { state_tail })
+                        + if index > 0 { header } else { 0 }
+                };
+                questions.push(tokens as f64);
+            }
             let asked: Vec<f64> = members
                 .iter()
                 .map(|member| expected_documents(&nodes[*member]))
                 .collect();
             let rows = pass_documents(&asked) * self.distinct(context, &alias);
-            let state =
-                Quantity::Scalar(head_tokens(first) as f64 + summary.mean() + state_tail as f64);
+            let head = if locate {
+                locate_head
+            } else {
+                head_tokens(first)
+            };
+            let state = Quantity::Scalar((head + state_tail) as f64 + summary.mean());
             let pass = &packed(&state, &questions, model.sliding_window)
                 + &Work {
                     pairs: Quantity::Scalar(summary.variance()),

@@ -143,8 +143,12 @@ pub fn execution_pages(chunk_tokens: i64, page_tokens: i64) -> i64 {
 }
 
 pub fn checkpoint_memory_bytes(model: &ModelSpec, chunk_tokens: i64, page_tokens: i64) -> f64 {
-    if model.checkpoint_bytes() == 0 || !model.reuses_kv() {
+    if model.checkpoint_bytes() == 0 || model.attention_mask == "set" {
         return 0.0;
+    }
+    if !model.uses_kv_arena() {
+        return checkpoint_pass_bytes(model, CHECKPOINT_PASS_QUESTIONS, chunk_tokens) as f64
+            + model.checkpoint_bytes() as f64;
     }
     let document_tokens = chunk_tokens.max(CHECKPOINT_DEFAULT_DOC_TOKENS);
     let reserved = execution_pages(chunk_tokens, page_tokens)
@@ -199,6 +203,14 @@ pub fn checkpoint_slots(
     let checkpoint = checkpoint_pages(model, device.page_tokens);
     if checkpoint == 0.0 {
         return 0;
+    }
+    if !model.uses_kv_arena() {
+        let free = arena_bytes(model, device, chunk_tokens, writes_answers)
+            - checkpoint_pass_bytes(model, CHECKPOINT_PASS_QUESTIONS, chunk_tokens) as f64
+            - kv_pages as f64 * model.kappa() * device.page_tokens as f64;
+        let slots = 0_i64.max(floor_divide(free, model.checkpoint_bytes() as f64) as i64 - 1);
+        let cap = (chunk_tokens / 64).clamp(64, 256);
+        return slots.min(cap);
     }
     let retained = kv_pages - execution_pages(chunk_tokens, device.page_tokens);
     let pool = hybrid_pool_pages(model, device, chunk_tokens, writes_answers);
@@ -274,7 +286,7 @@ pub fn device_arena_pages(
     mean_document_tokens: Option<f64>,
     writes_answers: bool,
 ) -> Result<(i64, i64), String> {
-    if !model.reuses_kv() {
+    if !model.uses_kv_arena() {
         return Ok((
             1,
             if model.sliding_layer_set().is_empty() {
@@ -359,7 +371,7 @@ pub fn sliding_kv_fits(model: &ModelSpec, device: &DeviceSpec, chunk_tokens: Opt
 }
 
 fn chunk_leaving_kv(model: &ModelSpec, device: &DeviceSpec, chunk: i64) -> i64 {
-    if model.sliding_window != 0 || chunk < 1 {
+    if !model.uses_kv_arena() || model.sliding_window != 0 || chunk < 1 {
         return chunk;
     }
     let free =

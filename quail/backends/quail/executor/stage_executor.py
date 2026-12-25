@@ -333,6 +333,7 @@ class StageExecutor:
                 chunked_prefill=self.paged and self.mask == "causal",
                 start_stages=start_stages,
                 one_stage=self.whole_sequences,
+                together=[j for j, stage in enumerate(self.stages) if stage.together],
             )
         except OversizedDocumentError as error:
             raise ValueError(f"{self.label}: document {self.keys[error.anchor]}: "

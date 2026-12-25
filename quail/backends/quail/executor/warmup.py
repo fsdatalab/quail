@@ -9,7 +9,7 @@ from quail.backends.quail.executor.stage_executor import StageExecutor
 from quail.backends.quail.executor.stages import Stage, filter_stages
 from quail.progress import Progress, logger, quiet
 
-WARMUP_VERSION = 18
+WARMUP_VERSION = 19
 
 ROW_CLASSES = ((1, 1), (32, 1), (32, 16), (32, 17),
                (33, 1), (33, 16), (33, 17))
@@ -128,6 +128,49 @@ def _warm_short_attention(torch, arena, pipeline):
             used_tokens, table)
 
 
+def _warm_unpaged_decider(torch, arena, pipeline, budget):
+    """Run unpaged single-question and multi-question Decider passes."""
+    from types import SimpleNamespace
+
+    from quail.backends.quail.executor.locate import DeciderPass, packed
+
+    warm_state = SimpleNamespace(
+        loaded_model=SimpleNamespace(
+            arena=arena, pipeline=pipeline, input_staging=None),
+        torch=torch, chunk_tokens=budget)
+    length = min(512, max(16, budget - 64))
+    prefix = [10 + (i % 500) for i in range(length)]
+    question = [10 + (i % 500) for i in range(16)]
+    for questions in ([question], [question, question]):
+        with packed(warm_state, [DeciderPass(0, prefix, questions)]) as chunk:
+            pipeline.forward_chunk(chunk)
+
+
+def _warm_locate(torch, arena, head, budget):
+    """Run one unpaged Locate forward pass and span head readout."""
+    from types import SimpleNamespace
+
+    from quail.backends.quail.executor.locate import Document, packed
+
+    warm_state = SimpleNamespace(
+        loaded_model=SimpleNamespace(
+            arena=arena, pipeline=head.pipeline, input_staging=None),
+        torch=torch, chunk_tokens=budget)
+    length = min(128, max(16, budget - 64))
+    prefix = [10 + (i % 500) for i in range(length)]
+    question = [10 + (i % 500) for i in range(15)] + [head.marker]
+    document = Document(
+        0, prefix, [question, question], "", list(range(length)),
+        [(i, i + 1) for i in range(length)], (0, 1))
+    with packed(warm_state, [document]) as chunk:
+        markers = chunk.meta["locate_markers"] = chunk.final_indices
+        chunk.final_indices = None
+        hidden = head.pipeline.forward_chunk(chunk)
+        labels = hidden.index_select(0, markers)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            head.predict_batch(hidden, labels, [document], chunk.row_spans)
+
+
 def _warm_run(*args, **kwargs):
     """Run warm-up stages; their log lines say warm-up, not a query stage."""
     return StageExecutor(*args, label="kernel warmup", summary=False, **kwargs).run()
@@ -142,6 +185,10 @@ def _forward_warm(torch, arena, pipeline, async_ans, budget, *,
     classification chunk.
     """
     _warm_convolutions(torch, pipeline, budget)
+    spec = getattr(pipeline, "spec", None)
+    if spec is not None and not getattr(spec, "uses_kv_arena", True):
+        _warm_unpaged_decider(torch, arena, pipeline, budget)
+        return
     _warm_recurrent(torch, arena, pipeline)
     _warm_short_attention(torch, arena, pipeline)
     trailing = 1 if async_ans is None else async_ans.trailing_rows
@@ -424,6 +471,8 @@ def warm_kernels(torch, arena, pipeline, async_ans, budget, *,
             touch_kernels(torch, arena, pipeline, async_ans, budget)
         if model is not None:
             warm_label_readout(torch, full_output_head(model))
+            if getattr(model, "locate", None) is not None:
+                _warm_locate(torch, arena, model.locate, budget)
         torch.cuda.synchronize()
         warm_s = round(time.perf_counter() - t0 - wait_s, 2)
         wait_s = round(wait_s, 2)

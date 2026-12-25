@@ -203,6 +203,9 @@ pub(crate) fn extraction_refusal_reason(
     model: &ModelSpec,
     function: &str,
 ) -> Result<Option<String>, CompileError> {
+    if model.is_decider() && function == "AI.EXTRACT" {
+        return Ok(None);
+    }
     let named = repr_str(&model.name);
     Ok(Some(
         if model.role == "reranker" || model.role == "decision" || model.canvas_tokens != 0 {
@@ -319,6 +322,23 @@ fn bidirectional_refusal(
             (lowered.preamble_token_ids.len() + lowered.tail_token_ids.len()) as i64
         };
         longest_pass = longest_pass.max(document + close_tokens + fixed);
+    }
+    if model.is_decider() && !found.extracts.is_empty() {
+        let prefix_tokens = (context.tokenizer)(&model.turn_prefix)?.len() as i64;
+        for column in &found.extracts {
+            let Some(alias) = call_aliases(&column.call).into_iter().next() else {
+                continue;
+            };
+            let document = context
+                .document_tokens
+                .get(&alias)
+                .and_then(|lengths| lengths.iter().copied().max())
+                .unwrap_or(0);
+            let question = crate::prompts::locate_question_prompt(&column.call.question);
+            let question_tokens = (context.tokenizer)(&question)?.len() as i64 + 1;
+            longest_pass =
+                longest_pass.max(prefix_tokens + document + close_tokens + question_tokens);
+        }
     }
     let chunk = chunk_budget(model, device);
     if longest_pass > chunk {

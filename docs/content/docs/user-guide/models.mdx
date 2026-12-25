@@ -70,6 +70,8 @@ the `model` values. "filters" means `AI.IF` in a filter and not in a join.
 
 | Model and `model` value | IF | SCORE | CLASSIFY | EXTRACT | MAP |
 | --- | --- | --- | --- | --- | --- |
+| Perplexity Decider Flash v1.3 4B<br />`pplx-decider-flash-v1.3-bf16` | filters | yes | yes | yes | no |
+| Perplexity Decider v1.3 27B<br />`pplx-decider-v1.3-bf16`<br />`pplx-decider-v1.3-fp8` | filters | yes | yes | yes | no |
 | Gemma 4 31B<br />`gemma-4-31b-fp8` | yes | yes | yes | no | yes |
 | d1-2B<br />`d1-2b-bf16`<br />`d1-2b-fp8` | yes | yes | yes | yes | no |
 | DiffusionGemma 26B-A4B<br />`diffusion-gemma-26b-a4b-fp8` | yes | yes | yes | no | no |
@@ -97,6 +99,100 @@ bytes.
 Decision 2.0 Kai and the Qwen3 rerankers score supplied answers instead of
 writing text. Check their scores against labeled examples before choosing a
 threshold.
+
+### Decider
+
+Use `AI.EXTRACT` and `AI.EXTRACT_SPAN` with Decider Locate.
+Quail loads the checkpoint, plans the query, and batches the surviving rows
+on the GPU. Requesting the same field as text and offsets shares one
+extraction, and identical documents run once per extraction node. Offsets
+count characters from zero and exclude the end.
+
+```python
+import pyarrow as pa
+import quail
+
+config = quail.EngineConfig(model="pplx-decider-flash-v1.3-bf16", device="h100-sxm")
+traces = pa.table({"body": ["User: Go ahead.", "User: Go ahead.", "Tool: error"]})
+with quail.Session(config) as session:
+    session.register("traces", traces)
+    result = session.sql("""
+        SELECT AI.EXTRACT(t.body, {'reply': 'What did the user say?'}) AS quote,
+               AI.EXTRACT_SPAN(t.body, {'reply': 'What did the user say?'}) AS bounds
+        FROM traces t WHERE t.body LIKE 'User:%'
+    """).run()
+    print(result.collect())
+    print(result.report["fresh_tokens"])
+```
+
+[Decider Flash 4B](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3)
+and [Decider 27B](https://huggingface.co/perplexity-ai/pplx-decider-v1.3)
+also run `AI.IF`, `AI.CLASSIFY`, and `AI.SCORE` on one document at a time.
+Set `model="pplx-decider-v1.3-bf16"` to run the larger checkpoint, or set
+`model="pplx-decider-v1.3-fp8"` for
+[ragarwal's community FP8 conversion](https://huggingface.co/ragarwal/pplx-decider-v1.3-fp8).
+
+A query can use the same Decider checkpoint to filter traces, choose a
+category, and score a yes/no question. Quail filters first and asks the
+remaining questions only on surviving rows.
+
+```sql
+SELECT t.id,
+       AI.CLASSIFY(PROMPT('Which action did the agent take? {0}', t.body),
+                   ['cancel', 'refund', 'change', 'other']) AS action,
+       AI.SCORE(PROMPT('Did the tool call include a payment ID? {0}', t.body)) AS payment
+FROM traces t
+WHERE AI.IF(PROMPT('Did the user approve the action? {0}', t.body))
+```
+
+Decider scores answer codes at the final marker using the checkpoint
+temperature. `AI.IF` keeps the row if Yes scores higher than No.
+`AI.SCORE` returns the probability of Yes. `AI.CLASSIFY` scores the labels
+in the supplied order.
+
+Quail evaluates each filter separately, ordered by selectivity and cost, and
+stops early when a `LIMIT` query collects enough rows. The planner groups
+independent `AI.CLASSIFY` and `AI.SCORE` questions per surviving document
+within the model and token limits. A question depending on another answer
+waits for it. The scheduler packs work from different documents into one GPU
+batch.
+
+Set `decider_attention` in `quail.EngineConfig` on H100 SXM or B200.
+Quail keeps the selected mode regardless of filter selectivity.
+Both modes isolate sibling questions. Each question reads the document
+and itself.
+
+| Mode | How Quail processes the document |
+| --- | --- |
+| `native` (default) | The document reads the filter. Quail recomputes surviving rows with all questions in the next group, allocating no KV pages. |
+| `two_block` (experimental) | The document reads only itself. Quail retains document KV and recurrent state at the boundary and starts every follow-up from the saved checkpoint. |
+
+The masks affect the full attention layers. Gated DeltaNet stays causal.
+Changing the mask can change answers. Running a filter alone in `two_block`
+can also change borderline decisions because batch shapes and checkpoint
+writes differ. Check accuracy on representative traces.
+
+Extraction applies the rank-64 BF16 Locate adapter and span head.
+Quail keeps the adapter separate so a decision reads the unmodified model.
+
+FlashInfer multiplies the FP8 matrices with FP32 block scales on B200.
+H100 uses the projection kernels selected by the model loader. Both GPUs
+keep the recurrent gates in BF16.
+
+`QUAIL_LOCATE_ADAPTER=merged` folds the adapter into the weights at load time
+for extraction-only runs and disables decisions. Rounding each updated
+128 × 128 block back to FP8 can change a quote or turn it into SQL `NULL`.
+Set `QUAIL_LOCATE_FP8=vllm` to use the loader's FP8 kernels on B200.
+
+Fields in a single extraction share the document pass when they fit the
+model and token limits; larger field sets split into sequential Locate passes.
+Each field returns the highest scoring span above the Locate cutoff, up to
+128 tokens, or SQL `NULL` when no span clears the cutoff. Each question reads
+the document and its question tokens. Locate computes fresh document states
+with the adapter in both modes. The document reads all Locate questions in
+the pass, so changing one field can affect another. Locate never reads a
+decision checkpoint. Keep the document, prompt, and question within a single
+batch (up to 32,768 tokens). Quail rejects oversized inputs at plan time.
 
 ### mammoth-1 and elephant-1
 
@@ -204,7 +300,7 @@ Set `device` to the value for your GPU:
 | --- | --- | --- |
 | NVIDIA H100 SXM | `h100-sxm` | All supported models except NVFP4 models |
 | NVIDIA B200 | `b200` | All supported models |
-| NVIDIA RTX PRO 6000 Blackwell Server Edition | `rtx-pro-6000-blackwell-server` | All supported models except NVFP4 models, mammoth-1, and elephant-1 |
+| NVIDIA RTX PRO 6000 Blackwell Server Edition | `rtx-pro-6000-blackwell-server` | All supported models except NVFP4 models, Decider, mammoth-1, and elephant-1 |
 | NVIDIA L40S | `l40s` | Qwen3, Qwen3 rerankers, Decision 2.0 Kai, LFM2, and d1-2B |
 | NVIDIA GeForce RTX 4090 | `rtx-4090` | Qwen3 4B, Qwen3 rerankers, Decision 2.0 Kai, LFM2, d1-2B, Qwen3.5 (up to 4B), and OneJev 1.6 (up to 4B) |
 

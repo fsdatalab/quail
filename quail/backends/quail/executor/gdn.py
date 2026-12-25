@@ -12,7 +12,7 @@ Each phase runs every sequence of one kind in one pass over its rows,
 in the order plan_phases documents: a phase reads the slots the ones
 before it wrote.
 
-The convolution and recurrence run vLLM's kernels.
+Fresh batches can combine convolution, normalization and gate preparation.
 """
 
 from dataclasses import dataclass
@@ -65,6 +65,7 @@ class GdnPhase:
     unique_writes: bool = False
     same_unique_slots: bool = False
     moves_in_place: bool = False
+    starts: object = None
 
 
 def plan_phases(arena, groups, stage):
@@ -313,7 +314,10 @@ def plan_phases(arena, groups, stage):
         segments = [np.arange(g["row0"], int(g["suffix_spans"][1][0]),
                               dtype=np.int64) for g in groups]
         lengths = [len(part) for part in segments]
-        return (build("level0", segments, lengths, None, None),)
+        phase = build("level0", segments, lengths, None, None)
+        phase.starts = stage("gdn_starts", np.repeat(
+            np.cumsum(lengths) - lengths, lengths), torch.int32)
+        return (phase,)
 
     phases = []
     for level in sorted(levels):
@@ -912,6 +916,19 @@ def gdn_core(geometry, tensors, phases, arena, layer_slot, *, output=None):
            if not single_identity else None)
     scale = spec.gdn_key_dim ** -0.5
     use_flashinfer = qkv.is_cuda and gdn_prefill_backend() == "flashinfer"
+    if (single_identity and use_flashinfer and active_phases[0].starts is not None
+            and spec.gdn_key_dim == spec.gdn_value_dim == 128
+            and qkv.shape[1] == (2 * spec.gdn_key_heads + spec.gdn_value_heads) * 128
+            and qkv.dtype == torch.bfloat16 and tensors["conv_bias"] is None
+            and tensors["conv_weight"].shape == (qkv.shape[1], 4)
+            and tensors["conv_weight"].is_contiguous()):
+        from quail.backends.quail.executor.gdn_prepare import prepare
+
+        phase = active_phases[0]
+        prepared = prepare(qkv, tensors["conv_weight"], tensors["a"], tensors["b"],
+                           tensors["A_log"], tensors["dt_bias"], phase.starts,
+                           spec.gdn_key_heads, spec.gdn_value_heads, 32)
+        return _pool_delta_rule(spec, *prepared, arena, phase, layer_slot, output=out)
     for phase in active_phases:
         span = phase.contiguous_span
         if single_identity:

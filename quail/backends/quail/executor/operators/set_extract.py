@@ -117,3 +117,34 @@ def read_result(node, ids, reads: SetReads) -> NodeResult:
                    "input_rows": len(ids), "suffix_tokens": reads.suffix_tokens}))
 
 
+def extraction_inputs(nodes, inputs, context, *, pipeline_size=None):
+    """Return document ids and the fields requested for each nonempty text."""
+    from quail.backends.quail.executor.region import pipeline_ids, pipeline_rows
+    from quail.execution.precondition import is_preconditioned, preconditioned
+
+    first = nodes[0]
+    ids = pipeline_ids(first, inputs)
+    texts = context.state["texts"][first.spec.alias].take(ids).to_pylist()
+    masks = {}
+    if (len(nodes) if pipeline_size is None else pipeline_size) > 1:
+        rows = pipeline_rows(first, inputs)
+        for i, node in enumerate(nodes):
+            if is_preconditioned(node):
+                node_inputs = dict(inputs.get(node.node_id, {}))
+                if node.inputs and node.inputs[0].name not in node_inputs:
+                    node_inputs[node.inputs[0].name] = rows
+                condition = preconditioned(node, node_inputs,
+                                           context, runtime_answers=True)
+                if condition is not None:
+                    masks[i] = condition.asked.to_pylist()
+
+    def requested():
+        for row, text in enumerate(texts):
+            if not text:
+                continue
+            fields = tuple(i for i in range(len(nodes))
+                           if i not in masks or masks[i][row])
+            if fields:
+                yield row, text, fields
+
+    return ids, requested()

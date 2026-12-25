@@ -404,6 +404,8 @@ pub fn model_properties(model: &str) -> PyResult<String> {
     let model: ModelSpec =
         serde_json::from_str(model).map_err(|error| PyValueError::new_err(error.to_string()))?;
     Ok(serde_json::json!({
+        "is_decider": model.is_decider(),
+        "uses_kv_arena": model.uses_kv_arena(),
         "reuses_kv": model.reuses_kv(),
         "attention_layers": model.attention_layers(),
         "gdn_layers": model.gdn_layers(),
