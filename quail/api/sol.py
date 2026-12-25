@@ -32,7 +32,7 @@ the production planner.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Callable, Mapping
 
 import _quail_native
@@ -397,7 +397,8 @@ def speed_of_light_estimate(
             bidirectional model.
     """
     model = model or query.session.model
-    device = device or query.session.device
+    device = replace(device or query.session.device,
+                     mamf_bf16_flops=0, mamf_fp8_flops=0)
     if credit_shared_prefixes is None:
         credit_shared_prefixes = not model.bidirectional
     elif credit_shared_prefixes and model.bidirectional:

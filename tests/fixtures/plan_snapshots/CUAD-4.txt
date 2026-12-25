@@ -18,7 +18,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                          est. rows   est. time
-  AiExtract: contract.parties over c                                                                   10.4 ms
+  AiExtract: contract.parties over c                                                                   8.64 ms
     question='The two or more parties who signed the contract', up to 64 answer tokens
     Scan contracts as c                                                                          6
       tokens=78, mean_document_tokens=13

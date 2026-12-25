@@ -20,11 +20,11 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                        est. rows   est. time
-  AiClassify: root_cause over t                                      16.3 ms
+  AiClassify: root_cause over t                                      13.5 ms
     rule=trie_decode, labels=8, label tokens=93
-    AiClassify: domain over t                                        26.2 ms
+    AiClassify: domain over t                                        21.9 ms
       rule=trie_decode, labels=27, label tokens=666
-      AiClassify: progress over t                                    16.2 ms
+      AiClassify: progress over t                                    13.4 ms
         rule=trie_decode, labels=5, label tokens=106
         Scan agent_traces as t                                 6
           tokens=66, mean_document_tokens=11

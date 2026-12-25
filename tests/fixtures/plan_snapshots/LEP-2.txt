@@ -21,7 +21,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                       est. rows   est. pass   est. time
-  AiJoin: anchor=d                                                                              18.3 ms
+  AiJoin: anchor=d                                                                              15.1 ms
     KV: anchor=not resident, retain after join=no
     join 1 full (d, s)  PROMPT('Is the passage in DOCUMENT {1} c…')          36      0.231%
     Scan citation_contexts as d                                               6

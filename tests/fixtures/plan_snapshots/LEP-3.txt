@@ -25,7 +25,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   AiJoin: anchor=d                                                                                                    1.1 ms
     KV: anchor=from filters, retain after join=no
     join 1 full (d, s)  PROMPT('Is the passage in DOCUMENT {1} c…')                                1      0.231%
-    AiFilter: d                                                                                0.168                 9.17 ms
+    AiFilter: d                                                                                0.168                 7.58 ms
       KV rewind=on
       expected recompute at the join if the sequence's KV is released: 0 tokens, 0.000 s
       predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                  6        2.8%

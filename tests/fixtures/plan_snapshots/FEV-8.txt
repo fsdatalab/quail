@@ -35,7 +35,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
     KV: anchor=not resident, retain after join=no
     join 3 full (c2, e2)  PROMPT('Does the Wikipedia passage in DO…')               0      0.217%
     Barrier: next_anchor=c2
-      AiJoin: anchor=e1 [3]                                                                           17.4 ms
+      AiJoin: anchor=e1 [3]                                                                           14.4 ms
         KV: anchor=not resident, retain after join=yes
         join 1 full (e1, c1)  PROMPT('Does the Wikipedia passage in DO…')          36      0.217%
         Scan evidence as e1                                                         6

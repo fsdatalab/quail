@@ -37,7 +37,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                                     est. rows   est. pass   est. time
-  AiJoin: anchor=s                                                                                                            1.89 ms
+  AiJoin: anchor=s                                                                                                            1.57 ms
     KV: anchor=not resident, retain after join=no
     join 1 full (s, f) over pairs from hash_join:s-f  PROMPT('DOCUMENT {0} and DOCUMENT {1} ar…')           1       6.84%
     Scan issue_runs as s [1]                                                                                3

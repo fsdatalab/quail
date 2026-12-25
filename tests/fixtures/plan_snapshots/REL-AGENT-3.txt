@@ -21,7 +21,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                                est. rows   est. pass   est. time
-  AiFilter: t                                                                                        1.8                 13.9 ms
+  AiFilter: t                                                                                        1.8                 11.6 ms
     KV: not stored
     stop per key: trajectory_id (one document at a time, the rest skipped once one survives)
     predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                        6       30.3%

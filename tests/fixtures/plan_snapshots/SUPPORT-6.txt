@@ -44,7 +44,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                 est. rows   est. time
-  AiClassify: outcome over t                                  13.3 ms
+  AiClassify: outcome over t                                    11 ms
     rule=trie_tree, labels=5, label tokens=77
     Scan support_traces as t                            6
       tokens=144, mean_document_tokens=24
