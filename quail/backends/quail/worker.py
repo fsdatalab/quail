@@ -27,6 +27,7 @@ from quail.backends.quail.executor.readout import (
     AsyncAnswers,
     AsyncDecisions,
     AsyncDecisionScores,
+    DeciderReadout,
     DecisionHead,
     LetterReadout,
 )
@@ -115,7 +116,12 @@ class LoadedGpu:
         if spec.role == "decision":
             path = resolve_model_path(model_path or spec.hf_name,
                                       None if model_path else spec.revision)
-            if spec.readout == "slot_lm":
+            if spec.readout == "locate":
+                self.decision_head = DeciderReadout(F, path)
+                self.decision_offsets = (0, 0, 0)
+                self.model.locate.pipeline = build_pipeline(
+                    spec, self.model, self.arena, locate=True)
+            elif spec.readout == "slot_lm":
                 self.decision_head = LetterReadout.load(
                     torch, F, path, turn_suffix=spec.turn_suffix)
                 self.decision_offsets = (0, 0, 0)

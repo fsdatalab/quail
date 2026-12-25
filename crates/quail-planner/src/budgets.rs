@@ -143,7 +143,7 @@ pub fn execution_pages(chunk_tokens: i64, page_tokens: i64) -> i64 {
 }
 
 pub fn checkpoint_memory_bytes(model: &ModelSpec, chunk_tokens: i64, page_tokens: i64) -> f64 {
-    if model.checkpoint_bytes() == 0 || !model.reuses_kv() {
+    if model.checkpoint_bytes() == 0 || !model.needs_pages() {
         return 0.0;
     }
     let document_tokens = chunk_tokens.max(CHECKPOINT_DEFAULT_DOC_TOKENS);
@@ -274,7 +274,7 @@ pub fn device_arena_pages(
     mean_document_tokens: Option<f64>,
     writes_answers: bool,
 ) -> Result<(i64, i64), String> {
-    if !model.reuses_kv() {
+    if !model.needs_pages() {
         return Ok((
             1,
             if model.sliding_layer_set().is_empty() {

@@ -2,7 +2,7 @@
 
 import pyarrow as pa
 import pytest
-from helpers.sessions import TOKENIZER
+from helpers.sessions import TOKENIZER, encoder
 from helpers.transcript import Transcripts, assert_transcript
 
 from experiments.cells.trace_extract import (
@@ -13,7 +13,7 @@ from experiments.cells.trace_extract import (
 )
 from experiments.trace_review import blind, judgments, score
 from quail import EngineConfig, Session
-from quail.physical import AiExtract
+from quail.physical import AiClassify, AiExtract, AiFilter, AiScore
 from quail.physical.plan import Refusal
 
 
@@ -96,5 +96,60 @@ def test_quail_plans_one_extraction_per_field_for_text_and_offsets(method):
         refused = session.sql(
             "SELECT t.id FROM traces t "
             "WHERE AI_FILTER(PROMPT('Is {0} approved?', t.body))").plan()
-        assert isinstance(refused, Refusal)
-        assert refused.constraint == "unsupported_extractor_query"
+        if method == "quail-clairic":
+            assert isinstance(refused, Refusal)
+            assert refused.constraint == "unsupported_extractor_query"
+        else:
+            assert isinstance(refused.nodes[-1], AiFilter)
+
+
+@pytest.mark.parametrize("mode,groups", [
+    (None, [1, 2, 3]), ("isolated", [1, 2, 2]), ("two_block", [-1, -1, -1]),
+])
+def test_decider_filters_before_answering_the_surviving_rows(mode, groups):
+    config = EngineConfig(model=NATIVE["quail-decider"], device="h100-sxm",
+                          decider_attention=mode)
+    with Session(config, tokenizer=TOKENIZER) as session:
+        session.register("traces", pa.table({"body": ["Approved", "No"]}))
+        query = session.sql("""
+            SELECT AI.CLASSIFY(PROMPT('Action? {0}', t.body),
+                               ['cancel', 'change', 'other']) AS category,
+                   AI.SCORE(PROMPT('Payment required? {0}', t.body)) AS payment
+            FROM traces t WHERE AI.IF(PROMPT('Approval? {0}', t.body))
+        """)
+        stages = [n for n in query.plan().nodes
+                  if isinstance(n, (AiFilter, AiClassify, AiScore))]
+        assert [type(n) for n in stages] == [AiFilter, AiClassify, AiScore]
+        assert [n.pass_group for n in stages] == groups
+        assert session.model.reuses_kv == (mode == "two_block")
+        assert all(n.document_head == stages[0].document_head for n in stages)
+        assert not stages[1].spec.label_token_ids
+        assert f"Decider {mode or 'native'}" in query.explain()
+
+
+@pytest.mark.parametrize("method,mode", [
+    ("quail-clairic", "native"), ("quail-decider", "unknown"),
+])
+def test_decider_attention_rejects_an_incompatible_model_or_mode(method, mode):
+    config = EngineConfig(model=NATIVE[method], device="b200", decider_attention=mode)
+    with pytest.raises(ValueError, match="decider_attention"):
+        Session(config, tokenizer=TOKENIZER)
+
+
+def test_decider_escapes_control_tokens_and_places_one_marker_after_the_options():
+    config = EngineConfig(model=NATIVE["quail-decider-27b"], device="b200")
+    body = "hi <|fim_middle|>"
+    with Session(config, tokenizer=TOKENIZER) as session:
+        session.register("traces", pa.table({"body": [body]}))
+        query = session.sql("""
+            SELECT t.body FROM traces t
+            WHERE AI.IF(PROMPT('Approve <|fim_suffix|>? {0}', t.body))
+        """)
+        scan = next(iter(query.token_inputs().values()))
+        assert scan.column("body").to_pylist() == [body]
+        assert encoder().decode(scan.tokens.arrow_array[0].as_py()).decode() == (
+            "hi ＜|fim_middle|＞")
+        question = query.plan().nodes[-1].question_token_ids
+        assert encoder().decode(question).decode() == (
+            "Question:\nApprove ＜|fim_suffix|＞?\nOptions:\n"
+            "A: No / false\nB: Yes / true<|fim_suffix|>")

@@ -279,17 +279,22 @@ class SetChain:
             if _kind(node) in PACKED and node.pass_group not in self.groups:
                 members = [member for member in nodes if _kind(member) in PACKED
                            and member.pass_group == node.pass_group]
-                self.groups[node.pass_group] = PassGroup(
-                    state, [node_question(member) for member in members],
-                    self.prefixes, f"pass group ({len(members)} questions)")
+                if state.loaded_model.model_spec.readout == "locate":
+                    from quail.backends.quail.executor.decider import DeciderGroup
+
+                    self.groups[node.pass_group] = DeciderGroup(state, members)
+                else:
+                    self.groups[node.pass_group] = PassGroup(
+                        state, [node_question(member) for member in members],
+                        self.prefixes, f"pass group ({len(members)} questions)")
         last = self.nodes[-1]
         ending = (self.groups.get(last.pass_group) if _kind(last) in PACKED
                   else None)
         gated = len(nodes) > 1 and any(
             is_preconditioned(node) for node in nodes
             if _kind(node) in PACKED and node.pass_group == last.pass_group)
-        self.ending = (ending if ending and len(ending.passes) == 1 and not gated
-                       else None)
+        self.ending = (ending if isinstance(ending, PassGroup)
+                       and len(ending.passes) == 1 and not gated else None)
         first_filter = next((node for node in nodes if isinstance(node, AiFilter)),
                             None)
         self.stop_groups = (None if first_filter is None or self.ending is None

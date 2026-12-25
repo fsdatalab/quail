@@ -203,6 +203,9 @@ pub(crate) fn extraction_refusal_reason(
     model: &ModelSpec,
     function: &str,
 ) -> Result<Option<String>, CompileError> {
+    if model.readout == "locate" && function == "AI.EXTRACT" {
+        return Ok(None);
+    }
     let named = repr_str(&model.name);
     Ok(Some(
         if model.role == "reranker" || model.role == "decision" || model.canvas_tokens != 0 {

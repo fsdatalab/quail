@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 
 import _quail_native
 
@@ -44,6 +45,13 @@ class Session:
         model = resolve_model(config.model, self.registry.models)
         if isinstance(model, Refusal):
             raise RefusalError(model)
+        if config.decider_attention is not None:
+            if model.readout != "locate":
+                raise ValueError("decider_attention requires a Decider model")
+            if config.decider_attention not in ("native", "isolated", "two_block"):
+                raise ValueError(
+                    "decider_attention must be native, isolated or two_block")
+            model = replace(model, decider_attention=config.decider_attention)
         self.config = config
         self.model = model
         self.device = self.registry.device(config.device)

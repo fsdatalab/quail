@@ -255,7 +255,7 @@ impl PlanPricer {
         nodes: &[PhysicalNode],
     ) -> Result<Priced, CompileError> {
         let mut out = self.each_priced(context, nodes)?;
-        if context.model.attention_mask == "set" {
+        if !context.model.reuses_kv() {
             for (node_id, price, entry) in self.set_passes(context, nodes)? {
                 set(&mut out, &node_id, price, entry);
             }
@@ -279,10 +279,18 @@ impl PlanPricer {
         nodes: &[PhysicalNode],
     ) -> Result<Priced, CompileError> {
         let model = &context.model;
-        let (state_tail, header) = set_pass_tokens(context)?;
+        let decider = model.readout == "locate";
+        let (state_tail, header) = if decider {
+            (0, 0)
+        } else {
+            set_pass_tokens(context)?
+        };
         let mut out = Priced::new();
         for members in pass_members(nodes) {
             let first = &nodes[members[0]];
+            if decider && matches!(first, PhysicalNode::AiExtract(_)) {
+                continue;
+            }
             let alias = first.document_aliases()[0].clone();
             let summary = AliasStats::summarize(context.lengths(&alias)?, model.sliding_window);
             let questions: Vec<f64> = members
@@ -298,8 +306,9 @@ impl PlanPricer {
                 .map(|member| expected_documents(&nodes[*member]))
                 .collect();
             let rows = pass_documents(&asked) * self.distinct(context, &alias);
-            let state =
-                Quantity::Scalar(head_tokens(first) as f64 + summary.mean() + state_tail as f64);
+            let state = Quantity::Scalar(
+                (head_tokens(first) + state_tail + i64::from(decider)) as f64 + summary.mean(),
+            );
             let pass = &packed(&state, &questions, model.sliding_window)
                 + &Work {
                     pairs: Quantity::Scalar(summary.variance()),

@@ -1004,6 +1004,7 @@ pub(super) fn physical_tree(
     found: Option<&Operators>,
     verbose: bool,
     run: Option<&RunRequest>,
+    spec: Option<&Value>,
     estimates: &[(String, Value)],
 ) -> String {
     let (scans, filters, joins) = match found {
@@ -1126,9 +1127,24 @@ pub(super) fn physical_tree(
                 .next()
                 .unwrap_or_default();
             let ids: Vec<&str> = members.iter().map(|member| known[*member].id()).collect();
+            let detail = if spec.is_some_and(|s| s["readout"] == "locate") {
+                if members
+                    .iter()
+                    .any(|i| matches!(known[*i], PhysicalNode::AiExtract(_)))
+                {
+                    "shared Locate pass"
+                } else if super::reuses_kv(spec) {
+                    "reuse document KV and recurrent state on surviving rows"
+                } else if spec.is_some_and(|s| s["decider_attention"] == "isolated") {
+                    "isolated questions within a pass, recompute after filters"
+                } else {
+                    "one pass per decision"
+                }
+            } else {
+                "each document runs every operator with its KV resident"
+            };
             lines.push(format!(
-                "Pipeline on {alias}: {} (each document runs every operator with its KV \
-                 resident)",
+                "Pipeline on {alias}: {} ({detail})",
                 ids.join(" -> ")
             ));
         }

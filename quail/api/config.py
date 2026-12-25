@@ -24,6 +24,8 @@ class EngineConfig:
 
     `model` and `device` have no defaults: they name the hardware and
     weights the query runs on. `gpus` counts model copies on one host.
+    `decider_attention` selects independent decisions (native), shared
+    questions (isolated), or experimental document reuse (two_block).
     """
     model: str
     device: str
@@ -32,3 +34,4 @@ class EngineConfig:
     gpu_timing: bool = False
     canvas_draws: int = 4
     attention: str | None = None
+    decider_attention: str | None = None

@@ -2,7 +2,7 @@
 
 import math
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
 import numpy as np
@@ -20,19 +20,23 @@ from quail.backends.quail.executor.operators.set_extract import (
 
 
 @dataclass
-class Document:
+class DeciderPass:
     row: int
-    text: str
     prefix: list
-    positions: list
-    offsets: list
-    fields: tuple
     questions: list
 
     def group(self):
         return dict(key=("locate", self.row), prefix=self.prefix, f=len(self.prefix),
                     suffixes=self.questions, questions=tuple(map(len, self.questions)),
                     transient_state=len(self.questions) == 1)
+
+
+@dataclass
+class Document(DeciderPass):
+    text: str
+    positions: list
+    offsets: list
+    fields: tuple
 
     def states(self, hidden, start):
         first, stop = self.positions[0], self.positions[-1] + 1
@@ -51,7 +55,7 @@ class Locate:
         self.separator = self.tokenizer.token_to_id("<|fim_middle|>")
         special = self.tokenizer.get_added_tokens_decoder()
         self.escape = {t.content for t in special.values() if t.special}
-        self.escape.add(config["marker"])
+        self.escape.update((config["marker"], "<|fim_middle|>", "<|fim_suffix|>"))
         self.weights = load_file(str(path / "locate-span/head.safetensors"),
                                  device="cuda")
         self.scale = math.sqrt(config["head"]["width"])
@@ -79,8 +83,9 @@ class Locate:
             if a < b and b > begin:
                 positions.append(i)
                 offsets.append((max(a - begin, 0), b - begin))
-        return Document(row, text, tokens.ids + [self.separator], positions, offsets,
-                        fields, [questions[i] for i in fields])
+        return Document(row, tokens.ids + [self.separator],
+                        [questions[i] for i in fields], text, positions,
+                        offsets, fields)
 
     def score(self, document, markers):
         """Return the candidate token pairs and margins above the learned cutoff."""
@@ -126,7 +131,7 @@ def batches(state, documents):
             arena.pages_needed(length % arena.page_tokens + len(q))
             for q in document.questions)
         if size > state.chunk_tokens or needed > arena.free_pages:
-            raise ValueError(f"Locate input of {size} tokens exceeds the batch budget")
+            raise ValueError(f"Decider input of {size} tokens exceeds the batch budget")
         if (tokens + size > state.chunk_tokens or pages + needed > arena.free_pages
                 or len(batch) == arena.num_state_slots):
             yield batch
@@ -138,24 +143,33 @@ def batches(state, documents):
         yield batch
 
 
-def forward(state, batch, head, reads):
+@contextmanager
+def packed(state, batch):
+    """Pack complete documents and branch the recurrent state at each question."""
     arena, pipeline = state.loaded_model.arena, state.loaded_model.pipeline
     groups = [document.group() for document in batch]
     with ExitStack() as stack:
         for group in groups:
             got = arena.acquire(group["key"], group["f"])
             if got is None:
-                raise RuntimeError("Locate could not acquire a document checkpoint")
+                raise RuntimeError("Decider could not acquire a document checkpoint")
             stack.callback(arena.release, got[0])
         chunk = pack_chunk(torch, arena, groups, attention_mode="unified",
                            resources=stack, mask="document_isolated")
-        bounds = [0] + [end for _, _, _, end in chunk.row_spans]
-        chunk.meta.update(cu_a=torch.tensor(bounds, dtype=torch.int32, device="cuda"),
-                          max_a=int(np.diff(bounds).max()),
-                          set_rows=plan_set_rows(pipeline.engine, chunk, chunk.meta))
-        markers = chunk.final_indices
+        if state.loaded_model.model_spec.decider_attention != "two_block":
+            bounds = [0] + [end for _, _, _, end in chunk.row_spans]
+            chunk.meta.update(
+                cu_a=torch.tensor(bounds, dtype=torch.int32, device="cuda"),
+                max_a=int(np.diff(bounds).max()),
+                set_rows=plan_set_rows(pipeline.engine, chunk, chunk.meta))
+        yield chunk
+
+
+def forward(state, batch, head, reads):
+    with packed(state, batch) as chunk:
+        markers = chunk.meta["locate_markers"] = chunk.final_indices
         chunk.final_indices = None
-        hidden = pipeline.forward_chunk(chunk)
+        hidden = head.pipeline.forward_chunk(chunk)
         labels = hidden.index_select(0, markers)
         predictions = []
         cursor = 0

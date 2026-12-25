@@ -543,6 +543,30 @@ class DecisionHead:
         return bilinear / math.sqrt(self.head_dim) + mlp
 
 
+class DeciderReadout:
+    """Read answer codes from the marker row using the checkpoint temperature."""
+
+    def __init__(self, F, path):
+        import json
+
+        from safetensors.torch import load_file
+
+        path = Path(path)
+        config = json.loads((path / "decision_config.json").read_text())
+        rows = load_file(str(path / "readout.safetensors"), device="cuda")
+        self.weight = rows["weight"].bfloat16()
+        self.temperature = config["temperature"]
+        self.F = F
+
+    def logits(self, last, count):
+        if count > len(self.weight):
+            raise ValueError(f"Decider supports at most {len(self.weight)} choices")
+        return self.F.linear(last, self.weight[:count]).float() / self.temperature
+
+    def scores(self, options, last):
+        return self.logits(last, options.shape[1])
+
+
 class LetterReadout:
     """The slot_lm readout of mammoth-1 and elephant-1, in fp32.
 
@@ -657,6 +681,10 @@ class DecisionRows:
 
     def scores(self, normed, rows_per_answer=None):
         """Per answer, one float32 score per option."""
+        if self.trailing_rows == 1 and (
+                rows_per_answer is None or normed.shape[0] == len(rows_per_answer)):
+            options = normed[:, None].expand(-1, len(self.offsets) - 1, -1)
+            return self.head.scores(options, normed)
         if rows_per_answer is None:
             rows_per_answer = [self.trailing_rows] * (
                 normed.shape[0] // self.trailing_rows)

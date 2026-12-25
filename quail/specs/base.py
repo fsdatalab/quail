@@ -124,6 +124,7 @@ class ModelSpec:
     read_span_tokens: int = 0
     set_size: int = 0
     attention_mask: Literal["causal", "set", "document_isolated"] = "causal"
+    decider_attention: str = ""
     answer_spellings: tuple[tuple[str, ...], tuple[str, ...]] = ()
     prompt_format: str = "raw-v1"
     prompt_layout: str = "ai-if"

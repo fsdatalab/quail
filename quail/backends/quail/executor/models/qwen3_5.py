@@ -46,9 +46,10 @@ class Qwen35Pipeline(ModelPipeline):
     masks = ("causal", "document_isolated")
     visual = None
     images = None
+    marker = None
 
     def __init__(self, model, arena, *, spec, kernels="quail",
-                 engine_class=Engine):
+                 engine_class=Engine, locate=False):
         self.mask = "document_isolated" if spec.bidirectional else "causal"
         text = getattr(model, "language_model", model)
         self.spec = spec
@@ -56,8 +57,11 @@ class Qwen35Pipeline(ModelPipeline):
         self.arena = arena
         self.vllm_config = getattr(model, "quail_vllm_config", None)
         self.layers = text.model.layers
-        if hasattr(model, "locate_linear"):
-            self._linear = model.locate_linear
+        linear = getattr(model, "locate_linear" if locate else "decision_linear", None)
+        if linear is not None:
+            self._linear = linear
+        if locate:
+            self.marker = model.locate_marker
         self.embed = text.model.embed_tokens
         self.final_norm = text.model.norm
         self.attention_layer = next(
@@ -282,6 +286,9 @@ class Qwen35Pipeline(ModelPipeline):
             hidden = self.images.embed(torch, self.visual, chunk, self.embed)
         else:
             hidden = self.embed(chunk.input_ids)
+        if self.marker is not None:
+            markers = chunk.meta["locate_markers"]
+            hidden.index_copy_(0, markers, self.marker.expand(markers.numel(), -1))
         rotary = getattr(chunk, "rotary", None)
         positions = chunk.positions if rotary is None else rotary
         residual = None

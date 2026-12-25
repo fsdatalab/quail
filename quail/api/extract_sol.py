@@ -20,7 +20,7 @@ class ExtractionPass:
     cached: int = 0
     document: int = 0
 
-    def work(self, locate: bool) -> Work:
+    def work(self, locate: bool, *, two_block: bool = False) -> Work:
         """Count the visible pairs under the executor's actual attention mask."""
         p, q = self.prefix, self.suffixes
         if (not q or min(q) < 1 or min(p, self.cached, self.document) < 0
@@ -29,8 +29,9 @@ class ExtractionPass:
             raise ValueError("Invalid extraction lengths")
         tokens = p + sum(q)
         if locate:
-            pairs = p * tokens + sum(n * (p + n) for n in q)
+            pairs = p * (p if two_block else tokens) + sum(n * (p + n) for n in q)
             return Work(tokens=tokens, pairs=pairs,
+                        kv_written=tokens if two_block else 0,
                         state_read=len(q) if len(q) > 1 else 0,
                         state_written=int(len(q) > 1))
         pairs = triangle(p) + self.cached * p
@@ -59,7 +60,7 @@ def extraction_speed_of_light(model: ModelSpec, device: DeviceSpec,
         readout_rows: Clairic vocabulary rows, including speculative checks.
         checkpoints: Optional actual (reads, writes) from the packed GDN phases.
         adapter_rank: Rank of a separate Locate adapter, zero after merging.
-            Defaults to 64 for Decider FP8 and zero for BF16.
+            Defaults to 64 for both Decider precisions.
         span_width: Width of the Locate projections.
         proposals: Maximum start and end candidates per marker.
     """
@@ -67,11 +68,12 @@ def extraction_speed_of_light(model: ModelSpec, device: DeviceSpec,
     if not groups or model.readout not in ("locate", "clairic"):
         raise ValueError("Expected a nonempty Decider or Clairic forward pass")
     if adapter_rank is None:
-        adapter_rank = 64 if locate and model.weight_precision == "fp8" else 0
+        adapter_rank = 64 if locate else 0
     if (adapter_rank < 0 or min(span_width, proposals) < 1
             or (not locate and adapter_rank) or (locate and readout_rows)):
         raise ValueError("Invalid extraction head")
-    work = sum((g.work(locate) for g in groups), Work())
+    two_block = model.decider_attention == "two_block"
+    work = sum((g.work(locate, two_block=two_block) for g in groups), Work())
     reads, writes = checkpoints if checkpoints is not None else (
         work.state_read, work.state_written)
     if min(reads, writes) < 0:

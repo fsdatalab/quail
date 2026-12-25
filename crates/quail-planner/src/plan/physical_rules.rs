@@ -229,8 +229,50 @@ fn set_pass_group(node: &mut PhysicalNode, group: i64) {
     }
 }
 
+fn decider_pass_groups(
+    nodes: &mut [PhysicalNode],
+    context: &PlanningContext,
+) -> Result<(), CompileError> {
+    let isolated = context.model.decider_attention == "isolated";
+    let chunk = chunk_budget(&context.model, &context.device);
+    let mut group = 0;
+    for pipeline in build_pipelines(nodes, &[]).members {
+        let mut available = 0;
+        let mut count = 0;
+        for index in pipeline {
+            let node = &mut nodes[index];
+            if packed_kind(node).is_none() {
+                available = 0;
+                continue;
+            }
+            let share = isolated
+                && node.precondition().is_none()
+                && matches!(node, PhysicalNode::AiClassify(_) | PhysicalNode::AiScore(_));
+            let size = pass_question_tokens(node, 0);
+            if !share || available < size || count >= context.model.set_size {
+                group += 1;
+                count = 0;
+                available = if share {
+                    let alias = &node.document_aliases()[0];
+                    chunk
+                        - 1
+                        - head_tokens(node)
+                        - context.lengths(alias)?.iter().copied().max().unwrap_or(0)
+                } else {
+                    0
+                };
+            }
+            set_pass_group(node, group);
+            count += 1;
+            available -= size;
+        }
+    }
+    Ok(())
+}
+
 fn pack_set_passes(graph: &PhysicalGraph, context: &PlanningContext) -> Rewrite {
-    if context.model.attention_mask != "set"
+    let decider = context.model.readout == "locate" && !context.model.reuses_kv();
+    if (!decider && context.model.attention_mask != "set")
         || !graph
             .nodes
             .iter()
@@ -238,8 +280,12 @@ fn pack_set_passes(graph: &PhysicalGraph, context: &PlanningContext) -> Rewrite 
     {
         return Ok(None);
     }
-    let groups = set_pass_groups(&graph.nodes, context)?;
     let mut nodes = graph.nodes.clone();
+    if decider {
+        decider_pass_groups(&mut nodes, context)?;
+        return Ok(Some(with_nodes(graph, nodes)));
+    }
+    let groups = set_pass_groups(&graph.nodes, context)?;
     for node in &mut nodes {
         if let Some(group) = groups.get(node.id()) {
             set_pass_group(node, *group);

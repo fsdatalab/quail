@@ -52,7 +52,7 @@ from quail.execution.precondition import (
     present_documents,
 )
 from quail.execution.rows import Rows
-from quail.physical import AiFilter, AiJoin
+from quail.physical import AiExtract, AiFilter, AiJoin
 
 
 @dataclass
@@ -216,10 +216,17 @@ class RegionExecution:
                 from quail.backends.quail.executor.clairic import execute_clairic
 
                 return execute_clairic(query, nodes, inputs, self.context)
-            if query.loaded_model.model_spec.readout == "locate":
-                from quail.backends.quail.executor.locate import execute_locate
+            spec = query.loaded_model.model_spec
+            if spec.readout == "locate":
+                if isinstance(nodes[0], AiExtract):
+                    from quail.backends.quail.executor.locate import execute_locate
 
-                return execute_locate(query, nodes, inputs, self.context)
+                    return execute_locate(query, nodes, inputs, self.context)
+                if not hasattr(query.loaded_model.model, "locate_adapter"):
+                    raise ValueError(
+                        "Decider decisions require an unmerged Locate adapter")
+                if spec.decider_attention != "two_block":
+                    return SetChain(query, nodes, inputs, self.context).execute()
             if (query.loaded_model.pipeline.whole_sequences
                     and nodes[0].document_aliases):
                 return SetChain(query, nodes, inputs, self.context).execute()

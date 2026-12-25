@@ -132,7 +132,7 @@ class DeciderForLocate(Qwen3_5ForCausalLM):
             raise ValueError("Unsupported Locate checkpoint")
         adapter = load_file(str(directory / "adapter.safetensors"), device="cuda")
         scale = config["lora"]["alpha"] / config["lora"]["rank"]
-        mode = os.environ.get("QUAIL_LOCATE_ADAPTER", "addmm" if self.fp8 else "merged")
+        mode = os.environ.get("QUAIL_LOCATE_ADAPTER", "addmm")
         backend = os.environ.get("QUAIL_LOCATE_FP8", "auto")
         if backend not in ("auto", "vllm", "flashinfer"):
             raise ValueError(f"Unknown Locate FP8 backend {backend!r}")
@@ -142,6 +142,9 @@ class DeciderForLocate(Qwen3_5ForCausalLM):
                 linear = blackwell_linear
             elif backend == "flashinfer":
                 raise ValueError("FlashInfer Locate FP8 requires SM100")
+        self.decision_linear = linear
+        marker = adapter.pop("language_model.embed_tokens.locate")
+        self.locate_marker = marker.bfloat16().view(1, -1)
         if mode in ("separate", "addmm"):
             self.locate_adapter = config["lora"]["rank"]
             linear = separate_adapter(
@@ -154,10 +157,7 @@ class DeciderForLocate(Qwen3_5ForCausalLM):
         def adapted():
             for name, weight, scales in projections(weights):
                 key = name.removesuffix(".weight")
-                if key == "language_model.embed_tokens":
-                    weight = weight.cuda()
-                    weight[config["marker_id"]] = adapter.pop(key + ".locate")
-                elif key + ".lora_a" in adapter:
+                if key + ".lora_a" in adapter:
                     a = adapter.pop(key + ".lora_a")
                     b = adapter.pop(key + ".lora_b")
                     weight, scales = merge_projection(weight, scales, a, b, scale)
