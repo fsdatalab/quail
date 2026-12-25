@@ -21,7 +21,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                                         est. rows   est. pass   est. time
-  AiJoin: anchor=c1                                                                                                               2.18 ms
+  AiJoin: anchor=c1                                                                                                                1.8 ms
     KV: anchor=not resident, retain after join=no
     join 1 full (c1, c2) over pairs from hash_join:c1-c2  PROMPT('DOCUMENT {1} is the next call ab…')           1       8.76%
     Scan sales_calls as c1 [1]                                                                                  6

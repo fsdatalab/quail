@@ -43,9 +43,9 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                     est. rows   est. pass   est. time
-  AiClassify: governing_law_state over c                                                      2.28 ms
+  AiClassify: governing_law_state over c                                                      1.89 ms
     rule=trie_tree, labels=7, label tokens=59
-    AiFilter: c                                                           1.6                 7.05 ms
+    AiFilter: c                                                           1.6                 5.83 ms
       KV rewind=on
       predicate 1  PROMPT('DOCUMENT:\n{0}\n\nIs there a requir…')           6       26.3%
       Scan contracts as c                                                   6

@@ -20,7 +20,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                              est. rows   est. time
-  quail.ai_score                                           10.4 ms
+  quail.ai_score                                           8.63 ms
     backend=quail
     keep_kv=False
     model=qwen3-4b-fp8
@@ -28,7 +28,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
     output=recovered_score
     aliases=['t']
     expected_rows=6.0
-    estimated_seconds=0.010408741336956675
+    estimated_seconds=0.008628143371512886
     share_prefixes=False
     Scan agent_traces as t                           6
       tokens=66, mean_document_tokens=11

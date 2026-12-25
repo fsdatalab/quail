@@ -32,24 +32,24 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                              est. rows   est. pass   est. time
-  AiJoin: anchor=r1                                                                                                    43.1 ms
+  AiJoin: anchor=r1                                                                                                    35.7 ms
     KV: anchor=from filters, retain after join=no
     join 1 full (r1, a1)  PROMPT('Does the review in DOCUMENT {0} …')                            113.6       29.5%
     Barrier: next_anchor=r1
-      AiJoin: anchor=r2 [3]                                                                                            60.6 ms
+      AiJoin: anchor=r2 [3]                                                                                            50.2 ms
         KV: anchor=not resident, retain after join=yes
         join 3 full (r2, a2)  PROMPT('Does the review in DOCUMENT {0} …')                          144       16.1%
         Scan reviews as r2                                                                          12
           tokens=134, mean_document_tokens=11.2
         Scan aspects as a2 [2]                                                                      12
           tokens=135, mean_document_tokens=11.2
-      AiJoin: anchor=r2                                                                                                47.9 ms
+      AiJoin: anchor=r2                                                                                                39.7 ms
         KV: anchor=from an earlier join, retain after join=no
         join 2 full (r2, a1)  PROMPT('Does the review in DOCUMENT {0} …')                        126.4       29.5%
         Reuse [3]
         Scan aspects as a1 [1]                                                                      12
           tokens=135, mean_document_tokens=11.2
-      AiFilter: r1                                                                                 9.6                 17.5 ms
+      AiFilter: r1                                                                                 9.6                 14.4 ms
         KV rewind=on, retain KV for later joins
         expected recompute at the join if the sequence's KV is released: 0 tokens, 0.000 s
         predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                 12       80.1%

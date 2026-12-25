@@ -19,10 +19,10 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                                                                  est. rows   est. time
-  AiClassify: test_result over t                                                                                                               3.87 ms
+  AiClassify: test_result over t                                                                                                               3.21 ms
     rule=trie_decode, labels=4, label tokens=55
     Filter: t.progress IN ('changed the code, not checked', 'changed the code, check passes', 'changed the code, check fails')
-      AiClassify: progress over t                                                                                                              16.2 ms
+      AiClassify: progress over t                                                                                                              13.4 ms
         rule=trie_decode, labels=5, label tokens=106
         Scan agent_traces as t                                                                                                           6
           tokens=66, mean_document_tokens=11

@@ -474,8 +474,8 @@ plan
       returns: []
 asked 10 of 10
   'Long? {0}': r0 TRUE, r1 FALSE, r2 TRUE, r3 TRUE
-  'Humor? {0}': r0 0.5, r2 0.75, r3 0.875
   'Tone? {0}': r0 0.0, r2 0.25, r3 0.375
+  'Humor? {0}': r0 0.5, r2 0.75, r3 0.875
 columns r.id string, tone double, humor double
 rows 3
   r0, 0.0, 0.5

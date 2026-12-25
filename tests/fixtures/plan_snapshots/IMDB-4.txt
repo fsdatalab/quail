@@ -23,14 +23,14 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                            est. rows   est. pass   est. time
-  AiJoin: anchor=r                                                                                                   10.6 ms
+  AiJoin: anchor=r                                                                                                   8.82 ms
     KV: anchor=from filters, retain after join=no
     join 1 full (r, a)  PROMPT('Does the review in DOCUMENT {0} …')                             28.1       29.5%
-    AiFilter: r                                                                                  2.3                 3.04 ms
+    AiFilter: r                                                                                  2.3                 2.52 ms
       KV rewind=on
       expected recompute at the join if the sequence's KV is released: 0 tokens, 0.000 s
       predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                2.9       80.1%
-      AiFilter: r                                                                                2.9                 16.2 ms
+      AiFilter: r                                                                                2.9                 13.4 ms
         KV rewind=on
         predicate 2  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                               12       24.4%
         Scan reviews as r                                                                         12
