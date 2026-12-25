@@ -2,11 +2,17 @@
 title: Models and GPUs
 ---
 
-Start with **Qwen3.8 27B**. It supports text queries, including
-`AI.MAP` and AI joins, and can also read
-[images and PDF pages](/docs/user-guide/multimodal-data).
+Quail runs [AI functions](/docs/user-guide/sql/ai-functions) on NVIDIA GPUs.
 
-On an H100 SXM, use the FP8 model.
+You can run queries locally, on [Modal](/docs/user-guide/quickstart#run-on-modal),
+or through [Quail Server](/docs/user-guide/server).
+
+Both the Python and Rust APIs use `EngineConfig` to set the model and
+GPU for a [session](/docs/user-guide/sessions).
+
+## Quickstart
+
+Here's how to configure Qwen3.8 27B on a single H100 SXM.
 
 <Tabs items={['Python', 'Rust']} groupId="models-language" className="quail-code-tabs">
 <Tab value="python" id="configure-python">
@@ -29,25 +35,74 @@ let config = EngineConfig::new("qwen3.8-27b-fp8", "h100-sxm");
 </Tab>
 </Tabs>
 
-On a B200, set `model="qwen3.8-27b-nvfp4"` and `device="b200"`.
-Quail downloads the model on your first query.
+Quail downloads the model when you run your first query.
 
-## Using a decision model
+## Specifying GPU type
+
+You can select a GPU type with the `device` argument. For example, to run
+Qwen3.8 27B on a B200, use `device="b200"` and `model="qwen3.8-27b-nvfp4"`.
+
+<details id="gpus">
+<summary>Supported GPUs</summary>
+
+| GPU | `device` value | Model support |
+| --- | --- | --- |
+| NVIDIA H100 SXM | `h100-sxm` | All supported models except NVFP4 models |
+| NVIDIA B200 | `b200` | All supported models |
+| NVIDIA RTX PRO 6000 Blackwell Server Edition | `rtx-pro-6000-blackwell-server` | All supported models except NVFP4 models, Decider, Decider Flash, mammoth-1, and elephant-1 |
+| NVIDIA L40S | `l40s` | Qwen3, Qwen3 rerankers, Decision 2.0 Kai, LFM2, and d1-2B |
+| NVIDIA GeForce RTX 4090 | `rtx-4090` | Qwen3 4B, Qwen3 rerankers, Decision 2.0 Kai, LFM2, d1-2B, Qwen3.5 (up to 4B), and OneJev 1.6 (up to 4B) |
+
+</details>
+
+## Specifying GPU count
+
+You can use 1, 2, 4, or 8 GPUs per session. For example, set `gpus=4`
+to use four H100s.
+
+<Tabs items={['Python', 'Rust']} groupId="models-language" className="quail-code-tabs">
+<Tab value="python" id="multi-gpu-python">
+
+```python
+import quail
+
+config = quail.EngineConfig(model="qwen3.8-27b-fp8", device="h100-sxm", gpus=4)
+```
+
+</Tab>
+<Tab value="rust" id="multi-gpu-rust">
+
+```rust
+use quail::EngineConfig;
+
+let mut config = EngineConfig::new("qwen3.8-27b-fp8", "h100-sxm");
+config.gpus = 4;
+```
+
+</Tab>
+</Tabs>
+
+Quail splits the rows across GPUs. Each GPU holds a full copy of the model.
+
+## Picking a model
+
+For most queries, we recommend **Qwen3.8 27B**. You can use it for
+`AI.MAP`, AI joins, [images and PDF pages](/docs/user-guide/multimodal-data).
 
 If your query reads one text document at a time and doesn't use `AI.MAP`,
-try **Perplexity Decider 27B** (`pplx-decider-v1.3-bf16`).
+try **Perplexity Decider 27B** (`pplx-decider-v1.3-bf16`), especially for
+`AI.EXTRACT`.
 
 For lower latency, try **Decider Flash 4B** (`pplx-decider-flash-v1.3-bf16`).
-In our [benchmark on 200 support traces](https://github.com/fsdatalab/quail/issues/408),
+On [200 support traces](https://github.com/fsdatalab/quail/issues/408),
 Flash ran nearly 6× as fast as Decider 27B with similar accuracy on
-`AI.CLASSIFY` and `AI.SCORE`. For `AI.EXTRACT`, prefer Decider 27B.
+`AI.CLASSIFY` and `AI.SCORE`.
 
 <details id="models-with-limited-functions">
 <summary>Supported models and AI functions</summary>
 
-Each column names an [AI function](/docs/user-guide/sql/ai-functions).
-EXTRACT includes `AI.EXTRACT_SPAN`. “Filters” means `AI.IF` can filter
-rows but cannot join tables.
+You can use the EXTRACT column for both `AI.EXTRACT` and `AI.EXTRACT_SPAN`.
+“Filters” means you can use `AI.IF` to filter rows but not to join tables.
 
 | Model and `model` value | IF | SCORE | CLASSIFY | EXTRACT | MAP |
 | --- | --- | --- | --- | --- | --- |
@@ -64,17 +119,19 @@ rows but cannot join tables.
 | Base Labs elephant-1<br />`elephant-1-bf16` | filters | yes | yes | no | no |
 | Qwen3 Reranker<br />`qwen3-reranker-0.6b-bf16`<br />`qwen3-reranker-4b-bf16` | no | yes | no | no | no |
 
-Quail runs each Decider filter separately and groups independent `AI.CLASSIFY`
-and `AI.SCORE` calls on matching rows. Keep the default `decider_attention="native"`
-or set `decider_attention="two_block"` in `EngineConfig` to reuse document KV
-after filtering. The experimental `two_block` mode can change answers.
-Extraction runs separately in both modes.
+Both Decider models require an H100 SXM or B200. Quail runs each filter
+separately and groups independent `AI.CLASSIFY` and `AI.SCORE` calls on
+matching rows. Extraction runs separately.
+
+By default, Decider uses `decider_attention="native"`. You can reuse document KV
+after filtering by setting `decider_attention="two_block"` in Python's
+`EngineConfig`. The option is experimental and can change answers.
 
 d1-2B supports `AI.SCORE` on one table only. For DiffusionGemma, set
 `HF_TOKEN` to a token with access to the
 [model weights](https://huggingface.co/RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic).
 
-The following models support all five columns.
+You can use any of the following models with all five functions.
 
 | Model family | `model` value |
 | --- | --- |
@@ -102,24 +159,5 @@ Use a separate session for other AI functions.
 | Qwen3.5 2B Base | `qwen3.5-2b-sae-bf16` | 11 | 32,768 |
 | Qwen3.5 27B Instruct | `qwen3.5-27b-sae-bf16` | 31 | 81,920 |
 | Qwen3.5 35B-A3B Base | `qwen3.5-35b-a3b-sae-bf16` | 19 | 131,072 |
-
-</details>
-
-<details id="gpus">
-<summary>Supported GPUs</summary>
-
-| GPU | `device` value | Model support |
-| --- | --- | --- |
-| NVIDIA H100 SXM | `h100-sxm` | All supported models except NVFP4 models |
-| NVIDIA B200 | `b200` | All supported models |
-| NVIDIA RTX PRO 6000 Blackwell Server Edition | `rtx-pro-6000-blackwell-server` | All supported models except NVFP4 models, Decider, Decider Flash, mammoth-1, and elephant-1 |
-| NVIDIA L40S | `l40s` | Qwen3, Qwen3 rerankers, Decision 2.0 Kai, LFM2, and d1-2B |
-| NVIDIA GeForce RTX 4090 | `rtx-4090` | Qwen3 4B, Qwen3 rerankers, Decision 2.0 Kai, LFM2, d1-2B, Qwen3.5 (up to 4B), and OneJev 1.6 (up to 4B) |
-
-Set `gpus` to `1`, `2`, `4`, or `8`. Quail splits rows across GPUs.
-Each GPU needs enough memory for a full copy of the model.
-
-You can also run queries remotely with [Quail Server](/docs/user-guide/server)
-or [Modal](/docs/user-guide/quickstart#run-on-modal).
 
 </details>
