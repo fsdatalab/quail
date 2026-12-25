@@ -21,7 +21,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                       est. rows   est. pass   est. time
-  AiJoin: anchor=a                                                                              59.4 ms
+  AiJoin: anchor=a                                                                              49.2 ms
     KV: anchor=not resident, retain after join=no
     join 1 full (a, r)  PROMPT('Does the review in DOCUMENT {0} …')         144       29.5%
     Scan aspects as a                                                        12

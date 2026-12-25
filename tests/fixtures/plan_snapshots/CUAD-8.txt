@@ -20,12 +20,12 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                                                                                                                                                                   est. rows   est. pass   est. time
-  AiExtract: contract.liability_cap over c                                                                                                                                                                                                                  1.38 ms
+  AiExtract: contract.liability_cap over c                                                                                                                                                                                                                  1.15 ms
     question='Does the contract include a cap on liability upon the breach of a party’s obligation? This includes time limitation for the counterparty to bring claims or maximum amount for recovery.', up to 64 answer tokens
-    AiFilter: c                                                                                                                                                                                                                       0.773                 1.62 ms
+    AiFilter: c                                                                                                                                                                                                                       0.773                 1.34 ms
       KV rewind=on
       predicate 1  PROMPT('DOCUMENT:\n{0}\n\nDoes the contract…')                                                                                                                                                                       1.6         49%
-      AiFilter: c                                                                                                                                                                                                                       1.6                 7.05 ms
+      AiFilter: c                                                                                                                                                                                                                       1.6                 5.83 ms
         KV rewind=on
         predicate 2  PROMPT('DOCUMENT:\n{0}\n\nIs there a requir…')                                                                                                                                                                       6       26.3%
         Scan contracts as c                                                                                                                                                                                                               6

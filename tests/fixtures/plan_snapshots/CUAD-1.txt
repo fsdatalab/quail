@@ -18,7 +18,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                                                est. rows   est. time
-  AiExtract: contract.governing_law over c                                                                                     11 ms
+  AiExtract: contract.governing_law over c                                                                                   9.12 ms
     question="Which state/country's law governs the interpretation of the contract?", up to 64 answer tokens
     Scan contracts as c                                                                                                6
       tokens=78, mean_document_tokens=13
