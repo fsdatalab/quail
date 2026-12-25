@@ -323,9 +323,17 @@ pub fn order_steps(
     chunk: i64,
     context: &PlanningContext,
 ) -> Result<Vec<usize>, CompileError> {
-    let units = units(steps);
+    let mut units = units(steps);
+    let decider = context.model.readout == "locate";
+    if decider {
+        units.sort_by_key(|unit| match steps[unit[0]].kind {
+            ASK => 0,
+            "classify" | "score" => 1,
+            _ => 2,
+        });
+    }
     let reads = unit_reads(steps, &units);
-    if rule == "as_written" || steps.len() < 2 {
+    if decider || rule == "as_written" || steps.len() < 2 {
         return Ok(written_order(&units, &reads));
     }
     searched_order(steps, &units, &reads, count, chunk, context)

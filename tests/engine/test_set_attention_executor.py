@@ -362,3 +362,29 @@ def test_a_later_step_asks_only_the_documents_the_step_before_kept(monkeypatch):
             zip(second.owners, second.values)} == {0: False, 2: True, 4: True}
     # each of the three kept documents' passes: one state token, two asked
     assert second.tokens == 3 * (1 + 2)
+
+
+def test_grouped_followups_wait_for_room_for_every_question():
+    from quail.backends.quail.executor.admission import JoinAdmission
+
+    scheduler = JoinAdmission([4, 4], [[1], [3, 3]], 16, 8, 4, together=[1],
+                              temporary_suffix_pages=True)
+    assert scheduler.next_chunk(8) == [(0, 0, 0, 1, True), (1, 0, 0, 1, True)]
+    scheduler.report(0, 0, 0, 1, [False])
+    scheduler.report(1, 0, 0, 1, [True])
+    assert scheduler.next_chunk(7, room=5) == []
+    assert scheduler.next_chunk(1) == []
+    assert scheduler.blocked_pages == 1
+    assert scheduler.next_chunk(2, room=6) == [(1, 1, 0, 2, False)]
+    scheduler.report(1, 1, 0, 2, [True, True])
+    assert scheduler.done()
+
+
+def test_grouped_questions_must_fit_one_pass():
+    from quail.backends.quail.executor.admission import JoinAdmission
+
+    with pytest.raises(ValueError, match="chunk budget"):
+        JoinAdmission([4], [[1], [3, 3]], 5, 8, 4, together=[1])
+    with pytest.raises(ValueError, match="KV arena"):
+        JoinAdmission([4], [[1], [3, 3]], 16, 2, 4, together=[1],
+                      temporary_suffix_pages=True)

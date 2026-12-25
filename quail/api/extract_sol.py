@@ -20,7 +20,7 @@ class ExtractionPass:
     cached: int = 0
     document: int = 0
 
-    def work(self, locate: bool, *, two_block: bool = False) -> Work:
+    def work(self, locate: bool) -> Work:
         """Count the visible pairs under the executor's actual attention mask."""
         p, q = self.prefix, self.suffixes
         if (not q or min(q) < 1 or min(p, self.cached, self.document) < 0
@@ -29,9 +29,8 @@ class ExtractionPass:
             raise ValueError("Invalid extraction lengths")
         tokens = p + sum(q)
         if locate:
-            pairs = p * (p if two_block else tokens) + sum(n * (p + n) for n in q)
+            pairs = p * tokens + sum(n * (p + n) for n in q)
             return Work(tokens=tokens, pairs=pairs,
-                        kv_written=tokens if two_block else 0,
                         state_read=len(q) if len(q) > 1 else 0,
                         state_written=int(len(q) > 1))
         pairs = triangle(p) + self.cached * p
@@ -72,8 +71,7 @@ def extraction_speed_of_light(model: ModelSpec, device: DeviceSpec,
     if (adapter_rank < 0 or min(span_width, proposals) < 1
             or (not locate and adapter_rank) or (locate and readout_rows)):
         raise ValueError("Invalid extraction head")
-    two_block = model.decider_attention == "two_block"
-    work = sum((g.work(locate, two_block=two_block) for g in groups), Work())
+    work = sum((g.work(locate) for g in groups), Work())
     reads, writes = checkpoints if checkpoints is not None else (
         work.state_read, work.state_written)
     if min(reads, writes) < 0:

@@ -233,10 +233,19 @@ fn decider_pass_groups(
     nodes: &mut [PhysicalNode],
     context: &PlanningContext,
 ) -> Result<(), CompileError> {
-    let isolated = context.model.decider_attention == "isolated";
     let chunk = chunk_budget(&context.model, &context.device);
     let mut group = 0;
     for pipeline in build_pipelines(nodes, &[]).members {
+        if pipeline
+            .iter()
+            .all(|i| matches!(nodes[*i], PhysicalNode::AiExtract(_)))
+        {
+            group += 1;
+            for index in pipeline {
+                set_pass_group(&mut nodes[index], group);
+            }
+            continue;
+        }
         let mut available = 0;
         let mut count = 0;
         for index in pipeline {
@@ -245,8 +254,7 @@ fn decider_pass_groups(
                 available = 0;
                 continue;
             }
-            let share = isolated
-                && node.precondition().is_none()
+            let share = node.precondition().is_none()
                 && matches!(node, PhysicalNode::AiClassify(_) | PhysicalNode::AiScore(_));
             let size = pass_question_tokens(node, 0);
             if !share || available < size || count >= context.model.set_size {
@@ -271,7 +279,7 @@ fn decider_pass_groups(
 }
 
 fn pack_set_passes(graph: &PhysicalGraph, context: &PlanningContext) -> Rewrite {
-    let decider = context.model.readout == "locate" && !context.model.reuses_kv();
+    let decider = context.model.readout == "locate";
     if (!decider && context.model.attention_mask != "set")
         || !graph
             .nodes

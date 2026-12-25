@@ -156,12 +156,11 @@ def packed(state, batch):
             stack.callback(arena.release, got[0])
         chunk = pack_chunk(torch, arena, groups, attention_mode="unified",
                            resources=stack, mask="document_isolated")
-        if state.loaded_model.model_spec.decider_attention != "two_block":
-            bounds = [0] + [end for _, _, _, end in chunk.row_spans]
-            chunk.meta.update(
-                cu_a=torch.tensor(bounds, dtype=torch.int32, device="cuda"),
-                max_a=int(np.diff(bounds).max()),
-                set_rows=plan_set_rows(pipeline.engine, chunk, chunk.meta))
+        bounds = [0] + [end for _, _, _, end in chunk.row_spans]
+        chunk.meta.update(
+            cu_a=torch.tensor(bounds, dtype=torch.int32, device="cuda"),
+            max_a=int(np.diff(bounds).max()),
+            set_rows=plan_set_rows(pipeline.engine, chunk, chunk.meta))
         yield chunk
 
 

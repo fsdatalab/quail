@@ -1088,7 +1088,8 @@ pub(super) fn physical_tree(
             .and_then(|node| node.document_aliases().into_iter().next())
             .unwrap_or_default()
     };
-    if !passes.is_empty() {
+    let decider = spec.is_some_and(|s| s["readout"] == "locate");
+    if !passes.is_empty() && !decider {
         let mut aliases: Vec<String> = Vec::new();
         for members in &passes {
             let alias = first_alias(&members[0]);
@@ -1126,8 +1127,20 @@ pub(super) fn physical_tree(
                 .into_iter()
                 .next()
                 .unwrap_or_default();
-            let ids: Vec<&str> = members.iter().map(|member| known[*member].id()).collect();
-            let detail = if spec.is_some_and(|s| s["readout"] == "locate") {
+            let stages: Vec<_> = members
+                .chunk_by(|a, b| {
+                    let group = known[*a].pass_group();
+                    decider && group >= 0 && group == known[*b].pass_group()
+                })
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|i| known[*i].id())
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                })
+                .collect();
+            let detail = if decider {
                 if members
                     .iter()
                     .any(|i| matches!(known[*i], PhysicalNode::AiExtract(_)))
@@ -1135,17 +1148,15 @@ pub(super) fn physical_tree(
                     "shared Locate pass"
                 } else if super::reuses_kv(spec) {
                     "reuse document KV and recurrent state on surviving rows"
-                } else if spec.is_some_and(|s| s["decider_attention"] == "isolated") {
-                    "isolated questions within a pass, recompute after filters"
                 } else {
-                    "one pass per decision"
+                    "isolated questions within a pass, recompute after filters"
                 }
             } else {
                 "each document runs every operator with its KV resident"
             };
             lines.push(format!(
                 "Pipeline on {alias}: {} ({detail})",
-                ids.join(" -> ")
+                stages.join(" -> ")
             ));
         }
     }

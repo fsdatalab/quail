@@ -77,8 +77,7 @@ def measure(source, target, model, device, mode, repeats, variant):
     raw = Path(source, "inputs.json").read_bytes()
     samples = json.loads(raw)
     print("Inputs", hashlib.sha256(raw).hexdigest(), flush=True)
-    attention = "two_block" if variant == "two_block" else None
-    config = quail.EngineConfig(model=model, device=device, decider_attention=attention)
+    config = quail.EngineConfig(model=model, device=device)
     root = Path(target, device, model, variant, mode)
     root.mkdir(parents=True, exist_ok=True)
     if mode == "kernels":
@@ -90,7 +89,7 @@ def measure(source, target, model, device, mode, repeats, variant):
     with TemporaryDirectory() as folder, patch.dict(os.environ):
         trace = Path(folder) / "incomplete.jsonl"
         os.environ["QUAIL_EXTRACT_TRACE"] = str(trace)
-        if variant not in ("default", "two_block"):
+        if variant != "default":
             os.environ["QUAIL_LOCATE_ADAPTER"] = {
                 "separate": "separate",
                 "addmm": "addmm",
@@ -167,7 +166,6 @@ def main(
     if mode not in ("review", "profile", "grid", "kernels", "scores") or repeats < 1:
         raise ValueError("Unsupported experiment")
     if variant not in (
-        "two_block",
         "baseline",
         "separate",
         "ungrounded",
@@ -189,7 +187,7 @@ def main(
         raise ValueError("Use Blackwell FP8 with Decider FP8 on B200")
     if variant == "ungrounded" and selected != ["quail-clairic"]:
         raise ValueError("Only Clairic retries null answers")
-    if variant in ("separate", "addmm", "two_block") and "quail-clairic" in selected:
+    if variant in ("separate", "addmm") and "quail-clairic" in selected:
         raise ValueError("Only Decider has a Locate adapter")
     hardware = devices.split(",")
     for keys, allowed in [(selected, EXTRACTORS), (hardware, ("h100-sxm", "b200"))]:

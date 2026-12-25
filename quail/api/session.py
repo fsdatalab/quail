@@ -48,9 +48,9 @@ class Session:
         if config.decider_attention is not None:
             if model.readout != "locate":
                 raise ValueError("decider_attention requires a Decider model")
-            if config.decider_attention not in ("native", "isolated", "two_block"):
+            if config.decider_attention not in ("native", "two_block"):
                 raise ValueError(
-                    "decider_attention must be native, isolated or two_block")
+                    "decider_attention must be native or two_block")
             model = replace(model, decider_attention=config.decider_attention)
         self.config = config
         self.model = model

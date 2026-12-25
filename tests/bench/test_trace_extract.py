@@ -103,10 +103,8 @@ def test_quail_plans_one_extraction_per_field_for_text_and_offsets(method):
             assert isinstance(refused.nodes[-1], AiFilter)
 
 
-@pytest.mark.parametrize("mode,groups", [
-    (None, [1, 2, 3]), ("isolated", [1, 2, 2]), ("two_block", [-1, -1, -1]),
-])
-def test_decider_filters_before_answering_the_surviving_rows(mode, groups):
+@pytest.mark.parametrize("mode", [None, "native", "two_block"])
+def test_decider_filters_before_answering_the_surviving_rows(mode):
     config = EngineConfig(model=NATIVE["quail-decider"], device="h100-sxm",
                           decider_attention=mode)
     with Session(config, tokenizer=TOKENIZER) as session:
@@ -120,7 +118,8 @@ def test_decider_filters_before_answering_the_surviving_rows(mode, groups):
         stages = [n for n in query.plan().nodes
                   if isinstance(n, (AiFilter, AiClassify, AiScore))]
         assert [type(n) for n in stages] == [AiFilter, AiClassify, AiScore]
-        assert [n.pass_group for n in stages] == groups
+        assert [n.pass_group for n in stages] == [1, 2, 2]
+        assert "ai_filter:t -> ai-classify:0 + ai-score:0" in query.explain()
         assert session.model.reuses_kv == (mode == "two_block")
         assert all(n.document_head == stages[0].document_head for n in stages)
         assert not stages[1].spec.label_token_ids
@@ -128,7 +127,7 @@ def test_decider_filters_before_answering_the_surviving_rows(mode, groups):
 
 
 @pytest.mark.parametrize("method,mode", [
-    ("quail-clairic", "native"), ("quail-decider", "unknown"),
+    ("quail-clairic", "native"), ("quail-decider", "isolated"),
 ])
 def test_decider_attention_rejects_an_incompatible_model_or_mode(method, mode):
     config = EngineConfig(model=NATIVE[method], device="b200", decider_attention=mode)
@@ -153,3 +152,43 @@ def test_decider_escapes_control_tokens_and_places_one_marker_after_the_options(
         assert encoder().decode(question).decode() == (
             "Question:\nApprove ＜|fim_suffix|＞?\nOptions:\n"
             "A: No / false\nB: Yes / true<|fim_suffix|>")
+
+
+@pytest.mark.parametrize("mode", ["native", "two_block"])
+def test_decider_keeps_each_filter_separate_and_groups_independent_columns(mode):
+    config = EngineConfig(model=NATIVE["quail-decider-27b"], device="b200",
+                          decider_attention=mode)
+    with Session(config, tokenizer=TOKENIZER) as session:
+        session.register("traces", pa.table({"body": ["Approved", "No"]}))
+        query = session.sql("""
+            SELECT AI.SCORE(PROMPT('Urgent? {0}', t.body)) AS urgent,
+                   AI.CLASSIFY(PROMPT('Action? {0}', t.body),
+                               ['cancel', 'change', 'other']) AS category,
+                   AI.SCORE(PROMPT('Paid? {0}', t.body)) AS paid
+            FROM traces t WHERE AI.IF(PROMPT('Approved? {0}', t.body))
+                            AND AI.IF(PROMPT('Complete? {0}', t.body))
+        """)
+        nodes = [n for n in query.plan().nodes
+                 if isinstance(n, (AiFilter, AiClassify, AiScore))]
+        assert [n for n in nodes if isinstance(n, AiFilter)] == nodes[:2]
+        assert [n.pass_group for n in nodes] == [1, 2, 3, 3, 3]
+
+
+@pytest.mark.parametrize("mode", ["native", "two_block"])
+def test_decider_groups_locate_fields_separately_from_decision_columns(mode):
+    config = EngineConfig(model=NATIVE["quail-decider-fp8"], device="b200",
+                          decider_attention=mode)
+    with Session(config, tokenizer=TOKENIZER) as session:
+        session.register("traces", pa.table({"body": ["Approved", "No"]}))
+        query = session.sql("""
+            SELECT AI.EXTRACT(t.body, {'name': 'Who approved?', 'day': 'Which day?'})
+                       AS evidence,
+                   AI.SCORE(PROMPT('Urgent? {0}', t.body)) AS urgent,
+                   AI.CLASSIFY(PROMPT('Action? {0}', t.body),
+                               ['cancel', 'change', 'other']) AS category
+            FROM traces t WHERE AI.IF(PROMPT('Approved? {0}', t.body))
+        """)
+        nodes = [n for n in query.plan().nodes
+                 if isinstance(n, (AiFilter, AiClassify, AiScore, AiExtract))]
+        assert [n.pass_group for n in nodes] == [1, 2, 2, 3, 3]
+        assert "ai-extract:0 + ai-extract:1 (shared Locate pass)" in query.explain()

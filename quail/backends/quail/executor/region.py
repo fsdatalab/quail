@@ -256,6 +256,11 @@ class RegionExecution:
                 operator.precondition_gate = PreconditionGate.build(
                     self, members[0], tuple(operators))
             operators.append(operator)
+        if (self.query is not None
+                and self.query.loaded_model.model_spec.readout == "locate"):
+            from quail.backends.quail.executor.decider import group_columns
+
+            return group_columns(self.query, operators)
         return operators
 
     def _table(self) -> RegionDocuments:

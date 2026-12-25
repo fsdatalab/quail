@@ -2,17 +2,20 @@
 
 import hashlib
 import json
+import os
 import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import modal
 
 from experiments.cells.trace_extract import GPU, NATIVE, image, results
 
 app = modal.App("quail-milestone1")
-MODES = ("native", "isolated", "two_block")
+MODES = ("native", "two_block")
 MODELS = {k: v for k, v in NATIVE.items() if k.startswith("quail-decider")}
 BINARY = ["No / false", "Yes / true"]
 TASKS = {
@@ -135,8 +138,6 @@ def measure(session, sql, documents):
 
 @app.function(image=image, **GPU)
 def benchmark(source, root, device, model, mode, repeats):
-    import pyarrow as pa
-
     import quail
 
     target = Path(root, device, model, mode)
@@ -145,6 +146,22 @@ def benchmark(source, root, device, model, mode, repeats):
     print("Inputs", hashlib.sha256(data).hexdigest(), device, model, mode, flush=True)
     samples = json.loads(data)
     config = quail.EngineConfig(model=model, device=device, decider_attention=mode)
+    with TemporaryDirectory() as folder, patch.dict(os.environ):
+        os.environ["QUAIL_DECIDER_BATCHES"] = str(Path(folder) / "batches")
+        os.environ["PYTHONPATH"] = folder + ":" + os.environ.get("PYTHONPATH", "")
+        (Path(folder) / "sitecustomize.py").write_text(
+            "from experiments.decider_batches import install\ninstall()\n"
+        )
+        run_queries(config, samples, repeats, target, mode)
+    return root, model, mode, device
+
+
+def run_queries(config, samples, repeats, target, mode):
+    import pyarrow as pa
+
+    import quail
+    from experiments.decider_batches import verify
+
     with quail.Session(config) as session:
         for sample, tasks in TASKS.items():
             docs = samples[sample]["documents"]
@@ -164,11 +181,14 @@ def benchmark(source, root, device, model, mode, repeats):
                 separate = output["filter"]["answers"].keys()
                 mixed["filter_changes"] = len(mixed["answers"].keys() ^ separate)
                 print("Filter changes", mixed["filter_changes"], flush=True)
+                if i == repeats - 1:
+                    mixed["batches"] = verify(
+                        session, queries(sample, tasks)["mixed"], mode, docs
+                    )
                 (target / f"{sample}_{i}.json").write_text(
                     json.dumps(output, default=str)
                 )
                 results.commit()
-    return root, model, mode, device
 
 
 @app.local_entrypoint()

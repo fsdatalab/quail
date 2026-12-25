@@ -150,21 +150,26 @@ temperature. `AI.IF` keeps the row if Yes scores higher than No.
 `AI.SCORE` returns the probability of Yes. `AI.CLASSIFY` scores the labels
 in the supplied order.
 
-Set `decider_attention` in `quail.EngineConfig` to choose the attention
-mask on H100 SXM or B200.
+Quail evaluates each filter separately. For each surviving document,
+the planner groups independent `AI.CLASSIFY` and `AI.SCORE` questions
+that fit the model and token limits. A question that depends on another
+answer waits for it. The scheduler can pack work from different documents
+into one GPU batch.
 
-| Mode | What each pass computes |
+Set `decider_attention` in `quail.EngineConfig` on H100 SXM or B200.
+Quail keeps the selected mode regardless of filter selectivity.
+Both modes isolate sibling questions. Each question reads the document
+and itself.
+
+| Mode | How Quail processes the document |
 | --- | --- |
-| `native` (default) | One decision per pass. The document and question attend to each other in both directions. |
-| `isolated` | Independent questions after a filter can share a pass. The document reads all questions. Each question reads only the document and itself. |
-| `two_block` (experimental) | The document reads only the document. Each question reads the document and itself. Quail retains document KV and recurrent state for later decisions on surviving rows. |
+| `native` (default) | The document reads the filter. On surviving rows Quail recomputes the document with all questions in the next group. |
+| `two_block` (experimental) | The document reads only itself. Quail retains document KV and recurrent state at the boundary and starts every follow-up from that checkpoint. |
 
 The masks affect the full attention layers. Gated DeltaNet stays causal.
-Both optional modes can change answers. In `two_block`, running the filter
-alone can change borderline decisions because batch shapes and recurrent
-checkpoint writes differ. Check accuracy on representative traces before
-changing the default. No mode shares state between decision
-and Locate passes.
+Changing the mask can change answers. In `two_block`, running a filter
+alone can also change borderline decisions because batch shapes and
+checkpoint writes differ. Check accuracy on representative traces.
 
 Extraction applies the rank-64 BF16 Locate adapter and span head.
 Quail keeps the adapter separate so a decision reads the unmodified model.
@@ -181,11 +186,9 @@ or turn it into a null. Set `QUAIL_LOCATE_FP8=vllm` to use the loader's FP8 kern
 Fields in a single extraction share the document pass. Each field returns
 the highest scoring span above the Locate cutoff, up to 128 tokens.
 Each question reads the document and its question tokens.
-In `native` and `isolated` modes, the document reads all Locate questions,
-so changing one field can affect another. In `two_block` mode, the document
-reads only the document. Each Locate pass computes fresh document states.
-Use `native` for extraction. The experimental mask can push even a correct
-span below the default cutoff and produce `NULL` for an entire batch.
+In both modes Locate computes fresh document states with the adapter.
+The document reads all Locate questions, so changing one field can
+affect another. Locate never reads a decision checkpoint.
 Keep the document, prompt and questions within a single batch
 (up to 32,768 tokens). Quail rejects oversized inputs.
 

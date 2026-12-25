@@ -402,8 +402,7 @@ def test_extraction_uses_published_peaks_and_counts_the_packed_projections(gpu, 
         assert estimate == separate
         block = quail.extraction_speed_of_light(
             replace(model, decider_attention="two_block"), device, [group])
-        assert block.work.pairs == 17 * 17 + 3 * 20 + 5 * 22
-        assert block.work.kv_written == 25
+        assert block.work == estimate.work
         assert separate.component("mlp.up.adapter").precision == "bf16"
     else:
         assert estimate.work.pairs == 25 * 42 + 25 * 26 / 2
