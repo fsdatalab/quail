@@ -253,7 +253,7 @@ FROM reviews r;
 | **Alias** | `AI_SAE_FEATURES` |
 | **prompt** | A `PROMPT` over one document column. |
 | **pooling** | `'last'` returns the features of the prompt's last token, at most 100. `'max'` returns each feature's largest strength over all tokens, often thousands of features. |
-| **Model** | Start with Qwen3.5 9B Base (`qwen3.5-9b-sae-bf16`). [Qwen-Scope models](/docs/user-guide/models#qwen-scope) run only `AI.SAE_FEATURES`. |
+| **Model** | Use a [Qwen-Scope model](/docs/user-guide/models#qwen-scope) in a separate session for `AI.SAE_FEATURES`. |
 
 ### `HINT(condition, options)`
 
@@ -358,7 +358,7 @@ Result: `(2)`.
 
 ## Images
 
-A model with a vision tower, such as `qwen3.5-4b-fp8`, reads a `BINARY`
+A model with a vision tower, such as `qwen3.8-27b-fp8`, reads a `BINARY`
 column of PNG or JPEG images as a document, in place of text. The model
 reads one image token per 32 by 32 pixels. Quail resizes each image as
 Qwen's image processor does: each side becomes a multiple of 32 pixels,

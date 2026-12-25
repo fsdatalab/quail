@@ -155,8 +155,7 @@ JPEG bytes fetched for each menu in a `BINARY` column:
 | | `menu_id` | `STRING` | `31142` |
 | | `image` | `BINARY` | the JPEG shown above |
 
-Register both tables in a session with `qwen3.5-4b-bf16`, a vision model (a
-language model able to read images):
+Register both tables in a Qwen3.8 27B session to read the menu scans.
 
 ```python
 import quail
@@ -168,7 +167,7 @@ pages = pa.table({"id": [str(page["id"]) for page, _ in fetched],
                   "menu_id": [str(page["menu_id"]) for page, _ in fetched],
                   "image": pa.array([image for _, image in fetched], pa.binary())})
 
-config = quail.EngineConfig(model="qwen3.5-4b-bf16", device="h100-sxm")
+config = quail.EngineConfig(model="qwen3.8-27b-fp8", device="h100-sxm")
 session = quail.Session(config=config)
 session.register("menus", menus, id_col="id")
 session.register("pages", pages, id_col="id")
@@ -206,9 +205,9 @@ the image, from the first `AI.IF` and pays only for its own question.
 
 ## Results
 
-The query reads 1,446 pages (2.1 million input tokens) in 34 seconds on one H100
-with `qwen3.5-4b-bf16`, for \$0.04, and returns one row for each year with at
-least 20 menus:
+The query returns one row for each year with at least 20 menus. The table
+and chart show an earlier run with `qwen3.5-4b-bf16`. Quail read 1,446 pages
+(2.1 million input tokens) in 34 seconds on one H100 for \$0.04.
 
 <MenuHistoryTable />
 

@@ -2,9 +2,11 @@
 title: Models and GPUs
 ---
 
-Start with **Qwen3.5 27B** on an H100 SXM or B200. It supports text
-queries, including `AI.MAP` and AI joins, and can also read
+Start with **Qwen3.8 27B**. It supports text queries, including
+`AI.MAP` and AI joins, and can also read
 [images and PDF pages](/docs/user-guide/multimodal-data).
+
+On an H100 SXM, use the FP8 model.
 
 <Tabs items={['Python', 'Rust']} groupId="models-language" className="quail-code-tabs">
 <Tab value="python" id="configure-python">
@@ -12,7 +14,7 @@ queries, including `AI.MAP` and AI joins, and can also read
 ```python
 import quail
 
-config = quail.EngineConfig(model="qwen3.5-27b-fp8", device="h100-sxm")
+config = quail.EngineConfig(model="qwen3.8-27b-fp8", device="h100-sxm")
 ```
 
 </Tab>
@@ -21,13 +23,14 @@ config = quail.EngineConfig(model="qwen3.5-27b-fp8", device="h100-sxm")
 ```rust
 use quail::EngineConfig;
 
-let config = EngineConfig::new("qwen3.5-27b-fp8", "h100-sxm");
+let config = EngineConfig::new("qwen3.8-27b-fp8", "h100-sxm");
 ```
 
 </Tab>
 </Tabs>
 
-Set `device="b200"` for a B200. Quail downloads the model on your first query.
+On a B200, set `model="qwen3.8-27b-nvfp4"` and `device="b200"`.
+Quail downloads the model on your first query.
 
 ## Using a decision model
 
@@ -89,10 +92,9 @@ NVFP4 models require a B200.
 <details id="qwen-scope">
 <summary>Qwen-Scope models for AI.SAE_FEATURES</summary>
 
-Start with Qwen3.5 9B Base for
-[`AI.SAE_FEATURES`](/docs/user-guide/sql/ai-functions#aisae_featuresprompt-options).
-Feature IDs refer to a specific model and layer. Use a separate session
-for other AI functions.
+[`AI.SAE_FEATURES`](/docs/user-guide/sql/ai-functions#aisae_featuresprompt-options)
+requires a Qwen-Scope model. Feature IDs refer to a specific model and layer.
+Use a separate session for other AI functions.
 
 | Model | `model` value | Layer (zero-based) | Features |
 | --- | --- | ---: | ---: |
