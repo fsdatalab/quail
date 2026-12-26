@@ -128,7 +128,7 @@ def _warm_boot() -> dict:
     }
 
 
-UNSERVED_ARCHS = frozenset({"lfm3", "qwen4"})
+UNSERVED_ARCHS = frozenset({"lfm3"})
 
 
 @dataclass
@@ -204,6 +204,10 @@ class RequestBackend:
             return SupportResult.reject(
                 f"{label} does not support model {model.name!r}: it has no "
                 f"model for architecture {model.arch!r}")
+        if model.mlp_weight_precision == "fp4" and not device.fp4_flops:
+            return SupportResult.reject(
+                f"{label} does not support model {model.name!r} on "
+                f"device {device.name!r}: FP4 experts require FP4 tensor cores")
         if model.canvas_tokens == 1 and not getattr(self.engine, "reads_logprobs",
                                                      False):
             return SupportResult.reject(

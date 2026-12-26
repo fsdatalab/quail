@@ -7,19 +7,19 @@ license = "MIT"
 # The Modal image and tested vLLM build use Python 3.12
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "transformers==5.15.0",
-    "huggingface-hub==1.28.0",
+    "transformers==5.25.1",
+    "huggingface-hub==2.6.0",
     "pyarrow==25.0.1",
     "numpy==2.3.5; sys_platform != 'emscripten' and sys_platform != 'win32'",
     "numpy==2.5.2; sys_platform == 'emscripten' or sys_platform == 'win32'",
     "gigatoken==0.10.0",
     # a remote session is an ADBC client of Quail Server
     "adbc-driver-flightsql==1.13.0",
-    "datasets==5.0.1",
+    "datasets==5.2.0",
     # progress bars on a terminal and aligned log lines elsewhere
     "rich==15.0.0",
     # same version as the Modal image; vLLM has Linux wheels only
-    "vllm==0.29.0; sys_platform == 'linux'",
+    "vllm==0.36.0; sys_platform == 'linux'",
 ]
 
 [project.scripts]
@@ -85,12 +85,8 @@ use-base-python = true
 [tool.uv]
 # uv's Python builds include the C headers Triton needs at startup
 python-preference = "only-managed"
-# FlashInfer 0.7.6.post1 adds SM100 PrimTS sparse prefill and TRT-LLM FP8 MoE
-# kernels while restoring SM90 AOT MoE on H100 (upstream vLLM #71868).
-override-dependencies = [
-    "flashinfer-python==0.7.6.post1",
-    "nvidia-cutlass-dsl[cu13]==4.8.1",
-]
+# vLLM 0.36.0 pins protobuf==7.36.1 on s390x, which conflicts with quail-b
+environments = ["platform_machine != 's390x'"]
 # Require the installed Rust toolchain instead of letting maturin create
 # another CARGO_HOME and invalidate dependency reuse (see AGENTS.md).
 extra-build-variables = { quail-engine = { MATURIN_NO_INSTALL_RUST = "1" } }

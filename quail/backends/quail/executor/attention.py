@@ -382,7 +382,7 @@ def flash_attention_version(capability: tuple[int, int]) -> int:
 
 
 def deep_gemm_supported(capability: tuple[int, int]) -> bool:
-    """Whether vLLM 0.29.0 enables DeepGEMM on this CUDA capability.
+    """Whether vLLM 0.36.0 enables DeepGEMM on a CUDA capability.
 
     Matches CudaPlatform.support_deep_gemm: 9.0, 10.x, and 12.x.
     """
@@ -1318,7 +1318,7 @@ class Engine:
 
     def triton_paged(self, q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k,
                       block_table, *, softmax_scale=None, window=None,
-                      output=None):
+                      output=None, workspace=None):
         """Causal paged attention for short queries via Triton split-KV.
 
         Blackwell's head-256 FA4 kernel splits neither the KV nor the query
@@ -1326,16 +1326,18 @@ class Engine:
         splitting saturates all SMs across batch sizes without mid-query
         Triton compilations.
         """
-        workspace = getattr(self, "_triton_segments", None)
         if workspace is None:
-            workspace = self._triton_segments = {}
+            workspace = getattr(self, "_triton_segments", None)
+            if workspace is None:
+                workspace = self._triton_segments = {}
         return triton_splitkv_decode(
             q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k, block_table,
             softmax_scale=softmax_scale, window=window, output=output,
             workspace=workspace)
 
     def _paged(self, q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k, block_table, *,
-               causal, softmax_scale=None, window=None, metadata=None, output=None):
+               causal, softmax_scale=None, window=None, metadata=None, output=None,
+               workspace=None):
         """One paged attention call.
 
         FlashAttention 3, or FlashAttention 4 when the head is wider
@@ -1352,7 +1354,8 @@ class Engine:
                 dtype=getattr(q3, "dtype", None)):
             return self.triton_paged(
                 q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k, block_table,
-                softmax_scale=softmax_scale, window=window, output=output)
+                softmax_scale=softmax_scale, window=window, output=output,
+                workspace=workspace)
         wide = q3.shape[-1] > FA_MAX_HEAD_DIM
         out, _ = self._fa(
             q3, kp, vp, cu_q, None, max_q, max_seqused_k, causal=causal,
@@ -1442,7 +1445,7 @@ class Engine:
         return tables.get("sliding") or tables
 
     def attention_unified(self, q3, k3, v3, meta, *, softmax_scale=None,
-                          window=None, output=None):
+                          window=None, output=None, workspace=None):
         """Write current KV to its cache slots, then one paged attention call.
 
         The call reads retained and current KV together. It is causal
@@ -1470,6 +1473,7 @@ class Engine:
                 attention. Causal rows see `window` keys behind them;
                 canvas rows see `window` keys on either side.
             output: Optional persistent BF16 attention output, (rows, heads, dim).
+            workspace: Optional split-KV workspace dict for fixed-address graphs.
         """
         n = q3.shape[0]
         layer = meta["layer"]
@@ -1521,13 +1525,13 @@ class Engine:
                 pool["max_used"],
                 pool.get("decode_table", pool["table"][prefill_seqs:]),
                 causal=True, softmax_scale=softmax_scale, window=behind,
-                output=out[r0:])
+                output=out[r0:], workspace=workspace)
         else:
             out = self._paged(
                 q3, kp, vp, unified["cu_q"], unified["max_q"], pool["used"],
                 pool["max_used"], pool["table"], causal=unified["causal"],
                 softmax_scale=softmax_scale, window=behind, metadata=pool,
-                output=output)
+                output=output, workspace=workspace)
         if canvas is not None:
             q_c = q3.index_select(0, canvas["rows"])
             out_c = self._paged(

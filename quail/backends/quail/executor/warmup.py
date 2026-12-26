@@ -77,11 +77,13 @@ def _warm_recurrent(torch, arena, pipeline):
     gate = torch.zeros((1, value_heads), dtype=torch.bfloat16, device=device)
     params = torch.zeros(value_heads, dtype=torch.float32, device=device)
     row = torch.zeros(1, dtype=torch.int64, device=device)
-    gdn_decode_step(
-        conv_out, gate, gate, params, params, arena.gdn_state_rows[:, 0], row,
-        torch.empty((1, value_heads, value_dim), dtype=torch.bfloat16,
-                    device=device),
-        num_key_heads=heads, scale=dim ** -0.5)
+    decode_out = torch.empty(
+        (1, value_heads, value_dim), dtype=torch.bfloat16, device=device)
+    for out_rows in (None, row):
+        gdn_decode_step(
+            conv_out, gate, gate, params, params, arena.gdn_state_rows[:, 0],
+            row, decode_out, num_key_heads=heads, scale=dim ** -0.5,
+            out_rows=out_rows)
     copy_slots(arena.gdn_state_rows[:, 0], row, row)
     copy_slots(arena.conv_state[:, 0], row, row)
     phase = GdnPhase(
@@ -95,6 +97,234 @@ def _warm_recurrent(torch, arena, pipeline):
             conv_state=weight.new_zeros((1, 1, width - 1, channels)))
         _decode_conv_kernel(weight.new_zeros((1, channels)), weight, bias,
                             scratch, phase, 0)
+    if getattr(spec, "arch", None) == "qwen4":
+        from quail.backends.quail.executor.models.qwen4_kernels import (
+            ensure_gvr2_initialized,
+            gdn_decode_conv_silu,
+            gdn_decode_fused,
+            gdn_fused_gather_conv_prep,
+            gdn_scatter_gated_norm,
+            gdn_suffix1_readonly,
+            ple_conv_phase,
+            qsa_flashinfer_primts_prefill,
+            qsa_grouped_sparse_paged_attention,
+            qsa_index_q_norm_rope,
+            qsa_select_blocks,
+            qsa_sparse_paged_attention,
+            qsa_update_indexer_cache,
+        )
+
+        ensure_gvr2_initialized(device)
+        qkv = torch.zeros((2, 2 * heads * dim + value_heads * value_dim),
+                          dtype=torch.bfloat16, device=device)
+        gate2 = torch.zeros((2, value_heads), dtype=torch.bfloat16, device=device)
+        z = torch.zeros((2, value_heads * value_dim),
+                        dtype=torch.bfloat16, device=device)
+        norm_w = torch.ones(value_dim, dtype=torch.bfloat16, device=device)
+        conv_w = torch.zeros((qkv.shape[1], spec.conv_width),
+                             dtype=torch.bfloat16, device=device)
+        conv_scratch = torch.zeros((2, spec.conv_width - 1, qkv.shape[1]),
+                                   dtype=torch.bfloat16, device=device)
+        gdn_scratch = torch.zeros((2, value_heads, value_dim, dim),
+                                  dtype=arena.gdn_state.dtype, device=device)
+        out = torch.empty_like(z)
+        rows2 = torch.tensor([0, 1], dtype=torch.int64, device=device)
+        cu2 = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        slots2_i32 = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        qwen_phase = GdnPhase(
+            rows=rows2, lengths=(1, 1), cu_seqlens=cu2,
+            read_slots=rows2, write_slots=rows2, output=True,
+            contiguous_from_zero=True,
+            state_rows=rows2, write_slots_i32=slots2_i32,
+            same_unique_slots=True)
+        for has_rows in (False, True):
+            qwen_phase.contiguous_from_zero = not has_rows
+            for output_flag in (True, False):
+                qwen_phase.output = output_flag
+                gdn_decode_fused(
+                    qkv, gate2, gate2, qwen_phase, conv_w, conv_scratch, params,
+                    params, gdn_scratch, z, norm_w, out,
+                    num_k_heads=heads, num_v_heads=value_heads,
+                    head_k_dim=dim, head_v_dim=value_dim, eps=1e-6)
+            qwen_phase.output = True
+            gdn_suffix1_readonly(
+                qkv, gate2, gate2, qwen_phase, conv_w, conv_scratch, params,
+                params, gdn_scratch, z, norm_w, out,
+                num_k_heads=heads, num_v_heads=value_heads,
+                head_k_dim=dim, head_v_dim=value_dim, eps=1e-6)
+            gdn_decode_conv_silu(qkv, qwen_phase, conv_w, conv_scratch)
+            for has_read, write_state in (
+                    (False, False), (False, True), (True, False), (True, True)):
+                prep_phase = GdnPhase(
+                    rows=rows2, lengths=(1, 1), cu_seqlens=cu2,
+                    read_slots=rows2 if has_read else None,
+                    write_slots=rows2 if write_state else None,
+                    output=True, contiguous_from_zero=not has_rows,
+                    same_unique_slots=has_read and write_state)
+                gdn_fused_gather_conv_prep(
+                    qkv, gate2, gate2, prep_phase, conv_w, params, params,
+                    num_k_heads=heads, num_v_heads=value_heads,
+                    head_k_dim=dim, head_v_dim=value_dim,
+                    conv_state_pool=conv_scratch)
+        for scatter_rows in (2, 528):
+            core_w = torch.zeros(
+                (scatter_rows, value_heads, value_dim),
+                dtype=torch.bfloat16, device=device)
+            z_w = torch.zeros(
+                (scatter_rows, value_heads * value_dim),
+                dtype=torch.bfloat16, device=device)
+            out_w = torch.empty_like(z_w)
+            rows_w = torch.arange(scatter_rows, dtype=torch.int64, device=device)
+            for row_map in (None, rows_w):
+                gdn_scatter_gated_norm(
+                    core_w, row_map, z_w, norm_w, 1e-6, out_w)
+        ple_layers = getattr(pipeline, "ple_layers", None)
+        if ple_layers:
+            ple = next(iter(ple_layers.values()))
+            ple_c = ple.hc_hidden_size
+            ple_in = torch.zeros((2, ple_c), dtype=torch.bfloat16, device=device)
+            ple_g = torch.zeros_like(ple_in)
+            ple_st = torch.zeros((2, ple_c, ple.conv_state_len),
+                                 dtype=torch.bfloat16, device=device)
+            ple_w = ple.conv1d.weight.squeeze(1).contiguous()
+            for has_rows in (False, True):
+                for has_read in (False, True):
+                    p_ple = GdnPhase(
+                        rows=rows2, lengths=(1, 1), cu_seqlens=cu2,
+                        read_slots=rows2 if has_read else None,
+                        write_slots=rows2, output=True,
+                        contiguous_from_zero=not has_rows,
+                        same_unique_slots=has_read)
+                    ple_conv_phase(
+                        ple_in, ple_g, ple_in, ple_st, ple_w, p_ple,
+                        dilation=ple.short_conv_dilation)
+        attn = getattr(getattr(pipeline, "attention_layer", None), "self_attn", None)
+        if attn is not None:
+            ensure_qsa = getattr(pipeline, "_ensure_qsa_cache", None)
+            if ensure_qsa is not None:
+                ensure_qsa(device)
+            indexer = attn.indexer
+            pages = max(
+                2, (indexer.token_topk + arena.page_tokens) // arena.page_tokens)
+            max_seq = pages * arena.page_tokens
+            kp = torch.zeros(
+                (pages, arena.page_tokens, attn.num_kv_heads, attn.head_dim),
+                dtype=torch.bfloat16, device=device)
+            index_heads = getattr(indexer, "index_n_heads", None)
+            if index_heads is None:
+                index_heads = indexer.index_num_heads
+            raw_cache = torch.zeros(
+                (pages * arena.page_tokens, indexer.index_head_dim),
+                dtype=torch.bfloat16, device=device)
+            page_blocks = arena.page_tokens // indexer.compress_ratio
+            comp_dtype = (
+                pipeline.qsa_compressed_k[0].dtype
+                if getattr(pipeline, "qsa_compressed_k", None)
+                else torch.bfloat16)
+            comp_cache = torch.zeros(
+                (pages, page_blocks, indexer.index_head_dim),
+                dtype=comp_dtype, device=device)
+            q_s = torch.zeros((1, attn.num_heads, attn.head_dim),
+                              dtype=torch.bfloat16, device=device)
+            g_s = torch.zeros_like(q_s)
+            block_indices = torch.zeros((1, indexer.block_topk),
+                                        dtype=torch.int32, device=device)
+            positions = torch.tensor([max_seq - 1],
+                                     dtype=torch.int64, device=device)
+            table = torch.arange(pages, dtype=torch.int32,
+                                 device=device).view(1, pages)
+            token_to_req = torch.zeros(1, dtype=torch.int32, device=device)
+            q_index_raw = torch.zeros(
+                (1, index_heads, indexer.index_head_dim),
+                dtype=torch.bfloat16, device=device)
+            k_index_raw = torch.zeros(
+                (1, indexer.index_head_dim),
+                dtype=torch.bfloat16, device=device)
+            qsa_update_indexer_cache(
+                k_index_raw, positions, raw_cache,
+                comp_cache.view(-1, indexer.index_head_dim),
+                row, row, row, row,
+                indexer.k_layernorm.weight, attn.rotary_emb,
+                indexer.k_layernorm.variance_epsilon,
+                compress_ratio=indexer.compress_ratio)
+            q_index = qsa_index_q_norm_rope(
+                q_index_raw, positions, indexer.q_layernorm.weight,
+                attn.rotary_emb, indexer.q_layernorm.variance_epsilon,
+                out_dtype=comp_dtype)
+            visible = torch.tensor(
+                [max_seq // indexer.compress_ratio],
+                dtype=torch.int32, device=device)
+            qsa_select_blocks(
+                q_index, comp_cache, table,
+                torch.tensor([0, 1], dtype=torch.int32, device=device),
+                visible, max_query_len=1, max_seq_len=max_seq,
+                block_topk=indexer.block_topk,
+                compress_ratio=indexer.compress_ratio)
+            qsa_sparse_paged_attention(
+                q_s, kp, kp, block_indices, positions, table, token_to_req,
+                gate=g_s, compress_ratio=indexer.compress_ratio,
+                softmax_scale=attn.scaling)
+            nosplit_rows = ((512 // attn.num_kv_heads + 16) // 16) * 16
+            for warm_rows in sorted({16, nosplit_rows, max(nosplit_rows, 528)}):
+                q_w = torch.zeros((warm_rows, attn.num_heads, attn.head_dim),
+                                  dtype=torch.bfloat16, device=device)
+                indices_w = torch.zeros((warm_rows, indexer.block_topk),
+                                        dtype=torch.int32, device=device)
+                positions_w = torch.full((warm_rows,), max_seq - 1,
+                                         dtype=torch.int64, device=device)
+                t2r_w = torch.zeros(warm_rows, dtype=torch.int32, device=device)
+                qsa_sparse_paged_attention(
+                    q_w, kp, kp, indices_w, positions_w, table, t2r_w,
+                    gate=q_w, compress_ratio=indexer.compress_ratio,
+                    softmax_scale=attn.scaling)
+            if torch.cuda.get_device_capability(device)[0] == 10:
+                from flashinfer.attention.prims_ts import (
+                    make_q_token_kv_block_sparse_qo_indptr,
+                )
+
+                seq_lens_g = torch.tensor([max_seq], dtype=torch.int32,
+                                          device=device)
+                for group_size in (8, 16):
+                    q_g = torch.zeros(
+                        (group_size, attn.num_heads, attn.head_dim),
+                        dtype=torch.bfloat16, device=device)
+                    g_g = torch.zeros(
+                        (group_size, attn.num_heads * attn.head_dim),
+                        dtype=torch.bfloat16, device=device)
+                    group_indices = torch.zeros(
+                        (group_size, indexer.block_topk),
+                        dtype=torch.int32, device=device)
+                    group_positions = torch.arange(
+                        max_seq - group_size, max_seq,
+                        dtype=torch.int64, device=device)
+                    cu_g_cpu = torch.tensor([0, group_size], dtype=torch.int32)
+                    qo_indptr = make_q_token_kv_block_sparse_qo_indptr(
+                        cu_g_cpu, group_size, group_size=group_size).to(device)
+                    t2r_g = torch.zeros(
+                        group_size, dtype=torch.int32, device=device)
+                    qsa_flashinfer_primts_prefill(
+                        q_g, kp, kp, group_indices, group_positions, table,
+                        t2r_g, qo_indptr, seq_lens_g,
+                        max_seq_len=max_seq,
+                        compress_ratio=indexer.compress_ratio,
+                        softmax_scale=attn.scaling, gate=g_g,
+                        workspace_cache=pipeline._qsa_primts_workspace,
+                        group_size=group_size)
+            else:
+                q_g = torch.zeros((8, attn.num_heads, attn.head_dim),
+                                  dtype=torch.bfloat16, device=device)
+                g_g = torch.zeros_like(q_g)
+                group_indices = torch.zeros((8, indexer.block_topk),
+                                            dtype=torch.int32, device=device)
+                group_positions = torch.arange(max_seq - 8, max_seq,
+                                               dtype=torch.int64, device=device)
+                cu_g_cpu = torch.tensor([0, 8], dtype=torch.int32)
+                qsa_grouped_sparse_paged_attention(
+                    q_g, kp, kp, group_indices, group_positions, table,
+                    cu_g_cpu, gate=g_g, compress_ratio=indexer.compress_ratio,
+                    max_seq_len=max_seq, softmax_scale=attn.scaling,
+                    workspace_cache=pipeline._qsa_select_workspace,
+                    group_size=8)
 
 
 def _warm_short_attention(torch, arena, pipeline):
@@ -112,20 +342,29 @@ def _warm_short_attention(torch, arena, pipeline):
                 engine.fa_version, attn.head_dim, arena.page_tokens,
                 attn.num_heads, attn.num_kv_heads, causal=True, max_q=1)):
         return
-    device = arena.conv_state.device if arena.conv_state is not None else "cuda"
+    device = (arena.k[0].device if getattr(arena, "k", None)
+              else (arena.conv_state.device
+                    if getattr(arena, "conv_state", None) is not None
+                    else "cuda"))
     pages = torch.zeros((2, arena.page_tokens, attn.num_kv_heads, attn.head_dim),
                         dtype=torch.bfloat16, device=device)
     q = torch.zeros((1, attn.num_heads, attn.head_dim),
                     dtype=torch.bfloat16, device=device)
     cu = torch.tensor([0, 1], dtype=torch.int32, device=device)
-    for num_pages in (1, 2):
-        used_tokens = num_pages * arena.page_tokens
-        table = torch.arange(num_pages, dtype=torch.int32, device=device).view(
-            1, num_pages)
-        engine.triton_paged(
-            q, pages, pages, cu, 1,
-            torch.tensor([used_tokens], dtype=torch.int32, device=device),
-            used_tokens, table)
+    windows = (
+        (None, (arena.window - 1, 0))
+        if getattr(arena, "has_sliding", False)
+        else (None,)
+    )
+    for window in windows:
+        for num_pages in (1, 2):
+            used_tokens = num_pages * arena.page_tokens
+            table = torch.arange(num_pages, dtype=torch.int32, device=device).view(
+                1, num_pages)
+            engine.triton_paged(
+                q, pages, pages, cu, 1,
+                torch.tensor([used_tokens], dtype=torch.int32, device=device),
+                used_tokens, table, window=window)
 
 
 def _warm_unpaged_decider(torch, arena, pipeline, budget):

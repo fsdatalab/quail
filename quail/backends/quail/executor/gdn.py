@@ -65,6 +65,7 @@ class GdnPhase:
     unique_writes: bool = False
     same_unique_slots: bool = False
     moves_in_place: bool = False
+    disjoint_rw: bool = False
     starts: object = None
 
 
@@ -298,7 +299,8 @@ def plan_phases(arena, groups, stage):
                 f"gdn_{name}_write32", writes_arr.astype(np.int32), torch.int32)),
             unique_writes=unique_writes,
             same_unique_slots=same_unique,
-            moves_in_place=moved is not None)
+            moves_in_place=moved is not None,
+            disjoint_rw=(moved is not None and not (reads_arr == writes_arr).any()))
         if moved is not None and moved.any():
             phase.copy_reads = stage(f"gdn_{name}_copy_read", reads_arr[moved],
                                      torch.int64)
@@ -376,7 +378,8 @@ def gdn_prefill_backend():
     if requested not in ("flashinfer", "auto"):
         raise ValueError(f"QUAIL_GDN_PREFILL={requested!r} is not "
                          "triton, flashinfer, or auto")
-    capability = torch.cuda.get_device_capability()
+    capability = _device_capability(
+        torch.device("cuda", torch.cuda.current_device()))
     cuda_major = int((torch.version.cuda or "0").split(".")[0])
     if capability == (9, 0) or (capability[0] == 10 and cuda_major >= 13):
         return "flashinfer"
@@ -387,17 +390,47 @@ def gdn_prefill_backend():
     return "triton"
 
 
+_DEVICE_CAP: dict[tuple[int, int], tuple[int, int]] = {}
+
+
+def _device_capability(obj) -> tuple[int, int]:
+    """Return cached CUDA (major, minor) capability for a tensor or device."""
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        if not obj.is_cuda:
+            return (0, 0)
+        device = obj.device
+    else:
+        device = obj
+        if device.type != "cuda":
+            return (0, 0)
+    getter = torch.cuda.get_device_capability
+    index = (
+        device.index
+        if device.index is not None
+        else (torch.cuda.current_device() if device.type == "cuda" else -1)
+    )
+    key = (id(getter), index)
+    cap = _DEVICE_CAP.get(key)
+    if cap is None:
+        cap = getter(index) if device.type == "cuda" else getter()
+        _DEVICE_CAP[key] = cap
+    return cap
+
+
 def _flashinfer_delta_rule(q, k, v, g, beta, state, cu_seqlens,
                            output_final_state, *, g_is_exp=False,
                            output=None, output_state=None, state_indices=None,
-                           cu_seqlens_cpu=None):
+                           output_state_indices=None, cu_seqlens_cpu=None):
     """The same rule through FlashInfer's prefill kernel."""
     import torch
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
     decay = g.float().contiguous() if g_is_exp else torch.exp(g.float()).contiguous()
     initial = None if state is None else (
-        state if state.dtype == torch.float32 else state.float())
+        state if state.dtype in (torch.float32, torch.bfloat16)
+        else state.float())
     kwargs = {}
     if output is not None:
         kwargs["output"] = output
@@ -405,9 +438,11 @@ def _flashinfer_delta_rule(q, k, v, g, beta, state, cu_seqlens,
         kwargs["output_state"] = output_state
     if state_indices is not None:
         kwargs["state_indices"] = state_indices
+    if output_state_indices is not None:
+        kwargs["output_state_indices"] = output_state_indices
     if cu_seqlens_cpu is not None:
         kwargs["cu_seqlens_cpu"] = cu_seqlens_cpu
-    major = torch.cuda.get_device_capability(q.device)[0] if q.is_cuda else 0
+    major = _device_capability(q)[0]
     if major == 10:
         bounds = cu_seqlens if cu_seqlens.dtype == torch.int32 else cu_seqlens.int()
     else:
@@ -441,12 +476,15 @@ def gated_delta_kernel(q, k, v, g, beta, state, cu_seqlens, scale, *,
         return _flashinfer_delta_rule(
             q, k, v, g, beta, state, cu_seqlens, output_final_state,
             g_is_exp=g_is_exp)
+    import torch
     from vllm.third_party.flash_linear_attention.ops import (
         chunk_gated_delta_rule,
     )
 
     if g_is_exp:
         g = g.log()
+    if state is not None and state.dtype != torch.float32:
+        state = state.float()
     out, final = chunk_gated_delta_rule(
         q=q[None], k=k[None], v=v[None], g=g[None], beta=beta[None],
         initial_state=state, output_final_state=output_final_state,
@@ -570,17 +608,27 @@ def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
     count = len(phase.lengths)
     has_reads = phase.read_slots is not None
     has_writes = phase.write_slots is not None
-    is_sm100 = q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 10
-    direct_write = (is_sm100 and not has_reads
-                    and (not has_writes or phase.unique_writes))
-    direct_read = (is_sm100 and has_reads and not has_writes
+    cap = _device_capability(q)
+    is_sm90 = cap == (9, 0)
+    is_sm100 = cap[0] == 10
+    direct_write = ((is_sm100 or is_sm90) and not has_reads
+                    and (not has_writes or (phase.unique_writes
+                                            and phase.write_slots_i32 is not None)))
+    direct_read = ((is_sm100 or is_sm90) and has_reads and not has_writes
                    and phase.read_slots_i32 is not None)
-    direct = direct_write or direct_read
+    direct_rw = ((is_sm100 or is_sm90) and has_reads and has_writes
+                 and (phase.same_unique_slots or phase.moves_in_place)
+                 and phase.read_slots_i32 is not None
+                 and phase.write_slots_i32 is not None)
+    direct = direct_write or direct_read or direct_rw
+    pool = (arena.gdn_state[:, layer_slot]
+            if arena.gdn_state is not None
+            and (has_reads or has_writes or is_sm90) else None)
+    allocates_scratch = not direct or (is_sm90 and not has_writes and pool is None)
     per_launch = max(
         1,
-        GRID_LIMIT // spec.gdn_value_heads if direct
-        else min(GRID_LIMIT // spec.gdn_value_heads, SEQUENCES_PER_LAUNCH))
-    pool = arena.gdn_state[:, layer_slot] if (has_reads or has_writes) else None
+        min(GRID_LIMIT // spec.gdn_value_heads, SEQUENCES_PER_LAUNCH)
+        if allocates_scratch else GRID_LIMIT // spec.gdn_value_heads)
     target = (output if output is not None else torch.empty(
         (q.shape[0], spec.gdn_value_heads, spec.gdn_value_dim),
         dtype=q.dtype, device=q.device))
@@ -597,26 +645,69 @@ def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
         if direct_write:
             indices = (phase.write_slots_i32[first:last]
                        if has_writes else None)
-            _flashinfer_delta_rule(
-                q[low:high], k[low:high], v[low:high], g[low:high],
-                beta[low:high], None, bounds, has_writes, g_is_exp=True,
-                output=target[low:high],
-                output_state=pool if has_writes else None,
-                state_indices=indices, cu_seqlens_cpu=cu_cpu)
+            if has_writes:
+                neg = torch.full((last - first,), -1, dtype=torch.int32,
+                                 device=q.device)
+                _flashinfer_delta_rule(
+                    q[low:high], k[low:high], v[low:high], g[low:high],
+                    beta[low:high], pool, bounds, True, g_is_exp=True,
+                    output=target[low:high], output_state=pool,
+                    state_indices=neg, output_state_indices=indices,
+                    cu_seqlens_cpu=cu_cpu)
+            elif is_sm90 and pool is not None:
+                neg = torch.full((last - first,), -1, dtype=torch.int32,
+                                 device=q.device)
+                _flashinfer_delta_rule(
+                    q[low:high], k[low:high], v[low:high], g[low:high],
+                    beta[low:high], pool, bounds, True, g_is_exp=True,
+                    output=target[low:high], output_state=pool,
+                    state_indices=neg, output_state_indices=neg,
+                    cu_seqlens_cpu=cu_cpu)
+            else:
+                _flashinfer_delta_rule(
+                    q[low:high], k[low:high], v[low:high], g[low:high],
+                    beta[low:high], None, bounds, False, g_is_exp=True,
+                    output=target[low:high], cu_seqlens_cpu=cu_cpu)
         elif direct_read:
+            if is_sm90:
+                neg = torch.full((last - first,), -1, dtype=torch.int32,
+                                 device=q.device)
+                _flashinfer_delta_rule(
+                    q[low:high], k[low:high], v[low:high], g[low:high],
+                    beta[low:high], pool, bounds, True, g_is_exp=True,
+                    output=target[low:high], output_state=pool,
+                    state_indices=phase.read_slots_i32[first:last],
+                    output_state_indices=neg, cu_seqlens_cpu=cu_cpu)
+            else:
+                _flashinfer_delta_rule(
+                    q[low:high], k[low:high], v[low:high], g[low:high],
+                    beta[low:high], pool, bounds, False, g_is_exp=True,
+                    output=target[low:high],
+                    state_indices=phase.read_slots_i32[first:last],
+                    cu_seqlens_cpu=cu_cpu)
+        elif direct_rw:
             _flashinfer_delta_rule(
                 q[low:high], k[low:high], v[low:high], g[low:high],
-                beta[low:high], pool, bounds, False, g_is_exp=True,
-                output=target[low:high],
+                beta[low:high], pool, bounds, True, g_is_exp=True,
+                output=target[low:high], output_state=pool,
                 state_indices=phase.read_slots_i32[first:last],
+                output_state_indices=phase.write_slots_i32[first:last],
                 cu_seqlens_cpu=cu_cpu)
         else:
-            initial = pool[phase.read_slots[first:last]] if has_reads else None
+            initial = (pool[phase.read_slots[first:last]].float()
+                       if has_reads else None)
+            out_state = (torch.empty(
+                (last - first, spec.gdn_value_heads, spec.gdn_value_dim,
+                 spec.gdn_key_dim),
+                dtype=torch.float32, device=q.device) if has_writes else None)
             _, final = _flashinfer_delta_rule(
                 q[low:high], k[low:high], v[low:high], g[low:high],
                 beta[low:high], initial, bounds, has_writes, g_is_exp=True,
-                output=target[low:high], cu_seqlens_cpu=cu_cpu)
+                output=target[low:high], output_state=out_state,
+                cu_seqlens_cpu=cu_cpu)
             if has_writes:
+                if final.dtype != pool.dtype:
+                    final = final.to(pool.dtype)
                 copy_slots(final, torch.arange(last - first, device=q.device),
                            phase.write_slots[first:last], dst_pool=pool)
         low = high
@@ -720,6 +811,12 @@ def _gdn_kernels() -> dict:
         out_row = tl.load(out_rows_ptr + seq).to(tl.int64) if HAS_OUT_ROWS else seq
         offs_k = tl.arange(0, K)
         offs_v = v_block * BV + tl.arange(0, BV)
+        if state_row <= 0:
+            if PDL:
+                tl.extra.cuda.gdc_launch_dependents()
+            tl.store(out_ptr + out_row * stride_out + hv * V + offs_v,
+                     tl.zeros([BV], dtype=out_ptr.dtype.element_ty))
+            return
         p_state = (state_ptr + state_row * stride_state + hv * V * K
                    + offs_v[:, None] * K + offs_k[None, :])
         if PDL:
@@ -735,13 +832,13 @@ def _gdn_kernels() -> dict:
                             tl.log(1.0 + tl.exp(x)))
         g = -tl.exp(a_log) * tl.where(x <= 20.0, softplus, x)
         beta = tl.sigmoid(tl.load(b_ptr + seq * stride_b + hv).to(tl.float32))
-        state = tl.load(p_state) * tl.exp(g)
+        state = tl.load(p_state).to(tl.float32) * tl.exp(g)
         v = (v - tl.sum(state * k[None, :], 1)) * beta
         state += v[:, None] * k[None, :]
         o = tl.sum(state * q[None, :], 1)
         if PDL:
             tl.extra.cuda.gdc_launch_dependents()
-        tl.store(p_state, state)
+        tl.store(p_state, state.to(state_ptr.dtype.element_ty))
         tl.store(out_ptr + out_row * stride_out + hv * V + offs_v,
                  o.to(out_ptr.dtype.element_ty))
 
@@ -1032,10 +1129,15 @@ def gdn_core(geometry, tensors, phases, arena, layer_slot, *, output=None):
                     (last - first, spec.gdn_value_heads,
                      spec.gdn_value_dim, spec.gdn_key_dim),
                     dtype=torch.float32, device=qkv.device)
-            return arena.gdn_state[phase.read_slots[first:last], layer_slot]
+            state = arena.gdn_state[phase.read_slots[first:last], layer_slot]
+            if not use_flashinfer and state.dtype != torch.float32:
+                return state.float()
+            return state
 
         def store(first, last, state, phase=phase):
-            arena.gdn_state[phase.write_slots[first:last], layer_slot] = state
+            pool = arena.gdn_state
+            arena.gdn_state[phase.write_slots[first:last], layer_slot] = (
+                state if state.dtype == pool.dtype else state.to(pool.dtype))
 
         core = _kernel_in_batches(
             spec, q, k, v, g, b, load,

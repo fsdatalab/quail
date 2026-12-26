@@ -1,7 +1,21 @@
 """Local files for one model revision."""
 
+import os
 from functools import lru_cache
 from pathlib import Path
+
+
+def scope_cute_dsl_cache(device: str) -> str | None:
+    """Scope FLASH_ATTENTION_CUTE_DSL_CACHE_DIR idempotently per device."""
+    cute_cache = os.environ.get("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR")
+    if not cute_cache or not device:
+        return cute_cache
+    trimmed = cute_cache.rstrip("/")
+    suffix = f"/{device}"
+    if not trimmed.endswith(suffix):
+        trimmed = f"{trimmed}{suffix}"
+        os.environ["FLASH_ATTENTION_CUTE_DSL_CACHE_DIR"] = trimmed
+    return trimmed
 
 
 @lru_cache(maxsize=16)

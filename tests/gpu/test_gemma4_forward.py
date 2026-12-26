@@ -160,7 +160,17 @@ def quail(prompts, stock_rows, request):
     for ids in prompts:
         rows.append(hidden[offset:offset + len(ids)])
         offset += len(ids)
-    return rows, model, pipeline
+    weights = model.quail_answer_weights.float().cpu()
+    columns = list(model.quail_answer_token_ids)
+    norm_weight = pipeline.final_norm.weight.float().cpu()
+    norm_eps = pipeline.final_norm.variance_epsilon
+    resources.close()
+    model.quail_vllm_config.compilation_config.static_forward_context.clear()
+    del pipeline, arena, model, chunk
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
+    return rows, columns, weights, norm_weight, norm_eps
 
 
 def test_last_rows_and_answers_agree_with_stock_vllm(stock_rows, quail):
@@ -168,19 +178,15 @@ def test_last_rows_and_answers_agree_with_stock_vllm(stock_rows, quail):
     from quail.specs import MODELS
     from quail.specs.files import resolve_model_path
 
-    rows, model, pipeline = quail
+    rows, columns, weights, weight, eps = quail
     spec = MODELS[MODEL]
     true_ids, false_ids, _ = model_answers(
         spec, Tokenizer(resolve_model_path(spec.hf_name, spec.revision)))
     true_ids, false_ids = sorted(true_ids), sorted(false_ids)
-    columns = list(model.quail_answer_token_ids)
-    weights = model.quail_answer_weights.float().cpu()
-    norm = pipeline.final_norm
-    weight = norm.weight.float().cpu()
 
     def margin(hidden):
         last = hidden[-1]
-        normed = last * torch.rsqrt(last.pow(2).mean() + norm.variance_epsilon)
+        normed = last * torch.rsqrt(last.pow(2).mean() + eps)
         logits = (normed * weight) @ weights.T
         true = max(logits[columns.index(i)] for i in true_ids if i in columns)
         false = max(logits[columns.index(i)] for i in false_ids if i in columns)
