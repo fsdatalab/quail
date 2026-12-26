@@ -12,7 +12,7 @@ Each phase runs every sequence of one kind in one pass over its rows,
 in the order plan_phases documents: a phase reads the slots the ones
 before it wrote.
 
-The convolution and recurrence run vLLM's kernels.
+Fresh batches can combine convolution, normalization and gate preparation.
 """
 
 from dataclasses import dataclass
@@ -66,6 +66,7 @@ class GdnPhase:
     same_unique_slots: bool = False
     moves_in_place: bool = False
     disjoint_rw: bool = False
+    starts: object = None
 
 
 def plan_phases(arena, groups, stage):
@@ -214,25 +215,35 @@ def plan_phases(arena, groups, stage):
                 raise ValueError(
                     f"group {key!r}: follows a group of its key whose "
                     f"suffix runs before its checkpoint extends")
-        pure = bool(kept) and len(begins) == 1 and kept == ends[0] - begins[0]
         if kept:
-            target = accounting.ext_slots[key]
-            if pure and target == source and source in suffix_slots:
-                raise ValueError(
-                    f"group {key!r}: advances a checkpoint in place that "
-                    f"a question of this chunk reads at {group['f']} tokens")
-            extensions[key] = group["f"] + kept
-            head = np.arange(begins[0], begins[0] + kept, dtype=np.int64)
-            if pure:
+            has_ext = key in accounting.ext_slots
+            target = accounting.ext_slots[key] if has_ext else accounting.slots[key]
+            if len(begins) == 1:
+                if target == source and source in suffix_slots:
+                    raise ValueError(
+                        f"group {key!r}: advances a checkpoint in place that "
+                        f"a question of this chunk reads at {group['f']} tokens")
+                if has_ext:
+                    extensions[key] = group["f"] + kept
+                else:
+                    checkpoints[key] = group["f"] + kept
+                head = np.arange(begins[0], begins[0] + kept, dtype=np.int64)
                 segment(head, source, target)
+                if ends[0] > begins[0] + kept:
+                    tail = np.arange(begins[0] + kept, ends[0], dtype=np.int64)
+                    add("suffix", tail, target)
+                    suffix_slots.add(target)
+                continue
+            if has_ext:
+                extensions[key] = group["f"] + kept
             else:
-                rows_list, lengths, slots = lists["extension"]
-                rows_list.append(head)
-                lengths.append(len(head))
-                slots.append((source, target))
-                extended_after.add(key)
-        if pure:
-            continue
+                checkpoints[key] = group["f"] + kept
+            head = np.arange(begins[0], begins[0] + kept, dtype=np.int64)
+            rows_list, lengths, slots = lists["extension"]
+            rows_list.append(head)
+            lengths.append(len(head))
+            slots.append((source, target))
+            extended_after.add(key)
         for begin, end in zip(begins, ends):
             if end <= begin:
                 raise ValueError(f"group {key!r}: a suffix holds no tokens")
@@ -315,7 +326,10 @@ def plan_phases(arena, groups, stage):
         segments = [np.arange(g["row0"], int(g["suffix_spans"][1][0]),
                               dtype=np.int64) for g in groups]
         lengths = [len(part) for part in segments]
-        return (build("level0", segments, lengths, None, None),)
+        phase = build("level0", segments, lengths, None, None)
+        phase.starts = stage("gdn_starts", np.repeat(
+            np.cumsum(lengths) - lengths, lengths), torch.int32)
+        return (phase,)
 
     phases = []
     for level in sorted(levels):
@@ -1009,6 +1023,21 @@ def gdn_core(geometry, tensors, phases, arena, layer_slot, *, output=None):
            if not single_identity else None)
     scale = spec.gdn_key_dim ** -0.5
     use_flashinfer = qkv.is_cuda and gdn_prefill_backend() == "flashinfer"
+    if (single_identity and use_flashinfer and active_phases[0].starts is not None
+            and spec.gdn_key_dim == spec.gdn_value_dim == 128
+            and qkv.shape[1] == (2 * spec.gdn_key_heads + spec.gdn_value_heads) * 128
+            and qkv.dtype == torch.bfloat16 and tensors["conv_bias"] is None
+            and qkv.stride(1) == 1 and tensors["a"].stride(1) == 1
+            and tensors["b"].stride(1) == 1
+            and tensors["conv_weight"].shape == (qkv.shape[1], 4)
+            and tensors["conv_weight"].is_contiguous()):
+        from quail.backends.quail.executor.gdn_prepare import prepare
+
+        phase = active_phases[0]
+        prepared = prepare(qkv, tensors["conv_weight"], tensors["a"], tensors["b"],
+                           tensors["A_log"], tensors["dt_bias"], phase.starts,
+                           spec.gdn_key_heads, spec.gdn_value_heads, 32)
+        return _pool_delta_rule(spec, *prepared, arena, phase, layer_slot, output=out)
     for phase in active_phases:
         span = phase.contiguous_span
         if single_identity:

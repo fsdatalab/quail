@@ -316,6 +316,38 @@ struct Reached {
     seconds: f64,
 }
 
+fn decider_phase(kind: &str) -> Option<u8> {
+    match kind {
+        ASK => Some(0),
+        "classify" | "score" => Some(1),
+        "extract" => Some(2),
+        _ => None,
+    }
+}
+
+fn decider_phase_reads(
+    steps: &[TableStep],
+    units: &[Vec<usize>],
+    reads: &[BTreeSet<usize>],
+) -> Vec<BTreeSet<usize>> {
+    let mut phased = reads.to_vec();
+    for (later, unit) in units.iter().enumerate() {
+        let Some(rank) = decider_phase(steps[unit[0]].kind) else {
+            continue;
+        };
+        for (earlier, prev) in units.iter().enumerate() {
+            if decider_phase(steps[prev[0]].kind).is_some_and(|prev_rank| prev_rank < rank) {
+                phased[later].insert(earlier);
+            }
+        }
+    }
+    if written_order_of(units.len(), &phased).len() == units.len() {
+        phased
+    } else {
+        reads.to_vec()
+    }
+}
+
 pub fn order_steps(
     steps: &[TableStep],
     rule: &str,
@@ -323,8 +355,14 @@ pub fn order_steps(
     chunk: i64,
     context: &PlanningContext,
 ) -> Result<Vec<usize>, CompileError> {
-    let units = units(steps);
-    let reads = unit_reads(steps, &units);
+    let mut units = units(steps);
+    if context.model.is_decider() {
+        units.sort_by_key(|unit| decider_phase(steps[unit[0]].kind).unwrap_or(1));
+    }
+    let mut reads = unit_reads(steps, &units);
+    if context.model.is_decider() {
+        reads = decider_phase_reads(steps, &units, &reads);
+    }
     if rule == "as_written" || steps.len() < 2 {
         return Ok(written_order(&units, &reads));
     }

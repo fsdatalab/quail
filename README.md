@@ -17,7 +17,7 @@ for filtering, joining, classifying, and extracting information from text.
 You can use AI functions on any text column, from customer reviews to
 entire documents and agent traces.
 
-## AI functions in SQL
+## Example Query with AI functions in SQL
 
 What do coding agents edit first after a test fails? The following query
 counts traces by the type of file the agent edits next.

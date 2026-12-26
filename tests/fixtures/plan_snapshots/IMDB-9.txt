@@ -31,18 +31,18 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                             est. rows   est. pass   est. time
-  AiJoin: anchor=a1                                                                                   58.5 ms
+  AiJoin: anchor=a1                                                                                   48.4 ms
     KV: anchor=not resident, retain after join=no
     join 1 full (a1, r1)  PROMPT('Does the review in DOCUMENT {0} …')           141.8       29.5%
     Barrier: next_anchor=a1
-      AiJoin: anchor=r2 [3]                                                                           60.6 ms
+      AiJoin: anchor=r2 [3]                                                                           50.2 ms
         KV: anchor=not resident, retain after join=yes
         join 3 full (r2, a2)  PROMPT('Does the review in DOCUMENT {0} …')         144       16.1%
         Scan reviews as r2                                                         12
           tokens=134, mean_document_tokens=11.2
         Scan aspects as a2 [2]                                                     12
           tokens=135, mean_document_tokens=11.2
-      AiJoin: anchor=r2                                                                               47.9 ms
+      AiJoin: anchor=r2                                                                               39.7 ms
         KV: anchor=from an earlier join, retain after join=no
         join 2 full (r2, a1)  PROMPT('Does the review in DOCUMENT {0} …')       126.4       29.5%
         Reuse [3]

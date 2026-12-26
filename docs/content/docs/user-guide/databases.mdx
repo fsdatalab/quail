@@ -18,7 +18,10 @@ under `name`. Queries read live rows on demand without copying data.
 import quail
 
 shop = quail.ADBC(driver="postgresql", uri="postgresql://localhost:5432/shop")
-config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
+config = quail.EngineConfig(
+    model="qwen3.8-27b-fp8",
+    device="h100-sxm",
+)
 
 with quail.Session(config=config) as session:
     session.attach("shop", shop)

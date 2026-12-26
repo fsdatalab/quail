@@ -543,6 +543,30 @@ class DecisionHead:
         return bilinear / math.sqrt(self.head_dim) + mlp
 
 
+class DeciderReadout:
+    """Read answer codes from the marker row using the checkpoint temperature."""
+
+    def __init__(self, F, path):
+        import json
+
+        from safetensors.torch import load_file
+
+        path = Path(path)
+        config = json.loads((path / "decision_config.json").read_text())
+        rows = load_file(str(path / "readout.safetensors"), device="cuda")
+        self.weight = rows["weight"].bfloat16()
+        self.temperature = config["temperature"]
+        self.F = F
+
+    def logits(self, last, count):
+        if count > len(self.weight):
+            raise ValueError(f"Decider supports at most {len(self.weight)} choices")
+        return self.F.linear(last, self.weight[:count]).float() / self.temperature
+
+    def scores(self, options, last):
+        return self.logits(last, options.shape[1])
+
+
 class LetterReadout:
     """The slot_lm readout of mammoth-1 and elephant-1, in fp32.
 
@@ -616,6 +640,13 @@ class LetterReadout:
         """Return a LetterReadout with rows taken in the given order."""
         return type(self)(self.F, self.weight[list(order)], self.softcap)
 
+    def logits(self, last, count):
+        """Per prompt, one float32 score for each of the first count options."""
+        scores = self.F.linear(last.float(), self.weight[:count])
+        if self.softcap:
+            return (scores / self.softcap).tanh() * self.softcap
+        return scores
+
     def scores(self, options, last):
         """Per prompt, one score per option.
 
@@ -626,10 +657,7 @@ class LetterReadout:
         Returns:
             (prompts, options) float32 scores.
         """
-        scores = self.F.linear(last.float(), self.weight[:options.shape[1]])
-        if self.softcap:
-            return (scores / self.softcap).tanh() * self.softcap
-        return scores
+        return self.logits(last, options.shape[1])
 
 
 class DecisionRows:
@@ -645,18 +673,32 @@ class DecisionRows:
         torch: The torch module.
         head: The model's DecisionHead.
         offsets: Distances before the last row, options first, ending in 0.
+        num_options: Option count for single-row readout heads without offsets.
     """
 
     normalize = False
 
-    def __init__(self, torch, head, offsets):
+    def __init__(self, torch, head, offsets=None, *, num_options=None):
         self.torch = torch
         self.head = head
-        self.offsets = np.asarray(offsets, dtype=np.int64)
-        self.trailing_rows = int(self.offsets.max()) + 1
+        if num_options is not None:
+            self.offsets = np.zeros(num_options + 1, dtype=np.int64)
+            self.num_options = num_options
+            self.trailing_rows = 1
+        else:
+            self.offsets = np.asarray(offsets, dtype=np.int64)
+            self.num_options = len(self.offsets) - 1
+            self.trailing_rows = int(self.offsets.max()) + 1
 
     def scores(self, normed, rows_per_answer=None):
         """Per answer, one float32 score per option."""
+        if self.trailing_rows == 1 and hasattr(self.head, "logits"):
+            if rows_per_answer is not None and normed.shape[0] != len(rows_per_answer):
+                last = np.cumsum(np.asarray(rows_per_answer, dtype=np.int64)) - 1
+                index = self.torch.from_numpy(last).to(
+                    normed.device, non_blocking=True)
+                normed = normed.index_select(0, index)
+            return self.head.logits(normed, self.num_options)
         if rows_per_answer is None:
             rows_per_answer = [self.trailing_rows] * (
                 normed.shape[0] // self.trailing_rows)
@@ -720,9 +762,9 @@ class AsyncDecisionScores(DecisionRows):
 class AsyncDecisionChoices(DecisionRows):
     """Non-blocking AI.CLASSIFY readout of a decision head: one score per label."""
 
-    def __init__(self, torch, head, offsets):
-        super().__init__(torch, head, offsets)
-        self.dtype = np.dtype((np.float32, (len(self.offsets) - 1,)))
+    def __init__(self, torch, head, offsets=None, *, num_options=None):
+        super().__init__(torch, head, offsets, num_options=num_options)
+        self.dtype = np.dtype((np.float32, (self.num_options,)))
 
     def submit(self, normed, rows_per_answer=None):
         return self._copy(self.scores(normed, rows_per_answer), self.torch.float32)

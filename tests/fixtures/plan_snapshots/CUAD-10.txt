@@ -18,11 +18,11 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                                                est. rows   est. time
-  AiExtract: contract.governing_law over c                                                                                   8.54 ms
+  AiExtract: contract.governing_law over c                                                                                   7.09 ms
     question="Which state/country's law governs the interpretation of the contract?", up to 64 answer tokens
-    AiExtract: contract.expiration_date over c                                                                               8.12 ms
+    AiExtract: contract.expiration_date over c                                                                               6.75 ms
       question="On what date will the contract's initial term expire?", up to 64 answer tokens
-      AiExtract: contract.agreement_date over c                                                                                10 ms
+      AiExtract: contract.agreement_date over c                                                                              8.29 ms
         question='The date of the contract', up to 64 answer tokens
         Scan contracts as c                                                                                            6
           tokens=78, mean_document_tokens=13

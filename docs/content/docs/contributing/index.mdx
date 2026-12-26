@@ -24,7 +24,9 @@ program. Run a program or the server from the checkout with
 
 ```bash
 uv run --no-sync python my_program.py
-uv run --no-sync quail-server --model qwen3-4b-fp8 --device h100-sxm
+uv run --no-sync quail-server \
+  --model qwen3.8-27b-fp8 \
+  --device h100-sxm
 ```
 
 The build script downloads prebuilt Rust parts when CI has built them for the
@@ -97,7 +99,7 @@ The planner lives in `crates/quail-planner`. The executor lives in
 `query.explain()` prints the planned query. `result.explain()` prints the
 plan with measured row counts and times after the query finishes.
 
-[Planner overview](./query-planning) follows every planning algorithm through
+[Planner overview](/docs/contributing/query-planning) follows every planning algorithm through
 one query, then shows how DataFusion connects several model regions.
 
 ## Use Quail from Rust
@@ -121,7 +123,10 @@ pip install quail-engine
 `quail::Session` runs SQL with AI functions:
 
 ```rust
-let config = quail::EngineConfig::new("qwen3-4b-fp8", "h100-sxm");
+let config = quail::EngineConfig::new(
+    "qwen3.8-27b-fp8",
+    "h100-sxm",
+);
 let session = quail::Session::new(&config)?;
 session.register_table("reviews", reviews)?;
 let rows = session.sql(

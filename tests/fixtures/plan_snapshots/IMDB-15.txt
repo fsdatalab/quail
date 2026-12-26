@@ -23,13 +23,13 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                         est. rows   est. pass   est. time
-  AiClassify: aspect_sentiment over r                                                             35.9 ms
+  AiClassify: aspect_sentiment over r                                                             29.8 ms
     rule=letters, labels=4, label tokens=4
-    AiJoin: anchor=r                                                                              31.9 ms
+    AiJoin: anchor=r                                                                              26.4 ms
       KV: anchor=from filters, retain after join=no
       join 1 full (r, a)  PROMPT('Does the review in DOCUMENT {0} …')        84.2       29.5%
       Filter: r.sentiment IN ('negative', 'mixed')
-        AiClassify: sentiment over r                                                              18.2 ms
+        AiClassify: sentiment over r                                                              15.1 ms
           rule=trie_decode, labels=4, label tokens=27
           Scan reviews as r                                                    12
             tokens=134, mean_document_tokens=11.2

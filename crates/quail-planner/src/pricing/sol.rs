@@ -578,6 +578,14 @@ impl<'a, 'c> Estimate<'a, 'c> {
         let data = &self.aliases[alias];
         let prefix = self.pre + data.tokens[row as usize];
         let shared = data.shared[row as usize];
+        if self.context.model.is_decider() && !self.context.model.reuses_kv() {
+            let tokens = (prefix + suffix) as f64;
+            return Work {
+                tokens: scalar(tokens),
+                pairs: scalar(tokens * tokens),
+                ..Work::default()
+            };
+        }
         if shared == 0 {
             return &(&scan(&scalar(prefix as f64), &scalar(suffix as f64), self.window)
                 + &self.block_work(prefix))
@@ -601,7 +609,9 @@ impl<'a, 'c> Estimate<'a, 'c> {
         let suffix = tail + self.canvas;
         let mut work = Work::default();
         for row in rows {
-            let step = if first && !(self.inputs.credit_shared && computed.contains(row)) {
+            let step = if (first && !(self.inputs.credit_shared && computed.contains(row)))
+                || (self.context.model.is_decider() && !self.context.model.reuses_kv())
+            {
                 self.first_use(alias, *row, suffix)
             } else {
                 let prefix = self.pre + self.aliases[alias].tokens[*row as usize];

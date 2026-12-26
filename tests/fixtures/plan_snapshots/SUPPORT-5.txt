@@ -21,7 +21,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                                         est. rows   est. pass   est. time
-  AiJoin: anchor=r1                                                                                                               9.03 ms
+  AiJoin: anchor=r1                                                                                                               7.48 ms
     KV: anchor=not resident, retain after join=no
     join 1 full (r1, r2) over pairs from hash_join:r1-r2  PROMPT('Do the two conversations in DOCU…')           6         35%
     Scan support_traces as r1 [1]                                                                               6

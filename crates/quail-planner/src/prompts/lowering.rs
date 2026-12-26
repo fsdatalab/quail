@@ -310,7 +310,14 @@ pub fn lower_prompt(prompt: &Prompt, tokenizer: &Tokenizer) -> Result<LoweredPro
         }
     }
     if prompt.kind == "label" && prompt.letters.is_empty() && layout.options_label.is_some() {
-        let codes = code_letters(prompt.categories.len(), tokenizer, &prompt.turn.1)?;
+        let codes = if layout.name == "decider" {
+            code_candidates()
+                .into_iter()
+                .take(prompt.categories.len())
+                .collect()
+        } else {
+            code_letters(prompt.categories.len(), tokenizer, &prompt.turn.1)?
+        };
         return lower_prompt(&rebind(&codes)?, tokenizer);
     }
     let mut lettered = None;

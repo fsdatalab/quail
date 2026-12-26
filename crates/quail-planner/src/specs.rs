@@ -151,6 +151,8 @@ pub struct ModelSpec {
     #[serde(default = "causal")]
     pub attention_mask: String,
     #[serde(default)]
+    pub decider_attention: String,
+    #[serde(default)]
     pub answer_spellings: Vec<Vec<String>>,
     #[serde(default = "raw_v1")]
     pub prompt_format: String,
@@ -256,8 +258,17 @@ impl ModelSpec {
         self.attention_mask == "document_isolated"
     }
 
-    pub fn reuses_kv(&self) -> bool {
+    pub fn is_decider(&self) -> bool {
+        self.readout == "locate"
+    }
+
+    pub fn uses_kv_arena(&self) -> bool {
         self.attention_mask != "set"
+            && (!self.is_decider() || self.decider_attention == "two_block")
+    }
+
+    pub fn reuses_kv(&self) -> bool {
+        self.uses_kv_arena()
     }
 
     fn layers_of(&self, kinds: &[&str]) -> Vec<i64> {

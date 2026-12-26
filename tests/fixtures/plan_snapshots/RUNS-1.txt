@@ -18,7 +18,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                   est. rows   est. pass   est. time
-  AiFilter: r                                                           5.8                 7.96 ms
+  AiFilter: r                                                           5.8                 6.59 ms
     KV rewind=on
     predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')           6       97.5%
     Scan issue_runs as r                                                  6

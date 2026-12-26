@@ -39,16 +39,16 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
     KV: anchor=from filters, retain after join=no
     join 3 full (c2, e2)  PROMPT('Does the Wikipedia passage in DO…')                                  0      0.217%
     Barrier: next_anchor=c2
-      AiJoin: anchor=e1 [3]                                                                                              5.72 ms
+      AiJoin: anchor=e1 [3]                                                                                              4.73 ms
         KV: anchor=from filters, retain after join=yes
         join 1 full (e1, c1)  PROMPT('Does the Wikipedia passage in DO…')                           11.8      0.217%
-        AiFilter: e1                                                                                 3.3                 8.35 ms
+        AiFilter: e1                                                                                 3.3                 6.92 ms
           KV rewind=on
           expected recompute at the join if the sequence's KV is released: 0 tokens, 0.000 s
           predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                  6       55.4%
           Scan evidence as e1                                                                          6
             tokens=102, mean_document_tokens=17
-        AiFilter: c1 [1]                                                                             3.6                 8.94 ms
+        AiFilter: c1 [1]                                                                             3.6                  7.4 ms
           KV: not stored
           predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                  6       59.2%
           Scan claims as c1                                                                            6
@@ -57,7 +57,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
         KV: anchor=from an earlier join, retain after join=no
         join 2 full (e1, c2)  PROMPT('Does the Wikipedia passage in DO…')                            0.1      0.332%
         Reuse [3]
-        AiFilter: c2 [2]                                                                             3.6                 8.94 ms
+        AiFilter: c2 [2]                                                                             3.6                  7.4 ms
           KV rewind=on, retain KV for later joins
           expected recompute at the join if the sequence's KV is released: 0 tokens, 0.000 s
           predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                  6       59.2%
@@ -65,7 +65,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
             tokens=42, mean_document_tokens=7
       Reuse [1]
       Reuse [2]
-      AiFilter: e2                                                                                   3.3                 8.35 ms
+      AiFilter: e2                                                                                   3.3                 6.92 ms
         KV rewind=on
         predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                    6       55.4%
         Scan evidence as e2                                                                            6

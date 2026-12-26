@@ -46,7 +46,10 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
             plan = ClassifyStages(region.query, spec, len(ids),
                                   lambda key: position[key[1]])
             plan.seeds = ids
-            return cls(node, ids, plan)
+            operator = cls(node, ids, plan)
+            if region.query.loaded_model.model_spec.is_decider:
+                operator.documents = region.documents[spec.aliases[0]]
+            return operator
         join = next((operator for operator in reversed(chain)
                      if isinstance(operator, JoinOperator)), None)
         if join is None:
@@ -79,6 +82,7 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
         self.plan = plan
         self.stages = plan.stages
         self.kept = kept
+        self.documents = None
         self.finished = []
         self.sent = set()
         self.reported = set()
@@ -186,9 +190,14 @@ class ClassifyOperator(ColumnOperator, SingleNodeOperator):
         labeled = [index for index, label in enumerate(plan.labels)
                    if label is not None]
         scored = self._label_rows(labeled)
+        cached = 0
+        if self.documents is not None:
+            head = len(self.node.document_head)
+            total = sum(head + len(self.documents[self.ids[i]]) for i in labeled)
+            cached = max(0, total + self.streamed_tokens - tokens)
         return NodeResult(classify_outputs(self.node, scored), NodeMetrics(
             input_rows=self.reached, output_rows=len(labeled),
-            evaluated_documents=self.reached, fresh_tokens=tokens,
+            evaluated_documents=self.reached, fresh_tokens=tokens, cached_tokens=cached,
             gpu_s=gpu_s, chunks=chunks,
             extension={
                 "output": spec.name, "aliases": list(spec.aliases),

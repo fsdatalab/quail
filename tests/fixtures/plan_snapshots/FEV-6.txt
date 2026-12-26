@@ -31,12 +31,12 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
       KV rewind=on
       expected recompute at the join if the sequence's KV is released: 0 tokens, 0.000 s
       predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                0.8       59.2%
-      AiFilter: c                                                                              0.828                 7.94 ms
+      AiFilter: c                                                                              0.828                 6.56 ms
         KV rewind=on
         predicate 2  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                6       13.8%
         Scan claims as c                                                                           6
           tokens=42, mean_document_tokens=7
-    AiFilter: e                                                                                  3.3                 8.35 ms
+    AiFilter: e                                                                                  3.3                 6.92 ms
       KV rewind=on
       predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                  6       55.4%
       Scan evidence as e                                                                           6

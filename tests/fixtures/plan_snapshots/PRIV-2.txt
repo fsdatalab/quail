@@ -23,14 +23,14 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                            est. rows   est. pass   est. time
-  AiJoin: anchor=p                                                                                                   22.9 ms
+  AiJoin: anchor=p                                                                                                     19 ms
     KV: anchor=from filters, retain after join=no
     join 1 full (p, s)  PROMPT('Based on the privacy policy in D…')                               32        20%*
-    AiFilter: p                                                                                 0.32                 2.04 ms
+    AiFilter: p                                                                                 0.32                 1.69 ms
       KV rewind=on
       expected recompute at the join if the sequence's KV is released: 0 tokens, 0.000 s
       predicate 2  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                1.6        20%*
-      AiFilter: p                                                                                1.6                 9.69 ms
+      AiFilter: p                                                                                1.6                 8.02 ms
         KV rewind=on
         predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                8        20%*
         Scan policies as p                                                                         8

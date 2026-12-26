@@ -21,9 +21,9 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                                est. rows   est. pass   est. time
-  AiExtract: contract.expiration_date over c                                                                             2.66 ms
+  AiExtract: contract.expiration_date over c                                                                             2.21 ms
     question="On what date will the contract's initial term expire?", up to 64 answer tokens
-    AiFilter: c                                                                                        2                 7.41 ms
+    AiFilter: c                                                                                        2                 6.13 ms
       KV rewind=on
       predicate 1  PROMPT('DOCUMENT:\n{0}\n\nCan a party termi…')                                      6       32.7%
       Scan contracts as c                                                                              6

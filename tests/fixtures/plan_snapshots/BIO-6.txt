@@ -25,14 +25,14 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
 
                                                                                            est. rows   est. pass   est. time
   Filter: m.__quail_column_1 IN ('cardiac disorders', 'vascular disorders')
-    AiClassify: __quail_column_1 over m                                                                              4.77 ms
+    AiClassify: __quail_column_1 over m                                                                              3.98 ms
       rule=trie_decode, labels=26, label tokens=662
       Scan terms as m [1]                                                                          6
         tokens=60, mean_document_tokens=10
-  AiJoin: anchor=r                                                                                                   13.8 ms
+  AiJoin: anchor=r                                                                                                   11.4 ms
     KV: anchor=from filters, retain after join=no
     join 1 full (r, m)  PROMPT('Does the medical report in DOCUM…')                             30.6        3.4%
-    AiFilter: r                                                                                  5.1                 12.3 ms
+    AiFilter: r                                                                                  5.1                 10.2 ms
       KV rewind=on
       expected recompute at the join if the sequence's KV is released: 0 tokens, 0.000 s
       predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')                                  8       63.8%

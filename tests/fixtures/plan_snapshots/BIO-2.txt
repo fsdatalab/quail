@@ -21,7 +21,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                       est. rows   est. pass   est. time
-  AiJoin: anchor=m                                                                              23.3 ms
+  AiJoin: anchor=m                                                                              19.3 ms
     KV: anchor=not resident, retain after join=no
     join 1 full (m, r)  PROMPT('Does the medical report in DOCUM…')          48        3.4%
     Scan terms as m                                                           6
