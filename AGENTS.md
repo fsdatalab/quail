@@ -1,3 +1,85 @@
+# Layout
+
+- `quail/`: the Python package, with the `Session` API, the GPU
+  executor, the model specs, and the Modal images.
+- `crates/quail-planner`: plans one model region; no DataFusion.
+- `crates/quail-datafusion`: the DataFusion extension, with the AI
+  functions, the optimizer rules, and model regions.
+- `crates/quail`: the session and the executor. It starts one Python
+  worker per GPU. The package name is `quail-engine`.
+- `crates/quail-database`: attaches a database through ADBC or ODBC, for
+  `Session.attach` in a local session and on Quail Server.
+- `crates/quail-server`: Quail Server, over Arrow Flight.
+- `crates/quail-python`: the Python module `_quail_native`.
+- `crates/quail-dylib`: a shared library that only test programs link.
+- `bench/` runs quail-b, `experiments/` holds GPU cells, and `docs/` is
+  the docs site.
+- `skills/`: agent skills, including `skills/quail-trace-queries` for
+  agent traces and `skills/gpu-executor-review` for GPU executor design
+  and review.
+
+# Scope
+
+- The AI functions are `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`,
+  `AI.EXTRACT`, `AI.EXTRACT_SPAN`, `AI.MAP`, `AI.SAE_FEATURES`,
+  `AI.PARSE_DOCUMENT`, `AI.PDF_PAGES`, and `AI.IMAGE`. DataFusion runs
+  every other part of a query, and runs `AI.PARSE_DOCUMENT`,
+  `AI.PDF_PAGES`, and `AI.IMAGE` itself, with no model.
+- `AI.MAP` writes open-ended text, up to a limit on answer tokens.
+  Speculation and forking are out of scope.
+- The models and devices are the files in `quail/specs/data`. Each
+  model copy runs on one GPU; weights are never split across GPUs.
+
+# Names
+
+- The project is Quail (QUery-Aware Inference Layer). The Python
+  package is `quail`; PyPI and crates.io call it `quail-engine`.
+- quail-b, the benchmark, lives in
+  https://github.com/fsdatalab/quail-bench and is pinned in
+  `pyproject.toml`. Change a query or label there first, then move the
+  pin.
+- A model region is a group of AI calls that run together on the GPU.
+- The execution mechanisms are "pipelining", "token-based admission",
+  "KV rewind", and "prefix sharing". The attention paths are "unified"
+  and "tree".
+- The baseline is "stock vLLM"; name its submission strategy,
+  operator-at-a-time or pipelining.
+- Every `Session` takes an `EngineConfig` with a `model` and a
+  `device`; neither has a default.
+
+Use one word per concept in code, following Spark, DuckDB, and
+DataFusion. Ask before you invent a name. `tools/check_names.py`
+enforces the words:
+
+- `document`, not `doc`. A count is `num_<things>`.
+- `gpus` is the GPU count everywhere; `workers` names worker handles.
+- `expected_rows` is the rows an operator expects to see; `survivors`
+  are the ids still in play after an operator.
+- `index`, `position`, `count`, `tokens`, `tokenizer`, `seconds`,
+  `estimate`, and `config`, never a short form.
+- `resident` is KV already read; `document_head` is the prompt tokens
+  an operator shows before each document.
+- A document operator emits one `rows:<alias>` port carrying `Rows`,
+  and a pair operator emits `rows`. Read ids with `document_ids()`.
+- Demand-propagation terms follow standard database names:
+  `precondition` (not `guard`), `predicates` / `inline_predicate` (not
+  `tests` / `filter` on an AI node), `field_pruning` / `pruned_fields`
+  (not `projection` on an AI node), and `row_limit` (not `fetch`).
+- A variable with a type's name holds the type: `rows`, `scored`,
+  `labels`, and `answers` hold `Rows`; `table`, `batch`, and `relation`
+  hold Arrow tables.
+
+# Other projects
+
+Read a project's code and docs before you write a piece it already has.
+
+- Quail is built on vLLM, FlashAttention, DeepGEMM, Triton, Apache
+  DataFusion, Apache Arrow, Substrait, Hugging Face, and Modal.
+- Quail learns from Spark (rule-based plans, `sql()`, Spark Connect,
+  `EXPLAIN`), DataFusion (extension points), DuckDB (short docs with a
+  runnable example), vLLM (one mechanism per section), and Selinger et
+  al. (cost-based join order).
+
 # Writing
 
 The rules cover replies, docs, docstrings, commit messages, and pull
@@ -38,24 +120,40 @@ boilerplate or commentary.
 - Add no file for a one-time check or run. Delete a script, cell, tool,
   or example once no other file refers to it.
 
-# Layout
+# GPU executor
 
-- `quail/`: the Python package, with the `Session` API, the GPU
-  executor, the model specs, and the Modal images.
-- `crates/quail-planner`: plans one model region; no DataFusion.
-- `crates/quail-datafusion`: the DataFusion extension, with the AI
-  functions, the optimizer rules, and model regions.
-- `crates/quail`: the session and the executor. It starts one Python
-  worker per GPU. The package name is `quail-engine`.
-- `crates/quail-database`: attaches a database through ADBC or ODBC, for
-  `Session.attach` in a local session and on Quail Server.
-- `crates/quail-server`: Quail Server, over Arrow Flight.
-- `crates/quail-python`: the Python module `_quail_native`.
-- `crates/quail-dylib`: a shared library that only test programs link.
-- `bench/` runs quail-b, `experiments/` holds GPU cells, and `docs/` is
-  the docs site.
-- `skills/`: agent skills for writing Quail queries, such as
-  `skills/quail-trace-queries` for agent traces.
+Read `skills/gpu-executor-review/SKILL.md` before editing or reviewing
+`quail/backends/quail/executor/` or `quail/backends/quail/worker.py`.
+Complete its pre-implementation invariant table first; the core rules
+are below:
+
+- **One lifecycle manager:** Route every CUDA graph capture, bucket
+  lookup, reserve check, invalidation, and fallback through
+  `PiecewiseGraphs`. Lock every graph-read tensor VA before capture and
+  order `capture_stream.wait_stream(current_stream)` after staging.
+- **Dirty memory and null slots:** Assume every `torch.empty` buffer
+  holds `NaN`. Zero or overwrite padding rows before FP8/NVFP4
+  quantization or grouped GEMMs, keep page 0 and slot 0 read-only zeros,
+  and mask before scale multiplies (`0 * NaN`).
+- **Async, streams, and kernels:** Protect pinned H2D/D2H staging with
+  CUDA events and side-stream reads or arena-recycled writes with
+  `wait_stream` plus `record_stream`. Widen Triton indices to
+  `tl.int64`, keep row strides specialized for 128-bit vector loads, and
+  verify every Programmatic Dependent Launch (PDL) consumer executes
+  `gdc_wait()` before reading any producer output.
+- **Profile, budget, and verify:** Measure with `nsys` or
+  `torch.profiler` before optimizing and re-profile after; match Python
+  worst-case HBM math against `crates/quail-planner/src/budgets.rs`
+  under `POOL_FRACTION`; warm up every compiled variant; run GPU parity
+  tests at HEAD when editing shared executor modules.
+
+# Build
+
+- Run `tools/build.sh` when you edit no Rust, and
+  `tools/build.sh --compile` after each Rust edit.
+- Run tools with `uv run --no-sync`.
+- Never pass `--workspace` or `-p` to cargo, and never delete a cache
+  to fix a rebuild.
 
 # Checks
 
@@ -106,25 +204,6 @@ Run every check before you push:
   - A widely read module stays one file at the crate root; a directory
     must hide more functions than it shows.
 
-# Build
-
-- Run `tools/build.sh` when you edit no Rust, and
-  `tools/build.sh --compile` after each Rust edit.
-- Run tools with `uv run --no-sync`.
-- Never pass `--workspace` or `-p` to cargo, and never delete a cache
-  to fix a rebuild.
-
-# Release
-
-- Change the version in the workspace `Cargo.toml` on three lines:
-  `[workspace.package]`, `quail-planner`, and `quail-datafusion`.
-- Merge the change, then run `tools/release.sh <version>` on `main`.
-  The script pushes the tag `v<version>`.
-- `publish.yml` then publishes the wheels to PyPI and three crates to
-  crates.io. It refuses a tag that differs from the version.
-- A change of the Rust sources on `main` uploads wheels to the
-  `native-wheels` release, which `tools/build.sh` and Modal read.
-
 # Tests
 
 - Answer the model from `tests/helpers/oracle.py`. `Oracle` holds the
@@ -171,72 +250,26 @@ Run every check before you push:
   or GPU-only boundaries where an e2e flow cannot isolate off-by-one edge
   cases.
 
-# Names
-
-- The project is Quail (QUery-Aware Inference Layer). The Python
-  package is `quail`; PyPI and crates.io call it `quail-engine`.
-- quail-b, the benchmark, lives in
-  https://github.com/fsdatalab/quail-bench and is pinned in
-  `pyproject.toml`. Change a query or label there first, then move the
-  pin.
-- A model region is a group of AI calls that run together on the GPU.
-- The execution mechanisms are "pipelining", "token-based admission",
-  "KV rewind", and "prefix sharing". The attention paths are "unified"
-  and "tree".
-- The baseline is "stock vLLM"; name its submission strategy,
-  operator-at-a-time or pipelining.
-- Every `Session` takes an `EngineConfig` with a `model` and a
-  `device`; neither has a default.
-
-Use one word per concept in code, following Spark, DuckDB, and
-DataFusion. Ask before you invent a name. `tools/check_names.py`
-enforces the words:
-
-- `document`, not `doc`. A count is `num_<things>`.
-- `gpus` is the GPU count everywhere; `workers` names worker handles.
-- `expected_rows` is the rows an operator expects to see; `survivors`
-  are the ids still in play after an operator.
-- `index`, `position`, `count`, `tokens`, `tokenizer`, `seconds`,
-  `estimate`, and `config`, never a short form.
-- `resident` is KV already read; `document_head` is the prompt tokens
-  an operator shows before each document.
-- A document operator emits one `rows:<alias>` port carrying `Rows`,
-  and a pair operator emits `rows`. Read ids with `document_ids()`.
-- Demand-propagation terms follow standard database names:
-  `precondition` (not `guard`), `predicates` / `inline_predicate` (not
-  `tests` / `filter` on an AI node), `field_pruning` / `pruned_fields`
-  (not `projection` on an AI node), and `row_limit` (not `fetch`).
-- A variable with a type's name holds the type: `rows`, `scored`,
-  `labels`, and `answers` hold `Rows`; `table`, `batch`, and `relation`
-  hold Arrow tables.
-
-# Scope
-
-- The AI functions are `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`,
-  `AI.EXTRACT`, `AI.EXTRACT_SPAN`, `AI.MAP`, `AI.SAE_FEATURES`,
-  `AI.PARSE_DOCUMENT`, `AI.PDF_PAGES`, and `AI.IMAGE`. DataFusion runs
-  every other part of a query, and runs `AI.PARSE_DOCUMENT`,
-  `AI.PDF_PAGES`, and `AI.IMAGE` itself, with no model.
-- `AI.MAP` writes open-ended text, up to a limit on answer tokens.
-  Speculation and forking are out of scope.
-- The models and devices are the files in `quail/specs/data`. Each
-  model copy runs on one GPU; weights are never split across GPUs.
-
-# Other projects
-
-Read a project's code and docs before you write a piece it already has.
-
-- Quail is built on vLLM, FlashAttention, DeepGEMM, Triton, Apache
-  DataFusion, Apache Arrow, Substrait, Hugging Face, and Modal.
-- Quail learns from Spark (rule-based plans, `sql()`, Spark Connect,
-  `EXPLAIN`), DataFusion (extension points), DuckDB (short docs with a
-  runnable example), vLLM (one mechanism per section), and Selinger et
-  al. (cost-based join order).
-
 # Experiments
 
 - Run every engine on Modal. Attach GPU cells to the app
   `quail-milestone1` and the worker to `quail-engine`; create no app.
+- Run targeted GPU tests under `tests/gpu/` on every affected GPU target
+  whenever a change edits `quail/backends/quail/executor/` or
+  `quail/backends/quail/worker.py`:
+
+      uv run modal run experiments/run_gpu_tests.py \
+        --keyword "<filter>" --device h100-sxm 2>&1 | tee "$run_log"
+
+- Profile executor optimizations and check graph-versus-eager parity on
+  Modal with `experiments/cells/profile_query.py::profile` (`plain`,
+  `cprofile`, `sample`, `trace`, `timeline`, `verify`, `eager`; set
+  `QUAIL_BEFORE_SOURCE` for alternating-order before/after runs on the
+  same GPU):
+
+      uv run modal run --detach experiments/cells/profile_query.py::profile \
+        --queries "<queries>" --modes plain,timeline,trace,verify 2>&1 | tee "$run_log"
+
 - Check a change with 18 queries at scale factor 0.1, Quail alone:
   `IMDB-1`, `IMDB-2`, `IMDB-4`, `IMDB-11`, `IMDB-15`, `IMDB-24`,
   `FEV-9`, `AGENT-5`, `CUAD-1`, `CUAD-4`, `CUAD-10`, `CUAD-11`,
@@ -326,3 +359,31 @@ description short, and leave out a heading with nothing to say:
 - Add a mermaid diagram for a design change, and a link to the saved
   run for numbers.
 - Prefer a small, focused change.
+
+# Postmortems
+
+Distill every confirmed Tier 1 or Tier 2 failure (see
+`skills/gpu-executor-review/SKILL.md`) into one durable rule before
+closing a task:
+
+- Promote only Tier 1 failures (silent corruption, use-after-free, data
+  race, illegal memory access) and Tier 2 failures (scale OOM or latency
+  cliff hidden at `scale_factor=0.1`). Skip Tier 3 one-off config breaks
+  and Tier 4 hypotheticals.
+- Write two lines per invariant: the hardware or runtime mechanism and
+  the falsifiable test catching it. Never record pull request numbers,
+  commit history, or temporary workarounds.
+- Merge into or replace an existing rule instead of appending a
+  duplicate. Keep `AGENTS.md` short by putting domain checklists and
+  test recipes in `skills/gpu-executor-review/SKILL.md`.
+
+# Release
+
+- Change the version in the workspace `Cargo.toml` on three lines:
+  `[workspace.package]`, `quail-planner`, and `quail-datafusion`.
+- Merge the change, then run `tools/release.sh <version>` on `main`.
+  The script pushes the tag `v<version>`.
+- `publish.yml` then publishes the wheels to PyPI and three crates to
+  crates.io. It refuses a tag that differs from the version.
+- A change of the Rust sources on `main` uploads wheels to the
+  `native-wheels` release, which `tools/build.sh` and Modal read.
