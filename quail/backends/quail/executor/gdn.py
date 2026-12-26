@@ -65,6 +65,7 @@ class GdnPhase:
     unique_writes: bool = False
     same_unique_slots: bool = False
     moves_in_place: bool = False
+    disjoint_rw: bool = False
 
 
 def plan_phases(arena, groups, stage):
@@ -287,7 +288,8 @@ def plan_phases(arena, groups, stage):
                 f"gdn_{name}_write32", writes_arr.astype(np.int32), torch.int32)),
             unique_writes=unique_writes,
             same_unique_slots=same_unique,
-            moves_in_place=moved is not None)
+            moves_in_place=moved is not None,
+            disjoint_rw=(moved is not None and not (reads_arr == writes_arr).any()))
         if moved is not None and moved.any():
             phase.copy_reads = stage(f"gdn_{name}_copy_read", reads_arr[moved],
                                      torch.int64)
@@ -362,7 +364,8 @@ def gdn_prefill_backend():
     if requested not in ("flashinfer", "auto"):
         raise ValueError(f"QUAIL_GDN_PREFILL={requested!r} is not "
                          "triton, flashinfer, or auto")
-    capability = torch.cuda.get_device_capability()
+    capability = _device_capability(
+        torch.device("cuda", torch.cuda.current_device()))
     cuda_major = int((torch.version.cuda or "0").split(".")[0])
     if capability == (9, 0) or (capability[0] == 10 and cuda_major >= 13):
         return "flashinfer"
@@ -371,6 +374,31 @@ def gdn_prefill_backend():
             "FlashInfer GDN prefill needs a Hopper GPU or a Blackwell GPU "
             "with CUDA 13 or newer")
     return "triton"
+
+
+_DEVICE_CAP: dict[tuple[int, int], tuple[int, int]] = {}
+
+
+def _device_capability(obj) -> tuple[int, int]:
+    """Return cached CUDA (major, minor) capability for a tensor or device."""
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        if not obj.is_cuda:
+            return (0, 0)
+        device = obj.device
+    else:
+        device = obj
+        if device.type != "cuda":
+            return (0, 0)
+    getter = torch.cuda.get_device_capability
+    index = device.index if device.index is not None else -1
+    key = (id(getter), index)
+    cap = _DEVICE_CAP.get(key)
+    if cap is None:
+        cap = getter(device) if device.type == "cuda" else getter()
+        _DEVICE_CAP[key] = cap
+    return cap
 
 
 def _flashinfer_delta_rule(q, k, v, g, beta, state, cu_seqlens,
@@ -396,7 +424,7 @@ def _flashinfer_delta_rule(q, k, v, g, beta, state, cu_seqlens,
         kwargs["output_state_indices"] = output_state_indices
     if cu_seqlens_cpu is not None:
         kwargs["cu_seqlens_cpu"] = cu_seqlens_cpu
-    major = torch.cuda.get_device_capability(q.device)[0] if q.is_cuda else 0
+    major = _device_capability(q)[0]
     if major == 10:
         bounds = cu_seqlens if cu_seqlens.dtype == torch.int32 else cu_seqlens.int()
     else:
@@ -559,7 +587,7 @@ def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
     count = len(phase.lengths)
     has_reads = phase.read_slots is not None
     has_writes = phase.write_slots is not None
-    cap = torch.cuda.get_device_capability(q.device) if q.is_cuda else (0, 0)
+    cap = _device_capability(q)
     is_sm90 = cap == (9, 0)
     is_sm100 = cap[0] == 10
     direct_write = ((is_sm100 or is_sm90) and not has_reads
@@ -568,7 +596,7 @@ def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
     direct_read = ((is_sm100 or is_sm90) and has_reads and not has_writes
                    and phase.read_slots_i32 is not None)
     direct_rw = ((is_sm100 or is_sm90) and has_reads and has_writes
-                 and phase.same_unique_slots
+                 and (phase.same_unique_slots or phase.moves_in_place)
                  and phase.read_slots_i32 is not None
                  and phase.write_slots_i32 is not None)
     direct = direct_write or direct_read or direct_rw

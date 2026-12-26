@@ -249,6 +249,9 @@ class PiecewiseGraphs:
         self.storage = None
         self.pool = None
         self.stream = None
+        clear_decode = getattr(self.pipeline, "invalidate_decode_graphs", None)
+        if clear_decode is not None:
+            clear_decode()
 
     def prepare(self):
         """Build bucket buffers and capture the largest plus decode buckets.
@@ -405,6 +408,12 @@ class PiecewiseGraphs:
     def forward(self, chunk):
         """Replay dense pieces or run a larger chunk eagerly."""
         self.passes += 1
+        decode_graph = getattr(self.pipeline, "forward_decode_graph", None)
+        if decode_graph is not None:
+            out = decode_graph(chunk)
+            if out is not None:
+                self.replays += 1
+                return out
         if self.supports(chunk):
             captured = self._select_bucket(chunk)
             if (captured.graphs is not None

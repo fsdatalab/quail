@@ -62,6 +62,8 @@ _HC_TRITON_UP_MIN_ROWS = 512
 _HC_VLLM_SMALL_M_MAX = 48
 _B200_SHARED_OVERLAP_MIN_ROWS = 8192
 _H100_GROUPED_QSA_MAX_SEQ_LEN = 131072
+_DECODE_GRAPH_BUCKETS = (16, 32, 48, 64, 96, 128, 192, 256, 384, 512)
+_DECODE_GRAPH_TABLE_WIDTHS = (64, 128, 256, 512, 1024, 2048, 4096, 8192)
 
 
 def _hc_streams(hc) -> int:
@@ -354,6 +356,8 @@ class Qwen4Pipeline(ModelPipeline):
         self.shared_fused_weights = {}
         self._is_blackwell = False
         self._graph_ple_prefetched = {}
+        self._decode_graphs = {}
+        self._decode_graph_storage = None
         self._detect_device_arch()
         self._fuse_qkv_index_weights()
         self._fuse_shared_expert_weights()
@@ -506,7 +510,7 @@ class Qwen4Pipeline(ModelPipeline):
             )
             context_len = ple.ple_embedding.ngram_size - 1
             self.ple_ngram_context[index] = torch.full(
-                (num_slots, context_len),
+                (num_slots + 1, context_len),
                 ple.ple_embedding.eos_token_id,
                 dtype=torch.int64,
                 device=device,
@@ -888,6 +892,13 @@ class Qwen4Pipeline(ModelPipeline):
                     phase.state_rows is not None
                     and phase.write_slots_i32 is not None
                 )
+                or (
+                    phase.read_slots is not None
+                    and phase.write_slots is not None
+                    and (phase.same_unique_slots or phase.moves_in_place)
+                    and phase.read_slots_i32 is not None
+                    and phase.write_slots_i32 is not None
+                )
                 for phase in active
             ):
                 import torch
@@ -1010,6 +1021,15 @@ class Qwen4Pipeline(ModelPipeline):
                             eps=mixer.norm.eps,
                         )
                     else:
+                        conv_read = None
+                        if (
+                            conv_pool is not None
+                            and phase.read_slots is not None
+                            and phase.write_slots is not None
+                            and not phase.disjoint_rw
+                            and max(phase.lengths, default=0) > 32
+                        ):
+                            conv_read = conv_pool[phase.read_slots].contiguous()
                         q, k, v, g_val, beta_val = gdn_fused_gather_conv_prep(
                             qkv,
                             a,
@@ -1023,6 +1043,7 @@ class Qwen4Pipeline(ModelPipeline):
                             head_k_dim=self.spec.gdn_key_dim,
                             head_v_dim=self.spec.gdn_value_dim,
                             conv_state_pool=conv_pool,
+                            conv_read_pool=conv_read,
                         )
                         core = _pool_delta_rule(
                             self.spec,
@@ -1350,6 +1371,7 @@ class Qwen4Pipeline(ModelPipeline):
             gate=gate,
             compress_ratio=compress_ratio,
             softmax_scale=softmax_scale,
+            workspace_cache=self._qsa_select_workspace,
         )
 
     def _qsa_sparse_cuda(
@@ -2017,3 +2039,458 @@ class Qwen4Pipeline(ModelPipeline):
                 chunk,
                 output=buffers.qsa_gated[:n],
             )
+
+    def invalidate_decode_graphs(self) -> None:
+        """Release full decode-only CUDA graphs when the KV arena resizes."""
+        self._decode_graphs.clear()
+        self._decode_graph_storage = None
+
+    def _can_use_decode_graph(self, chunk):
+        if (
+            self.forward_hook is not None
+            or self.piecewise_graphs is None
+            or not self.piecewise_graphs.enabled
+            or self.piecewise_graphs.pool is None
+            or self.arena is None
+            or self.arena.k is None
+            or not chunk.input_ids.is_cuda
+            or not 0 < chunk.tokens <= _DECODE_GRAPH_BUCKETS[-1]
+            or chunk.meta.get("canvas") is not None
+            or chunk.positions.ndim != 1
+            or getattr(chunk, "rotary", None) is not None
+        ):
+            return None
+        unified = chunk.meta.get("unified")
+        if unified is None or int(unified["max_q"]) != 1:
+            return None
+        tail_src = unified.get("tail_src")
+        if tail_src is not None and tail_src.numel() > 0:
+            return None
+        if unified["src"].numel() != chunk.tokens:
+            return None
+        phases = chunk.meta.get("gdn")
+        if not phases:
+            return None
+        active = [phase for phase in phases if phase is not None]
+        if len(active) != 1:
+            return None
+        phase = active[0]
+        if (
+            phase.state_rows is None
+            or phase.write_slots_i32 is None
+            or not phase.contiguous_from_zero
+            or not phase.output
+            or phase.copy_reads is not None
+            or len(phase.lengths) != chunk.tokens
+        ):
+            return None
+        table = unified["table"]
+        if table.shape[0] != chunk.tokens:
+            return None
+        if table.shape[1] > _DECODE_GRAPH_TABLE_WIDTHS[-1]:
+            return None
+        for ple in self.ple_layers.values():
+            tbl = ple.ple_embedding.ngram_embedding
+            if (
+                getattr(tbl, "_uva_weight", None) is None
+                and getattr(tbl, "uva_weight", None) is None
+            ):
+                return None
+        return unified, phase
+
+    def _run_decode_graph_body(self, state) -> None:
+        import torch
+
+        from quail.backends.quail.executor.gdn import GdnPhase
+
+        bucket = state["bucket"]
+        sparse = state["sparse"]
+        table_width = state["table_width"]
+        ids = state["ids"]
+        positions = state["positions"]
+        write_slots = state["write_slots"]
+        write_slots_safe = state["write_slots_safe"]
+        state_rows = state["state_rows"]
+        cu_q = state["cu_q"]
+        token_to_req = state["token_to_req"]
+        visible = state["visible"]
+        kv_meta = state["kv_meta"]
+        ws = state["ws"]
+        decode_phase = GdnPhase(
+            rows=None,
+            cu_seqlens=cu_q,
+            lengths=(1,) * bucket,
+            read_slots=write_slots,
+            write_slots=write_slots,
+            output=True,
+            contiguous_from_zero=True,
+            contiguous_span=(0, bucket),
+            state_rows=state_rows,
+            write_slots_i32=state["write_slots_i32"],
+        )
+        embed = self.embed(ids)
+        hidden = torch.cat([embed] * self.num_streams, dim=-1)
+        pending_output = None
+        pending_injection = None
+        page_tokens = self.arena.page_tokens
+        max_seq_len = table_width * page_tokens
+        for index, layer in enumerate(self.layers):
+            if index in self.ple_layers:
+                if pending_output is not None:
+                    hidden = self._hc_combine(
+                        layer.attn_hyper_connection,
+                        hidden,
+                        pending_output,
+                        pending_injection,
+                    )
+                ple = self.ple_layers[index]
+                emb = ple.ple_embedding
+                ctx_pool = self.ple_ngram_context[index]
+                prior = ctx_pool.index_select(0, write_slots_safe)
+                new_ctx = torch.cat([prior[:, 1:], ids.unsqueeze(1)], dim=1)
+                ctx_pool.index_copy_(0, write_slots_safe, new_ctx)
+                ngram_ids = ple_ngram_ids(
+                    ids,
+                    cu_q,
+                    prior,
+                    emb.layer_multipliers,
+                    emb.ngram_heads_vocab_sizes,
+                    emb.ngram_heads_offsets,
+                    emb.eos_token_id,
+                    emb.heads_per_ngram,
+                )
+                tbl = emb.ngram_embedding
+                uva_weight = getattr(tbl, "_uva_weight", None)
+                if uva_weight is None:
+                    uva_weight = getattr(tbl, "uva_weight", None)
+                embeddings = ple_lookup_uva(
+                    uva_weight,
+                    ngram_ids,
+                    getattr(tbl, "weight_scale", None),
+                    emb.head_dim,
+                )
+                kv = self._linear(embeddings, ple.kv_proj)
+                key, value = kv.split([ple.hc_hidden_size, ple.hidden_size], dim=-1)
+                gated_ple, conv_in = ple_gate(
+                    key,
+                    value,
+                    hidden,
+                    ple.norm_key.weight,
+                    ple.norm_query.weight,
+                    ple.norm_conv.weight,
+                    _norm_eps(ple.norm_key),
+                )
+                conv_w = self._ple_conv_weights.get(index)
+                if conv_w is None:
+                    conv_w = ple.conv1d.weight.squeeze(1).contiguous()
+                    self._ple_conv_weights[index] = conv_w
+                ple_conv_phase(
+                    conv_in,
+                    gated_ple,
+                    hidden,
+                    self.ple_conv_state[index],
+                    conv_w,
+                    decode_phase,
+                    dilation=ple.short_conv_dilation,
+                )
+                hidden = gated_ple
+                hidden, x, inj = self._hc_mix(layer.attn_hyper_connection, hidden)
+            elif pending_output is None:
+                hidden, x, inj = self._hc_mix(layer.attn_hyper_connection, hidden)
+            else:
+                hidden, x, inj = self._hc_combine_and_mix(
+                    layer.attn_hyper_connection,
+                    hidden,
+                    pending_output,
+                    pending_injection,
+                    inplace=True,
+                )
+            if hasattr(layer, "linear_attn"):
+                mixer = layer.linear_attn
+                qkv, z, b, a = self._gdn_project(index, mixer, x)
+                slot = self.gdn_slots[index]
+                conv_w2d = mixer.conv1d.weight.view(
+                    mixer.conv1d.weight.shape[0], mixer.conv1d.weight.shape[2]
+                )
+                conv_pool = self.arena.conv_state[:, slot]
+                gdn_pool = self.arena.gdn_state[:, slot]
+                gated_gdn = torch.empty(
+                    (bucket, self.spec.gdn_value_heads * self.spec.gdn_value_dim),
+                    dtype=qkv.dtype,
+                    device=qkv.device,
+                )
+                if bucket <= 128:
+                    gdn_decode_fused(
+                        qkv,
+                        a,
+                        b,
+                        decode_phase,
+                        conv_w2d,
+                        conv_pool,
+                        mixer.A_log,
+                        mixer.dt_bias,
+                        gdn_pool,
+                        z,
+                        mixer.norm.weight,
+                        gated_gdn,
+                        num_k_heads=self.spec.gdn_key_heads,
+                        num_v_heads=self.spec.gdn_value_heads,
+                        head_k_dim=self.spec.gdn_key_dim,
+                        head_v_dim=self.spec.gdn_value_dim,
+                        eps=mixer.norm.eps,
+                    )
+                else:
+                    mixed = gdn_decode_conv_silu(qkv, decode_phase, conv_w2d, conv_pool)
+                    core = torch.empty(
+                        (bucket, self.spec.gdn_value_heads, self.spec.gdn_value_dim),
+                        dtype=qkv.dtype,
+                        device=qkv.device,
+                    )
+                    gdn_decode_step(
+                        mixed,
+                        a,
+                        b,
+                        mixer.A_log,
+                        mixer.dt_bias,
+                        self.arena.gdn_state_rows[:, slot],
+                        state_rows,
+                        core,
+                        num_key_heads=self.spec.gdn_key_heads,
+                        scale=self.spec.gdn_key_dim**-0.5,
+                    )
+                    gdn_scatter_gated_norm(
+                        core,
+                        None,
+                        z,
+                        mixer.norm.weight,
+                        mixer.norm.eps,
+                        gated_gdn,
+                    )
+                attn_out = self._linear(gated_gdn, mixer.out_proj)
+            else:
+                attn = layer.self_attn
+                indexer = attn.indexer
+                q, k, v, gate, index_qk = self._qsa_project(index, attn, x, positions)
+                q3 = q.view(bucket, attn.num_heads, attn.head_dim)
+                k3 = k.view(bucket, attn.num_kv_heads, attn.head_dim)
+                v3 = v.view(bucket, attn.num_kv_heads, attn.head_dim)
+                kv_meta["layer"] = index
+                kv_meta["kv_written"] = False
+                self.engine.write_kv(k3, v3, kv_meta, copy_tail=False)
+                kv_meta["kv_written"] = True
+                index_heads = _indexer_heads(indexer)
+                index_q_raw, index_k_raw = index_qk.split(
+                    [
+                        index_heads * indexer.index_head_dim,
+                        indexer.index_kv_heads * indexer.index_head_dim,
+                    ],
+                    dim=-1,
+                )
+                index_q_raw = index_q_raw.view(
+                    bucket, index_heads, indexer.index_head_dim
+                )
+                qsa_slot = self.qsa_slots[index]
+                raw_cache = self.qsa_raw_k[qsa_slot]
+                comp_cache = self.qsa_compressed_k[qsa_slot]
+                qsa_update_indexer_cache(
+                    index_k_raw,
+                    positions,
+                    raw_cache,
+                    comp_cache.view(-1, indexer.index_head_dim),
+                    kv_meta["unified"]["src"],
+                    kv_meta["unified"]["dst"],
+                    None,
+                    None,
+                    indexer.k_layernorm.weight,
+                    attn.rotary_emb,
+                    indexer.k_layernorm.variance_epsilon,
+                    compress_ratio=indexer.compress_ratio,
+                )
+                if not sparse:
+                    out = self.engine.attention_unified(q3, k3, v3, kv_meta)
+                    gated_qsa = sigmoid_gate(out.contiguous(), gate)
+                else:
+                    q_index = qsa_index_q_norm_rope(
+                        index_q_raw,
+                        positions,
+                        indexer.q_layernorm.weight,
+                        attn.rotary_emb,
+                        indexer.q_layernorm.variance_epsilon,
+                        out_dtype=comp_cache.dtype,
+                    )
+                    block_indices = qsa_select_blocks(
+                        q_index,
+                        comp_cache,
+                        kv_meta["unified"]["table"],
+                        cu_q,
+                        visible,
+                        max_query_len=1,
+                        max_seq_len=max_seq_len,
+                        block_topk=indexer.block_topk,
+                        compress_ratio=indexer.compress_ratio,
+                        workspace_cache=ws,
+                    )
+                    kp, vp = self.arena.paged_kv(index)
+                    gated_qsa = qsa_sparse_paged_attention(
+                        q3,
+                        kp,
+                        vp,
+                        block_indices,
+                        positions,
+                        kv_meta["unified"]["table"],
+                        token_to_req,
+                        gate=gate,
+                        compress_ratio=indexer.compress_ratio,
+                        softmax_scale=attn.scaling,
+                        workspace_cache=ws,
+                    ).reshape(bucket, -1)
+                attn_out = self._linear(gated_qsa, attn.o_proj)
+            hidden, x, inj = self._hc_combine_and_mix(
+                layer.mlp_hyper_connection, hidden, attn_out, inj, inplace=True
+            )
+            pending_output = self._moe(index, layer.mlp, x)
+            pending_injection = inj
+        _, sample_hidden, _ = self._hc_combine_and_mix(
+            self.final_mixer, hidden, pending_output, pending_injection
+        )
+        state["output"].copy_(sample_hidden)
+
+    def _capture_decode_graph(self, key, device):
+        import torch
+
+        bucket, sparse, table_width = key
+        num_slots = self._ple_state_slots
+        page_tokens = self.arena.page_tokens
+        indexer = self.attention_layer.self_attn.indexer
+        max_used_dense = min(
+            table_width * page_tokens,
+            indexer.token_topk + indexer.compress_ratio - 1,
+        )
+        cu_q = torch.arange(bucket + 1, dtype=torch.int32, device=device)
+        kv_src = torch.zeros(bucket, dtype=torch.int64, device=device)
+        kv_dst = torch.full((bucket,), -1, dtype=torch.int64, device=device)
+        used = torch.zeros(bucket, dtype=torch.int32, device=device)
+        table = torch.zeros((bucket, table_width), dtype=torch.int32, device=device)
+        kv_meta = dict(
+            layer=0,
+            kv_written=True,
+            unified=dict(
+                src=kv_src,
+                dst=kv_dst,
+                tail_src=None,
+                tail_dst=None,
+                cu_q=cu_q,
+                max_q=1,
+                used=used,
+                max_used=max_used_dense,
+                table=table,
+                causal=True,
+            ),
+        )
+        state = dict(
+            bucket=bucket,
+            sparse=sparse,
+            table_width=table_width,
+            ids=torch.zeros(bucket, dtype=torch.int64, device=device),
+            positions=torch.zeros(bucket, dtype=torch.int64, device=device),
+            write_slots=torch.full((bucket,), -1, dtype=torch.int64, device=device),
+            write_slots_i32=torch.full((bucket,), -1, dtype=torch.int32, device=device),
+            write_slots_safe=torch.full(
+                (bucket,), num_slots, dtype=torch.int64, device=device
+            ),
+            state_rows=torch.zeros(bucket, dtype=torch.int64, device=device),
+            cu_q=cu_q,
+            token_to_req=torch.full((bucket,), -1, dtype=torch.int32, device=device),
+            visible=torch.zeros(bucket, dtype=torch.int32, device=device),
+            kv_meta=kv_meta,
+            ws={},
+            output=torch.empty(
+                (bucket, self.spec.hidden), dtype=torch.bfloat16, device=device
+            ),
+        )
+        stream = self.piecewise_graphs.stream
+        current = torch.cuda.current_stream()
+        stream.wait_stream(current)
+        with (
+            torch.cuda.stream(stream),
+            torch.inference_mode(),
+            self.forward_context(bucket),
+        ):
+            self._run_decode_graph_body(state)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(
+                graph, pool=self.piecewise_graphs.pool, stream=stream
+            ):
+                self._run_decode_graph_body(state)
+        current.wait_stream(stream)
+        stream.synchronize()
+        state["graph"] = graph
+        self._decode_graphs[key] = state
+        return state
+
+    def forward_decode_graph(self, chunk):
+        """Replay a single full-model CUDA graph for a pure decode-only chunk."""
+        import torch
+
+        checked = self._can_use_decode_graph(chunk)
+        if checked is None:
+            return None
+        unified, phase = checked
+        device = chunk.input_ids.device
+        self._ensure_ple_state(device)
+        self._ensure_qsa_cache(device)
+        if self._decode_graph_storage is not self.arena.k:
+            self.invalidate_decode_graphs()
+            self._decode_graph_storage = self.arena.k
+        n = chunk.tokens
+        bucket = next(b for b in _DECODE_GRAPH_BUCKETS if b >= n)
+        indexer = self.attention_layer.self_attn.indexer
+        max_used = int(unified["max_used"])
+        sparse = max_used > indexer.token_topk + indexer.compress_ratio - 1
+        table = unified["table"]
+        tw = table.shape[1]
+        table_width = next(w for w in _DECODE_GRAPH_TABLE_WIDTHS if w >= tw)
+        key = (bucket, sparse, table_width)
+        state = self._decode_graphs.get(key)
+        if state is None:
+            state = self._capture_decode_graph(key, device)
+        state["ids"][:n].copy_(chunk.input_ids)
+        if n < bucket:
+            state["ids"][n:].zero_()
+        state["positions"][:n].copy_(chunk.positions)
+        if n < bucket:
+            state["positions"][n:].zero_()
+        state["write_slots"][:n].copy_(phase.write_slots)
+        state["write_slots_i32"][:n].copy_(phase.write_slots_i32)
+        state["write_slots_safe"][:n].copy_(phase.write_slots)
+        state["state_rows"][:n].copy_(phase.state_rows)
+        if n < bucket:
+            state["write_slots"][n:].fill_(-1)
+            state["write_slots_i32"][n:].fill_(-1)
+            state["write_slots_safe"][n:].fill_(self._ple_state_slots)
+            state["state_rows"][n:].zero_()
+        u_meta = state["kv_meta"]["unified"]
+        u_meta["src"][:n].copy_(unified["src"])
+        u_meta["dst"][:n].copy_(unified["dst"])
+        u_meta["used"][:n].copy_(unified["used"])
+        u_meta["table"][:n, :tw].copy_(table)
+        if n < bucket:
+            u_meta["src"][n:].zero_()
+            u_meta["dst"][n:].fill_(-1)
+            u_meta["used"][n:].zero_()
+            u_meta["table"][n:, :].zero_()
+        if tw < table_width:
+            u_meta["table"][:n, tw:].zero_()
+        if sparse:
+            state["token_to_req"][:n].copy_(
+                torch.arange(n, dtype=torch.int32, device=device)
+            )
+            state["visible"][:n].copy_(
+                (chunk.positions.to(torch.int32) + 1) // indexer.compress_ratio
+            )
+            if n < bucket:
+                state["token_to_req"][n:].fill_(-1)
+                state["visible"][n:].zero_()
+        with self.forward_context(bucket):
+            state["graph"].replay()
+        return state["output"].index_select(0, chunk.final_indices)

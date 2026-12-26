@@ -529,6 +529,8 @@ def _kernels() -> dict:
         j = (t - q_start).to(tl.int32)
         if HAS_READ:
             sid = tl.load(read_slots_ptr + r).to(tl.int64)
+            if sid < 0:
+                return
             base_state = state_ptr + sid * state_bs
         else:
             base_state = state_ptr
@@ -608,9 +610,13 @@ def _kernels() -> dict:
         if qlen <= 0:
             return
         write_sid = tl.load(write_slots_ptr + r).to(tl.int64)
+        if write_sid < 0:
+            return
         write_base = state_ptr + write_sid * state_bs
         if HAS_READ:
             read_sid = tl.load(read_slots_ptr + r).to(tl.int64)
+            if read_sid < 0:
+                return
             read_base = state_ptr + read_sid * state_bs
         else:
             read_base = state_ptr
@@ -1408,6 +1414,7 @@ def _kernels() -> dict:
         g_ptr,
         beta_ptr,
         conv_state_ptr,
+        conv_read_state_ptr,
         read_slots_ptr,
         write_slots_ptr,
         stride_qkv,
@@ -1419,6 +1426,9 @@ def _kernels() -> dict:
         stride_state_slot,
         stride_state_t,
         stride_state_c,
+        stride_rstate_slot,
+        stride_rstate_t,
+        stride_rstate_c,
         H_K: tl.constexpr,
         H_V: tl.constexpr,
         K_DIM: tl.constexpr,
@@ -1475,10 +1485,10 @@ def _kernels() -> dict:
                         from_state = t_mask & (src_local < 0)
                         st_index = tl.where(from_state, 3 + src_local, 0).to(tl.int64)
                         st_val = tl.load(
-                            conv_state_ptr
-                            + read_slot * stride_state_slot
-                            + st_index[:, None] * stride_state_t
-                            + c_base[None, :] * stride_state_c,
+                            conv_read_state_ptr
+                            + read_slot * stride_rstate_slot
+                            + st_index[:, None] * stride_rstate_t
+                            + c_base[None, :] * stride_rstate_c,
                             mask=from_state[:, None],
                             other=0.0,
                         ).to(tl.float32)
@@ -1528,6 +1538,17 @@ def _kernels() -> dict:
                             mask=valid_s,
                             other=0.0,
                         )
+                        if HAS_READ:
+                            old_step = tl.where(valid_s, 0, 3 + src_l).to(tl.int64)
+                            old_sv = tl.load(
+                                conv_read_state_ptr
+                                + read_slot * stride_rstate_slot
+                                + old_step * stride_rstate_t
+                                + c_base * stride_rstate_c,
+                                mask=~valid_s,
+                                other=0.0,
+                            )
+                            sv = tl.where(valid_s, sv, old_sv)
                         tl.store(
                             conv_state_ptr
                             + slot * stride_state_slot
@@ -1562,10 +1583,10 @@ def _kernels() -> dict:
                     from_state = t_mask & (src_local < 0)
                     st_index = tl.where(from_state, 3 + src_local, 0).to(tl.int64)
                     st_val = tl.load(
-                        conv_state_ptr
-                        + read_slot * stride_state_slot
-                        + st_index[:, None] * stride_state_t
-                        + c_base[None, :] * stride_state_c,
+                        conv_read_state_ptr
+                        + read_slot * stride_rstate_slot
+                        + st_index[:, None] * stride_rstate_t
+                        + c_base[None, :] * stride_rstate_c,
                         mask=from_state[:, None],
                         other=0.0,
                     ).to(tl.float32)
@@ -1597,6 +1618,17 @@ def _kernels() -> dict:
                         mask=valid_s,
                         other=0.0,
                     )
+                    if HAS_READ:
+                        old_step = tl.where(valid_s, 0, 3 + src_l).to(tl.int64)
+                        old_sv = tl.load(
+                            conv_read_state_ptr
+                            + read_slot * stride_rstate_slot
+                            + old_step * stride_rstate_t
+                            + c_base * stride_rstate_c,
+                            mask=~valid_s,
+                            other=0.0,
+                        )
+                        sv = tl.where(valid_s, sv, old_sv)
                     tl.store(
                         conv_state_ptr
                         + slot * stride_state_slot
@@ -1714,6 +1746,8 @@ def _kernels() -> dict:
         hk = hv // (H_V // H_K)
         row = tl.load(rows_ptr + seq).to(tl.int64) if HAS_ROWS else seq
         slot = tl.load(read_slots_ptr + seq).to(tl.int64)
+        if slot < 0:
+            return
         offs_k = tl.arange(0, K_DIM)
         cs_base = conv_state_ptr + slot * stride_cs_slot
         qkv_row = qkv_ptr + row * stride_qkv
@@ -1831,6 +1865,8 @@ def _kernels() -> dict:
         mask = offs < C
         row = tl.load(rows_ptr + seq).to(tl.int64) if HAS_ROWS else seq
         slot = tl.load(slots_ptr + seq).to(tl.int64)
+        if slot < 0:
+            return
         cs_base = conv_state_ptr + slot * stride_cs_slot
         c1 = tl.load(cs_base + 1 * stride_cs_t + offs * stride_cs_c, mask=mask)
         c2 = tl.load(cs_base + 2 * stride_cs_t + offs * stride_cs_c, mask=mask)
@@ -1862,6 +1898,8 @@ def _kernels() -> dict:
         mask = offs < C
         row = tl.load(rows_ptr + seq).to(tl.int64) if HAS_ROWS else seq
         slot = tl.load(slots_ptr + seq).to(tl.int64)
+        if slot < 0:
+            return
         cs_base = conv_state_ptr + slot * stride_cs_slot
         c0 = tl.load(cs_base + 0 * stride_cs_t + offs * stride_cs_c, mask=mask)
         c1 = tl.load(cs_base + 1 * stride_cs_t + offs * stride_cs_c, mask=mask)
@@ -3054,6 +3092,7 @@ def qsa_sparse_paged_attention(
     compress_ratio: int = 4,
     softmax_scale: float | None = None,
     output=None,
+    workspace_cache=None,
 ):
     """Run Triton split-K sparse paged GQA with optional fused sigmoid gate."""
     import torch
@@ -3081,16 +3120,24 @@ def qsa_sparse_paged_attention(
         partial_out = out
         partial_lse = positions
     else:
-        partial_out = torch.empty(
-            (rows, num_q_heads, num_splits, head_dim),
-            dtype=torch.float32,
-            device=q.device,
+        po_elems = rows * num_q_heads * num_splits * head_dim
+        pl_elems = rows * num_q_heads * num_splits
+        po_buf = (
+            None if workspace_cache is None else workspace_cache.get("splitk_po")
         )
-        partial_lse = torch.empty(
-            (rows, num_q_heads, num_splits),
-            dtype=torch.float32,
-            device=q.device,
+        if po_buf is None or po_buf.numel() < po_elems or po_buf.device != q.device:
+            po_buf = torch.empty((po_elems,), dtype=torch.float32, device=q.device)
+            if workspace_cache is not None:
+                workspace_cache["splitk_po"] = po_buf
+        pl_buf = (
+            None if workspace_cache is None else workspace_cache.get("splitk_pl")
         )
+        if pl_buf is None or pl_buf.numel() < pl_elems or pl_buf.device != q.device:
+            pl_buf = torch.empty((pl_elems,), dtype=torch.float32, device=q.device)
+            if workspace_cache is not None:
+                workspace_cache["splitk_pl"] = pl_buf
+        partial_out = po_buf[:po_elems].view(rows, num_q_heads, num_splits, head_dim)
+        partial_lse = pl_buf[:pl_elems].view(rows, num_q_heads, num_splits)
     positions_1d = positions[0] if positions.ndim == 2 else positions
     launch_triton(
         _kernels()["qsa_sparse_paged_gqa_splitk"],
@@ -3528,6 +3575,7 @@ def gdn_fused_gather_conv_prep(
     head_k_dim: int,
     head_v_dim: int,
     conv_state_pool=None,
+    conv_read_pool=None,
 ):
     """Fuse GDN row gather, causal conv1d, Q/K L2-norm, and gate prep."""
     import torch
@@ -3551,7 +3599,16 @@ def gdn_fused_gather_conv_prep(
     max_tiles = (max_len + block_t - 1) // block_t
     rows_arg = phase.rows if has_rows else phase.cu_seqlens
     state_arg = conv_state_pool if (has_read or write_state) else qkv
-    read_slots_arg = phase.read_slots if has_read else phase.cu_seqlens
+    if has_read and conv_read_pool is not None:
+        rstate_arg = conv_read_pool
+        read_slots_arg = torch.arange(num_seqs, dtype=torch.int64, device=device)
+        rstate_strides = conv_read_pool.stride()
+    else:
+        rstate_arg = state_arg
+        read_slots_arg = phase.read_slots if has_read else phase.cu_seqlens
+        rstate_strides = (
+            conv_state_pool.stride() if (has_read or write_state) else (0, 0, 0)
+        )
     slots_arg = phase.write_slots if write_state else phase.cu_seqlens
     state_strides = (
         conv_state_pool.stride() if (has_read or write_state) else (0, 0, 0)
@@ -3574,6 +3631,7 @@ def gdn_fused_gather_conv_prep(
             g,
             beta,
             state_arg,
+            rstate_arg,
             read_slots_arg,
             slots_arg,
             qkv.stride(0),
@@ -3585,6 +3643,9 @@ def gdn_fused_gather_conv_prep(
             state_strides[0],
             state_strides[1],
             state_strides[2],
+            rstate_strides[0],
+            rstate_strides[1],
+            rstate_strides[2],
         ),
         key=(
             num_k_heads,

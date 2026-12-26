@@ -95,6 +95,62 @@ def _warm_recurrent(torch, arena, pipeline):
             conv_state=weight.new_zeros((1, 1, width - 1, channels)))
         _decode_conv_kernel(weight.new_zeros((1, channels)), weight, bias,
                             scratch, phase, 0)
+    if getattr(spec, "arch", None) == "qwen4":
+        from quail.backends.quail.executor.models.qwen4_kernels import (
+            gdn_decode_conv_silu,
+            gdn_decode_fused,
+            qsa_sparse_paged_attention,
+        )
+
+        qkv = torch.zeros((1, 2 * heads * dim + value_heads * value_dim),
+                          dtype=torch.bfloat16, device=device)
+        z = torch.zeros((1, value_heads * value_dim),
+                        dtype=torch.bfloat16, device=device)
+        norm_w = torch.ones(value_dim, dtype=torch.bfloat16, device=device)
+        conv_w = torch.zeros((qkv.shape[1], spec.conv_width),
+                             dtype=torch.bfloat16, device=device)
+        conv_scratch = torch.zeros((1, spec.conv_width - 1, qkv.shape[1]),
+                                   dtype=torch.bfloat16, device=device)
+        gdn_scratch = torch.zeros((1, value_heads, value_dim, dim),
+                                  dtype=arena.gdn_state.dtype, device=device)
+        out = torch.empty_like(z)
+        qwen_phase = GdnPhase(
+            rows=row, lengths=(1,),
+            cu_seqlens=torch.tensor([0, 1], dtype=torch.int32, device=device),
+            read_slots=row, write_slots=row, output=True,
+            contiguous_from_zero=True,
+            state_rows=row, write_slots_i32=torch.zeros(1, dtype=torch.int32,
+                                                        device=device))
+        for has_rows in (False, True):
+            qwen_phase.contiguous_from_zero = not has_rows
+            gdn_decode_fused(
+                qkv, gate, gate, qwen_phase, conv_w, conv_scratch, params,
+                params, gdn_scratch, z, norm_w, out,
+                num_k_heads=heads, num_v_heads=value_heads,
+                head_k_dim=dim, head_v_dim=value_dim, eps=1e-6)
+            gdn_decode_conv_silu(qkv, qwen_phase, conv_w, conv_scratch)
+        attn = getattr(getattr(pipeline, "attention_layer", None), "self_attn", None)
+        if attn is not None:
+            indexer = attn.indexer
+            pages = max(
+                2, (indexer.token_topk + arena.page_tokens) // arena.page_tokens)
+            kp = torch.zeros(
+                (pages, arena.page_tokens, attn.num_kv_heads, attn.head_dim),
+                dtype=torch.bfloat16, device=device)
+            q_s = torch.zeros((1, attn.num_heads, attn.head_dim),
+                              dtype=torch.bfloat16, device=device)
+            g_s = torch.zeros_like(q_s)
+            block_indices = torch.zeros((1, indexer.block_topk),
+                                        dtype=torch.int32, device=device)
+            positions = torch.tensor([pages * arena.page_tokens - 1],
+                                     dtype=torch.int64, device=device)
+            table = torch.arange(pages, dtype=torch.int32,
+                                 device=device).view(1, pages)
+            token_to_req = torch.zeros(1, dtype=torch.int32, device=device)
+            qsa_sparse_paged_attention(
+                q_s, kp, kp, block_indices, positions, table, token_to_req,
+                gate=g_s, compress_ratio=indexer.compress_ratio,
+                softmax_scale=attn.scaling)
 
 
 def _warm_short_attention(torch, arena, pipeline):
