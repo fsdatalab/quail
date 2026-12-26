@@ -15,7 +15,11 @@ from quail.baselines.request_scheduling import (
 )
 from quail.common.budgets import GRAPH_TOKEN_BUCKETS, kv_pool_cap_tokens
 from quail.specs.base import DeviceSpec, ModelSpec
-from quail.specs.files import resolve_model_path, tokenizer_file_in
+from quail.specs.files import (
+    resolve_model_path,
+    scope_cute_dsl_cache,
+    tokenizer_file_in,
+)
 
 GPU_MEMORY_UTILIZATION = 0.91
 MAX_MODEL_LEN = -1
@@ -380,6 +384,8 @@ class VLLMEngine:
             resources: Owns the engine; closing it stops the engine.
         """
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+        if device is not None:
+            scope_cute_dsl_cache(device.name)
         if spec.role == "decision":
             from quail.baselines.vllm_decision import boot_decision
 

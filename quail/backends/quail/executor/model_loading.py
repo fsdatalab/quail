@@ -112,7 +112,8 @@ class _SingleRank:
     torch_distributed_backend = None
 
     def __init__(self, torch):
-        self.device = torch.device("cuda:0")
+        index = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        self.device = torch.device("cuda", index)
         self.device_group = self
 
     def size(self):

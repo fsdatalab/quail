@@ -168,6 +168,7 @@ class _FakeArena:
             for _ in range(num_layers)
         ]
         self.gdn_state = torch.zeros(num_state_slots, num_layers, VALUE_DIM)
+        self.conv_state = torch.zeros(num_state_slots, num_layers, 3, CONV_DIM)
 
     def paged_kv(self, layer):
         shape = (self.num_pages, self.page_tokens, KV_HEADS, HEAD_DIM)
@@ -196,7 +197,7 @@ class _FakeEngine:
         self.arena.k[layer][u["dst"][live]] = k3[u["src"][live]]
         self.arena.v[layer][u["dst"][live]] = v3[u["src"][live]]
 
-    def attention_unified(self, q3, k3, v3, meta):
+    def attention_unified(self, q3, k3, v3, meta, *, softmax_scale=None):
         self.write_kv(k3, v3, meta)
         layer = meta["layer"]
         kp, vp = self.arena.paged_kv(layer)
@@ -205,7 +206,7 @@ class _FakeEngine:
         table = u["table"]
         used = u["used"].tolist()
         group = Q_HEADS // KV_HEADS
-        scale = HEAD_DIM**-0.5
+        scale = HEAD_DIM**-0.5 if softmax_scale is None else softmax_scale
         out = torch.zeros_like(q3)
         for req in range(len(cu) - 1):
             start, end = cu[req], cu[req + 1]
@@ -998,3 +999,356 @@ def test_qwen4_piecewise_pieces_and_mixers_match_eager_with_padding(monkeypatch)
             buffers.piece(pipe_pw, index + 1)
         pw_out = buffers.output.index_select(0, chunk_pw.final_indices)
     torch.testing.assert_close(pw_out, eager_out, rtol=1e-2, atol=1e-2)
+
+
+def test_qwen4_decode_graph_preconditions_reject_unsupported_chunks():
+    class CudaTensor(torch.Tensor):
+        is_cuda = True
+
+    model = _build_synthetic_model()
+    for layer in model.language_model.model.layers:
+        if hasattr(layer, "linear_attn"):
+            m = layer.linear_attn
+            m.A_log = torch.zeros(GDN_VALUE_HEADS)
+            m.dt_bias = torch.zeros(GDN_VALUE_HEADS)
+            m.norm = SimpleNamespace(
+                weight=torch.ones(GDN_DIM), eps=1e-6, activation="sigmoid"
+            )
+        if getattr(layer, "ple", None) is not None:
+            layer.ple.ple_embedding.ngram_embedding.uva_weight = torch.zeros(1)
+    spec = ModelSpec(
+        name="synthetic-qwen4-gdn128",
+        params=1_000,
+        layers=4,
+        hidden=HIDDEN,
+        num_q_heads=Q_HEADS,
+        num_kv_heads=KV_HEADS,
+        d_head=HEAD_DIM,
+        ffn_width=HIDDEN,
+        w_bytes=2.0,
+        arch="qwen4",
+        layer_kinds=(
+            "gated_delta_net",
+            "gated_delta_net",
+            "gated_delta_net",
+            "full_attention",
+        ),
+        gdn_key_heads=GDN_KEY_HEADS,
+        gdn_value_heads=GDN_VALUE_HEADS,
+        gdn_key_dim=128,
+        gdn_value_dim=GDN_DIM,
+        attn_output_gate=True,
+        conv_width=4,
+    )
+    arena = _FakeArena(4, num_pages=4, page_tokens=PAGE_TOKENS, num_state_slots=4)
+    pipe = Qwen4Pipeline(model, arena, spec=spec, engine_class=_FakeEngine)
+    graphs = PiecewiseGraphs(pipe, token_buckets=(64,), memory_bytes=1024)
+    graphs.storage = arena.k
+    graphs.pool = (0, 1)
+    graphs.graphs = [object()]
+    pipe.piecewise_graphs = graphs
+
+    def make_decode_chunk(**overrides):
+        n = 4
+        phase = GdnPhase(
+            rows=torch.arange(n, dtype=torch.long),
+            cu_seqlens=torch.arange(n + 1, dtype=torch.int32),
+            lengths=(1,) * n,
+            read_slots=torch.arange(n, dtype=torch.long),
+            write_slots=torch.arange(n, dtype=torch.long),
+            output=True,
+            contiguous_from_zero=True,
+            state_rows=torch.arange(1, n + 1, dtype=torch.long),
+            write_slots_i32=torch.arange(n, dtype=torch.int32),
+            same_unique_slots=overrides.get("same_unique_slots", True),
+        )
+        unified = {
+            "src": torch.arange(n, dtype=torch.long),
+            "dst": torch.arange(n, dtype=torch.long),
+            "tail_src": None,
+            "tail_dst": None,
+            "cu_q": torch.arange(n + 1, dtype=torch.int32),
+            "max_q": 1,
+            "table": torch.zeros((n, 2), dtype=torch.int32),
+            "used": torch.ones(n, dtype=torch.int32),
+            "max_used": 1,
+            "causal": overrides.get("causal", True),
+        }
+        meta = {"layer": 0, "gdn": [phase], "unified": unified}
+        if overrides.get("shared") is not None:
+            meta["shared"] = overrides["shared"]
+        return SimpleNamespace(
+            input_ids=torch.zeros(n, dtype=torch.long).as_subclass(CudaTensor),
+            positions=torch.arange(n, dtype=torch.long),
+            tokens=n,
+            final_indices=torch.arange(n, dtype=torch.long),
+            attention_mode="unified",
+            meta=meta,
+        )
+
+    assert pipe._can_use_decode_graph(make_decode_chunk()) is not None
+    assert pipe._can_use_decode_graph(make_decode_chunk(shared={})) is None
+    assert pipe._can_use_decode_graph(make_decode_chunk(causal=False)) is None
+    assert (
+        pipe._can_use_decode_graph(make_decode_chunk(same_unique_slots=False)) is None
+    )
+
+    graphs.storage = []
+    assert pipe._can_use_decode_graph(make_decode_chunk()) is None
+    graphs.storage = arena.k
+
+    gdn_mixer = pipe.layers[0].linear_attn
+    gdn_mixer.conv1d.bias = torch.zeros(CONV_DIM)
+    assert pipe._can_use_decode_graph(make_decode_chunk()) is None
+    gdn_mixer.conv1d.bias = None
+
+    gdn_mixer.norm.activation = "silu"
+    assert pipe._can_use_decode_graph(make_decode_chunk()) is None
+    gdn_mixer.norm.activation = "sigmoid"
+    saved_conv = arena.conv_state
+    arena.conv_state = None
+    assert pipe._can_use_decode_graph(make_decode_chunk()) is None
+    arena.conv_state = saved_conv
+    assert pipe._can_use_decode_graph(make_decode_chunk()) is not None
+
+
+def test_gdn_core_triton_fallback_casts_bf16_state_to_float32(monkeypatch):
+    import sys
+
+    from quail.backends.quail.executor import gdn
+
+    spec = SimpleNamespace(
+        gdn_key_heads=2,
+        gdn_value_heads=2,
+        gdn_key_dim=4,
+        gdn_value_dim=4,
+    )
+    conv_dim = 2 * 2 * 4 + 2 * 4
+    rows = 2
+    arena = SimpleNamespace(
+        gdn_state=torch.ones((2, 1, 2, 4, 4), dtype=torch.bfloat16),
+        conv_state=torch.zeros((2, 1, 3, conv_dim), dtype=torch.bfloat16),
+    )
+    phase = GdnPhase(
+        rows=torch.arange(rows, dtype=torch.long),
+        cu_seqlens=torch.tensor([0, rows], dtype=torch.int32),
+        lengths=(rows,),
+        read_slots=torch.tensor([0], dtype=torch.long),
+        write_slots=torch.tensor([1], dtype=torch.long),
+        output=True,
+        contiguous_from_zero=True,
+        contiguous_span=(0, rows),
+    )
+    seen_dtypes = []
+
+    def fake_conv(x, weight, phase, history, bias, **kwargs):
+        return x, torch.zeros((1, 3, conv_dim), dtype=x.dtype)
+
+    def fake_prep(conv_output, a, b, A_log, dt_bias, **kwargs):
+        q = torch.zeros((rows, 2, 4), dtype=torch.bfloat16)
+        k = torch.zeros((rows, 2, 4), dtype=torch.bfloat16)
+        v = torch.zeros((rows, 2, 4), dtype=torch.bfloat16)
+        g_t = torch.zeros((rows, 2), dtype=torch.float32)
+        b_t = torch.zeros((rows, 2), dtype=torch.float32)
+        return q, k, v, g_t, b_t
+
+    def fake_delta(q, k, v, g_t, beta, state, cu, scale, *, output_final_state, **kw):
+        seen_dtypes.append(state.dtype)
+        return torch.zeros((rows, 2, 4), dtype=torch.bfloat16), state + 1.0
+
+    monkeypatch.setattr(gdn, "causal_conv_kernel", fake_conv)
+    monkeypatch.setattr(gdn, "gated_delta_kernel", fake_delta)
+    monkeypatch.setattr(gdn, "gdn_prefill_backend", lambda: "triton")
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.third_party.flash_linear_attention.ops",
+        SimpleNamespace(fused_post_conv_prep=fake_prep),
+    )
+    tensors = {
+        "qkv": torch.zeros((rows, conv_dim), dtype=torch.bfloat16),
+        "b": torch.zeros((rows, 2), dtype=torch.bfloat16),
+        "a": torch.zeros((rows, 2), dtype=torch.bfloat16),
+        "conv_weight": torch.zeros((conv_dim, 4), dtype=torch.bfloat16),
+        "conv_bias": None,
+        "A_log": torch.zeros(2),
+        "dt_bias": torch.zeros(2),
+    }
+    gdn.gdn_core(spec, tensors, [phase], arena, 0)
+    assert seen_dtypes == [torch.float32]
+    assert arena.gdn_state.dtype == torch.bfloat16
+    assert torch.all(arena.gdn_state[1, 0] == 2.0)
+
+
+def test_gated_delta_kernel_casts_bf16_initial_state_to_float32(monkeypatch):
+    import sys
+
+    from quail.backends.quail.executor import gdn
+
+    seen_dtypes = []
+
+    def fake_chunk(q, k, v, g, beta, *, initial_state, cu_seqlens, **kwargs):
+        seen_dtypes.append(initial_state.dtype)
+        return torch.zeros_like(v), initial_state
+
+    monkeypatch.setattr(gdn, "gdn_prefill_backend", lambda: "triton")
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.third_party.flash_linear_attention.ops",
+        SimpleNamespace(chunk_gated_delta_rule=fake_chunk),
+    )
+    q = torch.zeros((2, 2, 4), dtype=torch.bfloat16)
+    k = torch.zeros((2, 2, 4), dtype=torch.bfloat16)
+    v = torch.zeros((2, 2, 4), dtype=torch.bfloat16)
+    g_t = torch.zeros((2, 2), dtype=torch.float32)
+    beta = torch.zeros((2, 2), dtype=torch.float32)
+    state = torch.ones((1, 2, 4, 4), dtype=torch.bfloat16)
+    cu = torch.tensor([0, 2], dtype=torch.int32)
+    gdn.gated_delta_kernel(
+        q, k, v, g_t, beta, state, cu, 0.5, output_final_state=False
+    )
+    assert seen_dtypes == [torch.float32]
+
+
+def test_sm90_pool_delta_rule_avoids_pool_scratch_allocation(monkeypatch):
+    import sys
+
+    from quail.backends.quail.executor import gdn
+
+    calls = []
+
+    def fake_flashinfer_chunk(q, k, v, g, beta, **kwargs):
+        calls.append(kwargs)
+        return torch.zeros_like(v), None
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.gdn_prefill",
+        SimpleNamespace(chunk_gated_delta_rule=fake_flashinfer_chunk),
+    )
+    monkeypatch.setattr(gdn, "_device_capability", lambda _t: (9, 0))
+    spec = SimpleNamespace(
+        gdn_key_heads=2,
+        gdn_value_heads=2,
+        gdn_key_dim=4,
+        gdn_value_dim=4,
+    )
+    rows = 4
+    q = torch.zeros((rows, 2, 4), dtype=torch.bfloat16)
+    k = torch.zeros((rows, 2, 4), dtype=torch.bfloat16)
+    v = torch.zeros((rows, 2, 4), dtype=torch.bfloat16)
+    g_t = torch.zeros((rows, 2), dtype=torch.float32)
+    beta = torch.zeros((rows, 2), dtype=torch.float32)
+    arena = SimpleNamespace(
+        gdn_state=torch.zeros((8, 1, 2, 4, 4), dtype=torch.bfloat16),
+    )
+    read_only = GdnPhase(
+        rows=torch.arange(rows, dtype=torch.long),
+        cu_seqlens=torch.tensor([0, 2, 4], dtype=torch.int32),
+        lengths=(2, 2),
+        read_slots=torch.tensor([0, 1], dtype=torch.long),
+        read_slots_i32=torch.tensor([0, 1], dtype=torch.int32),
+        write_slots=None,
+        output=True,
+        contiguous_from_zero=True,
+    )
+    gdn._pool_delta_rule(spec, q, k, v, g_t, beta, arena, read_only, 0)
+    assert len(calls) == 1
+    assert calls[0]["output_final_state"] is True
+    assert calls[0]["output_state"] is not None
+    assert calls[0]["output_state_indices"].tolist() == [-1, -1]
+    assert calls[0]["state_indices"].tolist() == [0, 1]
+
+    calls.clear()
+    transient = GdnPhase(
+        rows=torch.arange(rows, dtype=torch.long),
+        cu_seqlens=torch.tensor([0, 2, 4], dtype=torch.int32),
+        lengths=(2, 2),
+        read_slots=None,
+        write_slots=None,
+        output=True,
+        contiguous_from_zero=True,
+    )
+    gdn._pool_delta_rule(spec, q, k, v, g_t, beta, arena, transient, 0)
+    assert len(calls) == 1
+    assert calls[0]["output_final_state"] is True
+    assert calls[0]["output_state"] is not None
+    assert calls[0]["state_indices"].tolist() == [-1, -1]
+    assert calls[0]["output_state_indices"].tolist() == [-1, -1]
+
+
+def test_qwen4_arch_invalidation_and_cute_cache_scoping(monkeypatch, tmp_path):
+    import os
+
+    from quail.specs.files import scope_cute_dsl_cache
+
+    model = _build_synthetic_model()
+    spec = ModelSpec(
+        name="synthetic-qwen4",
+        params=1_000,
+        layers=4,
+        hidden=HIDDEN,
+        num_q_heads=Q_HEADS,
+        num_kv_heads=KV_HEADS,
+        d_head=HEAD_DIM,
+        ffn_width=HIDDEN,
+        w_bytes=2.0,
+        arch="qwen4",
+        layer_kinds=(
+            "gated_delta_net",
+            "gated_delta_net",
+            "gated_delta_net",
+            "full_attention",
+        ),
+        gdn_key_heads=GDN_KEY_HEADS,
+        gdn_value_heads=GDN_VALUE_HEADS,
+        gdn_key_dim=GDN_DIM,
+        gdn_value_dim=GDN_DIM,
+        attn_output_gate=True,
+        conv_width=4,
+    )
+    arena = _FakeArena(4, num_pages=4, page_tokens=PAGE_TOKENS, num_state_slots=4)
+    pipe = Qwen4Pipeline(model, arena, spec=spec, engine_class=_FakeEngine)
+
+    class _CudaWeight:
+        is_cuda = True
+        device = "cuda:0"
+
+    pipe.embed = SimpleNamespace(weight=_CudaWeight())
+    for cap, expected in [((9, 0), False), ((10, 0), True), ((12, 0), False)]:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d, c=cap: c)
+        pipe._detect_device_arch()
+        assert pipe._is_blackwell is expected
+
+    synced = []
+    pipe._ple_stream = SimpleNamespace(synchronize=lambda: synced.append("ple"))
+    pipe._shared_stream = SimpleNamespace(synchronize=lambda: synced.append("shared"))
+    pipe._decode_buffers = {"ids": torch.zeros(1)}
+    pipe.qsa_raw_k = [torch.zeros(1)]
+    pipe.qsa_compressed_k = [torch.zeros(1)]
+    pipe._qsa_pages = 4
+    pipe.ple_conv_state = {1: torch.zeros(1)}
+    pipe.ple_ngram_context = {1: torch.zeros(1)}
+    pipe._ple_state_slots = 4
+    pipe._graph_ple_prefetched = {1: (torch.zeros(1), None)}
+    pipe._qsa_select_workspace["logits_buf"] = torch.zeros(1)
+    pipe._qsa_primts_workspace["buf"] = torch.zeros(1)
+    pipe.invalidate_decode_graphs()
+    assert synced == ["ple", "shared"]
+    assert pipe._decode_buffers is None
+    assert pipe.qsa_raw_k == []
+    assert pipe.qsa_compressed_k == []
+    assert pipe._qsa_pages == -1
+    assert pipe.ple_conv_state == {}
+    assert pipe.ple_ngram_context == {}
+    assert pipe._ple_state_slots == -1
+    assert pipe._graph_ple_prefetched == {}
+    assert pipe._qsa_select_workspace == {}
+    assert pipe._qsa_primts_workspace == {}
+
+    monkeypatch.setenv("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", str(tmp_path))
+    first = scope_cute_dsl_cache("b200")
+    second = scope_cute_dsl_cache("b200")
+    assert first == second == str(tmp_path / "b200")
+    assert os.environ["FLASH_ATTENTION_CUTE_DSL_CACHE_DIR"] == str(tmp_path / "b200")
+
+

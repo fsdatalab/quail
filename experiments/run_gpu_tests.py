@@ -32,15 +32,11 @@ volumes = {
               volumes=volumes)
 def run_tests(keyword: str = "", device: str = "h100-sxm") -> int:
     """Run pytest over tests/gpu and return its exit code."""
-    import os
-
     import pytest
 
-    cute_cache = os.environ.get("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR")
-    if cute_cache:
-        os.environ["FLASH_ATTENTION_CUTE_DSL_CACHE_DIR"] = (
-            f"{cute_cache.rstrip('/')}/{device}"
-        )
+    from quail.specs.files import scope_cute_dsl_cache
+
+    scope_cute_dsl_cache(device)
     args = ["/root/tests/gpu", "-x", "-q", "-s", "-p", "no:cacheprovider"]
     if keyword:
         args += ["-k", keyword]

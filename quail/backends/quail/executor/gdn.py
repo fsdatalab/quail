@@ -392,11 +392,15 @@ def _device_capability(obj) -> tuple[int, int]:
         if device.type != "cuda":
             return (0, 0)
     getter = torch.cuda.get_device_capability
-    index = device.index if device.index is not None else -1
+    index = (
+        device.index
+        if device.index is not None
+        else (torch.cuda.current_device() if device.type == "cuda" else -1)
+    )
     key = (id(getter), index)
     cap = _DEVICE_CAP.get(key)
     if cap is None:
-        cap = getter(device) if device.type == "cuda" else getter()
+        cap = getter(index) if device.type == "cuda" else getter()
         _DEVICE_CAP[key] = cap
     return cap
 
@@ -458,12 +462,15 @@ def gated_delta_kernel(q, k, v, g, beta, state, cu_seqlens, scale, *,
         return _flashinfer_delta_rule(
             q, k, v, g, beta, state, cu_seqlens, output_final_state,
             g_is_exp=g_is_exp)
+    import torch
     from vllm.third_party.flash_linear_attention.ops import (
         chunk_gated_delta_rule,
     )
 
     if g_is_exp:
         g = g.log()
+    if state is not None and state.dtype != torch.float32:
+        state = state.float()
     out, final = chunk_gated_delta_rule(
         q=q[None], k=k[None], v=v[None], g=g[None], beta=beta[None],
         initial_state=state, output_final_state=output_final_state,
@@ -600,11 +607,14 @@ def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
                  and phase.read_slots_i32 is not None
                  and phase.write_slots_i32 is not None)
     direct = direct_write or direct_read or direct_rw
+    pool = (arena.gdn_state[:, layer_slot]
+            if arena.gdn_state is not None
+            and (has_reads or has_writes or is_sm90) else None)
+    allocates_scratch = not direct or (is_sm90 and not has_writes and pool is None)
     per_launch = max(
         1,
-        GRID_LIMIT // spec.gdn_value_heads if direct
-        else min(GRID_LIMIT // spec.gdn_value_heads, SEQUENCES_PER_LAUNCH))
-    pool = arena.gdn_state[:, layer_slot] if (has_reads or has_writes) else None
+        min(GRID_LIMIT // spec.gdn_value_heads, SEQUENCES_PER_LAUNCH)
+        if allocates_scratch else GRID_LIMIT // spec.gdn_value_heads)
     target = (output if output is not None else torch.empty(
         (q.shape[0], spec.gdn_value_heads, spec.gdn_value_dim),
         dtype=q.dtype, device=q.device))
@@ -630,18 +640,37 @@ def _pool_delta_rule(spec, q, k, v, g, beta, arena, phase, layer_slot, *,
                     output=target[low:high], output_state=pool,
                     state_indices=neg, output_state_indices=indices,
                     cu_seqlens_cpu=cu_cpu)
+            elif is_sm90 and pool is not None:
+                neg = torch.full((last - first,), -1, dtype=torch.int32,
+                                 device=q.device)
+                _flashinfer_delta_rule(
+                    q[low:high], k[low:high], v[low:high], g[low:high],
+                    beta[low:high], pool, bounds, True, g_is_exp=True,
+                    output=target[low:high], output_state=pool,
+                    state_indices=neg, output_state_indices=neg,
+                    cu_seqlens_cpu=cu_cpu)
             else:
                 _flashinfer_delta_rule(
                     q[low:high], k[low:high], v[low:high], g[low:high],
                     beta[low:high], None, bounds, False, g_is_exp=True,
                     output=target[low:high], cu_seqlens_cpu=cu_cpu)
         elif direct_read:
-            _flashinfer_delta_rule(
-                q[low:high], k[low:high], v[low:high], g[low:high],
-                beta[low:high], pool, bounds, False, g_is_exp=True,
-                output=target[low:high],
-                state_indices=phase.read_slots_i32[first:last],
-                cu_seqlens_cpu=cu_cpu)
+            if is_sm90:
+                neg = torch.full((last - first,), -1, dtype=torch.int32,
+                                 device=q.device)
+                _flashinfer_delta_rule(
+                    q[low:high], k[low:high], v[low:high], g[low:high],
+                    beta[low:high], pool, bounds, True, g_is_exp=True,
+                    output=target[low:high], output_state=pool,
+                    state_indices=phase.read_slots_i32[first:last],
+                    output_state_indices=neg, cu_seqlens_cpu=cu_cpu)
+            else:
+                _flashinfer_delta_rule(
+                    q[low:high], k[low:high], v[low:high], g[low:high],
+                    beta[low:high], pool, bounds, False, g_is_exp=True,
+                    output=target[low:high],
+                    state_indices=phase.read_slots_i32[first:last],
+                    cu_seqlens_cpu=cu_cpu)
         elif direct_rw:
             _flashinfer_delta_rule(
                 q[low:high], k[low:high], v[low:high], g[low:high],
@@ -768,6 +797,12 @@ def _gdn_kernels() -> dict:
         out_row = tl.load(out_rows_ptr + seq).to(tl.int64) if HAS_OUT_ROWS else seq
         offs_k = tl.arange(0, K)
         offs_v = v_block * BV + tl.arange(0, BV)
+        if state_row <= 0:
+            if PDL:
+                tl.extra.cuda.gdc_launch_dependents()
+            tl.store(out_ptr + out_row * stride_out + hv * V + offs_v,
+                     tl.zeros([BV], dtype=out_ptr.dtype.element_ty))
+            return
         p_state = (state_ptr + state_row * stride_state + hv * V * K
                    + offs_v[:, None] * K + offs_k[None, :])
         if PDL:
@@ -1065,7 +1100,10 @@ def gdn_core(geometry, tensors, phases, arena, layer_slot, *, output=None):
                     (last - first, spec.gdn_value_heads,
                      spec.gdn_value_dim, spec.gdn_key_dim),
                     dtype=torch.float32, device=qkv.device)
-            return arena.gdn_state[phase.read_slots[first:last], layer_slot]
+            state = arena.gdn_state[phase.read_slots[first:last], layer_slot]
+            if not use_flashinfer and state.dtype != torch.float32:
+                return state.float()
+            return state
 
         def store(first, last, state, phase=phase):
             pool = arena.gdn_state

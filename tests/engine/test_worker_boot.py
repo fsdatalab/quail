@@ -141,6 +141,15 @@ def test_a_worker_reuses_its_model_and_an_arena_resize_releases_pieces_that_writ
     gpu.bind_query([1], [2], 32, arena_pages=(16, 0), writes_answers=True)
     assert calls == ["synchronize", "invalidate", "resize"]
 
+    # changing state slots with unchanged KV pages also rebuilds arena.k
+    calls.clear()
+    gpu.spec = MODELS["qwen4-35b-a3b-fp8"]
+    gpu.arena.num_pages = 8
+    gpu.arena.num_sliding_pages = 0
+    gpu.arena.num_state_slots = 1
+    gpu.bind_query([1], [2], 32, arena_pages=(8, 0), writes_answers=True)
+    assert calls == ["synchronize", "invalidate", "resize"]
+
 
 def test_a_worker_captures_cuda_graphs_only_for_a_plan_that_writes_answers(
         booted, monkeypatch):

@@ -235,6 +235,7 @@ class PiecewiseGraphs:
         self.pool = None
         self.stream = None
         self._bucket_hits = {}
+        self._full_graphs = {}
 
     @classmethod
     def for_specs(cls, pipeline, model, device):
@@ -248,13 +249,88 @@ class PiecewiseGraphs:
     def invalidate(self):
         """Release captures before replacing the KV allocation they write."""
         self.graphs.clear()
+        self._full_graphs.clear()
         self.storage = None
         self.pool = None
         self.stream = None
+        self.captured_bytes = 0
+        self.buffer_bytes = 0
+        self.growth_bytes = 0
         self._bucket_hits.clear()
         clear_decode = getattr(self.pipeline, "invalidate_decode_graphs", None)
         if clear_decode is not None:
             clear_decode()
+
+    def _update_captured_bytes(self, torch) -> None:
+        self.captured_bytes = self.buffer_bytes + sum(
+            segment["total_size"]
+            for segment in torch.cuda.memory_snapshot()
+            if tuple(segment["segment_pool_id"]) == self.pool)
+
+    def _fits_reserve(self, num_tokens: int, extra_bytes: int = 0) -> bool:
+        scaled = num_tokens * self.token_bytes
+        return (self.captured_bytes + extra_bytes + scaled + self.growth_bytes
+                <= self.memory_bytes)
+
+    def full_graph(self, key):
+        """Return an already-captured full-model graph for key, or None."""
+        return self._full_graphs.get(key)
+
+    def find_full_graph(self, match):
+        """Return the smallest already-captured (key, graph) satisfying match."""
+        matches = [(key, graph) for key, graph in self._full_graphs.items()
+                   if match(key)]
+        return min(matches, key=lambda item: item[0]) if matches else None
+
+    def capture_full_graph(self, key, num_tokens: int, prepare_body, *,
+                           extra_bytes: int = 0, label: str = ""):
+        """Capture one full-model graph into the shared pool within reserve."""
+        existing = self._full_graphs.get(key)
+        if existing is not None:
+            return existing
+        if (self.pool is None or self.stream is None
+                or not self._fits_reserve(num_tokens, extra_bytes)):
+            return None
+        engine = self.pipeline.engine
+        torch = engine.torch
+        started = time.perf_counter()
+        scaled = num_tokens * self.token_bytes
+        before_captured = self.captured_bytes
+        before_allocated = torch.cuda.memory_allocated()
+        stream = self.stream
+        current = torch.cuda.current_stream()
+        try:
+            body = prepare_body()
+            buffer_delta = max(
+                0, torch.cuda.memory_allocated() - before_allocated)
+            self.buffer_bytes += buffer_delta
+            stream.wait_stream(current)
+            with (torch.cuda.stream(stream), torch.inference_mode(),
+                  self.pipeline.forward_context(num_tokens)):
+                body()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=self.pool, stream=stream):
+                    body()
+            current.wait_stream(stream)
+            stream.synchronize()
+            self._update_captured_bytes(torch)
+        except Exception:
+            self.invalidate()
+            raise
+        self._full_graphs[key] = graph
+        self.growth_bytes = max(
+            self.growth_bytes,
+            self.captured_bytes - before_captured - buffer_delta - scaled)
+        if self.captured_bytes > self.memory_bytes:
+            logger.warning("CUDA graphs: %.0f MiB exceeds the %.0f MiB reserve; "
+                           "new captures will fall back",
+                           self.captured_bytes / 2**20, self.memory_bytes / 2**20)
+        seconds = time.perf_counter() - started
+        self.capture_s += seconds
+        logger.info("CUDA graphs: captured %s (%d tokens) in %.1f s, using "
+                    "%.0f of %.0f MiB", label or "full", num_tokens, seconds,
+                    self.captured_bytes / 2**20, self.memory_bytes / 2**20)
+        return graph
 
     def prepare(self):
         """Build bucket buffers and capture the largest plus decode buckets.
@@ -314,9 +390,10 @@ class PiecewiseGraphs:
         Returns:
             Whether the requested graphs are now captured.
         """
-        scaled = captured.buffers.num_tokens * self.token_bytes
-        if self.captured_bytes + scaled + self.growth_bytes > self.memory_bytes:
+        num_tokens = captured.buffers.num_tokens
+        if not self._fits_reserve(num_tokens):
             return False
+        scaled = num_tokens * self.token_bytes
         before = self.captured_bytes
         if copy_tail:
             self.capture(captured, copy_tail=True)
@@ -344,11 +421,11 @@ class PiecewiseGraphs:
         started = time.perf_counter()
         stream = self.stream
         current = torch.cuda.current_stream()
-        stream.wait_stream(current)
         try:
             buffers.writes.copy(None)
             if buffers.sliding_writes is not None:
                 buffers.sliding_writes.copy(None)
+            stream.wait_stream(current)
             num_pieces = len(self.pipeline.layers) + 1
             with (torch.cuda.stream(stream), torch.inference_mode(),
                   self.pipeline.forward_context(buffers.num_tokens)):
@@ -362,10 +439,7 @@ class PiecewiseGraphs:
                     graphs.append(graph)
             current.wait_stream(stream)
             stream.synchronize()
-            self.captured_bytes = self.buffer_bytes + sum(
-                segment["total_size"]
-                for segment in torch.cuda.memory_snapshot()
-                if tuple(segment["segment_pool_id"]) == self.pool)
+            self._update_captured_bytes(torch)
         except Exception:
             self.invalidate()
             raise
@@ -391,6 +465,19 @@ class PiecewiseGraphs:
         return next(c.buffers for c in self.graphs
                     if c.buffers.num_tokens >= chunk.tokens).supports(chunk)
 
+    def _next_ready(self, chunk, *, ceiling=None, needs_tails=False):
+        """Return the smallest already-captured bucket supporting chunk."""
+        for candidate in self.graphs:
+            tokens = candidate.buffers.num_tokens
+            if tokens < chunk.tokens:
+                continue
+            if ceiling is not None and tokens > ceiling:
+                break
+            graphs = candidate.tail_graphs if needs_tails else candidate.graphs
+            if graphs is not None and candidate.buffers.supports(chunk):
+                return candidate
+        return None
+
     def _select_bucket(self, chunk):
         """Return the bucket to replay for chunk, reusing a tile-aligned capture."""
         first = next(c for c in self.graphs
@@ -401,48 +488,47 @@ class PiecewiseGraphs:
             if chunk.tokens <= _TILE_ROUND_MAX_TOKENS:
                 ceiling = max(16, ((chunk.tokens + _TILE_ROUND_STEP - 1)
                                    // _TILE_ROUND_STEP) * _TILE_ROUND_STEP)
-                ready = next((c for c in self.graphs
-                              if chunk.tokens <= c.buffers.num_tokens <= ceiling
-                              and c.graphs is not None
-                              and c.buffers.supports(chunk)), None)
+                ready = self._next_ready(chunk, ceiling=ceiling)
                 if ready is not None:
                     return ready
             hits = self._bucket_hits.get(first.buffers.num_tokens, 0) + 1
             self._bucket_hits[first.buffers.num_tokens] = hits
             if hits < _LAZY_CAPTURE_MIN_HITS:
-                ready = next((c for c in self.graphs
-                              if c.buffers.num_tokens >= chunk.tokens
-                              and c.graphs is not None
-                              and c.buffers.supports(chunk)), None)
+                ready = self._next_ready(chunk)
                 if ready is not None:
                     return ready
         return first
 
     def forward(self, chunk):
-        """Replay dense pieces or run a larger chunk eagerly."""
+        """Replay full decode or piecewise graphs, or run a larger chunk eagerly."""
         self.passes += 1
-        decode_graph = getattr(self.pipeline, "forward_decode_graph", None)
-        if decode_graph is not None:
-            out = decode_graph(chunk)
-            if out is not None:
-                self.replays += 1
-                return out
         if self.supports(chunk):
-            captured = self._select_bucket(chunk)
-            if (captured.graphs is not None
-                    or self.capture_within_reserve(captured)):
-                writes = chunk_writes(chunk)
-                needs_tails = (
-                    writes is not None and (
-                        (writes["tail_src"] is not None
-                         and writes["tail_src"].numel() > 0)
-                        or (writes.get("sliding") is not None
-                            and writes["sliding"]["tail_src"] is not None
-                            and writes["sliding"]["tail_src"].numel() > 0)
-                    )
+            decode_graph = getattr(self.pipeline, "forward_decode_graph", None)
+            if decode_graph is not None:
+                out = decode_graph(chunk, self)
+                if out is not None:
+                    self.replays += 1
+                    return out
+            writes = chunk_writes(chunk)
+            needs_tails = (
+                writes is not None and (
+                    (writes["tail_src"] is not None
+                     and writes["tail_src"].numel() > 0)
+                    or (writes.get("sliding") is not None
+                        and writes["sliding"]["tail_src"] is not None
+                        and writes["sliding"]["tail_src"].numel() > 0)
                 )
-                if (not needs_tails or captured.tail_graphs is not None
-                        or self.capture_within_reserve(captured, copy_tail=True)):
+            )
+            captured = self._select_bucket(chunk)
+            if (captured.graphs is None
+                    and not self.capture_within_reserve(captured)):
+                captured = self._next_ready(chunk, needs_tails=needs_tails)
+            if captured is not None:
+                if (needs_tails and captured.tail_graphs is None
+                        and not self.capture_within_reserve(
+                            captured, copy_tail=True)):
+                    captured = self._next_ready(chunk, needs_tails=True)
+                if captured is not None:
                     self.replays += 1
                     return captured.forward(self.pipeline, chunk)
         return self.pipeline.forward_chunk(chunk)

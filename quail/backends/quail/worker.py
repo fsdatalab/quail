@@ -42,7 +42,7 @@ from quail.progress import (
     set_gpu_index,
     set_progress_sink,
 )
-from quail.specs.files import resolve_model_path
+from quail.specs.files import resolve_model_path, scope_cute_dsl_cache
 from quail.specs.loading import read_specs
 
 _WORKERS = None
@@ -57,6 +57,7 @@ class LoadedGpu:
         import torch.nn.functional as F
 
         spec, device = context.model, context.device
+        scope_cute_dsl_cache(device.name)
         gpu_index = context.gpu_index
         self.torch = torch
         self.F = F
@@ -166,11 +167,23 @@ class LoadedGpu:
             slots = checkpoint_arena_args(
                 self.spec, self.device, chunk_tokens, arena_pages[0],
                 writes_answers)
+            num_state_slots = slots.get("num_state_slots", 0)
+            arena_changed = (
+                tuple(arena_pages) != (
+                    getattr(self.arena, "num_pages", None),
+                    getattr(self.arena, "num_sliding_pages", None))
+                or num_state_slots != getattr(self.arena, "num_state_slots", 0)
+            )
             graphs = self.pipeline.piecewise_graphs
-            if graphs is not None and (not use_graphs or tuple(arena_pages)
-                    != (self.arena.num_pages, self.arena.num_sliding_pages)):
+            if graphs is not None and (not use_graphs or arena_changed):
                 self.torch.cuda.synchronize()
                 graphs.invalidate()
+            elif arena_changed:
+                clear_decode = getattr(
+                    self.pipeline, "invalidate_decode_graphs", None)
+                if clear_decode is not None:
+                    self.torch.cuda.synchronize()
+                    clear_decode()
             self.arena.resize(*arena_pages, free_resident=True,
                               **{k: v for k, v in slots.items()
                                  if k == "num_state_slots"})

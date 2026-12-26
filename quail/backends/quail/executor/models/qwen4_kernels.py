@@ -23,6 +23,8 @@ from quail.backends.quail.executor.attention import launch_triton, pdl_enabled
 _KERNELS: dict = {}
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _MAX_INDEXER_LOGITS_BYTES = 128 * 1024 * 1024
+_MAX_GROUPED_BITMAP_BYTES = 64 * 1024 * 1024
+_GVR2_MAX_ROWS = 32768
 
 
 @dataclass(slots=True)
@@ -587,6 +589,7 @@ def _kernels() -> dict:
     def ple_conv_writeback_phase_kernel(
         x_ptr,
         state_ptr,
+        read_state_ptr,
         read_slots_ptr,
         write_slots_ptr,
         qsl_ptr,
@@ -594,6 +597,9 @@ def _kernels() -> dict:
         state_bs,
         state_ws,
         state_cs,
+        rstate_bs,
+        rstate_ws,
+        rstate_cs,
         C: tl.constexpr,
         BLOCK_C: tl.constexpr,
         STATE_LEN: tl.constexpr,
@@ -617,15 +623,15 @@ def _kernels() -> dict:
             read_sid = tl.load(read_slots_ptr + r).to(tl.int64)
             if read_sid < 0:
                 return
-            read_base = state_ptr + read_sid * state_bs
+            read_base = read_state_ptr + read_sid * rstate_bs
         else:
-            read_base = state_ptr
+            read_base = read_state_ptr
         for i in tl.static_range(0, STATE_LEN):
             m = qlen + i
             from_state = m <= STATE_LEN - 1
             if HAS_READ:
                 state_val = tl.load(
-                    read_base + m * state_ws + c_offs * state_cs,
+                    read_base + m * rstate_ws + c_offs * rstate_cs,
                     mask=c_mask & from_state,
                     other=0.0,
                 )
@@ -888,7 +894,7 @@ def _kernels() -> dict:
         num_columns = page_table_width * PAGE_SIZE
         NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
         BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(HEAD_DIM))
-        request = tl.program_id(0)
+        request = tl.program_id(0).to(tl.int64)
         query_base = tl.load(query_start_loc_ptr)
         query_end = query_offset + num_rows
         request_start = tl.maximum(
@@ -902,7 +908,7 @@ def _kernels() -> dict:
             return
         lanes = tl.arange(0, TILE_R)
         absolute_rows = absolute_row_start + lanes
-        rows = absolute_rows - query_offset
+        rows = (absolute_rows - query_offset).to(tl.int64)
         valid_rows = absolute_rows < request_end
         visible = tl.load(visible_blocks_ptr + absolute_rows, mask=valid_rows, other=0)
         max_visible = tl.max(visible, axis=0)
@@ -914,7 +920,7 @@ def _kernels() -> dict:
         dims = tl.arange(0, BLOCK_D)
         m = tl.arange(0, TILE_R * NUM_HEADS_PADDED)
         q_row_offsets = m // NUM_HEADS_PADDED
-        q_rows = absolute_row_start + q_row_offsets
+        q_rows = (absolute_row_start + q_row_offsets).to(tl.int64)
         heads = m % NUM_HEADS_PADDED
         query = tl.load(
             q_ptr
@@ -1197,6 +1203,8 @@ def _kernels() -> dict:
             split_base = (
                 (row * NUM_QUERY_HEADS + head_ids) * num_splits + split_id
             )
+            if PDL:
+                tl.extra.cuda.gdc_launch_dependents()
             tl.store(
                 partial_lse_ptr + split_base,
                 lse,
@@ -1233,6 +1241,8 @@ def _kernels() -> dict:
         splits = tl.arange(0, MAX_SPLITS)
         in_range = splits < num_splits
         base = (row * NUM_QUERY_HEADS + head) * num_splits
+        if PDL:
+            tl.extra.cuda.gdc_wait()
         lse = tl.load(partial_lse_ptr + base + splits, mask=in_range, other=-1.0e20)
         max_lse = tl.max(lse, axis=0)
         valid = in_range & (lse > -1.0e19)
@@ -1287,7 +1297,7 @@ def _kernels() -> dict:
         HEAD_DIM: tl.constexpr,
         KV_BLOCK: tl.constexpr,
     ):
-        req = tl.program_id(0)
+        req = tl.program_id(0).to(tl.int64)
         seq_len = tl.load(seq_lens_ptr + req).to(tl.int64)
         block_end = (seq_len + KV_BLOCK - 1) // KV_BLOCK * KV_BLOCK
         cols = tl.arange(0, HEAD_DIM)
@@ -1342,8 +1352,8 @@ def _kernels() -> dict:
         PAGE_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        head = tl.program_id(1)
+        row = tl.program_id(0).to(tl.int64)
+        head = tl.program_id(1).to(tl.int64)
         slot = tl.load(slots + row).to(tl.int64)
         page = slot // PAGE_SIZE
         if slot < 0 or page >= num_blocks:
@@ -1351,7 +1361,7 @@ def _kernels() -> dict:
         dims = tl.arange(0, HEAD_DIM)
         x = tl.load(
             rows
-            + row.to(tl.int64) * stride_row
+            + row * stride_row
             + head * stride_row_head
             + dims * stride_row_dim
         ).to(tl.float32)
@@ -1747,6 +1757,12 @@ def _kernels() -> dict:
         row = tl.load(rows_ptr + seq).to(tl.int64) if HAS_ROWS else seq
         slot = tl.load(read_slots_ptr + seq).to(tl.int64)
         if slot < 0:
+            if WRITE_OUT:
+                offs_v = tl.arange(0, V_DIM)
+                tl.store(
+                    out_ptr + row * stride_out + hv * V_DIM + offs_v,
+                    tl.zeros([V_DIM], dtype=out_ptr.dtype.element_ty),
+                )
             return
         offs_k = tl.arange(0, K_DIM)
         cs_base = conv_state_ptr + slot * stride_cs_slot
@@ -1899,6 +1915,11 @@ def _kernels() -> dict:
         row = tl.load(rows_ptr + seq).to(tl.int64) if HAS_ROWS else seq
         slot = tl.load(slots_ptr + seq).to(tl.int64)
         if slot < 0:
+            tl.store(
+                out_ptr + seq * stride_out + offs,
+                tl.zeros([BLOCK_C], dtype=out_ptr.dtype.element_ty),
+                mask=mask,
+            )
             return
         cs_base = conv_state_ptr + slot * stride_cs_slot
         c0 = tl.load(cs_base + 0 * stride_cs_t + offs * stride_cs_c, mask=mask)
@@ -2037,19 +2058,22 @@ def _kernels() -> dict:
         BLOCKS_PER_TILE: tl.constexpr,
         NUM_STAGES: tl.constexpr,
         HAS_GATE: tl.constexpr,
+        TAIL_W: tl.constexpr,
     ):
         group_id = tl.program_id(0).to(tl.int64)
         kv_head = tl.program_id(1)
         group_start = tl.load(group_starts_ptr + group_id).to(tl.int64)
         group_len = tl.load(group_lens_ptr + group_id).to(tl.int32)
         req = tl.load(group_reqs_ptr + group_id).to(tl.int64)
+        req_valid = (req >= 0) & (req < num_requests)
+        safe_req = tl.minimum(tl.maximum(req, 0), num_requests - 1)
         num_union = tl.load(union_counts_ptr + group_id).to(tl.int32)
 
         M_ROWS: tl.constexpr = G * GROUP_SIZE
         m_offs = tl.arange(0, M_ROWS)
         q_local = m_offs // GROUP_SIZE
         head_in_group = m_offs % GROUP_SIZE
-        q_valid = q_local < group_len
+        q_valid = req_valid & (q_local < group_len)
         q_rows = group_start + tl.where(q_valid, q_local, 0)
         q_heads = kv_head * GROUP_SIZE + head_in_group
         d_offs = tl.arange(0, HEAD_DIM)
@@ -2072,39 +2096,46 @@ def _kernels() -> dict:
         sub_offs = tl.arange(0, COMPRESS_RATIO)
         PAGE_BLOCKS: tl.constexpr = PAGE_SIZE // COMPRESS_RATIO
         TILE_TOKENS: tl.constexpr = BLOCKS_PER_TILE * COMPRESS_RATIO
-        req_table_base = block_table_ptr + req * stride_table_req
+        req_table_base = block_table_ptr + safe_req * stride_table_req
         uid_base = union_ids_ptr + group_id * stride_union
         umk_base = union_masks_ptr + group_id * stride_union
         tile_end = tl.cdiv(num_union, BLOCKS_PER_TILE)
 
         for tile in tl.range(0, tile_end, 1, num_stages=NUM_STAGES):
             b_offset = tile * BLOCKS_PER_TILE + blk_offs
-            b_valid = b_offset < num_union
+            b_valid = req_valid & (b_offset < num_union)
             blk_id = tl.load(uid_base + b_offset, mask=b_valid, other=0)
             blk_mask = tl.load(umk_base + b_offset, mask=b_valid, other=0)
             logical_page = blk_id // PAGE_BLOCKS
             page_blk_off = (blk_id % PAGE_BLOCKS) * COMPRESS_RATIO
+            page_valid = b_valid & (blk_id >= 0) & (logical_page < page_table_width)
+            safe_page = tl.minimum(tl.maximum(logical_page, 0), page_table_width - 1)
             phys_page = tl.load(
-                req_table_base + tl.minimum(logical_page, page_table_width - 1),
-                mask=b_valid & (logical_page < page_table_width),
-                other=0,
+                req_table_base + safe_page,
+                mask=page_valid,
+                other=-1,
             ).to(tl.int64)
+            block_valid = page_valid & (phys_page >= 0) & (phys_page < num_cache_blocks)
+            safe_phys = tl.where(block_valid, phys_page, 0)
             token_page = tl.reshape(
-                tl.broadcast_to(phys_page[:, None], (BLOCKS_PER_TILE, COMPRESS_RATIO)),
+                tl.broadcast_to(safe_phys[:, None], (BLOCKS_PER_TILE, COMPRESS_RATIO)),
                 (TILE_TOKENS,),
             )
             token_off = tl.reshape(
-                page_blk_off[:, None] + sub_offs[None, :], (TILE_TOKENS,)
+                tl.where(block_valid, page_blk_off, 0)[:, None] + sub_offs[None, :],
+                (TILE_TOKENS,),
             )
             token_mask = tl.reshape(
                 tl.broadcast_to(
-                    tl.where(b_valid, blk_mask, 0)[:, None],
+                    tl.where(block_valid, blk_mask, 0)[:, None],
                     (BLOCKS_PER_TILE, COMPRESS_RATIO),
                 ),
                 (TILE_TOKENS,),
             )
             token_valid = tl.reshape(
-                tl.broadcast_to(b_valid[:, None], (BLOCKS_PER_TILE, COMPRESS_RATIO)),
+                tl.broadcast_to(
+                    block_valid[:, None], (BLOCKS_PER_TILE, COMPRESS_RATIO)
+                ),
                 (TILE_TOKENS,),
             )
             k_tile = tl.load(
@@ -2118,7 +2149,7 @@ def _kernels() -> dict:
                 eviction_policy="evict_first",
             )
             scores = tl.dot(query, tl.trans(k_tile), out_dtype=tl.float32) * score_scale
-            member = (token_mask[None, :] & q_bit[:, None]) != 0
+            member = q_valid[:, None] & ((token_mask[None, :] & q_bit[:, None]) != 0)
             scores = tl.where(member, scores, -float("inf"))
             t_max = tl.max(scores, axis=1)
             new_max = tl.maximum(max_val, t_max)
@@ -2142,27 +2173,35 @@ def _kernels() -> dict:
 
         q_position = tl.load(positions_ptr + q_rows, mask=q_valid, other=0).to(tl.int32)
         q_tail_lo = ((q_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-        first_position = tl.load(positions_ptr + group_start).to(tl.int32)
+        has_group = req_valid & (group_len > 0)
+        first_position = tl.load(
+            positions_ptr + group_start, mask=has_group, other=0
+        ).to(tl.int32)
         last_position = tl.load(
-            positions_ptr + group_start + tl.maximum(group_len - 1, 0)
+            positions_ptr + group_start + tl.maximum(group_len - 1, 0),
+            mask=has_group,
+            other=-1,
         ).to(tl.int32)
         tail_base = ((first_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-        TAIL_W: tl.constexpr = 16
         t_offs = tl.arange(0, TAIL_W)
         t_token = tail_base + t_offs
-        t_in_range = t_token <= last_position
+        t_in_range = has_group & (t_token >= 0) & (t_token <= last_position)
         t_page_l = t_token // PAGE_SIZE
         t_page_off = t_token % PAGE_SIZE
-        t_valid = t_in_range & (t_page_l < page_table_width)
+        t_page_valid = t_in_range & (t_page_l >= 0) & (t_page_l < page_table_width)
+        t_safe_page = tl.minimum(tl.maximum(t_page_l, 0), page_table_width - 1)
         t_phys = tl.load(
-            req_table_base + tl.minimum(t_page_l, page_table_width - 1),
-            mask=t_valid,
-            other=0,
+            req_table_base + t_safe_page,
+            mask=t_page_valid,
+            other=-1,
         ).to(tl.int64)
+        t_valid = t_page_valid & (t_phys >= 0) & (t_phys < num_cache_blocks)
+        t_safe_phys = tl.where(t_valid, t_phys, 0)
+        t_safe_off = tl.where(t_valid, t_page_off, 0)
         k_tail = tl.load(
             k_cache_ptr
-            + t_phys[:, None] * stride_k_block
-            + t_page_off[:, None] * stride_k_token
+            + t_safe_phys[:, None] * stride_k_block
+            + t_safe_off[:, None] * stride_k_token
             + kv_head * stride_k_head
             + d_offs[None, :],
             mask=t_valid[:, None],
@@ -2171,6 +2210,7 @@ def _kernels() -> dict:
         scores = tl.dot(query, tl.trans(k_tail), out_dtype=tl.float32) * score_scale
         tail_member = (
             q_valid[:, None]
+            & t_valid[None, :]
             & (t_token[None, :] >= q_tail_lo[:, None])
             & (t_token[None, :] <= q_position[:, None])
         )
@@ -2181,8 +2221,8 @@ def _kernels() -> dict:
         weights = tl.where(tail_member, tl.math.exp2(scores - new_max[:, None]), 0.0)
         v_tail = tl.load(
             v_cache_ptr
-            + t_phys[:, None] * stride_v_block
-            + t_page_off[:, None] * stride_v_token
+            + t_safe_phys[:, None] * stride_v_block
+            + t_safe_off[:, None] * stride_v_token
             + kv_head * stride_v_head
             + d_offs[None, :],
             mask=t_valid[:, None],
@@ -2696,19 +2736,35 @@ def ple_conv_phase(
             ),
         )
     if phase.write_slots is not None:
+        import torch
+
+        if has_read and not (phase.same_unique_slots or phase.moves_in_place):
+            read_state = conv_state[phase.read_slots].contiguous()
+            wb_read_arg = torch.arange(
+                num_reqs, dtype=torch.int64, device=conv_input.device
+            )
+            rstate_bs, rstate_cs, rstate_ws = read_state.stride()
+        else:
+            read_state = conv_state
+            wb_read_arg = read_arg
+            rstate_bs, rstate_cs, rstate_ws = state_bs, state_cs, state_ws
         launch_triton(
             _kernels()["ple_conv_writeback_phase"],
             (num_reqs, grid_c),
             (
                 conv_input,
                 conv_state,
-                read_arg,
+                read_state,
+                wb_read_arg,
                 phase.write_slots,
                 phase.cu_seqlens,
                 rows_arg,
                 state_bs,
                 state_ws,
                 state_cs,
+                rstate_bs,
+                rstate_ws,
+                rstate_cs,
             ),
             key=(channels, block_c, state_len, has_read, has_rows),
             kwargs=dict(
@@ -2898,21 +2954,46 @@ def qsa_update_indexer_cache(
     )
 
 
+def ensure_gvr2_initialized(device=None) -> bool:
+    """Initialize vLLM's GVR2 top-k state outside CUDA graph capture."""
+    import torch
+
+    if device is not None and not str(device).startswith("cuda"):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    try:
+        from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer
+    except ImportError:
+        return False
+    starts = getattr(qsa_indexer, "_gvr2_prefill_zero_starts", None)
+    if starts is not None and starts.numel() >= _GVR2_MAX_ROWS:
+        return True
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    qsa_indexer.init_gvr2(_GVR2_MAX_ROWS)
+    return True
+
+
 def _select_topk_blocks(
     logits, visible_blocks, block_topk: int, block_indices, workspace_cache=None
 ):
     import torch
 
     rows, cols = logits.shape
-    if logits.is_cuda:
-        from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
-            _gvr2_topk,
-            init_gvr2,
-            use_gvr2_topk,
-        )
-
-        if use_gvr2_topk("auto", block_topk, cols):
-            init_gvr2(max(rows, 32768))
+    if logits.is_cuda and rows <= _GVR2_MAX_ROWS:
+        try:
+            from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
+                _gvr2_topk,
+                use_gvr2_topk,
+            )
+        except ImportError:
+            use_gvr2_topk = None
+        if (
+            use_gvr2_topk is not None
+            and use_gvr2_topk("auto", block_topk, cols)
+            and ensure_gvr2_initialized(logits.device)
+        ):
             _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill=True)
             return
     if (
@@ -2920,8 +3001,10 @@ def _select_topk_blocks(
         and hasattr(torch.ops, "_C")
         and hasattr(torch.ops._C, "persistent_topk")
     ):
+        cap = torch.cuda.get_device_capability(logits.device)
         use_coop = (
-            rows <= 64
+            (cap == (9, 0) or cap[0] == 10)
+            and rows <= 64
             and logits.stride(0) % 4 == 0
             and hasattr(torch.ops._C, "cooperative_topk")
         )
@@ -2987,7 +3070,9 @@ def qsa_select_blocks(
     )
     if rows == 0:
         return block_indices
-    rows_per_chunk = max(1, _MAX_INDEXER_LOGITS_BYTES // (logits_width * 4))
+    rows_per_chunk = min(
+        _GVR2_MAX_ROWS, max(1, _MAX_INDEXER_LOGITS_BYTES // (logits_width * 4))
+    )
     chunk_rows = min(rows, rows_per_chunk)
     needed_elems = chunk_rows * logits_width
     buf = None if workspace_cache is None else workspace_cache.get("logits_buf")
@@ -3371,7 +3456,7 @@ def qsa_flashinfer_primts_prefill(
         out=out,
     )
     if gate is not None:
-        sigmoid_gate(out.reshape(rows, -1), gate)
+        sigmoid_gate(out.reshape(rows, -1), gate.reshape(rows, -1))
     return out
 
 
@@ -3425,7 +3510,15 @@ def qsa_grouped_sparse_paged_attention(
         if meta is not None:
             meta[cache_key] = group_info
     num_groups, group_starts, group_lens, group_reqs = group_info
-    needed = num_groups * max_blocks
+    if num_groups == 0:
+        return out
+    max_union = min(max_blocks, group_size * block_topk)
+    bytes_per_group = (max_blocks + 2 * max_union) * 4
+    groups_per_chunk = max(
+        1, min(num_groups, _MAX_GROUPED_BITMAP_BYTES // bytes_per_group)
+    )
+    needed = groups_per_chunk * max_blocks
+    union_needed = groups_per_chunk * max_union
     bitmap_buf = workspace_cache.get("h100_bitmap")
     if (
         bitmap_buf is None
@@ -3437,127 +3530,143 @@ def qsa_grouped_sparse_paged_attention(
     union_ids_buf = workspace_cache.get("h100_union_ids")
     if (
         union_ids_buf is None
-        or union_ids_buf.numel() < needed
+        or union_ids_buf.numel() < union_needed
         or union_ids_buf.device != q.device
     ):
-        union_ids_buf = torch.empty((needed,), dtype=torch.int32, device=q.device)
+        union_ids_buf = torch.empty((union_needed,), dtype=torch.int32, device=q.device)
         workspace_cache["h100_union_ids"] = union_ids_buf
     union_masks_buf = workspace_cache.get("h100_union_masks")
     if (
         union_masks_buf is None
-        or union_masks_buf.numel() < needed
+        or union_masks_buf.numel() < union_needed
         or union_masks_buf.device != q.device
     ):
-        union_masks_buf = torch.empty((needed,), dtype=torch.int32, device=q.device)
+        union_masks_buf = torch.empty(
+            (union_needed,), dtype=torch.int32, device=q.device
+        )
         workspace_cache["h100_union_masks"] = union_masks_buf
     union_counts_buf = workspace_cache.get("h100_union_counts")
     if (
         union_counts_buf is None
-        or union_counts_buf.numel() < num_groups
+        or union_counts_buf.numel() < groups_per_chunk
         or union_counts_buf.device != q.device
     ):
         union_counts_buf = torch.empty(
-            (num_groups,), dtype=torch.int32, device=q.device
+            (groups_per_chunk,), dtype=torch.int32, device=q.device
         )
         workspace_cache["h100_union_counts"] = union_counts_buf
-    bitmap = bitmap_buf[:needed].view(num_groups, max_blocks)
-    union_ids = union_ids_buf[:needed].view(num_groups, max_blocks)
-    union_masks = union_masks_buf[:needed].view(num_groups, max_blocks)
-    union_counts = union_counts_buf[:num_groups]
     positions_1d = positions[0] if positions.ndim == 2 else positions
-    launch_triton(
-        _kernels()["qsa_group_union_mark"],
-        (num_groups, group_size),
-        (
-            block_indices,
-            positions_1d,
-            group_starts,
-            group_lens,
-            bitmap,
-            block_indices.stride(0),
-            bitmap.stride(0),
-            max_blocks,
-        ),
-        key=(block_topk, compress_ratio, group_size),
-        kwargs=dict(
-            BLOCK_TOPK=block_topk,
-            COMPRESS_RATIO=compress_ratio,
-            num_warps=4,
-        ),
-    )
-    launch_triton(
-        _kernels()["qsa_group_union_compact"],
-        (num_groups,),
-        (
-            bitmap,
-            union_ids,
-            union_masks,
-            union_counts,
-            bitmap.stride(0),
-            union_ids.stride(0),
-            max_blocks,
-        ),
-        key=(256,),
-        kwargs=dict(TILE_B=256, num_warps=4),
-    )
     has_gate = gate is not None
     gate_3d = gate.view(rows, num_q_heads, head_dim) if has_gate else out
-    launch_triton(
-        _kernels()["qsa_grouped_sparse_gqa"],
-        (num_groups, num_kv_heads),
-        (
-            q,
-            k_cache,
-            v_cache,
-            union_ids,
-            union_masks,
-            union_counts,
-            group_starts,
-            group_lens,
-            group_reqs,
-            positions_1d,
-            block_table,
-            out,
-            gate_3d,
-            scale,
-            q.stride(0),
-            q.stride(1),
-            k_cache.stride(0),
-            k_cache.stride(1),
-            k_cache.stride(2),
-            v_cache.stride(0),
-            v_cache.stride(1),
-            v_cache.stride(2),
-            union_ids.stride(0),
-            block_table.stride(0),
-            out.stride(0),
-            out.stride(1),
-            gate_3d.stride(0),
-            gate_3d.stride(1),
-            num_blocks,
-            block_table.shape[0],
-            block_table.shape[1],
-        ),
-        key=(
-            compress_ratio,
-            page_size,
-            head_group,
-            head_dim,
-            group_size,
-            has_gate,
-        ),
-        kwargs=dict(
-            COMPRESS_RATIO=compress_ratio,
-            PAGE_SIZE=page_size,
-            GROUP_SIZE=head_group,
-            HEAD_DIM=head_dim,
-            G=group_size,
-            BLOCKS_PER_TILE=8,
-            NUM_STAGES=3,
-            HAS_GATE=has_gate,
-            num_warps=4,
-        ),
-    )
+    min_tail = max(16, group_size + compress_ratio - 1)
+    tail_width = 1 << (min_tail - 1).bit_length()
+    for g_start in range(0, num_groups, groups_per_chunk):
+        g_end = min(g_start + groups_per_chunk, num_groups)
+        chunk_groups = g_end - g_start
+        bitmap = bitmap_buf[: chunk_groups * max_blocks].view(chunk_groups, max_blocks)
+        union_ids = union_ids_buf[: chunk_groups * max_union].view(
+            chunk_groups, max_union
+        )
+        union_masks = union_masks_buf[: chunk_groups * max_union].view(
+            chunk_groups, max_union
+        )
+        union_counts = union_counts_buf[:chunk_groups]
+        g_starts = group_starts[g_start:g_end]
+        g_lens = group_lens[g_start:g_end]
+        g_reqs = group_reqs[g_start:g_end]
+        launch_triton(
+            _kernels()["qsa_group_union_mark"],
+            (chunk_groups, group_size),
+            (
+                block_indices,
+                positions_1d,
+                g_starts,
+                g_lens,
+                bitmap,
+                block_indices.stride(0),
+                bitmap.stride(0),
+                max_blocks,
+            ),
+            key=(block_topk, compress_ratio, group_size),
+            kwargs=dict(
+                BLOCK_TOPK=block_topk,
+                COMPRESS_RATIO=compress_ratio,
+                num_warps=4,
+            ),
+        )
+        launch_triton(
+            _kernels()["qsa_group_union_compact"],
+            (chunk_groups,),
+            (
+                bitmap,
+                union_ids,
+                union_masks,
+                union_counts,
+                bitmap.stride(0),
+                union_ids.stride(0),
+                max_blocks,
+            ),
+            key=(256,),
+            kwargs=dict(TILE_B=256, num_warps=4),
+        )
+        launch_triton(
+            _kernels()["qsa_grouped_sparse_gqa"],
+            (chunk_groups, num_kv_heads),
+            (
+                q,
+                k_cache,
+                v_cache,
+                union_ids,
+                union_masks,
+                union_counts,
+                g_starts,
+                g_lens,
+                g_reqs,
+                positions_1d,
+                block_table,
+                out,
+                gate_3d,
+                scale,
+                q.stride(0),
+                q.stride(1),
+                k_cache.stride(0),
+                k_cache.stride(1),
+                k_cache.stride(2),
+                v_cache.stride(0),
+                v_cache.stride(1),
+                v_cache.stride(2),
+                union_ids.stride(0),
+                block_table.stride(0),
+                out.stride(0),
+                out.stride(1),
+                gate_3d.stride(0),
+                gate_3d.stride(1),
+                num_blocks,
+                block_table.shape[0],
+                block_table.shape[1],
+            ),
+            key=(
+                compress_ratio,
+                page_size,
+                head_group,
+                head_dim,
+                group_size,
+                has_gate,
+                tail_width,
+            ),
+            kwargs=dict(
+                COMPRESS_RATIO=compress_ratio,
+                PAGE_SIZE=page_size,
+                GROUP_SIZE=head_group,
+                HEAD_DIM=head_dim,
+                G=group_size,
+                BLOCKS_PER_TILE=8,
+                NUM_STAGES=3,
+                HAS_GATE=has_gate,
+                TAIL_W=tail_width,
+                num_warps=4,
+            ),
+        )
     return out
 
 
