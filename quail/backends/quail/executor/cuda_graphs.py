@@ -199,9 +199,10 @@ class CapturedPieces:
                 chunk.meta["kv_written"] = previous
 
 
-_PRECAPTURE_BUCKETS = (4096, 2048, 1024, 512, 256, 192, 128, 64, 16)
+_PRECAPTURE_BUCKETS = (4096, 2048, 1024, 512, 384, 256, 192, 128, 64, 16)
 _TILE_ROUND_MAX_TOKENS = 256
 _TILE_ROUND_STEP = 64
+_LAZY_CAPTURE_MIN_HITS = 8
 
 
 class PiecewiseGraphs:
@@ -233,6 +234,7 @@ class PiecewiseGraphs:
         self.token_bytes = 0.0
         self.pool = None
         self.stream = None
+        self._bucket_hits = {}
 
     @classmethod
     def for_specs(cls, pipeline, model, device):
@@ -249,6 +251,7 @@ class PiecewiseGraphs:
         self.storage = None
         self.pool = None
         self.stream = None
+        self._bucket_hits.clear()
         clear_decode = getattr(self.pipeline, "invalidate_decode_graphs", None)
         if clear_decode is not None:
             clear_decode()
@@ -394,15 +397,25 @@ class PiecewiseGraphs:
                      if c.buffers.num_tokens >= chunk.tokens)
         if first.graphs is not None:
             return first
-        if len(self.graphs) > 16 and chunk.tokens <= _TILE_ROUND_MAX_TOKENS:
-            ceiling = max(16, ((chunk.tokens + _TILE_ROUND_STEP - 1)
-                               // _TILE_ROUND_STEP) * _TILE_ROUND_STEP)
-            ready = next((c for c in self.graphs
-                          if chunk.tokens <= c.buffers.num_tokens <= ceiling
-                          and c.graphs is not None
-                          and c.buffers.supports(chunk)), None)
-            if ready is not None:
-                return ready
+        if len(self.graphs) > 16:
+            if chunk.tokens <= _TILE_ROUND_MAX_TOKENS:
+                ceiling = max(16, ((chunk.tokens + _TILE_ROUND_STEP - 1)
+                                   // _TILE_ROUND_STEP) * _TILE_ROUND_STEP)
+                ready = next((c for c in self.graphs
+                              if chunk.tokens <= c.buffers.num_tokens <= ceiling
+                              and c.graphs is not None
+                              and c.buffers.supports(chunk)), None)
+                if ready is not None:
+                    return ready
+            hits = self._bucket_hits.get(first.buffers.num_tokens, 0) + 1
+            self._bucket_hits[first.buffers.num_tokens] = hits
+            if hits < _LAZY_CAPTURE_MIN_HITS:
+                ready = next((c for c in self.graphs
+                              if c.buffers.num_tokens >= chunk.tokens
+                              and c.graphs is not None
+                              and c.buffers.supports(chunk)), None)
+                if ready is not None:
+                    return ready
         return first
 
     def forward(self, chunk):

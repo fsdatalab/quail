@@ -99,58 +99,187 @@ def _warm_recurrent(torch, arena, pipeline):
         from quail.backends.quail.executor.models.qwen4_kernels import (
             gdn_decode_conv_silu,
             gdn_decode_fused,
+            gdn_fused_gather_conv_prep,
+            gdn_suffix1_readonly,
+            ple_conv_phase,
+            qsa_flashinfer_primts_prefill,
+            qsa_grouped_sparse_paged_attention,
+            qsa_index_q_norm_rope,
+            qsa_select_blocks,
             qsa_sparse_paged_attention,
+            qsa_update_indexer_cache,
         )
 
-        qkv = torch.zeros((1, 2 * heads * dim + value_heads * value_dim),
+        qkv = torch.zeros((2, 2 * heads * dim + value_heads * value_dim),
                           dtype=torch.bfloat16, device=device)
-        z = torch.zeros((1, value_heads * value_dim),
+        gate2 = torch.zeros((2, value_heads), dtype=torch.bfloat16, device=device)
+        z = torch.zeros((2, value_heads * value_dim),
                         dtype=torch.bfloat16, device=device)
         norm_w = torch.ones(value_dim, dtype=torch.bfloat16, device=device)
         conv_w = torch.zeros((qkv.shape[1], spec.conv_width),
                              dtype=torch.bfloat16, device=device)
-        conv_scratch = torch.zeros((1, spec.conv_width - 1, qkv.shape[1]),
+        conv_scratch = torch.zeros((2, spec.conv_width - 1, qkv.shape[1]),
                                    dtype=torch.bfloat16, device=device)
-        gdn_scratch = torch.zeros((1, value_heads, value_dim, dim),
+        gdn_scratch = torch.zeros((2, value_heads, value_dim, dim),
                                   dtype=arena.gdn_state.dtype, device=device)
         out = torch.empty_like(z)
+        rows2 = torch.tensor([0, 1], dtype=torch.int64, device=device)
+        cu2 = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        slots2_i32 = torch.tensor([0, 1], dtype=torch.int32, device=device)
         qwen_phase = GdnPhase(
-            rows=row, lengths=(1,),
-            cu_seqlens=torch.tensor([0, 1], dtype=torch.int32, device=device),
-            read_slots=row, write_slots=row, output=True,
+            rows=rows2, lengths=(1, 1), cu_seqlens=cu2,
+            read_slots=rows2, write_slots=rows2, output=True,
             contiguous_from_zero=True,
-            state_rows=row, write_slots_i32=torch.zeros(1, dtype=torch.int32,
-                                                        device=device))
+            state_rows=rows2, write_slots_i32=slots2_i32)
         for has_rows in (False, True):
             qwen_phase.contiguous_from_zero = not has_rows
             gdn_decode_fused(
-                qkv, gate, gate, qwen_phase, conv_w, conv_scratch, params,
+                qkv, gate2, gate2, qwen_phase, conv_w, conv_scratch, params,
+                params, gdn_scratch, z, norm_w, out,
+                num_k_heads=heads, num_v_heads=value_heads,
+                head_k_dim=dim, head_v_dim=value_dim, eps=1e-6)
+            gdn_suffix1_readonly(
+                qkv, gate2, gate2, qwen_phase, conv_w, conv_scratch, params,
                 params, gdn_scratch, z, norm_w, out,
                 num_k_heads=heads, num_v_heads=value_heads,
                 head_k_dim=dim, head_v_dim=value_dim, eps=1e-6)
             gdn_decode_conv_silu(qkv, qwen_phase, conv_w, conv_scratch)
+            for has_read, write_state in (
+                    (False, True), (True, False), (True, True)):
+                prep_phase = GdnPhase(
+                    rows=rows2, lengths=(1, 1), cu_seqlens=cu2,
+                    read_slots=rows2 if has_read else None,
+                    write_slots=rows2 if write_state else None,
+                    output=True, contiguous_from_zero=not has_rows)
+                gdn_fused_gather_conv_prep(
+                    qkv, gate2, gate2, prep_phase, conv_w, params, params,
+                    num_k_heads=heads, num_v_heads=value_heads,
+                    head_k_dim=dim, head_v_dim=value_dim,
+                    conv_state_pool=conv_scratch)
+                if has_read and write_state:
+                    gdn_fused_gather_conv_prep(
+                        qkv, gate2, gate2, prep_phase, conv_w, params, params,
+                        num_k_heads=heads, num_v_heads=value_heads,
+                        head_k_dim=dim, head_v_dim=value_dim,
+                        conv_state_pool=conv_scratch,
+                        conv_read_pool=conv_scratch)
+        ple_layers = getattr(pipeline, "ple_layers", None)
+        if ple_layers:
+            ple = next(iter(ple_layers.values()))
+            ple_c = ple.hc_hidden_size
+            ple_in = torch.zeros((2, ple_c), dtype=torch.bfloat16, device=device)
+            ple_g = torch.zeros_like(ple_in)
+            ple_st = torch.zeros((2, ple_c, ple.conv_state_len),
+                                 dtype=torch.bfloat16, device=device)
+            ple_w = ple.conv1d.weight.squeeze(1).contiguous()
+            for has_rows in (False, True):
+                for has_read in (False, True):
+                    p_ple = GdnPhase(
+                        rows=rows2, lengths=(1, 1), cu_seqlens=cu2,
+                        read_slots=rows2 if has_read else None,
+                        write_slots=rows2, output=True,
+                        contiguous_from_zero=not has_rows)
+                    ple_conv_phase(
+                        ple_in, ple_g, ple_in, ple_st, ple_w, p_ple,
+                        dilation=ple.short_conv_dilation)
         attn = getattr(getattr(pipeline, "attention_layer", None), "self_attn", None)
         if attn is not None:
+            ensure_qsa = getattr(pipeline, "_ensure_qsa_cache", None)
+            if ensure_qsa is not None:
+                ensure_qsa(device)
             indexer = attn.indexer
             pages = max(
                 2, (indexer.token_topk + arena.page_tokens) // arena.page_tokens)
+            max_seq = pages * arena.page_tokens
             kp = torch.zeros(
                 (pages, arena.page_tokens, attn.num_kv_heads, attn.head_dim),
                 dtype=torch.bfloat16, device=device)
+            index_heads = getattr(indexer, "index_n_heads", None)
+            if index_heads is None:
+                index_heads = indexer.index_num_heads
+            raw_cache = torch.zeros(
+                (pages * arena.page_tokens, indexer.index_head_dim),
+                dtype=torch.bfloat16, device=device)
+            page_blocks = arena.page_tokens // indexer.compress_ratio
+            comp_dtype = (
+                pipeline.qsa_compressed_k[0].dtype
+                if getattr(pipeline, "qsa_compressed_k", None)
+                else torch.bfloat16)
+            comp_cache = torch.zeros(
+                (pages, page_blocks, indexer.index_head_dim),
+                dtype=comp_dtype, device=device)
             q_s = torch.zeros((1, attn.num_heads, attn.head_dim),
                               dtype=torch.bfloat16, device=device)
             g_s = torch.zeros_like(q_s)
             block_indices = torch.zeros((1, indexer.block_topk),
                                         dtype=torch.int32, device=device)
-            positions = torch.tensor([pages * arena.page_tokens - 1],
+            positions = torch.tensor([max_seq - 1],
                                      dtype=torch.int64, device=device)
             table = torch.arange(pages, dtype=torch.int32,
                                  device=device).view(1, pages)
             token_to_req = torch.zeros(1, dtype=torch.int32, device=device)
+            q_index_raw = torch.zeros(
+                (1, index_heads, indexer.index_head_dim),
+                dtype=torch.bfloat16, device=device)
+            k_index_raw = torch.zeros(
+                (1, indexer.index_head_dim),
+                dtype=torch.bfloat16, device=device)
+            qsa_update_indexer_cache(
+                k_index_raw, positions, raw_cache,
+                comp_cache.view(-1, indexer.index_head_dim),
+                row, row, None, None,
+                indexer.k_layernorm.weight, attn.rotary_emb,
+                indexer.k_layernorm.variance_epsilon,
+                compress_ratio=indexer.compress_ratio)
+            q_index = qsa_index_q_norm_rope(
+                q_index_raw, positions, indexer.q_layernorm.weight,
+                attn.rotary_emb, indexer.q_layernorm.variance_epsilon,
+                out_dtype=comp_dtype)
+            visible = torch.tensor(
+                [max_seq // indexer.compress_ratio],
+                dtype=torch.int32, device=device)
+            qsa_select_blocks(
+                q_index, comp_cache, table,
+                torch.tensor([0, 1], dtype=torch.int32, device=device),
+                visible, max_query_len=1, max_seq_len=max_seq,
+                block_topk=indexer.block_topk,
+                compress_ratio=indexer.compress_ratio)
             qsa_sparse_paged_attention(
                 q_s, kp, kp, block_indices, positions, table, token_to_req,
                 gate=g_s, compress_ratio=indexer.compress_ratio,
                 softmax_scale=attn.scaling)
+            q_g = torch.zeros((8, attn.num_heads, attn.head_dim),
+                              dtype=torch.bfloat16, device=device)
+            g_g = torch.zeros_like(q_g)
+            group_indices = torch.zeros((8, indexer.block_topk),
+                                        dtype=torch.int32, device=device)
+            group_positions = torch.arange(max_seq - 8, max_seq,
+                                           dtype=torch.int64, device=device)
+            cu_g_cpu = torch.tensor([0, 8], dtype=torch.int32)
+            if torch.cuda.get_device_capability(device)[0] == 10:
+                from flashinfer.attention.prims_ts import (
+                    make_q_token_kv_block_sparse_qo_indptr,
+                )
+
+                qo_indptr = make_q_token_kv_block_sparse_qo_indptr(
+                    cu_g_cpu, 8).to(device)
+                seq_lens_g = torch.tensor([max_seq], dtype=torch.int32,
+                                          device=device)
+                t2r_g = torch.zeros(8, dtype=torch.int32, device=device)
+                qsa_flashinfer_primts_prefill(
+                    q_g, kp, kp, group_indices, group_positions, table,
+                    t2r_g, qo_indptr, seq_lens_g,
+                    max_seq_len=max_seq, compress_ratio=indexer.compress_ratio,
+                    softmax_scale=attn.scaling, gate=g_g,
+                    workspace_cache=pipeline._qsa_primts_workspace,
+                    group_size=8)
+            else:
+                qsa_grouped_sparse_paged_attention(
+                    q_g, kp, kp, group_indices, group_positions, table,
+                    cu_g_cpu, gate=g_g, compress_ratio=indexer.compress_ratio,
+                    max_seq_len=max_seq, softmax_scale=attn.scaling,
+                    workspace_cache=pipeline._qsa_select_workspace,
+                    group_size=8)
 
 
 def _warm_short_attention(torch, arena, pipeline):
