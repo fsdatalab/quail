@@ -3,10 +3,10 @@
 The estimate prices the ideal execution of a query on one device: every
 distinct document prefix computed once and kept in KV without limit,
 forward passes packed across each model region, and no host, scheduling,
-or kernel overhead. A query with several model regions prices each
-region over the exact rows DataFusion produces from earlier regions'
-oracle answers, then sums the per-region estimates. On each alias the
-AI.IF filters run first in the
+or kernel overhead. A query with several independent model regions prices
+each region over its input rows and sums the per-region estimates; a
+region reading another region's output raises NotImplementedError. On
+each alias the AI.IF filters run first in the
 planner's order, then its classifications, each followed by the label
 filters that test it. A filter under a DISTINCT over its table's
 columns, which the executor stops at each key's first survivor, reads
@@ -481,6 +481,40 @@ def _combine_estimates(
     )
 
 
+def _estimate_region(
+    query,
+    answer: AnswerOracle,
+    label: LabelOracle | None,
+    model: ModelSpec,
+    device: DeviceSpec,
+    chunk: int,
+    credit_shared_prefixes: bool,
+) -> SpeedOfLightEstimate:
+    """Return the speed of light estimate of one model region."""
+    stores = query.token_inputs()
+    try:
+        inputs = _estimate_inputs(query, stores, chunk, credit_shared_prefixes)
+    except (NotImplementedError, ValueError):
+        inputs = {"aliases": [], "stop_groups": {}, "allowed_pairs": {},
+                  "order": query.order, "credit_shared": credit_shared_prefixes,
+                  "chunk_tokens": chunk}
+    vocabulary = Vocabulary(query.session.tokenizer)
+    fields = {"model": asdict(model), "device": asdict(device),
+              "gpus": 1, "canvas_draws": 4,
+              "document_tokens": {data["alias"]: data["tokens"]
+                                  for data in inputs["aliases"]},
+              "operators": None, "attention": None}
+    operators = query.operators if isinstance(query, Query) else query._operators_input
+    found, message = _quail_native.plan_operator(
+        "speed_of_light", json.dumps(fields),
+        json.dumps({"operators": json.loads(operators), "inputs": inputs}),
+        vocabulary.tokens, vocabulary.decoder(),
+        _Oracles(answer, label, stores))
+    if message is not None:
+        _raise_estimate_error(message)
+    return _estimate_from_json(json.loads(found))
+
+
 def speed_of_light_estimate(
     query,
     answer: AnswerOracle,
@@ -493,10 +527,9 @@ def speed_of_light_estimate(
 ) -> SpeedOfLightEstimate:
     """Return the ideal time of one query on one device.
 
-    A query with several model regions runs DataFusion over oracle-filled
-    region outputs so each downstream region sees its exact input rows,
-    prices each region separately, and returns the summed estimate with
-    each region's breakdown in ``regions``.
+    A query with several independent model regions prices each region
+    over its input rows and returns the summed estimate, with each
+    region's breakdown in ``regions``.
 
     Args:
         query: A query built through a session. Its session tokenizes
@@ -516,14 +549,15 @@ def speed_of_light_estimate(
         credit_shared_prefixes: True computes each distinct token
             prefix once across documents and aliases of one column.
             False computes each alias's document once and reuses it
-            only across the document's own questions. None, the
+            only across the document's questions. None, the
             default, is False for a bidirectional model, which reads
             each document as one block of all-pairs attention, and True
             otherwise.
 
     Raises:
-        NotImplementedError: The plan holds an operator the estimate
-            cannot price.
+        NotImplementedError: A model region reads another model region's
+            output, or the plan holds an operator the estimate cannot
+            price.
         ValueError: The query classifies and no label oracle was
             given, or credit_shared_prefixes is True for a
             bidirectional model.
@@ -546,37 +580,17 @@ def speed_of_light_estimate(
         if query.num_regions == 0:
             return _combine_estimates(
                 [], model, device, chunk, credit_shared_prefixes)
-        options = {
-            "model": asdict(model), "device": asdict(device),
-            "chunk_tokens": chunk, "credit_shared": credit_shared_prefixes,
-            "order": query.order,
-        }
-        found, message = query._native().speed_of_light(
-            query.text, json.dumps(options), query.session.planner,
-            _Oracles(answer, label, {}), query._dialect())
-        if message is not None:
-            _raise_estimate_error(message)
-        estimates = [_estimate_from_json(item) for item in json.loads(found)]
+        if query.has_chained_regions:
+            raise NotImplementedError(
+                "The speed of light estimate cannot price a model region "
+                "that reads another model region's output.")
+        estimates = [
+            _estimate_region(
+                region, answer, label, model, device, chunk,
+                credit_shared_prefixes)
+            for region in query.regions()
+        ]
         return _combine_estimates(
             estimates, model, device, chunk, credit_shared_prefixes)
-    stores = query.token_inputs()
-    try:
-        inputs = _estimate_inputs(query, stores, chunk, credit_shared_prefixes)
-    except (NotImplementedError, ValueError):
-        inputs = {"aliases": [], "stop_groups": {}, "allowed_pairs": {},
-                  "order": query.order, "credit_shared": credit_shared_prefixes,
-                  "chunk_tokens": chunk}
-    vocabulary = Vocabulary(query.session.tokenizer)
-    fields = {"model": asdict(model), "device": asdict(device),
-              "gpus": 1, "canvas_draws": 4,
-              "document_tokens": {data["alias"]: data["tokens"]
-                                  for data in inputs["aliases"]},
-              "operators": None, "attention": None}
-    found, message = _quail_native.plan_operator(
-        "speed_of_light", json.dumps(fields),
-        json.dumps({"operators": json.loads(query.operators), "inputs": inputs}),
-        vocabulary.tokens, vocabulary.decoder(),
-        _Oracles(answer, label, stores))
-    if message is not None:
-        _raise_estimate_error(message)
-    return _estimate_from_json(json.loads(found))
+    return _estimate_region(
+        query, answer, label, model, device, chunk, credit_shared_prefixes)

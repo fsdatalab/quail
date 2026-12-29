@@ -179,6 +179,15 @@ class Query:
         self.bound_whole()
         return len(self._bound)
 
+    @property
+    def has_chained_regions(self) -> bool:
+        """Whether any model region reads another model region's output."""
+        self.bound_whole()
+        return any(
+            region is not None and json.loads(region).get("reads_region", False)
+            for region, _, _ in self._bound
+        )
+
     def _bound_region(self) -> dict:
         """The one model region as derived, before planning."""
         self.bound_whole()

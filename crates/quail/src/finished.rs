@@ -643,7 +643,7 @@ fn label_dictionary(values: &ArrayRef, labels: &Value) -> Result<ArrayRef, Error
     Ok(Arc::new(dictionary))
 }
 
-pub(crate) fn packed_batch(
+fn packed_batch(
     fields: Vec<Field>,
     arrays: Vec<ArrayRef>,
     num_rows: usize,

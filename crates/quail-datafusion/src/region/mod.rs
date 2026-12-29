@@ -49,6 +49,23 @@ impl ModelRegion {
         })
     }
 
+    pub fn reads_model_region(&self) -> Result<bool> {
+        let mut found = false;
+        for input in &self.inputs {
+            input.apply_with_subqueries(|node| {
+                if as_node::<ModelRegion>(node).is_some() {
+                    found = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            if found {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
     pub fn summary(&self) -> String {
         let (mut calls, mut tables) = (Vec::new(), Vec::new());
         let _ = self.plan.apply(|node| {

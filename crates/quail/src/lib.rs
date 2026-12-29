@@ -11,7 +11,6 @@ pub mod report;
 pub mod request;
 pub mod results;
 pub mod shared;
-pub mod sol;
 pub mod stages;
 mod temporary;
 pub mod workers;
@@ -772,33 +771,6 @@ impl Session {
         region: &RegionRan,
     ) -> Result<(serde_json::Value, Vec<shared::Table>)> {
         self.runner.region_report(region)
-    }
-
-    pub fn speed_of_light(
-        &self,
-        query: &str,
-        dialect: Option<&str>,
-        parameters: &[ScalarValue],
-        planner: &Arc<planning::Planner>,
-        options: &sol::EstimateOptions,
-        oracles: sol::EstimateOracles,
-    ) -> std::result::Result<Vec<serde_json::Value>, sol::EstimateError> {
-        let runner = Arc::new(sol::SolRunner::new(
-            self.runner.prompting.clone(),
-            Arc::clone(planner),
-            options.clone(),
-            oracles,
-        ));
-        let state =
-            quail_datafusion::QuailExtension::new(Arc::clone(&runner) as Arc<dyn RegionRunner>)
-                .with_logical_rules(self.runner.rules.clone())?
-                .register(self.context.state())?;
-        let context = SessionContext::new_with_state(state);
-        let ran = self.runtime().block_on(async {
-            let frame = frame(&context, &self.replacing, query, dialect, parameters).await?;
-            frame.collect().await
-        });
-        runner.finish(ran)
     }
 
     pub fn plans(

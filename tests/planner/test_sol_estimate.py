@@ -404,91 +404,41 @@ def test_independent_model_regions_sum_to_their_separate_estimates(tmp_path):
     assert record["sol_s"] == both.seconds
 
 
-def test_chained_model_regions_price_later_regions_over_earlier_survivors(tmp_path):
-    titles = ["drama review", "short note", "acting review"]
+def test_chained_model_regions_raise_not_implemented(tmp_path):
     reviews = pa.table({
         "id": ["r0", "r1", "r2"],
-        "title": titles,
+        "title": ["drama review", "short note", "acting review"],
         "body": REVIEWS,
     })
-    kept_reviews = pa.table({
-        "id": ["r0", "r2"],
-        "body": [REVIEWS[0], REVIEWS[2]],
-    })
     products = pa.table({
-        "id": ["p0", "p1", "p2", "p3"],
-        "body": ["shoe", "shirt", "bag", "watch"],
-        "price": [None, 600, 500, 501],
+        "id": ["p0", "p1", "p2"],
+        "body": ["shoe", "shirt", "bag"],
     })
     with quail.Session(
         EngineConfig(gpus=1, model="qwen3-4b-fp8", device="h100-sxm"),
         tokenizer=TOKENIZER,
     ) as sess:
         sess.register("reviews", DocumentProvider.from_table(reviews, id_col="id"))
-        sess.register("kept", DocumentProvider.from_table(kept_reviews, id_col="id"))
         sess.register("products", DocumentProvider.from_table(products, id_col="id"))
 
-        chained_query = sess.sql(
+        chained_columns = sess.sql(
             "SELECT r.id FROM reviews r "
             "WHERE AI.IF(PROMPT('Title: {0}', r.title)) "
             "AND AI.IF(PROMPT('Body: {0}', r.body))")
-        title_only = sess.sql(
-            "SELECT r.id FROM reviews r "
-            "WHERE AI.IF(PROMPT('Title: {0}', r.title))")
-        body_on_survivors = sess.sql(
-            "SELECT r.id FROM kept r "
-            "WHERE AI.IF(PROMPT('Body: {0}', r.body))")
-
-        asked = []
-
-        def chain_answer(prompt, assignment):
-            asked.append((prompt.template, dict(assignment)))
-            if "Title:" in prompt.template:
-                return assignment["r"] != 1
-            return assignment["r"] == 2
-
-        chained = quail.speed_of_light_estimate(chained_query, chain_answer)
-        first = quail.speed_of_light_estimate(
-            title_only, lambda _p, assignment: assignment["r"] != 1)
-        second = quail.speed_of_light_estimate(
-            body_on_survivors, lambda _p, assignment: assignment["r"] == 1)
-
-        self_join_query = sess.sql(
+        shared_self_join = sess.sql(
             "WITH items AS (SELECT * FROM products) "
-            "SELECT a.id, b.id, c.id FROM items a, items b, items c "
-            "WHERE c.price <= 500 "
-            "AND AI.IF(PROMPT('shoe: {0}', a.body)) "
+            "SELECT a.id, b.id FROM items a, items b "
+            "WHERE AI.IF(PROMPT('shoe: {0}', a.body)) "
             "AND AI.IF(PROMPT('shirt: {0}', b.body)) "
-            "AND AI.IF(PROMPT('accessory: {0}', c.body)) "
-            "AND AI.IF(PROMPT('match: {0} {1}', a.body, b.body)) "
-            "AND AI.IF(PROMPT('match: {0} {1}', b.body, c.body))")
-        join_asked = []
+            "AND AI.IF(PROMPT('match: {0} {1}', a.body, b.body))")
 
-        def self_join_answer(prompt, assignment):
-            if len(assignment) == 2:
-                join_asked.append(dict(assignment))
-                return True
-            row = next(iter(assignment.values()))
-            accepted = {"shoe": {0}, "shirt": {1}, "accessory": {2, 3}}
-            for key, rows in accepted.items():
-                if f"{key}:" in prompt.template:
-                    return row in rows
-            raise AssertionError(prompt.template)
-
-        self_join = quail.speed_of_light_estimate(self_join_query, self_join_answer)
-
-    assert chained_query.num_regions == 2
-    assert [assignment for template, assignment in asked if "Body:" in template] == [
-        {"r": 0}, {"r": 2}]
-    assert chained.filter_evaluations == 3 + 2
-    assert chained.work == first.work + second.work
-    assert chained.seconds == first.seconds + second.seconds
-    assert chained.latency.passes == first.latency.passes + second.latency.passes
-
-    assert self_join_query.num_regions == 2
-    assert len(self_join.regions) == 2
-    assert self_join.join_pair_evaluations == 2
-    assert join_asked == [{"a": 0, "b": 1}, {"b": 1, "c": 2}]
+        for query in (chained_columns, shared_self_join):
+            assert query.num_regions == 2
+            with pytest.raises(
+                NotImplementedError,
+                match="reads another model region's output",
+            ):
+                quail.speed_of_light_estimate(query, lambda *_: True)
 
 
 def test_multi_region_estimate_checks_unpriced_operators_and_zero_regions(tmp_path):
@@ -497,17 +447,20 @@ def test_multi_region_estimate_checks_unpriced_operators_and_zero_regions(tmp_pa
         zero = quail.speed_of_light_estimate(plain, lambda *_: True)
 
         with_score = sess.sql(
-            "WITH kept AS (SELECT r.id, r.body FROM reviews r "
-            "WHERE AI.IF(PROMPT('keep: {0}', r.body))) "
-            "SELECT k.id, AI.SCORE(PROMPT('score: {0}', k.body)) AS sc FROM kept k")
+            "SELECT r.id, 1.0 AS score FROM reviews r "
+            "WHERE AI.IF(PROMPT('keep: {0}', r.body)) "
+            "UNION ALL "
+            "SELECT a.id, AI.SCORE(PROMPT('score: {0}', a.aspect)) AS score "
+            "FROM aspects a")
         with pytest.raises(NotImplementedError, match="score column"):
             quail.speed_of_light_estimate(with_score, lambda *_: True)
 
         with_classify = sess.sql(
-            "WITH kept AS (SELECT r.id, r.body FROM reviews r "
-            "WHERE AI.IF(PROMPT('keep: {0}', r.body))) "
-            "SELECT k.id, AI.CLASSIFY(PROMPT('tone: {0}', k.body), ['a', 'b']) AS c "
-            "FROM kept k")
+            "SELECT r.id, 'a' AS tone FROM reviews r "
+            "WHERE AI.IF(PROMPT('keep: {0}', r.body)) "
+            "UNION ALL "
+            "SELECT a.id, AI.CLASSIFY(PROMPT('tone: {0}', a.aspect), ['a', 'b']) "
+            "AS tone FROM aspects a")
         with pytest.raises(ValueError, match="label="):
             quail.speed_of_light_estimate(with_classify, lambda *_: True)
 
