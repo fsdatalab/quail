@@ -115,6 +115,112 @@ impl Planner {
         &self.tokenizer
     }
 
+    pub(crate) fn speed_of_light_region(
+        &self,
+        found: &Operators,
+        inputs: quail_planner::pricing::sol::EstimateInputs,
+        model: &serde_json::Value,
+        device: &serde_json::Value,
+        oracles: &quail_planner::pricing::sol::Oracles,
+    ) -> Result<
+        (
+            serde_json::Value,
+            quail_planner::pricing::sol::RegionOutcome,
+        ),
+        CompileError,
+    > {
+        let document_tokens = inputs
+            .aliases
+            .iter()
+            .map(|data| (data.alias.clone(), data.tokens.clone()))
+            .collect();
+        let encode = |text: &str| -> Result<Vec<i64>, CompileError> {
+            Ok(self
+                .tokenizer
+                .encode(text)
+                .map_err(arrow_error)?
+                .into_iter()
+                .map(i64::from)
+                .collect())
+        };
+        let decode = |ids: &[i64]| -> Result<String, CompileError> {
+            let ids: Vec<u32> = ids.iter().map(|id| *id as u32).collect();
+            self.tokenizer.decode(&ids).map_err(arrow_error)
+        };
+        let context = PlanningContext {
+            model: serde_json::from_value(model.clone()).map_err(arrow_error)?,
+            device: serde_json::from_value(device.clone()).map_err(arrow_error)?,
+            gpus: 1,
+            canvas_draws: 4,
+            document_tokens,
+            tokenizer: &encode,
+            decode: Some(&decode),
+            attention: None,
+            pair_fractions: BTreeMap::new(),
+            scan_fractions: BTreeMap::new(),
+            order: inputs.order.clone(),
+            operators: None,
+            first_documents: BTreeMap::new(),
+            page_shared: BTreeMap::new(),
+            reader_groups: BTreeMap::new(),
+            last_tokens: BTreeMap::new(),
+            backend: "quail".to_string(),
+        };
+        quail_planner::pricing::sol::speed_of_light_region(found, &context, inputs, oracles)
+    }
+
+    pub fn scan_inputs(
+        &self,
+        found: &Operators,
+        tables: &HashMap<String, TableRows>,
+        model: &serde_json::Value,
+    ) -> Result<Vec<ScanInputs>, CompileError> {
+        let extracted: Vec<String> = found
+            .extracts
+            .iter()
+            .flat_map(|extract| quail_planner::expressions::call_aliases(&extract.call))
+            .collect();
+        self.build_scans(&found.scans, &extracted, tables, model)
+    }
+
+    fn build_scans(
+        &self,
+        scans: &[Scan],
+        extracted: &[String],
+        tables: &HashMap<String, TableRows>,
+        model: &serde_json::Value,
+    ) -> Result<Vec<ScanInputs>, CompileError> {
+        if scans.iter().any(|scan| match &scan.column {
+            ScanColumn::Unnamed(_) => false,
+            ScanColumn::Expression(expression) => !is_column(expression),
+        }) {
+            return Err(CompileError::new(DOCUMENT_EXPRESSION));
+        }
+        let sizing = crate::images::ImageSizing::of_model(model);
+        let decider = model["prompt_layout"] == "decider";
+        let mut files = Vec::new();
+        for scan in scans {
+            let rows = tables
+                .get(&scan.provider)
+                .ok_or_else(|| CompileError::new(format!("no rows for table {}", scan.provider)))?;
+            let store =
+                self.token_store(scan, rows, extracted.contains(&scan.alias), sizing, decider)?;
+            let mut names = scan.columns.clone();
+            if let Some(source) = source_column(&scan.column)
+                && !names.contains(&source)
+            {
+                names.push(source);
+            }
+            let columns = value_columns(&names, rows)?;
+            files.push(ScanInputs {
+                alias: scan.alias.clone(),
+                tokens: store,
+                columns: with_null_documents(columns, &scan.column, rows)?,
+            });
+        }
+        Ok(files)
+    }
+
     pub fn prepare(
         &self,
         found: &Operators,
@@ -132,43 +238,15 @@ impl Planner {
             .flat_map(|alternative| &alternative.operators.extracts)
             .flat_map(|extract| quail_planner::expressions::call_aliases(&extract.call))
             .collect();
-        if scans.iter().any(|scan| match &scan.column {
-            ScanColumn::Unnamed(_) => false,
-            ScanColumn::Expression(expression) => !is_column(expression),
-        }) {
-            return Err(CompileError::new(DOCUMENT_EXPRESSION));
-        }
         let page_tokens = settings.device["page_tokens"].as_i64().unwrap_or(16);
-        let mut files = Vec::new();
+        let files = self.build_scans(&scans, &extracted, tables, &settings.model)?;
         let mut document_tokens = BTreeMap::new();
         let mut first_documents = BTreeMap::new();
         let mut page_shared = BTreeMap::new();
         let mut reader_groups = BTreeMap::new();
         let mut ends = BTreeMap::new();
-        for scan in &scans {
-            let rows = tables
-                .get(&scan.provider)
-                .ok_or_else(|| CompileError::new(format!("no rows for table {}", scan.provider)))?;
-            let sizing = crate::images::ImageSizing::of_model(&settings.model);
-            let store = self.token_store(
-                scan,
-                rows,
-                extracted.contains(&scan.alias),
-                sizing,
-                settings.model["prompt_layout"] == "decider",
-            )?;
-            let mut names = scan.columns.clone();
-            if let Some(source) = source_column(&scan.column)
-                && !names.contains(&source)
-            {
-                names.push(source);
-            }
-            let columns = value_columns(&names, rows)?;
-            files.push(ScanInputs {
-                alias: scan.alias.clone(),
-                tokens: Arc::clone(&store),
-                columns: with_null_documents(columns, &scan.column, rows)?,
-            });
+        for scan in &files {
+            let store = &scan.tokens;
             let documents = store.documents();
             document_tokens.insert(scan.alias.clone(), store.lengths().to_vec());
             let first =

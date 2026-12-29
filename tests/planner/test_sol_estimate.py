@@ -354,8 +354,164 @@ def test_every_quail_b_query_gets_an_estimate_or_names_what_it_cannot_price():
                 continue
             # a table whose plain filters keep none of the stand-in rows
             # leaves the model nothing to read
-            empty = any(len(store.lengths) == 0
-                        for store in query.token_inputs().values())
+            empty = any(
+                count == 0
+                for region in (estimate.regions or (estimate,))
+                for count in region.documents_by_alias.values()
+            )
             assert estimate.seconds > 0 or empty
             estimated += 1
     assert estimated >= 40, (estimated, sorted(refused))
+
+
+def test_independent_model_regions_sum_to_their_separate_estimates(tmp_path):
+    with _session(tmp_path) as sess:
+        first_sql = (
+            f"SELECT r.id FROM reviews r "
+            f"WHERE AI.IF(PROMPT({_quoted(FILTER)}, r.body))")
+        second_sql = (
+            "SELECT a.id FROM aspects a "
+            "WHERE AI.IF(PROMPT('Important aspect? {0}', a.aspect))")
+        first_query = sess.sql(first_sql)
+        second_query = sess.sql(second_sql)
+        both_query = sess.sql(f"{first_sql} UNION ALL {second_sql}")
+
+        def answer(prompt, assignment):
+            if "r" in assignment:
+                return assignment["r"] != 1
+            return assignment["a"] == 0
+
+        first = quail.speed_of_light_estimate(first_query, answer)
+        second = quail.speed_of_light_estimate(second_query, answer)
+        both = quail.speed_of_light_estimate(both_query, answer)
+
+    assert both_query.num_regions == 2
+    assert first.regions == ()
+    assert "regions" not in first.as_dict()
+    assert len(both.regions) == 2
+    assert both.work == first.work + second.work
+    assert both.seconds == first.seconds + second.seconds
+    assert both.latency.passes == first.latency.passes + second.latency.passes
+    assert both.latency.seconds == first.latency.seconds + second.latency.seconds
+    assert both.usd_per_query == pytest.approx(
+        first.usd_per_query + second.usd_per_query)
+    assert both.filter_evaluations == (
+        first.filter_evaluations + second.filter_evaluations)
+    assert both.input_document_rows == (
+        first.input_document_rows + second.input_document_rows)
+    record = json.loads(json.dumps(both.as_dict()))
+    assert len(record["regions"]) == 2
+    assert record["sol_s"] == both.seconds
+
+
+def test_chained_model_regions_price_later_regions_over_earlier_survivors(tmp_path):
+    titles = ["drama review", "short note", "acting review"]
+    reviews = pa.table({
+        "id": ["r0", "r1", "r2"],
+        "title": titles,
+        "body": REVIEWS,
+    })
+    kept_reviews = pa.table({
+        "id": ["r0", "r2"],
+        "body": [REVIEWS[0], REVIEWS[2]],
+    })
+    products = pa.table({
+        "id": ["p0", "p1", "p2", "p3"],
+        "body": ["shoe", "shirt", "bag", "watch"],
+        "price": [None, 600, 500, 501],
+    })
+    with quail.Session(
+        EngineConfig(gpus=1, model="qwen3-4b-fp8", device="h100-sxm"),
+        tokenizer=TOKENIZER,
+    ) as sess:
+        sess.register("reviews", DocumentProvider.from_table(reviews, id_col="id"))
+        sess.register("kept", DocumentProvider.from_table(kept_reviews, id_col="id"))
+        sess.register("products", DocumentProvider.from_table(products, id_col="id"))
+
+        chained_query = sess.sql(
+            "SELECT r.id FROM reviews r "
+            "WHERE AI.IF(PROMPT('Title: {0}', r.title)) "
+            "AND AI.IF(PROMPT('Body: {0}', r.body))")
+        title_only = sess.sql(
+            "SELECT r.id FROM reviews r "
+            "WHERE AI.IF(PROMPT('Title: {0}', r.title))")
+        body_on_survivors = sess.sql(
+            "SELECT r.id FROM kept r "
+            "WHERE AI.IF(PROMPT('Body: {0}', r.body))")
+
+        asked = []
+
+        def chain_answer(prompt, assignment):
+            asked.append((prompt.template, dict(assignment)))
+            if "Title:" in prompt.template:
+                return assignment["r"] != 1
+            return assignment["r"] == 2
+
+        chained = quail.speed_of_light_estimate(chained_query, chain_answer)
+        first = quail.speed_of_light_estimate(
+            title_only, lambda _p, assignment: assignment["r"] != 1)
+        second = quail.speed_of_light_estimate(
+            body_on_survivors, lambda _p, assignment: assignment["r"] == 1)
+
+        self_join_query = sess.sql(
+            "WITH items AS (SELECT * FROM products) "
+            "SELECT a.id, b.id, c.id FROM items a, items b, items c "
+            "WHERE c.price <= 500 "
+            "AND AI.IF(PROMPT('shoe: {0}', a.body)) "
+            "AND AI.IF(PROMPT('shirt: {0}', b.body)) "
+            "AND AI.IF(PROMPT('accessory: {0}', c.body)) "
+            "AND AI.IF(PROMPT('match: {0} {1}', a.body, b.body)) "
+            "AND AI.IF(PROMPT('match: {0} {1}', b.body, c.body))")
+        join_asked = []
+
+        def self_join_answer(prompt, assignment):
+            if len(assignment) == 2:
+                join_asked.append(dict(assignment))
+                return True
+            row = next(iter(assignment.values()))
+            accepted = {"shoe": {0}, "shirt": {1}, "accessory": {2, 3}}
+            for key, rows in accepted.items():
+                if f"{key}:" in prompt.template:
+                    return row in rows
+            raise AssertionError(prompt.template)
+
+        self_join = quail.speed_of_light_estimate(self_join_query, self_join_answer)
+
+    assert chained_query.num_regions == 2
+    assert [assignment for template, assignment in asked if "Body:" in template] == [
+        {"r": 0}, {"r": 2}]
+    assert chained.filter_evaluations == 3 + 2
+    assert chained.work == first.work + second.work
+    assert chained.seconds == first.seconds + second.seconds
+    assert chained.latency.passes == first.latency.passes + second.latency.passes
+
+    assert self_join_query.num_regions == 2
+    assert len(self_join.regions) == 2
+    assert self_join.join_pair_evaluations == 2
+    assert join_asked == [{"a": 0, "b": 1}, {"b": 1, "c": 2}]
+
+
+def test_multi_region_estimate_checks_unpriced_operators_and_zero_regions(tmp_path):
+    with _session(tmp_path) as sess:
+        plain = sess.sql("SELECT r.id FROM reviews r")
+        zero = quail.speed_of_light_estimate(plain, lambda *_: True)
+
+        with_score = sess.sql(
+            "WITH kept AS (SELECT r.id, r.body FROM reviews r "
+            "WHERE AI.IF(PROMPT('keep: {0}', r.body))) "
+            "SELECT k.id, AI.SCORE(PROMPT('score: {0}', k.body)) AS sc FROM kept k")
+        with pytest.raises(NotImplementedError, match="score column"):
+            quail.speed_of_light_estimate(with_score, lambda *_: True)
+
+        with_classify = sess.sql(
+            "WITH kept AS (SELECT r.id, r.body FROM reviews r "
+            "WHERE AI.IF(PROMPT('keep: {0}', r.body))) "
+            "SELECT k.id, AI.CLASSIFY(PROMPT('tone: {0}', k.body), ['a', 'b']) AS c "
+            "FROM kept k")
+        with pytest.raises(ValueError, match="label="):
+            quail.speed_of_light_estimate(with_classify, lambda *_: True)
+
+    assert zero.seconds == 0.0
+    assert zero.fresh_tokens == 0.0
+    assert zero.latency.passes == 0
+    assert zero.regions == ()

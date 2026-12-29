@@ -1108,7 +1108,6 @@ fn source_lookup(
     input: &datafusion::logical_expr::LogicalPlan,
     batches: &[RecordBatch],
 ) -> Result<Option<datafusion::arrow::array::UInt64Array>> {
-    use datafusion::arrow::datatypes::DataType;
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::datasource::source_as_provider;
     use datafusion::logical_expr::LogicalPlan;
@@ -1134,48 +1133,10 @@ fn source_lookup(
     let Some(key) = scanned.id_column() else {
         return Ok(None);
     };
-    let Some(first) = batches.first() else {
-        return Ok(None);
-    };
-    let Ok(column) = first.schema().index_of(key) else {
-        return Ok(None);
-    };
-    let texts = |values: &ArrayRef| -> Result<Vec<Option<String>>> {
-        let values = cast(values, &DataType::Utf8)?;
-        let values = values
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::StringArray>()
-            .expect("a string array");
-        Ok(values
-            .iter()
-            .map(|value| value.map(str::to_string))
-            .collect())
-    };
-    let mut positions: HashMap<String, u64> = HashMap::new();
-    let mut next = 0u64;
-    for batch in scanned.column_rows(key)? {
-        let column = batch.columns().first().ok_or_else(|| {
-            DataFusionError::Execution(format!("the table's scan returned no column {key}"))
-        })?;
-        for value in texts(column)? {
-            if let Some(value) = value {
-                positions.entry(value).or_insert(next);
-            }
-            next += 1;
-        }
-    }
-    let mut found = Vec::new();
-    for batch in batches {
-        found.extend(
-            texts(batch.column(column))?
-                .into_iter()
-                .map(|value| value.and_then(|value| positions.get(&value).copied())),
-        );
-    }
-    Ok(Some(found.into()))
+    scanned.row_positions(batches, key)
 }
 
-fn in_source_order(
+pub(crate) fn in_source_order(
     input: &datafusion::logical_expr::LogicalPlan,
     batches: &[RecordBatch],
 ) -> Result<Vec<RecordBatch>> {
@@ -1236,7 +1197,7 @@ fn source_positions(
     }))
 }
 
-fn planning_tables(
+pub(crate) fn planning_tables(
     region: &ModelRegion,
     inputs: &[InputRows],
     operators: &Operators,
@@ -1324,7 +1285,11 @@ fn whole_table_stores(input: &datafusion::logical_expr::LogicalPlan) -> Option<T
     if whole && scans == 1 { stores } else { None }
 }
 
-fn conform(batch: RecordBatch, names: &[String], schema: &SchemaRef) -> Result<RecordBatch> {
+pub(crate) fn conform(
+    batch: RecordBatch,
+    names: &[String],
+    schema: &SchemaRef,
+) -> Result<RecordBatch> {
     let positional = batch.num_columns() == names.len();
     let columns = names
         .iter()
@@ -1382,7 +1347,7 @@ impl ScannedTable {
         }
     }
 
-    fn id_column(&self) -> Option<&str> {
+    pub(crate) fn id_column(&self) -> Option<&str> {
         self.constraints
             .iter()
             .find_map(|constraint| match constraint {
@@ -1391,6 +1356,56 @@ impl ScannedTable {
                 }
                 _ => None,
             })
+    }
+
+    pub(crate) fn row_positions(
+        &self,
+        batches: &[RecordBatch],
+        column: &str,
+    ) -> Result<Option<datafusion::arrow::array::UInt64Array>> {
+        use datafusion::arrow::datatypes::DataType;
+        let Some(key) = self.id_column() else {
+            return Ok(None);
+        };
+        let Some(first) = batches.first() else {
+            return Ok(None);
+        };
+        let Ok(index) = first.schema().index_of(column) else {
+            return Ok(None);
+        };
+        let texts = |values: &ArrayRef| -> Result<Vec<Option<String>>> {
+            let values = cast(values, &DataType::Utf8)?;
+            let values = values
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+                .expect("a string array");
+            Ok(values
+                .iter()
+                .map(|value| value.map(str::to_string))
+                .collect())
+        };
+        let mut positions: HashMap<String, u64> = HashMap::new();
+        let mut next = 0u64;
+        for batch in self.column_rows(key)? {
+            let column = batch.columns().first().ok_or_else(|| {
+                DataFusionError::Execution(format!("the table's scan returned no column {key}"))
+            })?;
+            for value in texts(column)? {
+                if let Some(value) = value {
+                    positions.entry(value).or_insert(next);
+                }
+                next += 1;
+            }
+        }
+        let mut found = Vec::new();
+        for batch in batches {
+            found.extend(
+                texts(batch.column(index))?
+                    .into_iter()
+                    .map(|value| value.and_then(|value| positions.get(&value).copied())),
+            );
+        }
+        Ok(Some(found.into()))
     }
 
     fn rows_with_keys(

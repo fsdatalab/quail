@@ -348,6 +348,69 @@ impl NativeSession {
         .map_err(python_error)
     }
 
+    #[pyo3(signature = (query, options, planner, callbacks, dialect=None))]
+    fn speed_of_light(
+        &self,
+        py: Python<'_>,
+        query: &str,
+        options: &str,
+        planner: &NativePlanner,
+        callbacks: Py<PyAny>,
+        dialect: Option<String>,
+    ) -> PyResult<(Option<String>, Option<String>)> {
+        let options: quail::sol::EstimateOptions = from_json(options)?;
+        let has_label = callbacks.getattr(py, "has_label")?.extract::<bool>(py)?;
+        let answer_callbacks = std::sync::Arc::new(callbacks);
+        let label_callbacks = std::sync::Arc::clone(&answer_callbacks);
+        let call_oracle =
+            |target: &Py<PyAny>,
+             method: &str,
+             prompt: &quail_planner::physical::Prompt,
+             assignment: &quail_planner::pricing::sol::Assignment| {
+                let prompt_json = serde_json::to_string(prompt)
+                    .map_err(|error| quail_planner::CompileError::new(error.to_string()))?;
+                let assignment_json = serde_json::to_string(&assignment.to_vec())
+                    .map_err(|error| quail_planner::CompileError::new(error.to_string()))?;
+                Python::attach(|py| {
+                    target
+                        .call_method1(py, method, (prompt_json, assignment_json))
+                        .and_then(|found| found.extract::<String>(py))
+                        .map_err(|error| {
+                            quail_planner::CompileError::new(error.value(py).to_string())
+                        })
+                })
+            };
+        let answer: quail::sol::AnswerCallback = std::sync::Arc::new(move |prompt, assignment| {
+            let text = call_oracle(&answer_callbacks, "answer", prompt, assignment)?;
+            serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|error| quail_planner::CompileError::new(error.to_string()))
+        });
+        let label: Option<quail::sol::LabelCallback> = has_label.then(|| {
+            std::sync::Arc::new(
+                move |prompt: &quail_planner::physical::Prompt,
+                      assignment: &quail_planner::pricing::sol::Assignment| {
+                    call_oracle(&label_callbacks, "label", prompt, assignment)
+                },
+            ) as quail::sol::LabelCallback
+        });
+        let oracles = quail::sol::EstimateOracles { answer, label };
+        let planner = std::sync::Arc::clone(&planner.planner);
+        match py.detach(|| {
+            self.session
+                .speed_of_light(query, dialect.as_deref(), &[], &planner, &options, oracles)
+        }) {
+            Ok(estimates) => Ok((
+                Some(
+                    serde_json::to_string(&estimates)
+                        .map_err(|error| PyValueError::new_err(error.to_string()))?,
+                ),
+                None,
+            )),
+            Err(quail::sol::EstimateError::Compile(error)) => Ok((None, Some(error.to_string()))),
+            Err(quail::sol::EstimateError::DataFusion(error)) => Err(python_error(error)),
+        }
+    }
+
     #[pyo3(signature = (query, dialect=None))]
     fn plans<'py>(
         &self,
@@ -780,7 +843,7 @@ fn plan_operator<'py>(
                 };
             let accepts = |condition: &quail_planner::physical::ValueExpression,
                            values: &[serde_json::Value]| {
-                accepted_answers(condition, values)
+                quail::sol::accepted_answers(condition, values)
             };
             let subset_shared = |alias: &str, rows: &[i64]| {
                 let found = parse(text(
@@ -1343,39 +1406,6 @@ pub fn _quail_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(execution_report, module)?)?;
     module.add_function(wrap_pyfunction!(region_stages, module)?)?;
     module.add_function(wrap_pyfunction!(read_and_write_plan, module)?)
-}
-
-fn accepted_answers(
-    condition: &quail_planner::physical::ValueExpression,
-    values: &[serde_json::Value],
-) -> Result<Vec<bool>, quail_planner::CompileError> {
-    use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray};
-    let built = quail_datafusion::derive::expressions::PhysicalValue::new(condition)?;
-    let [column] = built.columns()[..] else {
-        return Err(quail_planner::CompileError::new(
-            "an answer test reads one column",
-        ));
-    };
-    let texts = values
-        .iter()
-        .map(|value| match value {
-            serde_json::Value::Null => Ok(None),
-            serde_json::Value::String(text) => Ok(Some(text.as_str())),
-            other => Err(quail_planner::CompileError::new(format!(
-                "an answer test reads text, not {other}"
-            ))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let answers: ArrayRef = std::sync::Arc::new(StringArray::from(texts));
-    let batch = RecordBatch::try_from_iter([(column.name(false), answers)])
-        .map_err(|error| quail_planner::CompileError::new(error.to_string()))?;
-    let mask = built.evaluate(&batch, false)?;
-    let mask = mask.as_boolean_opt().ok_or_else(|| {
-        quail_planner::CompileError::new("an answer test gives a boolean per answer")
-    })?;
-    Ok((0..mask.len())
-        .map(|index| mask.is_valid(index) && mask.value(index))
-        .collect())
 }
 
 mod erased_json {

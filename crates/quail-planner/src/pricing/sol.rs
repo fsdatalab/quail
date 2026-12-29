@@ -50,6 +50,20 @@ pub struct Oracles<'a> {
     pub subset_shared: &'a SubsetShared<'a>,
 }
 
+#[derive(Debug, Clone)]
+pub struct JoinPairs {
+    pub left: String,
+    pub right: String,
+    pub pairs: BTreeSet<(i64, i64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegionOutcome {
+    pub survivors: BTreeMap<String, Vec<i64>>,
+    pub joins: Vec<JoinPairs>,
+    pub answers: BTreeMap<String, BTreeMap<i64, Value>>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AliasData {
     pub alias: String,
@@ -493,6 +507,7 @@ struct Estimate<'a, 'c> {
     map_passes: BTreeMap<(String, i64), i64>,
     max_pooling: BTreeSet<String>,
     decided: BTreeMap<String, BTreeSet<i64>>,
+    answers: BTreeMap<String, BTreeMap<i64, Value>>,
 }
 
 type FilterRun = (Vec<(String, Vec<i64>)>, Work, Vec<Map<String, Value>>);
@@ -1040,6 +1055,9 @@ impl<'a, 'c> Estimate<'a, 'c> {
                     Value::from(label(&call.prompt, &[(alias.to_string(), *row)])?),
                 );
             }
+            self.answers
+                .entry(column.name.clone())
+                .or_insert_with(|| answers.clone());
             let passed = self.answer_survivors(&test.condition, &rows, &answers)?;
             let membership = test.labels.is_some();
             let mut record = stage(StageRecord {
@@ -1137,6 +1155,7 @@ impl<'a, 'c> Estimate<'a, 'c> {
                 (self.oracles.answer)(&call.prompt, &[(alias.to_string(), *row)])?,
             );
         }
+        self.answers.insert(column.name.clone(), answers.clone());
         let mut answer_rows = 0;
         for row in rows {
             let answer = &answers[row];
@@ -1227,6 +1246,7 @@ impl<'a, 'c> Estimate<'a, 'c> {
         let tail = self.lower(&call.prompt)?.tail_token_ids.len() as i64;
         let mut work = self.question_work(alias, rows, tail, first);
         let mut answer_rows = 0;
+        let mut answers = BTreeMap::new();
         for row in rows {
             let answer = (self.oracles.answer)(&call.prompt, &[(alias.to_string(), *row)])?;
             let Value::String(answer) = answer else {
@@ -1236,6 +1256,7 @@ impl<'a, 'c> Estimate<'a, 'c> {
                     repr_str(alias)
                 )));
             };
+            answers.insert(*row, Value::String(answer.clone()));
             let count = self.token_count(&answer)?;
             let written = (if count == 0 { 1 } else { count }).min(call.max_answer_tokens);
             let fed = written - 1;
@@ -1264,6 +1285,7 @@ impl<'a, 'c> Estimate<'a, 'c> {
             self.decode_passes = self.decode_passes.max(fed);
             answer_rows += written;
         }
+        self.answers.insert(column.name.clone(), answers);
         self.answer_rows += answer_rows as f64;
         let mut record = stage(StageRecord {
             operator: MAP,
@@ -1448,6 +1470,15 @@ pub fn speed_of_light_estimate(
     inputs: EstimateInputs,
     oracles: &Oracles,
 ) -> Result<Value, CompileError> {
+    Ok(speed_of_light_region(found, context, inputs, oracles)?.0)
+}
+
+pub fn speed_of_light_region(
+    found: &Operators,
+    context: &PlanningContext,
+    inputs: EstimateInputs,
+    oracles: &Oracles,
+) -> Result<(Value, RegionOutcome), CompileError> {
     refuse_unpriced(found)?;
     if !label_calls(found).is_empty() && oracles.label.is_none() {
         return Err(CompileError::new(
@@ -1500,6 +1531,7 @@ pub fn speed_of_light_estimate(
         map_passes: BTreeMap::new(),
         max_pooling,
         decided: BTreeMap::new(),
+        answers: BTreeMap::new(),
     };
     let (survivors, filter_work, filter_stages) = estimate.run_filters()?;
     let resident: BTreeSet<String> = filter_stages
@@ -1510,13 +1542,18 @@ pub fn speed_of_light_estimate(
         })
         .map(|stage| stage["alias"].as_str().unwrap_or_default().to_string())
         .collect();
-    let (best, num_states, generated, finals) =
-        search_joins(&estimate, &survivors, resident, filter_work)?;
+    let JoinSearch {
+        best,
+        num_states,
+        generated,
+        finals,
+        relations,
+    } = search_joins(&estimate, &survivors, resident, filter_work)?;
     let latency = estimate.latency(&best);
     let seconds = estimate.seconds(&best);
     let work = &best.work;
     let device = &context.device;
-    Ok(json!({
+    let report = json!({
         "model": context.model.name,
         "device": device.name,
         "chunk_tokens": estimate.chunk,
@@ -1571,17 +1608,38 @@ pub fn speed_of_light_estimate(
         "relation_order": best.relation_order,
         "cached_prefixes": best.cached.iter().cloned().collect::<Vec<String>>(),
         "search": {"dp_states": num_states, "dp_records_generated": generated, "dp_final_records": finals},
-    }))
+    });
+    let outcome = RegionOutcome {
+        survivors: survivors.into_iter().collect(),
+        joins: relations
+            .into_iter()
+            .map(|relation| JoinPairs {
+                left: relation.left,
+                right: relation.right,
+                pairs: relation.pairs,
+            })
+            .collect(),
+        answers: estimate.answers,
+    };
+    Ok((report, outcome))
 }
 
 type StateKey = (BTreeSet<String>, BTreeSet<usize>, BTreeSet<String>);
+
+struct JoinSearch {
+    best: Candidate,
+    num_states: usize,
+    generated: usize,
+    finals: usize,
+    relations: Vec<PairRelation>,
+}
 
 fn search_joins(
     estimate: &Estimate,
     base_rows: &[(String, Vec<i64>)],
     resident: BTreeSet<String>,
     base_work: Work,
-) -> Result<(Candidate, usize, usize, usize), CompileError> {
+) -> Result<JoinSearch, CompileError> {
     let joins = &estimate.found.joins;
     let mut relations: Vec<PairRelation> = Vec::new();
     let mut edges: Vec<BTreeSet<String>> = Vec::new();
@@ -1879,7 +1937,13 @@ fn search_joins(
         }
     }
     let count = finals.len();
-    Ok((finals[best].clone(), states.len(), generated, count))
+    Ok(JoinSearch {
+        best: finals[best].clone(),
+        num_states: states.len(),
+        generated,
+        finals: count,
+        relations,
+    })
 }
 
 #[cfg(test)]
