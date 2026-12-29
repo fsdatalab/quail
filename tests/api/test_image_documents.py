@@ -287,3 +287,41 @@ def test_pairwise_image_filters_run_as_joins_instead_of_a_cartesian_product(docu
         plan = str(session.sql(sql, dialect="bq").explain())
         assert "CrossJoinExec" not in plan
         assert plan.count("AiJoin:") == 3
+
+
+def test_plain_images_default_to_512_tokens_while_pdf_pages_and_config_override():
+    from dataclasses import replace
+
+    photo = jpeg(1000, 750)
+    plain = pa.table({"id": ["p1"], "image": pa.array([photo], pa.binary())})
+    pages = pa.table({
+        "id": ["p1"],
+        "pages": pa.array(
+            [[{"page": 1, "image": photo}]],
+            pa.list_(pa.struct([("page", pa.int32()), ("image", pa.binary())]))),
+    })
+    with quail.Session(VISION, tokenizer=TOKENIZER) as session:
+        session.register("plain", plain)
+        session.register("pdf_pages", pages)
+        plain_plan = str(session.sql(
+            "SELECT p.id FROM plain p "
+            "WHERE AI.IF(PROMPT('Is this a lease? {0}', p.image))",
+            dialect="bq").explain())
+        pdf_plan = str(session.sql(
+            "SELECT p.id FROM pdf_pages p "
+            "WHERE AI.IF(PROMPT('Is this a lease? {0}', p.pages))",
+            dialect="bq").explain())
+    assert "mean_document_tokens=496" in plain_plan
+    assert "mean_document_tokens=715" in pdf_plan
+
+    raised = replace(VISION, image_max_pixels=1_048_576)
+    with quail.Session(raised, tokenizer=TOKENIZER) as session:
+        session.register("plain", plain)
+        raised_plan = str(session.sql(
+            "SELECT p.id FROM plain p "
+            "WHERE AI.IF(PROMPT('Is this a lease? {0}', p.image))",
+            dialect="bq").explain())
+    assert "mean_document_tokens=715" in raised_plan
+
+    with pytest.raises(ValueError, match="image_max_pixels"):
+        quail.Session(replace(VISION, image_max_pixels=100), tokenizer=TOKENIZER)

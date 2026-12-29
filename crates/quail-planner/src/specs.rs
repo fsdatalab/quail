@@ -179,6 +179,8 @@ pub struct ModelSpec {
     #[serde(default)]
     pub image_max_pixels: i64,
     #[serde(default)]
+    pub image_cap_pixels: i64,
+    #[serde(default)]
     pub max_num_seqs: i64,
     #[serde(default)]
     pub attn_output_gate: bool,

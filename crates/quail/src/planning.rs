@@ -150,11 +150,13 @@ impl Planner {
                 .get(&scan.provider)
                 .ok_or_else(|| CompileError::new(format!("no rows for table {}", scan.provider)))?;
             let sizing = crate::images::ImageSizing::of_model(&settings.model);
+            let cap_pixels = settings.model["image_cap_pixels"].as_u64().unwrap_or(0);
             let store = self.token_store(
                 scan,
                 rows,
                 extracted.contains(&scan.alias),
                 sizing,
+                cap_pixels,
                 settings.model["prompt_layout"] == "decider",
             )?;
             let mut names = scan.columns.clone();
@@ -327,9 +329,10 @@ impl Planner {
         rows: &TableRows,
         with_offsets: bool,
         sizing: Option<crate::images::ImageSizing>,
+        cap_pixels: u64,
         decider: bool,
     ) -> Result<Arc<TokenStore>, CompileError> {
-        let column = format!("{decider}:{:?}", scan.column);
+        let column = format!("{decider}:{cap_pixels}:{:?}", scan.column);
         if let Some(stores) = &rows.stores {
             let stores = stores.lock().expect("the stores lock");
             let found = stores.get(&(self.id, column.clone(), true)).or_else(|| {
@@ -365,6 +368,7 @@ impl Planner {
                          image has none",
                     ));
                 }
+                let sizing = sizing.for_column(values.data_type(), cap_pixels);
                 let mut ids = self.images.lock().expect("the image ids lock");
                 let tokens =
                     crate::images::image_token_lists(&values, &self.tokenizer, &mut ids, sizing)?;

@@ -35,6 +35,7 @@ IMAGE_SIGNATURES = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")
 DECODE_THREADS = 8
 ENCODER_PATCHES = 32_768
 UNDECODED_SHADE = 128
+DEFAULT_IMAGE_MAX_TOKENS = 512
 
 
 @dataclass(frozen=True)
@@ -161,13 +162,14 @@ class RegionImages:
         self.patch_pixels = spec.image_patch_pixels
         self.merge = spec.image_merge
         self.token_pixels = self.patch_pixels * self.merge
-        bounds = (spec.image_min_pixels, spec.image_max_pixels)
         self.images: dict[int, Image] = {}
         self.firsts: dict[str, list[tuple[int, ...]]] = {}
         for alias, table in columns.items():
             column = _binary_column(table)
             if column is None or alias not in documents:
                 continue
+            bounds = (spec.image_min_pixels,
+                      _max_pixels(spec, column.type, self.token_pixels))
             store = documents[alias]
             firsts = []
             for index, value in enumerate(column.to_pylist()):
@@ -428,6 +430,27 @@ def _image_firsts(tokens: np.ndarray) -> list[int]:
     marked = tokens >= IMAGE_TOKEN_BASE
     begins = marked & ~np.concatenate([[False], marked[:-1]])
     return tokens[begins].astype(np.int64).tolist()
+
+
+def _is_pdf_pages(kind: pa.DataType) -> bool:
+    """Whether a column holds AI.PDF_PAGES structs (page number and image)."""
+    if not (pa.types.is_list(kind) or pa.types.is_large_list(kind)):
+        return False
+    part = kind.value_type
+    return (pa.types.is_struct(part) and part.get_field_index("image") >= 0
+            and (pa.types.is_binary(part.field("image").type)
+                 or pa.types.is_large_binary(part.field("image").type)))
+
+
+def _max_pixels(spec, column_type: pa.DataType, token_pixels: int) -> int:
+    """The pixel ceiling for one image column, matching Rust's image_token_lists."""
+    cap = getattr(spec, "image_cap_pixels", 0)
+    if cap > 0:
+        return min(cap, spec.image_max_pixels)
+    if _is_pdf_pages(column_type):
+        return spec.image_max_pixels
+    default_plain = DEFAULT_IMAGE_MAX_TOKENS * token_pixels * token_pixels
+    return min(default_plain, spec.image_max_pixels)
 
 
 def _binary_column(table: pa.Table):

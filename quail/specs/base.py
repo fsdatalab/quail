@@ -138,6 +138,7 @@ class ModelSpec:
     image_merge: int = 0
     image_min_pixels: int = 0
     image_max_pixels: int = 0
+    image_cap_pixels: int = 0
     max_num_seqs: int = 0
     attn_output_gate: bool = False
     gdn_key_heads: int = 0

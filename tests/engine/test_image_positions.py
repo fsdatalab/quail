@@ -134,14 +134,32 @@ def test_a_document_of_two_images_shifts_each_row_by_the_images_before_it():
 
 
 def test_an_image_decodes_at_the_size_the_planner_counts():
-    # a small image grows to Qwen's 65,536 pixels; a large one keeps its shape
-    for image, (rows, columns) in [(png(60, 96), (11, 7)), (jpeg(1000, 750), (23, 31))]:
+    # small images grow to 65,536 px; large plain images cap at 512 tokens
+    for image, (rows, columns) in [(png(60, 96), (11, 7)), (jpeg(1000, 750), (19, 26))]:
         tokens = rows * columns
         document = [START, *range(FIRST, FIRST + tokens), END]
         found = RegionImages({"pages": [document]}, {"pages": pa.table(
             {"image": pa.array([image], pa.binary())})}, SPEC).images[FIRST]
         assert (found.rows, found.columns) == (rows, columns)
         assert decode_image(found, 32).shape == (32 * rows, 32 * columns, 3)
+
+
+def test_a_pdf_page_keeps_the_model_ceiling_and_image_cap_overrides_it():
+    from dataclasses import replace
+
+    page = pa.array([[{"page": 1, "image": jpeg(1000, 750)}]],
+                    pa.list_(pa.struct([("page", pa.int32()), ("image", pa.binary())])))
+    full_doc = [START, *range(FIRST, FIRST + 23 * 31), END]
+    pages_table = pa.table({"pages": page})
+    found_pdf = RegionImages({"pages": [full_doc]}, {"pages": pages_table},
+                             SPEC).images[FIRST]
+    assert (found_pdf.rows, found_pdf.columns) == (23, 31)
+    raised = replace(SPEC, image_cap_pixels=1_048_576)
+    found_raised = RegionImages(
+        {"pages": [full_doc]},
+        {"pages": pa.table({"image": pa.array([jpeg(1000, 750)], pa.binary())})},
+        raised).images[FIRST]
+    assert (found_raised.rows, found_raised.columns) == (23, 31)
 
 
 def _png_cut_in_a_later_chunk() -> bytes:
@@ -159,13 +177,13 @@ def test_an_image_that_does_not_decode_reads_as_gray_at_its_counted_size(caplog)
     whole = jpeg(1000, 750)
     for undecoded in (whole[: len(whole) // 2], _png_cut_in_a_later_chunk()):
         caplog.clear()
-        document = [START, *range(FIRST, FIRST + 23 * 31), END]
+        document = [START, *range(FIRST, FIRST + 19 * 26), END]
         column = pa.table({"image": pa.array([undecoded], pa.binary())})
         found = RegionImages({"pages": [document]}, {"pages": column},
                              SPEC).images[FIRST]
         with caplog.at_level("WARNING", logger="quail"):
             pixels = decode_image(found, 32)
-        assert pixels.shape == (32 * 23, 32 * 31, 3)
+        assert pixels.shape == (32 * 19, 32 * 26, 3)
         assert (pixels == 128).all()
         assert "does not decode" in caplog.text
 
