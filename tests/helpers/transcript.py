@@ -217,6 +217,9 @@ class Transcripts:
                 and texts[0].startswith(PAIR_LAYOUT.format(0))):
             # a pair asked as one document, by the run with every pushdown off
             texts = tuple(re.split(PAIR_LAYOUT.format(r"\d+"), texts[0])[1:])
+        if (len(texts) == 1 and isinstance(texts[0], bytes)
+                and texts[0].startswith(PAIR_LAYOUT.format(0).encode())):
+            texts = tuple(re.split(PAIR_LAYOUT.format(r"\d+").encode(), texts[0])[1:])
         rows = tuple(self._ids.get(text, _unheld(text)) for text in texts)
         prompt = self._prompt(question)
         answer = self._answer(kind, prompt, rows)

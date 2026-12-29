@@ -19,6 +19,7 @@ Use **Qwen3.8 27B** for images and `AI.PDF_PAGES` output. Choose
 
 Quail also supports the following vision models.
 
+- `qwen3.5-2b-bf16`
 - `qwen3.5-4b-bf16` or `qwen3.5-4b-fp8`
 - `qwen3.5-27b-fp8`
 - `qwen3.6-35b-a3b-fp8`
@@ -87,11 +88,27 @@ in 92 seconds on one H100 for \$0.10. The filter matched 96.8% of the 972
 receipts with a labeled total. `AI.CLASSIFY` reuses KV, the model's saved
 state for each receipt, from `AI.IF`.
 
-### Shrink large images
+### Image resolution
 
-Vision models read one token per 32 by 32 pixels, so large photos cost thousands
-of tokens. Shrink each photo on the CPU with `AI.IMAGE`, where the second
-argument sets the longest side in pixels:
+Vision models read one visual token per 32 by 32 pixels. Quail caps plain images at 512 visual tokens by default (524,288 pixels on a 32 by 32 patch model) so large photos do not consume thousands of tokens. Images smaller than the cap keep their original size.
+
+PDF pages returned by `AI.PDF_PAGES` keep the model's full pixel ceiling instead of the 512-token default so small print stays readable.
+
+Set `image_max_pixels` on `EngineConfig` to raise or lower the pixel cap for every image and PDF page in a session:
+
+```python
+import quail
+
+config = quail.EngineConfig(
+    model="qwen3.8-27b-fp8",
+    device="h100-sxm",
+    image_max_pixels=1_048_576,
+)
+```
+
+Quail clamps `image_max_pixels` to the model's supported ceiling.
+
+Use `AI.IMAGE` in SQL to resize a single column by longest side in pixels on the CPU:
 
 ```sql
 SELECT r.id,
@@ -102,8 +119,7 @@ WHERE AI.IF(PROMPT('Is this receipt''s total over 100,000 rupiah? {0}',
                    AI.IMAGE(r.image, 1024)));
 ```
 
-In the same benchmark, `AI.IMAGE(r.image, 1024)` made the query 4 times
-faster and lowered accuracy by 0.1 percentage points.
+Transparent PNG images composite onto a white background before reaching the model, and undecodable image bytes fall back to a neutral gray image instead of failing the query.
 
 ## PDFs
 

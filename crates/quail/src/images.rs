@@ -11,6 +11,7 @@ use quail_planner::inputs::HfTokenizer;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_SIGNATURE: &[u8] = b"\xff\xd8\xff";
 const MAX_ASPECT: u32 = 200;
+const DEFAULT_IMAGE_MAX_TOKENS: u64 = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageSizing {
@@ -37,8 +38,32 @@ impl ImageSizing {
             max_pixels,
         })
     }
+
+    pub(crate) fn for_column(self, data_type: &DataType, cap_pixels: u64) -> Self {
+        let max_pixels = if cap_pixels > 0 {
+            cap_pixels.min(self.max_pixels)
+        } else if holds_pdf_pages(data_type) {
+            self.max_pixels
+        } else {
+            let side = u64::from(self.token_pixels);
+            (DEFAULT_IMAGE_MAX_TOKENS * side * side).min(self.max_pixels)
+        };
+        Self { max_pixels, ..self }
+    }
 }
 const PAGE_IMAGE: &str = "image";
+
+fn holds_pdf_pages(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(part) | DataType::LargeList(part) => match part.data_type() {
+            DataType::Struct(fields) => fields
+                .find(PAGE_IMAGE)
+                .is_some_and(|(_, field)| holds_images(field.data_type())),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 pub(crate) fn holds_images(data_type: &DataType) -> bool {
     match data_type {
@@ -126,7 +151,7 @@ fn is_image(bytes: &[u8]) -> bool {
 
 #[derive(Debug, Default)]
 pub(crate) struct ImageIds {
-    by_content: HashMap<(u64, usize), i32>,
+    by_content: HashMap<(u64, usize, i64), i32>,
     used: i64,
 }
 
@@ -134,7 +159,7 @@ impl ImageIds {
     fn first_id(&mut self, bytes: &[u8], count: i64) -> Result<i32, CompileError> {
         let mut hasher = DefaultHasher::new();
         bytes.hash(&mut hasher);
-        let key = (hasher.finish(), bytes.len());
+        let key = (hasher.finish(), bytes.len(), count);
         if let Some(first) = self.by_content.get(&key) {
             return Ok(*first);
         }

@@ -533,7 +533,7 @@ impl Session {
                 | LogicalPlan::Dml(_)
                 | LogicalPlan::Copy(_)
                 | LogicalPlan::Statement(_) => None,
-                _ => Some(row_schema(&frame)?),
+                _ => Some(row_schema(&frame, query)?),
             };
             Ok((kinds, rows))
         })
@@ -959,7 +959,7 @@ impl QueryRun {
                     }
                     _ => datafusion::dataframe::DataFrame::new(state, plan),
                 };
-                let schema = row_schema(&frame)?;
+                let schema = row_schema(&frame, &query)?;
                 let mut batches = frame.execute_stream().await?;
                 if !out.send(Streamed::Schema(Arc::clone(&schema))).await {
                     return Ok(());
@@ -997,9 +997,10 @@ impl QueryRun {
     }
 }
 
-fn row_schema(frame: &datafusion::dataframe::DataFrame) -> Result<SchemaRef> {
+fn row_schema(frame: &datafusion::dataframe::DataFrame, query: &str) -> Result<SchemaRef> {
     let (state, plan) = frame.clone().into_parts();
-    let named = quail_schema(&plan);
+    let dialect = state.config().options().sql_parser.dialect;
+    let named = quail_schema(&plan, query, dialect);
     if !plan.get_parameter_names()?.is_empty() {
         return Ok(named);
     }

@@ -100,9 +100,10 @@ def test_a_join_a_map_and_an_extraction_fit_a_small_arena_and_report_gpu_time(
     assert records
 
 
-def test_hybrid_gdn_shared_prefix_and_state_slot_pressure():
+@pytest.mark.parametrize("model", ["qwen3.5-2b-bf16", "qwen3.5-4b-bf16"])
+def test_hybrid_gdn_shared_prefix_and_state_slot_pressure(model):
     tables = _shared_corpus(6)
-    with _session("qwen3.5-4b-bf16", tables) as session:
+    with _session(model, tables) as session:
         query = session.sql("""
             SELECT c.id, k.id AS clause_id,
                    AI.CLASSIFY(PROMPT('Risk of {0}?', c.body),

@@ -347,14 +347,17 @@ fn isolate_chain(plan: &LogicalPlan) -> Result<Option<(LogicalPlan, Vec<Expr>)>>
     let Some(lowest) = nodes.last() else {
         return Ok(None);
     };
-    if is_ai_join(lowest, bottom) || is_table(bottom) {
+    if is_ai_join(lowest, bottom) || is_table(bottom) || isolated(bottom) {
         return Ok(None);
     }
-    if let LogicalPlan::SubqueryAlias(alias) = bottom
-        && as_node::<SharedInput>(alias.input.as_ref()).is_some()
-    {
-        return Ok(None);
-    }
+    remap_chain(plan, isolate_input(bottom)?).map(Some)
+}
+
+fn isolated(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::SubqueryAlias(alias) if as_node::<SharedInput>(&alias.input).is_some())
+}
+
+fn isolate_input(bottom: &LogicalPlan) -> Result<LogicalPlan> {
     let columns = bottom.schema().columns();
     let renamed: Vec<Expr> = columns
         .iter()
@@ -381,9 +384,14 @@ fn isolate_chain(plan: &LogicalPlan) -> Result<Option<(LogicalPlan, Vec<Expr>)>>
         .project(renamed)?
         .build()?;
     let input = extension_node(SharedInput::try_new(input, false)?);
-    let mut input = datafusion::logical_expr::LogicalPlanBuilder::from(input)
+    datafusion::logical_expr::LogicalPlanBuilder::from(input)
         .alias(name)?
-        .build()?;
+        .build()
+}
+
+fn remap_chain(plan: &LogicalPlan, mut input: LogicalPlan) -> Result<(LogicalPlan, Vec<Expr>)> {
+    let (nodes, bottom) = AiNode::run(plan);
+    let columns = bottom.schema().columns();
     let replacements = input.schema().columns();
     let renamed: HashMap<&Column, &Column> = columns.iter().zip(&replacements).collect();
     let remap = |expr: Expr| replace_col(expr, &renamed);
@@ -406,7 +414,7 @@ fn isolate_chain(plan: &LogicalPlan) -> Result<Option<(LogicalPlan, Vec<Expr>)>>
             Expr::Column(column).alias_qualified(qualifier.cloned(), field.name())
         })
         .collect();
-    Ok(Some((input, restore)))
+    Ok((input, restore))
 }
 
 fn asks_below_subquery(plan: &LogicalPlan) -> bool {
@@ -513,6 +521,24 @@ fn simpler_run(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
         }
         let below = pass_on(node.inputs()[0])?;
         return Ok(Some(extension_node(node.with_input(below)?)));
+    }
+    if let LogicalPlan::Join(join) = bottom
+        && join.join_type == datafusion::logical_expr::JoinType::Inner
+        && join.on.is_empty()
+        && join.filter.is_none()
+        && is_ai_join(node, bottom)
+        && !(isolated(&join.left) && isolated(&join.right))
+        && calls_ai(bottom)?
+    {
+        let input = crate::plan::with_inputs(
+            bottom,
+            vec![isolate_input(&join.left)?, isolate_input(&join.right)?],
+        )?;
+        let (chain, restore) = remap_chain(plan, input)?;
+        return Ok(Some(LogicalPlan::Projection(Projection::try_new(
+            restore,
+            Arc::new(chain),
+        )?)));
     }
     if node.is_join() {
         return Ok(None);

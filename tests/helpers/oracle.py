@@ -52,8 +52,9 @@ def _images(columns):
     for index, field in enumerate(columns.schema):
         if pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type):
             return columns.column(index)
-        if pa.types.is_list(field.type) and (
+        if (pa.types.is_list(field.type) or pa.types.is_large_list(field.type)) and (
                 pa.types.is_binary(field.type.value_type)
+                or pa.types.is_large_binary(field.type.value_type)
                 or pa.types.is_struct(field.type.value_type)):
             # a document of parts, or of pages, is its parts' bytes, joined
             return [None if parts is None else _joined(parts)

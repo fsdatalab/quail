@@ -26,7 +26,9 @@ class EngineConfig:
     weights the query runs on. `gpus` counts model copies on one host.
     `decider_attention` chooses how grouped follow-ups read surviving
     documents. `native` recomputes them. `two_block` reuses document KV
-    and recurrent state from the filter.
+    and recurrent state from the filter. `image_max_pixels` caps each
+    image's pixels (default: 512 visual tokens for plain images, model
+    ceiling for PDF pages from `AI.PDF_PAGES`).
     """
     model: str
     device: str
@@ -36,3 +38,4 @@ class EngineConfig:
     canvas_draws: int = 4
     attention: str | None = None
     decider_attention: str | None = None
+    image_max_pixels: int | None = None

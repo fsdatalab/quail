@@ -5,6 +5,9 @@ at position s at (s, s + i, s + j), and the token after the image at
 s + max(rows, columns).
 """
 
+import io
+import struct
+import zlib
 from types import SimpleNamespace
 
 import numpy as np
@@ -131,11 +134,97 @@ def test_a_document_of_two_images_shifts_each_row_by_the_images_before_it():
 
 
 def test_an_image_decodes_at_the_size_the_planner_counts():
-    # a small image grows to Qwen's 65,536 pixels; a large one keeps its shape
-    for image, (rows, columns) in [(png(60, 96), (11, 7)), (jpeg(1000, 750), (23, 31))]:
+    # small images grow to 65,536 px; large plain images cap at 512 tokens
+    for image, (rows, columns) in [(png(60, 96), (11, 7)), (jpeg(1000, 750), (19, 26))]:
         tokens = rows * columns
         document = [START, *range(FIRST, FIRST + tokens), END]
         found = RegionImages({"pages": [document]}, {"pages": pa.table(
             {"image": pa.array([image], pa.binary())})}, SPEC).images[FIRST]
         assert (found.rows, found.columns) == (rows, columns)
         assert decode_image(found, 32).shape == (32 * rows, 32 * columns, 3)
+
+
+def test_a_pdf_page_keeps_the_model_ceiling_and_image_cap_overrides_it():
+    from dataclasses import replace
+
+    page = pa.array([[{"page": 1, "image": jpeg(1000, 750)}]],
+                    pa.list_(pa.struct([("page", pa.int32()), ("image", pa.binary())])))
+    full_doc = [START, *range(FIRST, FIRST + 23 * 31), END]
+    pages_table = pa.table({"pages": page})
+    found_pdf = RegionImages({"pages": [full_doc]}, {"pages": pages_table},
+                             SPEC).images[FIRST]
+    assert (found_pdf.rows, found_pdf.columns) == (23, 31)
+    raised = replace(SPEC, image_cap_pixels=1_048_576)
+    found_raised = RegionImages(
+        {"pages": [full_doc]},
+        {"pages": pa.table({"image": pa.array([jpeg(1000, 750)], pa.binary())})},
+        raised).images[FIRST]
+    assert (found_raised.rows, found_raised.columns) == (23, 31)
+
+
+def _png_cut_in_a_later_chunk() -> bytes:
+    """A PNG whose data sits in two chunks, cut inside the second chunk's header."""
+    whole = png(1000, 750)
+    start = whole.index(b"IDAT") - 4
+    (length,) = struct.unpack(">I", whole[start:start + 4])
+    first = whole[start + 8:start + 8 + length // 2]
+    return (whole[:start] + struct.pack(">I", len(first)) + b"IDAT" + first
+            + struct.pack(">I", zlib.crc32(b"IDAT" + first))
+            + struct.pack(">I", length - len(first)) + b"ID")
+
+
+def test_an_image_that_does_not_decode_reads_as_gray_at_its_counted_size(caplog):
+    whole = jpeg(1000, 750)
+    for undecoded in (whole[: len(whole) // 2], _png_cut_in_a_later_chunk()):
+        caplog.clear()
+        document = [START, *range(FIRST, FIRST + 19 * 26), END]
+        column = pa.table({"image": pa.array([undecoded], pa.binary())})
+        found = RegionImages({"pages": [document]}, {"pages": column},
+                             SPEC).images[FIRST]
+        with caplog.at_level("WARNING", logger="quail"):
+            pixels = decode_image(found, 32)
+        assert pixels.shape == (32 * 19, 32 * 26, 3)
+        assert (pixels == 128).all()
+        assert "does not decode" in caplog.text
+
+
+def test_a_transparent_png_composites_onto_white_instead_of_black():
+    from PIL import Image as PILImage
+
+    source = PILImage.new("RGBA", (256, 256), (0, 0, 0, 0))
+    for y in range(64, 192):
+        for x in range(64, 192):
+            source.putpixel((x, y), (10, 20, 30, 255))
+    buf = io.BytesIO()
+    source.save(buf, format="PNG")
+    document = [START, *range(FIRST, FIRST + 8 * 8), END]
+    column = pa.table({"image": pa.array([buf.getvalue()], pa.binary())})
+    found = RegionImages({"pages": [document]}, {"pages": column},
+                         SPEC).images[FIRST]
+    pixels = decode_image(found, 32)
+    assert pixels[0, 0].tolist() == [255, 255, 255]
+    assert pixels[128, 128].tolist() == [10, 20, 30]
+
+
+def test_an_encoder_with_device_input_norm_receives_unnormalized_pixels():
+    seen = []
+
+    class _Visual(torch.nn.Module):
+        def __init__(self, with_norm: bool):
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+            if with_norm:
+                self.input_norm = SimpleNamespace(weight=torch.ones(3))
+
+        def forward(self, pixel_values, grid_thw):
+            seen.append(pixel_values.detach().clone())
+            tokens = int((grid_thw[:, 1] * grid_thw[:, 2]).sum().item()) // 4
+            return torch.zeros((tokens, 4), dtype=pixel_values.dtype)
+
+    chunk = _chunk([START, *range(FIRST, FIRST + TOKENS), END],
+                   range(TOKENS + 2), [(KEY, 0, TOKENS + 2, TOKENS + 2)])
+    embed = torch.nn.Embedding(4096, 4)
+    _images().embed(torch, _Visual(with_norm=True), chunk, embed)
+    _images().embed(torch, _Visual(with_norm=False), chunk, embed)
+    assert seen[0].min().item() == 255.0 and seen[0].max().item() == 255.0
+    assert seen[1].min().item() == 1.0 and seen[1].max().item() == 1.0

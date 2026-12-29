@@ -52,6 +52,16 @@ class Session:
                 raise ValueError(
                     "decider_attention must be native or two_block")
             model = replace(model, decider_attention=config.decider_attention)
+        if config.image_max_pixels is not None:
+            if not model.image_max_pixels:
+                raise ValueError("image_max_pixels requires a vision model")
+            floor = max(1, model.image_min_pixels)
+            if config.image_max_pixels < floor:
+                raise ValueError(
+                    f"image_max_pixels must be at least {floor}, "
+                    f"got {config.image_max_pixels}")
+            cap = min(config.image_max_pixels, model.image_max_pixels)
+            model = replace(model, image_cap_pixels=cap)
         self.config = config
         self.model = model
         self.device = self.registry.device(config.device)

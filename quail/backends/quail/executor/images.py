@@ -20,16 +20,22 @@ its position less the image's ``N - max(rows, columns)``.
 from __future__ import annotations
 
 import io
+import logging
+import struct
 from dataclasses import dataclass
 
 import numpy as np
 import pyarrow as pa
 from _quail_native import IMAGE_TOKEN_BASE, image_size
 
+logger = logging.getLogger("quail")
+
 TEMPORAL_PATCH = 2
 IMAGE_SIGNATURES = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")
 DECODE_THREADS = 8
 ENCODER_PATCHES = 32_768
+UNDECODED_SHADE = 128
+DEFAULT_IMAGE_MAX_TOKENS = 512
 
 
 @dataclass(frozen=True)
@@ -78,7 +84,8 @@ def png_size(png: bytes) -> tuple[int, int]:
     return (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big"))
 
 
-def pixel_patches(torch, rgb, patch_pixels: int, merge: int):
+def pixel_patches(torch, rgb, patch_pixels: int, merge: int, *,
+                  normalize: bool = True):
     """An image's pixels as the vision encoder's patches, in Qwen's order.
 
     Args:
@@ -86,6 +93,8 @@ def pixel_patches(torch, rgb, patch_pixels: int, merge: int):
         rgb: The image, (height, width, 3) uint8 on the GPU.
         patch_pixels: The side of one patch, in pixels.
         merge: The patches merged along each side of one image token.
+        normalize: Scale [0, 255] to [-1, 1] here; False when the
+            encoder normalizes on the device itself.
 
     Returns:
         (patches, grid): (rows * columns * 4, 1536) float32 patches, and
@@ -94,7 +103,9 @@ def pixel_patches(torch, rgb, patch_pixels: int, merge: int):
     """
     height, width, _ = rgb.shape
     grid_h, grid_w = height // patch_pixels, width // patch_pixels
-    x = rgb.permute(2, 0, 1).float().div(255.0).sub(0.5).div(0.5)
+    x = rgb.permute(2, 0, 1).float()
+    if normalize:
+        x = x.div(255.0).sub(0.5).div(0.5)
     x = x.unsqueeze(0).expand(TEMPORAL_PATCH, -1, -1, -1)
     x = x.reshape(1, TEMPORAL_PATCH, 3, grid_h // merge, merge, patch_pixels,
                   grid_w // merge, merge, patch_pixels)
@@ -106,6 +117,9 @@ def pixel_patches(torch, rgb, patch_pixels: int, merge: int):
 def decode_image(image: Image, token_pixels: int) -> np.ndarray:
     """An image's pixels at the size the model reads, as (height, width, 3) uint8.
 
+    An image whose data does not decode, such as a truncated JPEG,
+    reads as gray at the size the planner counted, with a warning.
+
     Args:
         image: The image.
         token_pixels: The pixels along each side of one image token.
@@ -113,11 +127,24 @@ def decode_image(image: Image, token_pixels: int) -> np.ndarray:
     from PIL import Image as PILImage
 
     width, height = image.columns * token_pixels, image.rows * token_pixels
-    with PILImage.open(io.BytesIO(image.encoded)) as opened:
-        rgb = opened.convert("RGB")
-        if rgb.size != (width, height):
-            rgb = rgb.resize((width, height), PILImage.Resampling.BICUBIC)
-        return np.asarray(rgb)
+    try:
+        with PILImage.open(io.BytesIO(image.encoded)) as opened:
+            if (opened.mode in ("RGBA", "LA", "PA")
+                    or "transparency" in opened.info):
+                rgba = opened.convert("RGBA")
+                canvas = PILImage.new("RGBA", rgba.size, (255, 255, 255, 255))
+                rgb = PILImage.alpha_composite(canvas, rgba).convert("RGB")
+            else:
+                rgb = opened.convert("RGB")
+    except (OSError, SyntaxError, ValueError, struct.error,
+            PILImage.DecompressionBombError) as error:
+        logger.warning(
+            "an image of %d by %d tokens does not decode (%s); the model reads "
+            "it as gray", image.columns, image.rows, type(error).__name__)
+        return np.full((height, width, 3), UNDECODED_SHADE, dtype=np.uint8)
+    if rgb.size != (width, height):
+        rgb = rgb.resize((width, height), PILImage.Resampling.BICUBIC)
+    return np.asarray(rgb)
 
 
 class RegionImages:
@@ -135,13 +162,14 @@ class RegionImages:
         self.patch_pixels = spec.image_patch_pixels
         self.merge = spec.image_merge
         self.token_pixels = self.patch_pixels * self.merge
-        bounds = (spec.image_min_pixels, spec.image_max_pixels)
         self.images: dict[int, Image] = {}
         self.firsts: dict[str, list[tuple[int, ...]]] = {}
         for alias, table in columns.items():
             column = _binary_column(table)
             if column is None or alias not in documents:
                 continue
+            bounds = (spec.image_min_pixels,
+                      _max_pixels(spec, column.type, self.token_pixels))
             store = documents[alias]
             firsts = []
             for index, value in enumerate(column.to_pylist()):
@@ -268,6 +296,7 @@ class RegionImages:
         import time
 
         device = visual_device(visual)
+        normalize = not hasattr(getattr(visual, "input_norm", None), "weight")
         patches, grids = [], []
         for first in firsts:
             waited = time.perf_counter()
@@ -277,7 +306,8 @@ class RegionImages:
                       else pixels.result())
             self.decode_wait_s += time.perf_counter() - waited
             rgb = torch.from_numpy(pixels.copy()).to(device)
-            found, grid = pixel_patches(torch, rgb, self.patch_pixels, self.merge)
+            found, grid = pixel_patches(torch, rgb, self.patch_pixels,
+                                        self.merge, normalize=normalize)
             patches.append(found)
             grids.append(grid)
         pixel_values = torch.cat(patches).to(visual_dtype(visual))
@@ -400,6 +430,27 @@ def _image_firsts(tokens: np.ndarray) -> list[int]:
     marked = tokens >= IMAGE_TOKEN_BASE
     begins = marked & ~np.concatenate([[False], marked[:-1]])
     return tokens[begins].astype(np.int64).tolist()
+
+
+def _is_pdf_pages(kind: pa.DataType) -> bool:
+    """Whether a column holds AI.PDF_PAGES structs (page number and image)."""
+    if not (pa.types.is_list(kind) or pa.types.is_large_list(kind)):
+        return False
+    part = kind.value_type
+    return (pa.types.is_struct(part) and part.get_field_index("image") >= 0
+            and (pa.types.is_binary(part.field("image").type)
+                 or pa.types.is_large_binary(part.field("image").type)))
+
+
+def _max_pixels(spec, column_type: pa.DataType, token_pixels: int) -> int:
+    """The pixel ceiling for one image column, matching Rust's image_token_lists."""
+    cap = getattr(spec, "image_cap_pixels", 0)
+    if cap > 0:
+        return min(cap, spec.image_max_pixels)
+    if _is_pdf_pages(column_type):
+        return spec.image_max_pixels
+    default_plain = DEFAULT_IMAGE_MAX_TOKENS * token_pixels * token_pixels
+    return min(default_plain, spec.image_max_pixels)
 
 
 def _binary_column(table: pa.Table):
