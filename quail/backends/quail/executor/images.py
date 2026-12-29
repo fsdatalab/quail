@@ -83,7 +83,8 @@ def png_size(png: bytes) -> tuple[int, int]:
     return (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big"))
 
 
-def pixel_patches(torch, rgb, patch_pixels: int, merge: int):
+def pixel_patches(torch, rgb, patch_pixels: int, merge: int, *,
+                  normalize: bool = True):
     """An image's pixels as the vision encoder's patches, in Qwen's order.
 
     Args:
@@ -91,6 +92,8 @@ def pixel_patches(torch, rgb, patch_pixels: int, merge: int):
         rgb: The image, (height, width, 3) uint8 on the GPU.
         patch_pixels: The side of one patch, in pixels.
         merge: The patches merged along each side of one image token.
+        normalize: Scale [0, 255] to [-1, 1] here; False when the
+            encoder normalizes on the device itself.
 
     Returns:
         (patches, grid): (rows * columns * 4, 1536) float32 patches, and
@@ -99,7 +102,9 @@ def pixel_patches(torch, rgb, patch_pixels: int, merge: int):
     """
     height, width, _ = rgb.shape
     grid_h, grid_w = height // patch_pixels, width // patch_pixels
-    x = rgb.permute(2, 0, 1).float().div(255.0).sub(0.5).div(0.5)
+    x = rgb.permute(2, 0, 1).float()
+    if normalize:
+        x = x.div(255.0).sub(0.5).div(0.5)
     x = x.unsqueeze(0).expand(TEMPORAL_PATCH, -1, -1, -1)
     x = x.reshape(1, TEMPORAL_PATCH, 3, grid_h // merge, merge, patch_pixels,
                   grid_w // merge, merge, patch_pixels)
@@ -289,6 +294,7 @@ class RegionImages:
         import time
 
         device = visual_device(visual)
+        normalize = not hasattr(getattr(visual, "input_norm", None), "weight")
         patches, grids = [], []
         for first in firsts:
             waited = time.perf_counter()
@@ -298,7 +304,8 @@ class RegionImages:
                       else pixels.result())
             self.decode_wait_s += time.perf_counter() - waited
             rgb = torch.from_numpy(pixels.copy()).to(device)
-            found, grid = pixel_patches(torch, rgb, self.patch_pixels, self.merge)
+            found, grid = pixel_patches(torch, rgb, self.patch_pixels,
+                                        self.merge, normalize=normalize)
             patches.append(found)
             grids.append(grid)
         pixel_values = torch.cat(patches).to(visual_dtype(visual))

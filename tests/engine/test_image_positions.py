@@ -186,3 +186,27 @@ def test_a_transparent_png_composites_onto_white_instead_of_black():
     pixels = decode_image(found, 32)
     assert pixels[0, 0].tolist() == [255, 255, 255]
     assert pixels[128, 128].tolist() == [10, 20, 30]
+
+
+def test_an_encoder_with_device_input_norm_receives_unnormalized_pixels():
+    seen = []
+
+    class _Visual(torch.nn.Module):
+        def __init__(self, with_norm: bool):
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+            if with_norm:
+                self.input_norm = SimpleNamespace(weight=torch.ones(3))
+
+        def forward(self, pixel_values, grid_thw):
+            seen.append(pixel_values.detach().clone())
+            tokens = int((grid_thw[:, 1] * grid_thw[:, 2]).sum().item()) // 4
+            return torch.zeros((tokens, 4), dtype=pixel_values.dtype)
+
+    chunk = _chunk([START, *range(FIRST, FIRST + TOKENS), END],
+                   range(TOKENS + 2), [(KEY, 0, TOKENS + 2, TOKENS + 2)])
+    embed = torch.nn.Embedding(4096, 4)
+    _images().embed(torch, _Visual(with_norm=True), chunk, embed)
+    _images().embed(torch, _Visual(with_norm=False), chunk, embed)
+    assert seen[0].min().item() == 255.0 and seen[0].max().item() == 255.0
+    assert seen[1].min().item() == 1.0 and seen[1].max().item() == 1.0
