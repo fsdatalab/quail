@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
@@ -25,7 +25,7 @@ use arrow_flight::sql::{
 use arrow_flight::{
     Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, FlightData,
     FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, PollInfo,
-    PutResult, Ticket,
+    PutResult, SchemaResult, Ticket,
 };
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
@@ -137,6 +137,44 @@ impl QuailService {
                 let revision = status["revision"].to_string();
                 found.with_descriptor(submission_path(&[&id, AFTER, &revision]))
             }
+        }))
+    }
+
+    pub(crate) async fn described_schema(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<SchemaResult>, Status> {
+        let session = self.sessions.of(&request)?;
+        let dialect = dialect(&request);
+        let descriptor = request.into_inner();
+        let statement = match names(&descriptor)[..] {
+            [QUERY, sql] => Statement::new(&session, sql.to_string(), dialect),
+            _ => {
+                let asked = Any::decode(&*descriptor.cmd).ok();
+                let asked = asked.and_then(|asked| Command::try_from(asked).ok());
+                match asked {
+                    Some(Command::CommandStatementQuery(asked)) => {
+                        Statement::new(&session, asked.query, dialect)
+                    }
+                    Some(Command::CommandPreparedStatementQuery(asked)) => {
+                        self.runs.prepared(&asked.prepared_statement_handle)?
+                    }
+                    _ => {
+                        return Err(Status::unimplemented(
+                            "the server lacks the Flight SQL command",
+                        ));
+                    }
+                }
+            }
+        };
+        let schema = self
+            .runs
+            .schema(&statement)
+            .await?
+            .unwrap_or_else(|| Arc::new(Schema::empty()));
+        let bytes = flight_sql::schema_message(&schema).map_err(query_status)?;
+        Ok(Response::new(SchemaResult {
+            schema: bytes.into(),
         }))
     }
 
@@ -442,8 +480,14 @@ impl FlightSqlService for QuailService {
         sent(self.runs.read(&ticket.statement_handle).await?)
     }
 
-    async fn do_get_fallback(&self, _request: Request<Ticket>, asked: Any) -> Sent<FlightData> {
+    async fn do_get_fallback(&self, request: Request<Ticket>, asked: Any) -> Sent<FlightData> {
         let unknown = || Status::invalid_argument("the server made no such ticket");
+        if asked.type_url == QUERY {
+            let sql = text(&asked.value, "the query")?;
+            let session = self.sessions.of(&request)?;
+            let statement = Statement::new(&session, sql, dialect(&request));
+            return sent(self.runs.direct(statement).await?);
+        }
         if asked.type_url != SUBMISSION {
             return Err(unknown());
         }
@@ -686,6 +730,7 @@ impl FlightSqlService for QuailService {
     async fn register_sql_info(&self, _id: i32, _info: &SqlInfo) {}
 }
 
+const QUERY: &str = "query";
 const SUBMISSION: &str = "submission";
 const SESSION_CLOSED: [u8; 2] = [0x08, 0x01];
 const AFTER: &str = "after";

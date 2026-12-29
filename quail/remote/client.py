@@ -100,14 +100,26 @@ def _check_batches(batch_rows: int, limit: int | None) -> None:
         raise ValueError("limit must be nonnegative")
 
 
+def _varint(length: int) -> bytes:
+    encoded = bytearray()
+    while length > 0x7F:
+        encoded.append(length & 0x7F | 0x80)
+        length >>= 7
+    return bytes(encoded) + bytes([length])
+
+
+def _field(number: int, body: bytes) -> bytes:
+    return bytes([number << 3 | 2]) + _varint(len(body)) + body
+
+
 def _cancel_request(info: flight.FlightInfo) -> bytes:
     """Encode Flight's CancelFlightInfoRequest, which PyArrow has no class for."""
-    body = info.serialize()
-    size, left = bytearray(), len(body)
-    while left > 0x7F:
-        size.append(left & 0x7F | 0x80)
-        left >>= 7
-    return b"\x0a" + bytes(size) + bytes([left]) + body
+    return _field(1, info.serialize())
+
+
+def _query_ticket(sql: str) -> flight.Ticket:
+    """Encode a direct query ticket as a protobuf Any with type_url 'query'."""
+    return flight.Ticket(_field(1, b"query") + _field(2, sql.encode()))
 
 
 def _status(body: str | bytes) -> QueryStatus:
@@ -118,9 +130,42 @@ def _status(body: str | bytes) -> QueryStatus:
 
 def _message(error: Exception) -> str:
     """Return the server's message, without what the driver adds around it."""
+    text = str(error)
     found = re.match(
-        r"(?:\w+: )?\[FlightSQL\] (.*) \(\w+; ", str(error), re.DOTALL)
-    return found[1] if found else str(error)
+        r"(?:\w+: )?\[FlightSQL\] (.*) \(\w+; ", text, re.DOTALL)
+    if found:
+        return found[1]
+    found = re.match(
+        r"Flight returned [^,]+, with message: (.*?)"
+        r"(?:\. gRPC client debug context:.*)?$",
+        text, re.DOTALL)
+    return found[1] if found else text
+
+
+_COMPILE_PREFIXES = (
+    "Error during planning:",
+    "SQL error:",
+    "Schema error:",
+    "Invalid or Unsupported Configuration:",
+    "This feature is not implemented:",
+    "CompileError:",
+)
+
+
+def _is_compile_error(error: Exception, message: str) -> bool:
+    if not isinstance(error, (pa.ArrowInvalid, pa.ArrowNotImplementedError)):
+        return False
+    return message.startswith(_COMPILE_PREFIXES)
+
+
+def _raise_flight_error(error: pa.ArrowException, *, compile_invalid: bool = False):
+    message = _message(error)
+    is_invalid = isinstance(error, (pa.ArrowInvalid, pa.ArrowNotImplementedError))
+    if compile_invalid and is_invalid:
+        raise CompileError(message) from None
+    if _is_compile_error(error, message):
+        raise CompileError(message) from None
+    raise RuntimeError(message) from error
 
 
 class ServerClient:
@@ -142,21 +187,38 @@ class ServerClient:
         roots = os.environ.get(ROOTS_VARIABLE)
         roots = Path(roots).read_bytes() if roots else None
         token = token if token is not None else os.environ.get(TOKEN_VARIABLE)
+        self._session_id = uuid.uuid4().hex
         session = f"{DatabaseOptions.RPC_CALL_HEADER_PREFIX.value}x-quail-session"
         options = {DatabaseOptions.WITH_MAX_MSG_SIZE.value: str(MAX_MESSAGE_BYTES),
-                   session: uuid.uuid4().hex}
+                   session: self._session_id}
         if roots:
             options[DatabaseOptions.TLS_ROOT_CERTS.value] = roots.decode()
         if token:
             options[DatabaseOptions.AUTHORIZATION_HEADER.value] = f"Bearer {token}"
-        self._options = flight.FlightCallOptions(headers=[] if not token else [
-            (b"authorization", f"Bearer {token}".encode())])
+        self._base_headers = [(b"x-quail-session", self._session_id.encode())]
+        if token:
+            self._base_headers.append((b"authorization", f"Bearer {token}".encode()))
+        self._options = flight.FlightCallOptions(headers=self._base_headers)
         with contextlib.ExitStack() as opened:
             self._flight = opened.enter_context(
                 flight.FlightClient(endpoint, tls_root_certs=roots))
             self._connection = opened.enter_context(
                 dbapi.connect(endpoint, db_kwargs=options, autocommit=True))
+            opened.callback(self._close_session, self._flight, self._options)
             self._close = weakref.finalize(self, opened.pop_all().close)
+
+    @staticmethod
+    def _close_session(client: flight.FlightClient,
+                       options: flight.FlightCallOptions) -> None:
+        with contextlib.suppress(pa.ArrowException):
+            list(client.do_action(flight.Action("CloseSession", b""), options))
+
+    def _call_options(self, **headers: str) -> flight.FlightCallOptions:
+        if not headers:
+            return self._options
+        extra = [(f"x-quail-{name.replace('_', '-')}".encode(), value.encode())
+                 for name, value in headers.items()]
+        return flight.FlightCallOptions(headers=[*self._base_headers, *extra])
 
     def close(self) -> None:
         """Close the connection; the server drops the tables it uploaded."""
@@ -210,9 +272,11 @@ class ServerClient:
 
         headers = {} if timeout_s is None else {"timeout_s": str(timeout_s)}
         with self._cursor(dialect=dialect, **headers) as cursor:
-            cursor.adbc_statement.set_options(
+            statement = cursor.adbc_statement
+            statement.set_options(
                 **{StatementOptions.INCREMENTAL.value: "true"})
-            (saved,), _ = cursor.adbc_execute_partitions(sql)
+            statement.set_sql_query(sql)
+            (saved,), _, _ = statement.execute_partitions()
         _, query_id = flight.FlightInfo.deserialize(saved).descriptor.path
         return query_id.decode()
 
@@ -261,33 +325,41 @@ class ServerClient:
         Raises:
             CompileError: The SQL does not plan.
         """
-        from adbc_driver_manager import AdbcStatusCode
-
+        descriptor = flight.FlightDescriptor.for_path("query", sql)
         try:
-            with self._cursor(dialect=dialect) as cursor:
-                return cursor.adbc_execute_schema(sql)
-        except RuntimeError as error:
-            if getattr(error.__cause__, "status_code", None) not in (
-                    AdbcStatusCode.INVALID_ARGUMENT, AdbcStatusCode.NOT_IMPLEMENTED):
-                raise
-            raise CompileError(str(error)) from None
+            return self._flight.get_schema(
+                descriptor, self._call_options(dialect=dialect)).schema
+        except pa.ArrowException as error:
+            _raise_flight_error(error, compile_invalid=True)
 
     def read(self, sql: str, dialect: str) -> pa.Table:
-        """Run a statement and return its rows."""
-        with self._cursor(dialect=dialect) as cursor:
-            return cursor.execute(sql).fetch_arrow_table()
+        """Run a statement in one Flight RPC and return its rows."""
+        try:
+            return self._flight.do_get(
+                _query_ticket(sql), self._call_options(dialect=dialect)).read_all()
+        except pa.ArrowException as error:
+            _raise_flight_error(error)
 
     def stream(self, sql: str, dialect: str, batch_rows: int,
                limit: int | None) -> pa.RecordBatchReader:
-        """Run a query and return its rows as the server produces them."""
-        def batches():
-            with self._cursor(dialect=dialect) as cursor:
-                rows = cursor.execute(sql).fetch_record_batch()
-                yield rows.schema
-                yield from limited_batches(rows, batch_rows, limit)
+        """Run a query in one Flight RPC and stream its rows as produced."""
+        try:
+            flight_reader = self._flight.do_get(
+                _query_ticket(sql), self._call_options(dialect=dialect))
+            rows = flight_reader.to_reader()
+        except pa.ArrowException as error:
+            _raise_flight_error(error)
 
-        found = batches()
-        reader = pa.RecordBatchReader.from_batches(next(found), found)
+        def batches():
+            finished = False
+            try:
+                yield from limited_batches(rows, batch_rows, limit)
+                finished = True
+            finally:
+                if not finished:
+                    flight_reader.cancel()
+
+        reader = pa.RecordBatchReader.from_batches(rows.schema, batches())
         return pa.RecordBatchReader.from_stream(reader)
 
     def _saved(self, *path: str) -> flight.FlightStreamReader:
@@ -421,7 +493,9 @@ class RemoteQuery:
         """
         if plan is not None:
             raise ValueError("a remote query runs the server's plan")
-        return QueryResult.from_table(self._read(self.text))
+        table = self._read(self.text)
+        self._schema = table.schema
+        return QueryResult.from_table(table)
 
     def collect(self, limit: int | None = None,
                 batch_rows: int = 65_536) -> pa.Table:
