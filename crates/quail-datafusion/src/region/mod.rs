@@ -6,6 +6,7 @@ mod inputs;
 pub(crate) mod lift;
 pub(crate) mod probe_side;
 pub mod region_hint;
+mod self_join;
 pub(crate) mod stream_filters;
 mod unread;
 
