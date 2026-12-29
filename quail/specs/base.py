@@ -139,6 +139,15 @@ class ModelSpec:
     image_min_pixels: int = 0
     image_max_pixels: int = 0
     image_cap_pixels: int = 0
+    image_encoder: str = ""
+    audio_tower: bool = False
+    audio_mem_bytes: float = 0.0
+    audio_sample_rate: int = 0
+    audio_samples_per_token: int = 0
+    audio_max_seconds: int = 0
+    audio_encoder: str = ""
+    audio_start_token: str = ""
+    audio_end_token: str = ""
     max_num_seqs: int = 0
     attn_output_gate: bool = False
     gdn_key_heads: int = 0
@@ -163,6 +172,15 @@ class ModelSpec:
             raise ValueError(
                 f"{self.name}: a vision tower needs image_patch_pixels, "
                 "image_merge, and image_max_pixels")
+        if (self.audio_tower and self.role != "decision"
+                and not self.checkpoint_layers and not (
+                    self.audio_sample_rate and self.audio_max_seconds
+                    and self.audio_encoder and self.audio_start_token
+                    and self.audio_end_token)):
+            raise ValueError(
+                f"{self.name}: an audio tower needs audio_sample_rate, "
+                "audio_max_seconds, audio_encoder, audio_start_token, "
+                "and audio_end_token")
         if self.layer_kinds and len(self.layer_kinds) != self.layers:
             raise ValueError(
                 f"{self.name}: layer_kinds has {len(self.layer_kinds)} "

@@ -83,6 +83,10 @@ def engine_args(path, architecture: str = "") -> dict:
     if not config.is_file():
         return settings
     fields = json.loads(config.read_text())
+    if fields.get("model_type") == "qwen3_omni_moe":
+        settings["hf_overrides"] = {
+            "architectures": ["Qwen3OmniMoeThinkerForConditionalGeneration"],
+        }
     vision_rope = (fields.get("vision_config") or {}).get("rope_parameters") or {}
     if vision_rope.get("rope_type") == "axial":
         settings["hf_overrides"] = _default_vision_rope
@@ -308,7 +312,7 @@ def keep_layers(torch, model, num_layers: int):
 
 def load_model(model_name: str, revision: str | None = None, *,
                answer_token_ids, max_batched_tokens=None,
-               moe_backend=None, text_only=False, images=False,
+               moe_backend=None, text_only=False, images=False, audio=False,
                num_layers=None, quantize_fp8=False):
     """Load model weights and retain the answer rows and the full output head.
 
@@ -340,7 +344,7 @@ def load_model(model_name: str, revision: str | None = None, *,
         model = load_lfm3(model_path, quantize_fp8=quantize_fp8)
     else:
         model = _load_vllm_model(model_path, max_batched_tokens, moe_backend,
-                                 text_only, images,
+                                 text_only, images, audio,
                                  quantize_fp8 and not _quantized(model_path))
     if num_layers is not None:
         keep_layers(torch, model, num_layers)
@@ -359,7 +363,7 @@ def _quantized(model_path) -> bool:
 
 
 def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
-                     images=False, quantize_fp8=False):
+                     images=False, audio=False, quantize_fp8=False):
     """Load a checkpoint through vLLM's model loader, with no engine.
 
     Triton keeps block FP8 weights in the layout Engine.gemm reads on
@@ -392,7 +396,10 @@ def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
     if moe_backend is not None:
         args["moe_backend"] = moe_backend
     if text_only:
-        args["limit_mm_per_prompt"] = {"image": int(images), "video": 0}
+        limits = {"image": int(images), "video": 0}
+        if audio:
+            limits["audio"] = 1
+        args["limit_mm_per_prompt"] = limits
     if quantize_fp8:
         args["quantization"] = "fp8"
     config = EngineArgs(**args).create_engine_config()

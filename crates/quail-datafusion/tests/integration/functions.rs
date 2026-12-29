@@ -313,3 +313,106 @@ async fn regexp_like_honors_snowflake_and_bigquery_dialects_through_sql() -> Res
     }
     Ok(())
 }
+
+fn wav_sine(sample_rate: u32, seconds: f64, channels: u16) -> Vec<u8> {
+    let frames = (f64::from(sample_rate) * seconds).round() as usize;
+    let data_bytes = (frames * usize::from(channels) * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+    out.extend_from_slice(&(channels * 2).to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let v = ((i as f64 / f64::from(sample_rate) * 440.0 * std::f64::consts::TAU).sin()
+            * 16000.0) as i16;
+        for _ in 0..channels {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn ai_audio_chunks_splits_resamples_and_validates_through_sql() -> Result<()> {
+    let mut zero_rate_wav = wav_sine(16_000, 0.1, 1);
+    zero_rate_wav[24..28].copy_from_slice(&0u32.to_le_bytes());
+    let context = binary_context(vec![
+        Some(wav_sine(8_000, 5.0, 2)),
+        Some(b"not audio".to_vec()),
+        None,
+        Some(zero_rate_wav),
+    ])?;
+
+    let batches = context
+        .sql("SELECT id, AI.AUDIO_CHUNKS(bytes, 2, 0.5) AS chunks FROM files ORDER BY id")
+        .await?
+        .collect()
+        .await?;
+    let list = batches[0].column(1).as_list::<i32>();
+    assert!(!list.is_null(0));
+    let first = list.value(0);
+    let rows = first.as_struct();
+    assert_eq!(rows.len(), 3);
+    let indices: Vec<i32> = rows
+        .column(0)
+        .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
+        .values()
+        .to_vec();
+    assert_eq!(indices, vec![1, 2, 3]);
+    let starts: Vec<f64> = rows
+        .column(1)
+        .as_primitive::<datafusion::arrow::datatypes::Float64Type>()
+        .values()
+        .to_vec();
+    let ends: Vec<f64> = rows
+        .column(2)
+        .as_primitive::<datafusion::arrow::datatypes::Float64Type>()
+        .values()
+        .to_vec();
+    assert_eq!(starts, vec![0.0, 1.5, 3.0]);
+    assert_eq!(ends, vec![2.0, 3.5, 5.0]);
+    let wavs = rows.column(3).as_binary::<i64>();
+    assert_eq!(&wavs.value(0)[0..4], b"RIFF");
+    assert_eq!(
+        quail_datafusion::audio::audio_samples_at_rate(wavs.value(0), 16_000).unwrap(),
+        32_000
+    );
+    assert!(list.is_null(1) && list.is_null(2) && list.is_null(3));
+
+    let window = context
+        .sql(
+            "SELECT UNNEST(AI.AUDIO_CHUNKS(bytes, 2, 0, 1, 4))['start_seconds'] AS s \
+             FROM files WHERE id = 'd0'",
+        )
+        .await?
+        .collect()
+        .await?;
+    let sliced: Vec<f64> = window[0]
+        .column(0)
+        .as_primitive::<datafusion::arrow::datatypes::Float64Type>()
+        .values()
+        .to_vec();
+    assert_eq!(sliced, vec![1.0, 3.0]);
+
+    for bad in [
+        "SELECT AI.AUDIO_CHUNKS(bytes, 0) FROM files",
+        "SELECT AI.AUDIO_CHUNKS(bytes, 2, 2) FROM files",
+        "SELECT AI.AUDIO_CHUNKS(bytes, 2, 0, 3, 2) FROM files",
+    ] {
+        let rejected = match context.sql(bad).await {
+            Ok(frame) => frame.collect().await.is_err(),
+            Err(_) => true,
+        };
+        assert!(rejected, "{bad}");
+    }
+    Ok(())
+}

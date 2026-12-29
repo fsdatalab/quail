@@ -629,9 +629,11 @@ def load(spec, device, gpu_index, gpus, *, arena_pages=None,
         pipeline_kwargs["tree_attention"] = False
     if spec.vision_tower and spec.role != "decision" and not spec.checkpoint_layers:
         pipeline_kwargs["images"] = None
+    if spec.audio_tower and spec.role != "decision" and not spec.checkpoint_layers:
+        pipeline_kwargs["audio"] = None
     if spec.attention_mask == "set":
         pipeline_kwargs["whole_sequences"] = True
-    if spec.arch in ("diffusion_gemma", "gemma4"):
+    if spec.arch in ("diffusion_gemma", "gemma4", "qwen3_omni"):
         pipeline_kwargs["needs_pages"] = True
         pipeline_kwargs["tree_attention"] = False
         if spec.canvas_tokens:

@@ -483,19 +483,52 @@ fn read_and_write_plan(text: &str) -> PyResult<String> {
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
-#[pyfunction]
+#[pyfunction(signature = (image, token_pixels, min_pixels, max_pixels, unified=false))]
 fn image_size(
     image: &[u8],
     token_pixels: u32,
     min_pixels: u64,
     max_pixels: u64,
+    unified: bool,
 ) -> PyResult<(u32, u32)> {
     let sizing = quail::ImageSizing {
         token_pixels,
         min_pixels,
         max_pixels,
+        unified,
     };
     quail::image_size(image, sizing).map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+#[pyfunction]
+fn audio_tokens(audio: &[u8], spec_json: &str) -> PyResult<i64> {
+    let model: serde_json::Value = serde_json::from_str(spec_json)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let sizing = quail::AudioSizing::of_model(&model)
+        .ok_or_else(|| PyValueError::new_err("the model spec has no audio tower"))?;
+    quail::audio_tokens(audio, &sizing).map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+#[pyfunction]
+fn is_audio_bytes(audio: &[u8]) -> bool {
+    quail_datafusion::audio::is_audio_bytes(audio)
+}
+
+#[pyfunction]
+fn decode_audio<'py>(
+    py: Python<'py>,
+    audio: &[u8],
+    sample_rate: u32,
+) -> PyResult<Bound<'py, pyo3::types::PyByteArray>> {
+    let samples = py
+        .detach(|| quail_datafusion::audio::decode_audio_at_rate(audio, sample_rate))
+        .map_err(PyValueError::new_err)?;
+    pyo3::types::PyByteArray::new_with(py, samples.len() * 4, |buffer| {
+        for (dst, &sample) in buffer.as_chunks_mut::<4>().0.iter_mut().zip(&samples) {
+            *dst = sample.to_le_bytes();
+        }
+        Ok(())
+    })
 }
 
 #[pyfunction]
@@ -1314,6 +1347,9 @@ pub fn _quail_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     budgets::register(module)?;
     module.add_function(wrap_pyfunction!(explain_plan, module)?)?;
     module.add_function(wrap_pyfunction!(image_size, module)?)?;
+    module.add_function(wrap_pyfunction!(audio_tokens, module)?)?;
+    module.add_function(wrap_pyfunction!(is_audio_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(decode_audio, module)?)?;
     module.add_function(wrap_pyfunction!(serve, module)?)?;
     module.add_function(wrap_pyfunction!(table_name, module)?)?;
     module.add_function(wrap_pyfunction!(is_explain, module)?)?;
@@ -1330,6 +1366,7 @@ pub fn _quail_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add("PROBABILITIES_SUFFIX", shared::PROBABILITIES_SUFFIX)?;
         module.add("NULL_DOCUMENT", shared::NULL_DOCUMENT)?;
         module.add("IMAGE_TOKEN_BASE", shared::IMAGE_TOKEN_BASE)?;
+        module.add("AUDIO_TOKEN_BASE", shared::AUDIO_TOKEN_BASE)?;
         module.add("LABEL_PREFIX", shared::LABEL_PREFIX)?;
         module.add("DEFAULT_SELECTIVITY", shared::DEFAULT_SELECTIVITY)?;
         module.add("FIRST_WINDOW_CHARS", shared::FIRST_WINDOW_CHARS)?;

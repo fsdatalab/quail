@@ -88,7 +88,13 @@ struct Measured {
 pub struct Planner {
     tokenizer: HfTokenizer,
     id: usize,
-    images: Mutex<crate::images::ImageIds>,
+    images: Mutex<crate::media::MediaIds>,
+    audio: Mutex<crate::media::MediaIds>,
+}
+
+struct MediaSizing {
+    image: Option<crate::images::ImageSizing>,
+    audio: Option<crate::media::AudioSizing>,
 }
 
 fn arrow_error(error: impl std::fmt::Display) -> CompileError {
@@ -107,7 +113,8 @@ impl Planner {
         Ok(Self {
             tokenizer: HfTokenizer::from_file(tokenizer_file).map_err(arrow_error)?,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            images: Mutex::new(crate::images::ImageIds::default()),
+            images: Mutex::new(crate::media::MediaIds::images()),
+            audio: Mutex::new(crate::media::MediaIds::audio()),
         })
     }
 
@@ -149,13 +156,16 @@ impl Planner {
             let rows = tables
                 .get(&scan.provider)
                 .ok_or_else(|| CompileError::new(format!("no rows for table {}", scan.provider)))?;
-            let sizing = crate::images::ImageSizing::of_model(&settings.model);
+            let sizing = MediaSizing {
+                image: crate::images::ImageSizing::of_model(&settings.model),
+                audio: crate::media::AudioSizing::of_model(&settings.model),
+            };
             let cap_pixels = settings.model["image_cap_pixels"].as_u64().unwrap_or(0);
             let store = self.token_store(
                 scan,
                 rows,
                 extracted.contains(&scan.alias),
-                sizing,
+                &sizing,
                 cap_pixels,
                 settings.model["prompt_layout"] == "decider",
             )?;
@@ -328,7 +338,7 @@ impl Planner {
         scan: &Scan,
         rows: &TableRows,
         with_offsets: bool,
-        sizing: Option<crate::images::ImageSizing>,
+        sizing: &MediaSizing,
         cap_pixels: u64,
         decider: bool,
     ) -> Result<Arc<TokenStore>, CompileError> {
@@ -353,42 +363,79 @@ impl Planner {
             ScanColumn::Expression(expression) => Some(PhysicalValue::new(expression)?),
             ScanColumn::Unnamed(_) => None,
         };
-        for batch in &rows.batches {
-            let values = document_values(&scan.column, built.as_ref(), batch)?;
-            if crate::images::holds_images(values.data_type()) {
-                let Some(sizing) = sizing else {
-                    return Err(CompileError::new(
-                        "the model reads no images; an image document needs a model \
-                         that loads its vision tower, such as qwen3.5-4b-fp8",
-                    ));
-                };
-                if with_offsets {
-                    return Err(CompileError::new(
-                        "AI.EXTRACT copies its answers from a document's text, and an \
-                         image has none",
-                    ));
+        let batches: Vec<ArrayRef> = rows
+            .batches
+            .iter()
+            .map(|batch| document_values(&scan.column, built.as_ref(), batch))
+            .collect::<Result<_, _>>()?;
+        let media_kind = crate::media::classify_media_column(
+            &batches,
+            sizing.audio.is_some(),
+            sizing.image.is_some(),
+        );
+        for values in batches {
+            match media_kind {
+                Some(crate::media::MediaKind::Audio) => {
+                    let Some(audio_sizing) = sizing.audio.as_ref() else {
+                        return Err(CompileError::new(
+                            "the model reads no audio; an audio document needs a model that loads \
+                             its audio tower, such as gemma-4-12b-fp8 or qwen3-omni-30b-a3b-fp8",
+                        ));
+                    };
+                    if with_offsets {
+                        return Err(CompileError::new(
+                            "AI.EXTRACT copies its answers from a document's text, and audio has none",
+                        ));
+                    }
+                    let mut ids = self.audio.lock().expect("the audio ids lock");
+                    let tokens = crate::media::audio_token_lists(
+                        &values,
+                        &self.tokenizer,
+                        &mut ids,
+                        audio_sizing,
+                    )?;
+                    writer.write(tokens).map_err(arrow_error)?;
                 }
-                let sizing = sizing.for_column(values.data_type(), cap_pixels);
-                let mut ids = self.images.lock().expect("the image ids lock");
-                let tokens =
-                    crate::images::image_token_lists(&values, &self.tokenizer, &mut ids, sizing)?;
-                writer.write(tokens).map_err(arrow_error)?;
-            } else {
-                let text = cast(&values, &DataType::Utf8).map_err(arrow_error)?;
-                let texts = text.as_string::<i32>();
-                let raw = texts.value_data();
-                let needs_escape = decider
-                    && (raw.windows(2).any(|w| w == b"<|")
-                        || raw.windows(5).any(|w| w == b"<tts_"));
-                let escaped: Option<StringArray> = needs_escape.then(|| {
-                    texts
-                        .iter()
-                        .map(|s| s.map(quail_planner::prompts::decider_text))
-                        .collect()
-                });
-                writer
-                    .write_texts(&self.tokenizer, escaped.as_ref().unwrap_or(texts))
-                    .map_err(arrow_error)?;
+                Some(crate::media::MediaKind::Image) => {
+                    let Some(image_sizing) = sizing.image else {
+                        return Err(CompileError::new(
+                            "the model reads no images; an image document needs a model \
+                             that loads its vision tower, such as qwen3.5-4b-fp8",
+                        ));
+                    };
+                    if with_offsets {
+                        return Err(CompileError::new(
+                            "AI.EXTRACT copies its answers from a document's text, and an \
+                             image has none",
+                        ));
+                    }
+                    let image_sizing = image_sizing.for_column(values.data_type(), cap_pixels);
+                    let mut ids = self.images.lock().expect("the image ids lock");
+                    let tokens = crate::images::image_token_lists(
+                        &values,
+                        &self.tokenizer,
+                        &mut ids,
+                        image_sizing,
+                    )?;
+                    writer.write(tokens).map_err(arrow_error)?;
+                }
+                None => {
+                    let text = cast(&values, &DataType::Utf8).map_err(arrow_error)?;
+                    let texts = text.as_string::<i32>();
+                    let raw = texts.value_data();
+                    let needs_escape = decider
+                        && (raw.windows(2).any(|w| w == b"<|")
+                            || raw.windows(5).any(|w| w == b"<tts_"));
+                    let escaped: Option<StringArray> = needs_escape.then(|| {
+                        texts
+                            .iter()
+                            .map(|s| s.map(quail_planner::prompts::decider_text))
+                            .collect()
+                    });
+                    writer
+                        .write_texts(&self.tokenizer, escaped.as_ref().unwrap_or(texts))
+                        .map_err(arrow_error)?;
+                }
             }
         }
         let store = Arc::new(writer.finish());

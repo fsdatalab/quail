@@ -1,7 +1,7 @@
 """Image documents on the GPU: pixels, the vision encoder, and positions.
 
 A token store holds an image document as the vision start token, one
-token per 32 by 32 pixels, and the vision end token. Each image token's
+token per merged patch, and the vision end token. Each image token's
 id is ``IMAGE_TOKEN_BASE`` or more: the image's first id plus the
 token's index, row by row. ``RegionImages`` reads each image's PNG from
 its scan's value columns, runs the model's vision encoder on the images
@@ -22,11 +22,12 @@ from __future__ import annotations
 import io
 import logging
 import struct
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import numpy as np
 import pyarrow as pa
-from _quail_native import IMAGE_TOKEN_BASE, image_size
+from _quail_native import AUDIO_TOKEN_BASE, IMAGE_TOKEN_BASE, image_size
 
 logger = logging.getLogger("quail")
 
@@ -114,7 +115,7 @@ def pixel_patches(torch, rgb, patch_pixels: int, merge: int, *,
     return patches, (1, grid_h, grid_w)
 
 
-def decode_image(image: Image, token_pixels: int) -> np.ndarray:
+def decode_image(image: Image, token_pixels: int, unified=False) -> np.ndarray:
     """An image's pixels at the size the model reads, as (height, width, 3) uint8.
 
     An image whose data does not decode, such as a truncated JPEG,
@@ -123,6 +124,7 @@ def decode_image(image: Image, token_pixels: int) -> np.ndarray:
     Args:
         image: The image.
         token_pixels: The pixels along each side of one image token.
+        unified: Use the Gemma 4 Unified processor's tensor resize.
     """
     from PIL import Image as PILImage
 
@@ -142,9 +144,32 @@ def decode_image(image: Image, token_pixels: int) -> np.ndarray:
             "an image of %d by %d tokens does not decode (%s); the model reads "
             "it as gray", image.columns, image.rows, type(error).__name__)
         return np.full((height, width, 3), UNDECODED_SHADE, dtype=np.uint8)
+    if unified and rgb.size != (width, height):
+        from torchvision.transforms.v2 import functional as vision
+
+        tensor = vision.pil_to_tensor(rgb)
+        resized = vision.resize(tensor, [height, width],
+                                interpolation=vision.InterpolationMode.BICUBIC,
+                                antialias=True)
+        return resized.permute(1, 2, 0).numpy()
     if rgb.size != (width, height):
         rgb = rgb.resize((width, height), PILImage.Resampling.BICUBIC)
     return np.asarray(rgb)
+
+
+def unified_patches(image: Image, side: int):
+    """Return unscaled RGB patches and their (column, row) coordinates."""
+    pixels = decode_image(image, side, unified=True)
+    grid = np.indices((image.rows, image.columns))[::-1].reshape(2, -1).T
+    patches = pixels.reshape(image.rows, side, image.columns, side, 3)
+    return patches.transpose(0, 2, 1, 3, 4).reshape(image.tokens, -1), grid
+
+
+def unified_embeddings(visual, pixels, positions):
+    """Project raw RGB patches and their coordinates into the language model."""
+    encoder = visual.vision_embedder
+    values = pixels.float().mul_(1 / 255).to(encoder.pos_embedding.dtype)
+    return visual.embed_vision(encoder(values, positions))
 
 
 class RegionImages:
@@ -158,10 +183,12 @@ class RegionImages:
         spec: The model's spec, whose image fields size each image.
     """
 
-    def __init__(self, documents: dict, columns: dict, spec):
+    def __init__(self, documents: dict, columns: dict, spec, *, staging=None):
         self.patch_pixels = spec.image_patch_pixels
         self.merge = spec.image_merge
         self.token_pixels = self.patch_pixels * self.merge
+        self._staging = staging
+        self.unified = spec.image_encoder == "gemma4_unified"
         self.images: dict[int, Image] = {}
         self.firsts: dict[str, list[tuple[int, ...]]] = {}
         for alias, table in columns.items():
@@ -169,7 +196,8 @@ class RegionImages:
             if column is None or alias not in documents:
                 continue
             bounds = (spec.image_min_pixels,
-                      _max_pixels(spec, column.type, self.token_pixels))
+                      _max_pixels(spec, column.type, self.token_pixels),
+                      self.unified)
             store = documents[alias]
             firsts = []
             for index, value in enumerate(column.to_pylist()):
@@ -178,7 +206,7 @@ class RegionImages:
                          for part in parts]
                 encoded = [part for part in parts
                            if part is not None and part.startswith(IMAGE_SIGNATURES)]
-                found = (tuple(_image_firsts(_tokens_of(store[index])))
+                found = (tuple(_image_firsts(tokens_of(store[index])))
                          if encoded else ())
                 firsts.append(found)
                 for first, image in zip(found, encoded, strict=True):
@@ -196,9 +224,10 @@ class RegionImages:
             from concurrent.futures import ThreadPoolExecutor
 
             self._pool = ThreadPoolExecutor(max_workers=DECODE_THREADS)
-            self._pixels = {first: self._pool.submit(decode_image, image,
-                                                     self.token_pixels)
-                            for first, image in self.images.items()}
+            if not self.unified:
+                self._pixels = {first: self._pool.submit(decode_image, image,
+                                                         self.token_pixels)
+                                for first, image in self.images.items()}
         self._embeddings: dict[int, object] = {}
         self._encoder_events: list = []
         self.decode_wait_s = 0.0
@@ -227,6 +256,13 @@ class RegionImages:
         at = int(np.searchsorted(self._sorted, token, side="right")) - 1
         return self.images[int(self._sorted[at])]
 
+    def prefill_end(self, prefixes, anchor, end):
+        """Keep all patches of a bidirectional image in one forward pass."""
+        token = int(prefixes[anchor][end])
+        if IMAGE_TOKEN_BASE <= token < AUDIO_TOKEN_BASE:
+            return end - (token - self.image_of(token).first)
+        return end
+
     def key_images(self, key) -> list[Image]:
         """The images an arena key's document holds, in order."""
         found = document_key(key)
@@ -248,29 +284,53 @@ class RegionImages:
             text_embed: The model's token embedding module.
         """
         ids = chunk.input_ids
-        host = _host(chunk.host_ids, ids)
-        image_rows = np.flatnonzero(host >= IMAGE_TOKEN_BASE)
-        if not len(image_rows):
-            return text_embed(ids)
-        tokens = host[image_rows]
         hidden = text_embed(ids.masked_fill(ids >= IMAGE_TOKEN_BASE, 0))
-        starts = self._sorted[np.searchsorted(self._sorted, tokens, side="right") - 1]
-        firsts = np.unique(starts).tolist()
-        self._encode(torch, visual, [first for first in firsts
-                                     if first not in self._embeddings],
-                     hidden.dtype)
-        stacked = torch.cat([self._embeddings[first] for first in firsts])
-        offsets = dict(zip(firsts, np.cumsum([0] + [self.images[first].tokens
-                                                     for first in firsts])))
-        index = tokens - starts + np.array([offsets[first] for first in starts])
-        device = hidden.device
-        hidden[_upload(torch, image_rows, device)] = stacked[
-            _upload(torch, index, device)]
-        written = set(tokens.tolist())
-        for first in firsts:
-            if first + self.images[first].tokens - 1 in written:
-                self._embeddings.pop(first, None)
+        self.overlay(torch, visual, chunk, hidden)
         return hidden
+
+    def overlay(self, torch, visual, chunk, hidden):
+        """Replace only image rows in a chunk's embeddings."""
+        host = host_array(chunk.host_ids, chunk.input_ids)
+        image_rows = np.flatnonzero(
+            (host >= IMAGE_TOKEN_BASE) & (host < AUDIO_TOKEN_BASE))
+        if not len(image_rows):
+            return
+        tokens = host[image_rows]
+        starts = self._sorted[np.searchsorted(self._sorted, tokens, side="right") - 1]
+        unique_starts, inverse = np.unique(starts, return_inverse=True)
+        firsts = unique_starts.tolist()
+        missing = [first for first in firsts if first not in self._embeddings]
+        if missing:
+            self._encode(torch, visual, missing, hidden.dtype)
+        if self.unified:
+            chunk.meta["image_canvas"] = self._image_canvas(
+                torch, chunk.meta["unified"], image_rows, starts, hidden.device)
+        scatter_embeddings(
+            torch, hidden, image_rows, tokens, starts, unique_starts, inverse,
+            self.images, self._embeddings, staging=getattr(self, "_staging", None))
+
+    def _image_canvas(self, torch, unified, rows, starts, device):
+        """Give each image bidirectional attention up to its last patch."""
+        offsets = np.asarray(unified["cu_q_host"])
+        sequences = np.searchsorted(offsets, rows, side="right") - 1
+        boundaries = np.flatnonzero((np.diff(rows) != 1) | (np.diff(starts) != 0)
+                                    | (np.diff(sequences) != 0)) + 1
+        cumulative = np.r_[0, boundaries, len(rows)]
+        last = cumulative[1:] - 1
+        sequence = sequences[last]
+        pool = unified.get("sliding", unified)
+        trailing = offsets[sequence + 1] - rows[last] - 1
+        used = np.asarray(pool["used_host"])[sequence] - trailing
+
+        def upload(name, values):
+            return _upload(torch, values, device, staging=self._staging, name=name)
+
+        return dict(rows=upload("image_rows", rows),
+                    cu_q=upload("image_offsets", cumulative).int(),
+                    max_q=int(np.diff(cumulative).max()),
+                    table=pool["table"].index_select(
+                        0, upload("image_sequence", sequence)),
+                    used=upload("image_used", used).int(), max_used=int(used.max()))
 
     def _encode(self, torch, visual, firsts, dtype):
         """Run the vision encoder on images, keeping their embeddings.
@@ -289,35 +349,59 @@ class RegionImages:
         if batch:
             self._encode_batch(torch, visual, batch, dtype)
 
-    def _encode_batch(self, torch, visual, firsts, dtype):
-        """Run the vision encoder on one call's images."""
-        if not firsts:
-            return
+    def _unified_inputs(self, torch, device, firsts):
         import time
 
-        device = visual_device(visual)
+        waited = time.perf_counter()
+        futures = [self._pool.submit(unified_patches, self.images[first],
+                                     self.token_pixels) for first in firsts]
+        patches, grids = zip(*(future.result() for future in futures), strict=True)
+        self.decode_wait_s += time.perf_counter() - waited
+        pixels = np.concatenate(patches)
+        if self._staging is None:
+            values = torch.from_numpy(pixels).to(device)
+        else:
+            values = self._staging.copy(
+                "image_pixels", pixels, torch.uint8).view(pixels.shape)
+        positions = _upload(torch, np.concatenate(grids), device,
+                            staging=self._staging, name="image_xy").view(-1, 2)
+        return values, positions
+
+    def _qwen_inputs(self, torch, visual, device, firsts):
+        import time
+
         normalize = not hasattr(getattr(visual, "input_norm", None), "weight")
         patches, grids = [], []
         for first in firsts:
             waited = time.perf_counter()
-            pixels = self._pixels.pop(first, None)
+            future = self._pixels.pop(first, None)
             pixels = (decode_image(self.images[first], self.token_pixels)
-                      if pixels is None
-                      else pixels.result())
+                      if future is None else future.result())
             self.decode_wait_s += time.perf_counter() - waited
             rgb = torch.from_numpy(pixels.copy()).to(device)
             found, grid = pixel_patches(torch, rgb, self.patch_pixels,
                                         self.merge, normalize=normalize)
             patches.append(found)
             grids.append(grid)
-        pixel_values = torch.cat(patches).to(visual_dtype(visual))
-        grid_thw = torch.tensor(grids, dtype=torch.int64, device=device)
-        timed = pixel_values.is_cuda
+        return (torch.cat(patches).to(module_dtype(visual)),
+                torch.tensor(grids, dtype=torch.int64, device=device))
+
+    def _encode_batch(self, torch, visual, firsts, dtype):
+        """Run the vision encoder on one call's images."""
+        device = module_device(visual)
+        if self.unified:
+            pixels, positions = self._unified_inputs(torch, device, firsts)
+        else:
+            pixels, positions = self._qwen_inputs(torch, visual, device, firsts)
+        timed = pixels.is_cuda
         if timed:
             start, end = (torch.cuda.Event(enable_timing=True),
                           torch.cuda.Event(enable_timing=True))
             start.record()
-        embeddings = visual(pixel_values, grid_thw=grid_thw)
+        if self.unified:
+            embeddings = unified_embeddings(visual, pixels, positions)
+        else:
+            embeddings = visual(pixels, grid_thw=positions)
         if timed:
             end.record()
             self._encoder_events.append((start, end))
@@ -339,8 +423,10 @@ class RegionImages:
             chunk: The packed chunk.
             answer_keys: The arena's answer slot keys, for decode rows.
         """
-        ids = _host(chunk.host_ids, chunk.input_ids)
-        positions = _host(chunk.host_positions, chunk.positions)
+        if self.unified:
+            return None
+        ids = host_array(chunk.host_ids, chunk.input_ids)
+        positions = host_array(chunk.host_positions, chunk.positions)
         rotary = np.broadcast_to(positions, (3, len(positions))).copy()
         changed = False
         for key, row0, _, end in chunk.row_spans:
@@ -349,7 +435,7 @@ class RegionImages:
                 continue
             rows = slice(row0, end)
             found = ids[rows]
-            marked = found >= IMAGE_TOKEN_BASE
+            marked = (found >= IMAGE_TOKEN_BASE) & (found < AUDIO_TOKEN_BASE)
             starts = self._starts.setdefault(key, {})
             index = np.flatnonzero(marked)
             if len(index):
@@ -402,22 +488,212 @@ class RegionImages:
         return _upload(torch, rotary, chunk.positions.device)
 
 
-def _upload(torch, values: np.ndarray, device):
+class EmbeddingCache:
+    """LRU embedding map tracking distinct backing storage bytes in O(1)."""
+
+    def __init__(self):
+        self._entries: OrderedDict[int, object] = OrderedDict()
+        self._storage: dict[int, tuple[int, int]] = {}
+        self._storage_refs: dict[int, int] = {}
+        self.storage_bytes = 0
+
+    def __contains__(self, key: int) -> bool:
+        return key in self._entries
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __getitem__(self, key: int):
+        return self._entries[key]
+
+    def __setitem__(self, key: int, tensor) -> None:
+        if key in self._entries:
+            self.pop(key)
+        storage = tensor.untyped_storage()
+        pointer, size = storage.data_ptr(), storage.nbytes()
+        self._entries[key] = tensor
+        self._storage[key] = (pointer, size)
+        refs = self._storage_refs.get(pointer, 0) + 1
+        self._storage_refs[pointer] = refs
+        if refs == 1:
+            self.storage_bytes += size
+
+    def touch(self, key: int) -> None:
+        """Move an existing key to the most-recently-used position."""
+        self._entries.move_to_end(key)
+
+    def pop(self, key: int, default=None):
+        """Remove and return key's tensor, updating retained storage bytes."""
+        if key not in self._entries:
+            return default
+        tensor = self._entries.pop(key)
+        pointer, size = self._storage.pop(key)
+        refs = self._storage_refs[pointer] - 1
+        if refs:
+            self._storage_refs[pointer] = refs
+        else:
+            del self._storage_refs[pointer]
+            self.storage_bytes -= size
+        return tensor
+
+    def clear(self) -> None:
+        """Drop every cached tensor and reset storage accounting."""
+        self._entries.clear()
+        self._storage.clear()
+        self._storage_refs.clear()
+        self.storage_bytes = 0
+
+    def values(self):
+        return self._entries.values()
+
+    def trim(
+        self,
+        limit_bytes: int,
+        *,
+        protected: set[int] | frozenset[int] = frozenset(),
+    ) -> None:
+        """Evict oldest unprotected entries until storage_bytes fits limit_bytes."""
+        if self.storage_bytes <= limit_bytes:
+            return
+        skipped = 0
+        while self.storage_bytes > limit_bytes and skipped < len(self._entries):
+            key = next(iter(self._entries))
+            if key in protected:
+                self.touch(key)
+                skipped += 1
+            else:
+                self.pop(key)
+
+
+def retained_storage_bytes(embeddings) -> int:
+    """Return total distinct backing storage bytes pinned by cached tensors."""
+    if isinstance(embeddings, EmbeddingCache):
+        return embeddings.storage_bytes
+    seen: set[int] = set()
+    total = 0
+    for tensor in embeddings.values():
+        storage = tensor.untyped_storage()
+        pointer = storage.data_ptr()
+        if pointer not in seen:
+            seen.add(pointer)
+            total += storage.nbytes()
+    return total
+
+
+def trim_embedding_cache(
+    embeddings,
+    limit_bytes: int,
+    *,
+    protected: set[int] | frozenset[int] = frozenset(),
+) -> None:
+    """Evict oldest unprotected embeddings until retained storage fits limit_bytes."""
+    if isinstance(embeddings, EmbeddingCache):
+        embeddings.trim(limit_bytes, protected=protected)
+        return
+    storages: dict[int, tuple[int, int]] = {}
+    refs: dict[int, int] = {}
+    total = 0
+    for key, tensor in embeddings.items():
+        storage = tensor.untyped_storage()
+        pointer, size = storage.data_ptr(), storage.nbytes()
+        storages[key] = (pointer, size)
+        count = refs.get(pointer, 0) + 1
+        refs[pointer] = count
+        if count == 1:
+            total += size
+    if total <= limit_bytes:
+        return
+    for key in list(embeddings):
+        if key in protected:
+            continue
+        embeddings.pop(key, None)
+        pointer, size = storages[key]
+        count = refs[pointer] - 1
+        if count:
+            refs[pointer] = count
+        else:
+            del refs[pointer]
+            total -= size
+        if total <= limit_bytes:
+            break
+
+
+def scatter_embeddings(
+    torch,
+    hidden,
+    rows: np.ndarray,
+    tokens: np.ndarray,
+    starts: np.ndarray,
+    unique_starts: np.ndarray,
+    inverse: np.ndarray,
+    items: dict,
+    embeddings,
+    *,
+    cache_limit_bytes: int | None = None,
+    staging=None,
+) -> None:
+    """Scatter encoded media embeddings into hidden rows and manage cache retention."""
+    firsts = unique_starts.tolist()
+    lengths = np.fromiter(
+        (items[first].tokens for first in firsts),
+        dtype=np.int64,
+        count=len(firsts),
+    )
+    if len(firsts) == 1:
+        stacked = embeddings[firsts[0]]
+        slots = tokens - starts
+    else:
+        stacked = torch.cat([embeddings[first] for first in firsts])
+        offsets = np.empty_like(lengths)
+        offsets[0] = 0
+        np.cumsum(lengths[:-1], out=offsets[1:])
+        slots = (tokens - starts) + offsets[inverse]
+    device = hidden.device
+    hidden[_upload(torch, rows, device, staging=staging, name="media_rows")] = stacked[
+        _upload(torch, slots, device, staging=staging, name="media_slots")]
+    done = tokens == (starts + lengths[inverse] - 1)
+    finished = (
+        np.bincount(inverse[done], minlength=len(firsts)).tolist()
+        if done.any() else [0] * len(firsts)
+    )
+    if cache_limit_bytes is None:
+        for position, count in enumerate(finished):
+            if count:
+                embeddings.pop(firsts[position], None)
+        return
+    partial: set[int] = set()
+    is_cache = isinstance(embeddings, EmbeddingCache)
+    for position, first in enumerate(firsts):
+        if is_cache:
+            embeddings.touch(first)
+        else:
+            embeddings[first] = embeddings.pop(first)
+        if not finished[position]:
+            partial.add(first)
+    trim_embedding_cache(embeddings, cache_limit_bytes, protected=partial)
+
+
+def _upload(torch, values: np.ndarray, device, *, staging=None, name: str = "media"):
     """A host array on the device, copied from pinned memory without waiting."""
-    found = torch.from_numpy(np.ascontiguousarray(values, dtype=np.int64))
+    contiguous = np.ascontiguousarray(values, dtype=np.int64)
     if device.type != "cuda":
-        return found
-    return found.pin_memory().to(device, non_blocking=True)
+        return torch.from_numpy(contiguous)
+    if staging is not None:
+        return staging.copy(name, contiguous, torch.int64)
+    return torch.from_numpy(contiguous).pin_memory().to(device, non_blocking=True)
 
 
-def _host(values, device_values) -> np.ndarray:
+def host_array(values, device_values) -> np.ndarray:
     """A chunk's host copy of a tensor, or the tensor copied to the host."""
     if values is not None:
         return np.asarray(values, dtype=np.int64)
     return device_values.cpu().numpy().astype(np.int64)
 
 
-def _tokens_of(document) -> np.ndarray:
+def tokens_of(document) -> np.ndarray:
     """A document's token ids as one array."""
     parts = getattr(document, "token_parts", (document,))
     arrays = [part.numpy() if hasattr(part, "numpy") else np.asarray(part)
@@ -427,7 +703,7 @@ def _tokens_of(document) -> np.ndarray:
 
 def _image_firsts(tokens: np.ndarray) -> list[int]:
     """The first token id of each image in a document's tokens, in order."""
-    marked = tokens >= IMAGE_TOKEN_BASE
+    marked = (tokens >= IMAGE_TOKEN_BASE) & (tokens < AUDIO_TOKEN_BASE)
     begins = marked & ~np.concatenate([[False], marked[:-1]])
     return tokens[begins].astype(np.int64).tolist()
 
@@ -455,6 +731,12 @@ def _max_pixels(spec, column_type: pa.DataType, token_pixels: int) -> int:
 
 def _binary_column(table: pa.Table):
     """A scan's document column: binary PNGs, or a list of binary parts."""
+    if "__quail_images" in table.column_names:
+        return table.column("__quail_images")
+
+    if "__quail_audio" in table.column_names or "__quail_media" in table.column_names:
+        return None
+
     def binary(kind):
         return pa.types.is_binary(kind) or pa.types.is_large_binary(kind)
 
@@ -470,9 +752,11 @@ def _binary_column(table: pa.Table):
     return None
 
 
-def visual_device(visual):
-    return next(visual.parameters()).device
+def module_device(module):
+    """The device of a module's first parameter."""
+    return next(module.parameters()).device
 
 
-def visual_dtype(visual):
-    return next(visual.parameters()).dtype
+def module_dtype(module):
+    """The dtype of a module's first parameter."""
+    return next(module.parameters()).dtype

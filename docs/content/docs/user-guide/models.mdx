@@ -103,6 +103,12 @@ Quail uses one model for the entire query. For most queries, we recommend
 **Qwen3.8 27B**. It supports `AI.MAP`, AI joins,
 [images and PDF pages](/docs/user-guide/multimodal-data).
 
+Use **Qwen3-Omni 30B-A3B** (`qwen3-omni-30b-a3b-fp8`, up to 40 minutes) or
+**Gemma 4 12B** (`gemma-4-12b-fp8`, up to 30 seconds) for
+[audio](/docs/user-guide/multimodal-data#audio). Only the native Quail backend
+supports audio; stock vLLM request backends reject audio models. Choose Gemma 4
+12B when one query needs both images and audio.
+
 If your query doesn't use `AI.MAP`, try a decision model. Decision models
 are trained to score each possible answer, which can improve accuracy
 when you filter or classify rows.
@@ -125,6 +131,7 @@ You can use the EXTRACT column for both `AI.EXTRACT` and `AI.EXTRACT_SPAN`.
 | [Perplexity Decider v1.3 27B](https://huggingface.co/perplexity-ai/pplx-decider-v1.3)<br />`pplx-decider-v1.3-bf16`<br />`pplx-decider-v1.3-fp8` ([community FP8](https://huggingface.co/ragarwal/pplx-decider-v1.3-fp8)) | filters | yes | yes | yes | no |
 | [Perplexity Decider Flash v1.3 4B](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3)<br />`pplx-decider-flash-v1.3-bf16` | filters | yes | yes | yes | no |
 | [Cloudflare Clairic](https://huggingface.co/Cloudflare/clairic)<br />`clairic-27b-bf16` | no | no | no | yes | no |
+| Gemma 4 12B (images and audio)<br />`gemma-4-12b-fp8` | yes | yes | yes | no | yes |
 | Gemma 4 31B<br />`gemma-4-31b-fp8` | yes | yes | yes | no | yes |
 | d1-2B<br />`d1-2b-bf16`<br />`d1-2b-fp8` | yes | yes | yes | yes | no |
 | DiffusionGemma 26B-A4B<br />`diffusion-gemma-26b-a4b-fp8` | yes | yes | yes | no | no |
@@ -152,13 +159,16 @@ You can use any of the following models with all five functions.
 | Model family | `model` value |
 | --- | --- |
 | Qwen3 | `qwen3-4b-fp8`<br />`qwen3-32b-fp8` |
+| Qwen3-Omni (audio) | `qwen3-omni-30b-a3b-fp8` |
 | Qwen3.5 | `qwen3.5-2b-bf16`<br />`qwen3.5-4b-bf16`<br />`qwen3.5-4b-fp8`<br />`qwen3.5-9b-bf16`<br />`qwen3.5-27b-fp8`<br />`qwen3.5-27b-bf16` |
 | Qwen3.6 | `qwen3.6-35b-a3b-fp8` |
 | Qwen3.8 | `qwen3.8-27b-fp8`<br />`qwen3.8-27b-nvfp4` |
 | Qwen4 | `qwen4-35b-a3b-fp8`<br />`qwen4-35b-a3b-nvfp4` |
 | LFM2 | `lfm2-2.6b-bf16` |
 
-NVFP4 models require a B200.
+NVFP4 models require a B200. Both audio models work on the native Quail backend
+only; stock vLLM request backends reject audio models, and you can't use audio
+with `AI.EXTRACT` or `AI.EXTRACT_SPAN`.
 
 </details>
 

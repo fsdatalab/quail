@@ -79,6 +79,11 @@ def _unheld(text) -> str:
         # a JPEG is one image; joined pages are one PNG per header
         count = text.count(b"IHDR") if text.startswith(b"\x89PNG") else 1
         return f"<{count} images {hashlib.sha256(text).hexdigest()[:8]}>"
+    if isinstance(text, bytes) and text.startswith(b"RIFF") and text[8:12] == b"WAVE":
+        import hashlib
+
+        count = text.count(b"RIFF")
+        return f"<{count} audio {hashlib.sha256(text).hexdigest()[:8]}>"
     return repr(text)
 
 
@@ -149,7 +154,8 @@ class Transcripts:
                     values = table.column(name).to_pylist()
                     if parts:
                         values = [None if found is None else b"".join(
-                            part["image"] if isinstance(part, dict) else part
+                            (part.get("image") or part.get("audio"))
+                            if isinstance(part, dict) else part
                             for part in found) for found in values]
                     for row, text in zip(ids, values, strict=True):
                         if text is not None and row not in holders.get(text, []):

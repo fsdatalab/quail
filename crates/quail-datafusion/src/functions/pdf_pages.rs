@@ -20,7 +20,7 @@ use hayro::{RenderCache, RenderSettings, render_into};
 
 use rayon::prelude::*;
 
-use super::quiet::quietly;
+use crate::quiet::quietly;
 
 const SIDE_MULTIPLE: u16 = 32;
 

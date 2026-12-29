@@ -1,0 +1,36 @@
+# Qwen3-Omni-30B-A3B-Instruct loaded Thinker-only with online fp8
+# linear and expert quantization and the bf16 32-layer AuT audio tower.
+name = "qwen3-omni-30b-a3b-fp8"
+params = 3_050_000_000
+layers = 48
+hidden = 2048
+num_q_heads = 32
+num_kv_heads = 4
+d_head = 128
+ffn_width = 0
+experts = 128
+experts_active = 8
+expert_intermediate = 768
+w_bytes = 1.0
+hf_name = "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+revision = "26291f793822fb6be9555850f06dfe95f2d7e695"
+kv_bytes = 2.0
+w_mem_bytes = 32_524_000_000
+vocab = 152_064
+tied_head = false
+weight_precision = "fp8"
+arch = "qwen3_omni"
+max_num_seqs = 512
+chunk_cap_tokens = 32_768
+moe_backend = "triton"
+audio_tower = true
+audio_mem_bytes = 1_500_000_000
+audio_sample_rate = 16_000
+audio_samples_per_token = 0
+audio_max_seconds = 2400
+audio_encoder = "qwen3_omni"
+audio_start_token = "<|audio_start|>"
+audio_end_token = "<|audio_end|>"
+turn_prefix = "<|im_start|>system\nYou are an expert at audio and text analysis<|im_end|>\n<|im_start|>user\n"
+turn_suffix = "<|im_end|>\n<|im_start|>assistant\n"
+prompt_format = "qwen3-chat-text-analysis-v1"

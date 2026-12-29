@@ -5,6 +5,8 @@ sixth layer reads every token with wider heads. A layer with experts
 adds their output to its dense MLP's.
 """
 
+from _quail_native import IMAGE_TOKEN_BASE
+
 from quail.backends.quail.executor.attention import Engine
 from quail.backends.quail.executor.models.base import ModelPipeline
 from quail.backends.quail.executor.moe import FP8Experts, init_moe_workspace
@@ -31,9 +33,21 @@ class Gemma4Pipeline(ModelPipeline):
     tree_attention = False
     gemm_warmup = False
     warm_tokens = ModelPipeline.warm_tokens + (4096, 8192, 16384, 32768)
+    images = None
+    audio = None
 
     def __init__(self, model, arena, *, spec, engine_class=Engine):
         backbone = getattr(model, "language_model", model).model
+        self.spec = spec
+        self.visual = model if spec.image_encoder == "gemma4_unified" else None
+        if self.visual is not None and not all(
+                getattr(model, name, None) is not None
+                for name in ("vision_embedder", "embed_vision")):
+            raise ValueError(f"{spec.name} expects a unified vision embedder")
+        self.audio_embed = getattr(model, "embed_audio", None)
+        if spec.audio_tower and self.audio_embed is None:
+            raise ValueError(
+                f"{spec.name} expects embed_audio on the loaded model")
         self.layers = backbone.layers
         self.embed = backbone.embed_tokens
         self.normalizer = backbone.normalizer
@@ -121,8 +135,16 @@ class Gemma4Pipeline(ModelPipeline):
 
 
     def embedded_rows(self, chunk):
-        """Every row's scaled token embedding."""
-        return self.embed(chunk.input_ids) * self.normalizer
+        """Scale text embeddings before inserting unscaled image and audio rows."""
+        ids = chunk.input_ids
+        if self.images or self.audio:
+            ids = ids.masked_fill(ids >= IMAGE_TOKEN_BASE, 0)
+        hidden = self.embed(ids) * self.normalizer
+        if self.images:
+            self.images.overlay(self.engine.torch, self.visual, chunk, hidden)
+        if self.audio:
+            self.audio.overlay(self.engine.torch, self.audio_embed, chunk, hidden)
+        return hidden
 
     def _norm_quant(self, x, norm):
         return self.engine.norm_quant_rows(x, norm.weight,
@@ -183,5 +205,7 @@ class Gemma4Pipeline(ModelPipeline):
     def _attend(self, attn, q3, k3, v3, meta):
         """One layer's attention: the unified paged call."""
         window = self.window if attn.is_sliding else None
+        if "image_canvas" in meta:
+            meta["canvas"] = meta["image_canvas"] if attn.is_sliding else None
         return self.engine.attention_unified(q3, k3, v3, meta,
                                              softmax_scale=1.0, window=window)

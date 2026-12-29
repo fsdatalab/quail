@@ -1,9 +1,9 @@
+pub(crate) mod audio_chunks;
 pub(crate) mod field_access;
 pub(crate) mod image;
 pub(crate) mod options;
 pub(crate) mod parse_document;
 pub(crate) mod pdf_pages;
-mod quiet;
 pub(crate) mod regexps;
 
 use std::sync::Arc;

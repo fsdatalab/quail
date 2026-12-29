@@ -259,6 +259,7 @@ class JoinAdmission:
             request exceed the chunk budget writes its prefix over
             several passes (see take_prefills); otherwise it raises
             OversizedDocumentError.
+        prefill_end: Round a prefill boundary down to keep an image whole.
         start_stages: Per anchor, the stage it starts at, or None to
             start every anchor at the first stage.
         one_stage: Whether each anchor asks only its start stage and
@@ -292,7 +293,7 @@ class JoinAdmission:
                  stop_groups=None, stop_width=1, reserve=None, dependencies=None,
                  gated=(), num_key_survivors=1, skip=None,
                  chunked_prefill=False, start_stages=None, one_stage=False,
-                 together=()):
+                 together=(), prefill_end=None):
         k = len(stage_suffixes)
         self.answer_dtypes = (list(answer_dtype) if isinstance(answer_dtype, list)
                               else [answer_dtype] * k)
@@ -385,6 +386,7 @@ class JoinAdmission:
         self.reserve = reserve
         self.answers = [dict() for _ in range(k)]
         self.chunked_prefill = chunked_prefill
+        self.prefill_end = prefill_end
         self.one_stage = one_stage
         self._starts = []
         self._prefill = {}
@@ -623,6 +625,13 @@ class JoinAdmission:
         """Add the anchor's next prefill piece within room; returns the room left."""
         start = self._prefill[a]
         end = min(self.prefix[a], start + room)
+        if self.prefill_end is not None and end < self.prefix[a]:
+            end = self.prefill_end(a, end)
+            if end <= start:
+                if room == self.chunk_budget:
+                    raise OversizedDocumentError(
+                        a, f"an image exceeds the {room}-token chunk budget")
+                return 0
         self.prefills.append((a, start, end))
         if end == self.prefix[a]:
             del self._prefill[a]

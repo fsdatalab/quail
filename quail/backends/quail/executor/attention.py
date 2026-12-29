@@ -582,12 +582,13 @@ class Engine:
         k_weight,
         eps,
         cos_sin_cache,
+        norm_v=True,
     ):
         """The fused per-head q and k RMS norm plus neox rotary, any geometry.
 
         custom_qk_norm_rope with the layer's own head counts, head
         width, norm weights, and rotary cache instead of the engine's,
-        plus the weightless per-head norm of v. Returns contiguous q
+        plus optional weightless per-head norm of v. Returns contiguous q
         (rows, num_q_heads * head_dim), k and v (rows, num_kv_heads * head_dim), so
         the v slice is never copied on its own.
         """
@@ -605,7 +606,7 @@ class Engine:
             QH=num_q_heads, KH=num_kv_heads,
             QH_POW2=1 << (num_q_heads - 1).bit_length(),
             KH_POW2=1 << (num_kv_heads - 1).bit_length(),
-            HD=head_dim, HALF=head_dim // 2,
+            HD=head_dim, HALF=head_dim // 2, NORM_V=norm_v,
             num_warps=8 if head_dim > 256 else 4)
         return q, k, v
 
@@ -824,8 +825,8 @@ class Engine:
                          eps, QH: tl.constexpr, KH: tl.constexpr,
                          QH_POW2: tl.constexpr, KH_POW2: tl.constexpr,
                          HD: tl.constexpr, HALF: tl.constexpr):
-            t = tl.program_id(0)
-            position = tl.load(position_ptr + t)
+            t = tl.program_id(0).to(tl.int64)
+            position = tl.load(position_ptr + t).to(tl.int64)
             half_offs = tl.arange(0, HALF)
             cos = tl.load(cs_ptr + position * HD + half_offs).to(tl.float32)
             sin = tl.load(cs_ptr + position * HD + HALF + half_offs).to(tl.float32)
@@ -972,7 +973,7 @@ class Engine:
                                      stride_x, stride_res, stride_q,
                                      scale, eps, H: tl.constexpr,
                                      BLOCK: tl.constexpr):
-            t = tl.program_id(0)
+            t = tl.program_id(0).to(tl.int64)
             offs = tl.arange(0, BLOCK)
             mask = offs < H
             x = tl.load(x_ptr + t * stride_x + offs, mask=mask,
@@ -1026,27 +1027,35 @@ class Engine:
                           stride_ko, stride_vo, eps, QH: tl.constexpr,
                           KH: tl.constexpr, QH_POW2: tl.constexpr,
                           KH_POW2: tl.constexpr, HD: tl.constexpr,
-                          HALF: tl.constexpr):
+                          HALF: tl.constexpr, NORM_V: tl.constexpr = True):
             qk_norm_rope(qkv_ptr, q_out_ptr, k_out_ptr, cs_ptr, position_ptr,
                          qw_ptr, kw_ptr, stride_qkv, stride_qo, stride_ko,
                          eps, QH, KH, QH_POW2, KH_POW2, HD, HALF)
-            t = tl.program_id(0)
+            t = tl.program_id(0).to(tl.int64)
             half_offs = tl.arange(0, HALF)
             k_heads = tl.arange(0, KH_POW2)
             k_mask = k_heads[:, None] < KH
             ka_offs = k_heads[:, None] * HD + half_offs[None, :]
             kb_offs = ka_offs + HALF
             base = qkv_ptr + t * stride_qkv + (QH + KH) * HD
-            va = tl.load(base + ka_offs, mask=k_mask, other=0.0).to(tl.float32)
-            vb = tl.load(base + kb_offs, mask=k_mask, other=0.0).to(tl.float32)
-            ms = (tl.sum(va * va, axis=1) + tl.sum(vb * vb, axis=1)) / HD
-            rstd = 1.0 / tl.sqrt(ms + eps)
-            tl.store(v_out_ptr + t * stride_vo + ka_offs,
-                     (va * rstd[:, None]).to(v_out_ptr.dtype.element_ty),
-                     mask=k_mask)
-            tl.store(v_out_ptr + t * stride_vo + kb_offs,
-                     (vb * rstd[:, None]).to(v_out_ptr.dtype.element_ty),
-                     mask=k_mask)
+            if NORM_V:
+                va = tl.load(base + ka_offs, mask=k_mask, other=0.0).to(tl.float32)
+                vb = tl.load(base + kb_offs, mask=k_mask, other=0.0).to(tl.float32)
+                ms = (tl.sum(va * va, axis=1) + tl.sum(vb * vb, axis=1)) / HD
+                rstd = 1.0 / tl.sqrt(ms + eps)
+                tl.store(v_out_ptr + t * stride_vo + ka_offs,
+                         (va * rstd[:, None]).to(v_out_ptr.dtype.element_ty),
+                         mask=k_mask)
+                tl.store(v_out_ptr + t * stride_vo + kb_offs,
+                         (vb * rstd[:, None]).to(v_out_ptr.dtype.element_ty),
+                         mask=k_mask)
+            else:
+                va = tl.load(base + ka_offs, mask=k_mask, other=0.0)
+                vb = tl.load(base + kb_offs, mask=k_mask, other=0.0)
+                tl.store(v_out_ptr + t * stride_vo + ka_offs,
+                         va.to(v_out_ptr.dtype.element_ty), mask=k_mask)
+                tl.store(v_out_ptr + t * stride_vo + kb_offs,
+                         vb.to(v_out_ptr.dtype.element_ty), mask=k_mask)
 
         self._kernels = {"silu": silu_mul_quant,
                          "norm": add_rms_norm_quant,

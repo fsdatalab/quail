@@ -17,6 +17,7 @@ a row and returns the model's answer as a SQL value.
 | [`AI.PARSE_DOCUMENT(document)`](#aiparse_documentdocument) | `AI.PARSE_DOCUMENT` returns the text a PDF stores, for other AI functions to read. |
 | [`AI.PDF_PAGES(pdf[, longest_edge[, first[, last]]])`](#aipdf_pagespdf-longest_edge-first-last) | `AI.PDF_PAGES` returns each page of a PDF in a range as a PNG image. |
 | [`AI.IMAGE(image, longest_edge)`](#aiimageimage-longest_edge) | `AI.IMAGE` returns an image shrunk so its longer side is at most `longest_edge` pixels. |
+| [`AI.AUDIO_CHUNKS(audio[, chunk_seconds[, overlap_seconds[, start_seconds[, end_seconds]]]])`](#aiaudio_chunksaudio-chunk_seconds-overlap_seconds-start_seconds-end_seconds) | `AI.AUDIO_CHUNKS` splits audio into 16 kHz mono WAV chunks. |
 | [`AI.SAE_FEATURES(prompt, options)`](#aisae_featuresprompt-options) | `AI.SAE_FEATURES` returns the model's strongest internal features for the prompt. |
 | [`HINT(condition, options)`](#hintcondition-options) | `HINT` returns `condition` and tells Quail what fraction of rows pass. |
 
@@ -231,10 +232,30 @@ WHERE AI.IF(PROMPT('Is this receipt''s total over 100,000 rupiah? {0}',
 | | |
 | --- | --- |
 | **Description** | `AI.IMAGE` returns an image whose longer side is at most `longest_edge` pixels. The function preserves the image's shape and its format: a PNG stays a lossless PNG, and a JPEG becomes a JPEG at quality 90. An image already small enough comes back unchanged. The image is `NULL` when the input is `NULL` or is not a PNG or a JPEG. |
-| **Use in SQL** | Pass the image to an AI function to cut the tokens a model reads: the model reads one token per 32 by 32 pixels. Quail shrinks each image on the CPU, with no model, and only for the rows that pass the filters on other columns. |
+| **Use in SQL** | Pass the image to an AI function to cut the tokens a Qwen model reads: one token per 32 by 32 pixels. Quail shrinks each image on the CPU, with no model, and only for the rows that pass the filters on other columns. |
 | **Alias** | `AI_IMAGE` |
 | **image** | A `BINARY` column of PNG or JPEG images. |
 | **longest_edge** | An integer literal, in pixels, from 1 to 8192. |
+
+### `AI.AUDIO_CHUNKS(audio[, chunk_seconds[, overlap_seconds[, start_seconds[, end_seconds]]]])`
+
+```sql
+SELECT c.id, c.u['chunk'] AS chunk, c.u['start_seconds'] AS start_seconds
+FROM (SELECT s.id, UNNEST(AI.AUDIO_CHUNKS(s.audio, 30, 5)) AS u
+      FROM calls s
+      WHERE s.duration_seconds > 30) c;
+```
+
+| | |
+| --- | --- |
+| **Description** | `AI.AUDIO_CHUNKS` returns a list with one struct per chunk, in time order. Each struct holds `chunk` (`INT32`, numbered from 1), `start_seconds` (`FLOAT64`), `end_seconds` (`FLOAT64`), and `audio` (`LARGE_BINARY`, a 16 kHz mono 16-bit PCM WAV). The function returns `NULL` when `audio` is `NULL`, malformed, or uses an unsupported codec. The function returns an empty list when `audio` has no samples or `start_seconds` is at or past the end. |
+| **Use in SQL** | Write `UNNEST(AI.AUDIO_CHUNKS(...)) AS u` in a subquery to return one row per chunk, and read a field in the outer query as `c.u['audio']`. Pass `AI.AUDIO_CHUNKS(...)` directly to an AI function to read all chunks as one document. Quail decodes and resamples (changes the sample rate of) each row's audio on the CPU, with no model, and only for the rows passing filters on other columns. |
+| **Result** | `('call-1', 1, 0.0)`, `('call-1', 2, 25.0)`, `('call-1', 3, 50.0)` |
+| **Alias** | `AI_AUDIO_CHUNKS` |
+| **audio** | A `BINARY`, `LARGE_BINARY`, or `BINARY_VIEW` column of uncompressed WAV (8-, 16-, 24-, or 32-bit PCM, or 32-bit IEEE float), MP3, FLAC, or Ogg Vorbis audio. |
+| **chunk_seconds** | A finite numeric literal, in seconds, greater than 0 and at most 2400. Its default is 30. |
+| **overlap_seconds** | A finite numeric literal, in seconds, at least 0 and less than `chunk_seconds`. Its default is 0. |
+| **start_seconds**, **end_seconds** | Finite numeric literals, in seconds: the time range to slice before chunking. `start_seconds` must be at least 0 and defaults to 0. `end_seconds` must exceed `start_seconds` and defaults to the end of the audio. |
 
 ### `AI.SAE_FEATURES(prompt, options)`
 
@@ -358,12 +379,15 @@ Result: `(2)`.
 
 ## Images
 
-A model with a vision tower, such as `qwen3.8-27b-fp8`, reads a `BINARY`
-column of PNG or JPEG images as a document, in place of text. The model
+A vision model reads a `BINARY` column of PNG or JPEG images as a document,
+in place of text. A Qwen model, such as `qwen3.8-27b-fp8`,
 reads one image token per 32 by 32 pixels. Quail resizes each image as
 Qwen's image processor does: each side becomes a multiple of 32 pixels,
 and an image over 16,777,216 pixels shrinks to fit. `AI.PDF_PAGES`
-draws every page at a size Quail does not change.
+draws each page at a size Qwen reads without resizing.
+
+`gemma-4-12b-fp8` resizes each image to fit at most 280 image tokens,
+one per 48 by 48 pixels. It can also read audio in the same prompt.
 [Querying multimodal data](/docs/user-guide/multimodal-data) says when
 to read page images and when to read text.
 
@@ -390,6 +414,31 @@ WHERE AI.IF(PROMPT('Does this page cap either party''s liability? {0}', p.image)
 - Quail encodes each distinct image once per query and asks every
   question of a page from the same image tokens.
 - A page of 1,024 by 768 pixels is 768 image tokens.
+
+## Audio
+
+An audio model, such as `qwen3-omni-30b-a3b-fp8` or `gemma-4-12b-fp8`, reads a
+`BINARY`, `LARGE_BINARY`, or `BINARY_VIEW` column of uncompressed WAV (PCM or
+32-bit IEEE float), MP3, FLAC, or Ogg Vorbis audio. `AI.AUDIO_CHUNKS` returns a
+list you can pass as one document, and a `LIST<BINARY>` column can hold both
+audio and UTF-8 text parts.
+[Querying multimodal data](/docs/user-guide/multimodal-data) covers formats,
+token counts, and chunking.
+
+Here's an example query that filters calls for interruptions and labels caller
+sentiment:
+
+```sql
+SELECT c.id, AI.CLASSIFY(c.audio, ['calm', 'frustrated', 'neutral']) AS sentiment
+FROM calls c
+WHERE AI.IF(PROMPT('Did the agent talk over the caller? {0}', c.audio));
+```
+
+- `AI.IF`, `AI.SCORE`, `AI.CLASSIFY`, and `AI.MAP` read audio. You can't use
+  audio with `AI.EXTRACT` or `AI.EXTRACT_SPAN`.
+- `gemma-4-12b-fp8` accepts audio up to 30 seconds at 25 tokens per second;
+  `qwen3-omni-30b-a3b-fp8` accepts audio up to 2,400 seconds (40 minutes) at 13
+  tokens per second.
 
 ## NULL documents
 

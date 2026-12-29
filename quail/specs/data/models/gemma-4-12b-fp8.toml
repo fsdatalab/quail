@@ -1,0 +1,59 @@
+# Red Hat's fp8 dynamic checkpoint of Google's Gemma 4 12B Unified:
+# encoder-free multimodal model (text, image, audio) with fp8 linear
+# weights and bf16 embeddings, norms, and audio projector.
+name = "gemma-4-12b-fp8"
+params = 11_950_000_000
+layers = 48
+hidden = 3840
+num_q_heads = 16
+num_kv_heads = 8
+d_head = 256
+layer_kinds = [
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+    "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention",
+    "sliding_attention", "full_attention",
+]
+full_num_kv_heads = 1
+full_d_head = 512
+sliding_window = 1024
+ffn_width = 30720
+w_bytes = 1.0
+hf_name = "RedHatAI/gemma-4-12B-it-FP8-Dynamic"
+revision = "a3fdc0c8a16af580713bffd7da5905038fe3a3c6"
+kv_bytes = 2.0
+w_mem_bytes = 13_443_248_128
+vocab = 262_144
+tied_head = true
+weight_precision = "fp8"
+arch = "gemma4"
+vision_tower = true
+vision_mem_bytes = 768_000_000
+image_patch_pixels = 16
+image_merge = 3
+image_max_pixels = 645_120
+image_encoder = "gemma4_unified"
+audio_tower = true
+audio_mem_bytes = 384_000_000
+audio_sample_rate = 16_000
+audio_samples_per_token = 640
+audio_max_seconds = 30
+audio_encoder = "gemma4_unified"
+audio_start_token = "<|audio>"
+audio_end_token = "<audio|>"
+turn_prefix = "<bos><|turn>system\nYou are an expert at audio and text analysis<turn|>\n<|turn>user\n"
+turn_suffix = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+prompt_format = "gemma4-chat-text-analysis-v1"
+chunk_cap_tokens = 16_384

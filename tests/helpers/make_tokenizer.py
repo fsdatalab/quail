@@ -4,7 +4,7 @@ Each UTF-8 byte is one token, whose id is the byte's value, except that a
 space and one or two letters, such as " A" or " no", is one token, and so
 is each answer word in ANSWER_WORDS, with or without a space before it, so
 a short answer label and a model's yes and no are one token as a model's
-are. The VISION_TOKENS come last, as added tokens. Run from the repository
+are. The media markers come last, as added tokens. Run from the repository
 root:
 
     uv run python tests/helpers/make_tokenizer.py
@@ -16,8 +16,9 @@ from pathlib import Path
 
 from tokenizers.pre_tokenizers import ByteLevel
 
-# the special tokens around an image's tokens, after every other token
-VISION_TOKENS = ("<|vision_start|>", "<|vision_end|>")
+QWEN_VISION_TOKENS = ("<|vision_start|>", "<|vision_end|>")
+AUDIO_TOKENS = ("<|audio>", "<audio|>", "<|audio|>", "<|audio_start|>", "<|audio_end|>")
+GEMMA_VISION_TOKENS = ("<|image>", "<image|>")
 ANSWER_WORDS = ("yes", "Yes", "YES", "no", "No", "NO", "true", "True", "TRUE",
                 "false", "False", "FALSE")
 
@@ -62,7 +63,7 @@ def build() -> dict:
                 joined += piece
                 vocab.setdefault(joined, len(vocab))
     added = []
-    for token in VISION_TOKENS:
+    for token in (*QWEN_VISION_TOKENS, *AUDIO_TOKENS, *GEMMA_VISION_TOKENS):
         added.append({"id": len(vocab), "content": token, "single_word": False,
                       "lstrip": False, "rstrip": False, "normalized": False,
                       "special": True})

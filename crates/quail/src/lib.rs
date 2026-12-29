@@ -5,6 +5,7 @@ mod attach;
 mod executor;
 pub mod finished;
 mod images;
+mod media;
 pub mod planning;
 pub mod region_run;
 pub mod report;
@@ -51,6 +52,7 @@ pub use quail_planner as planner;
 
 pub use crate::attach::{OpenDatabase, Options, open_databases_with};
 pub use crate::images::{ImageSizing, image_size};
+pub use crate::media::{AudioSizing, audio_tokens};
 
 pub use crate::executor::{
     EngineRegion, Executor, InputHint, Observer, RegionEngine, RegionEvent, RegionRan, RegionSink,
