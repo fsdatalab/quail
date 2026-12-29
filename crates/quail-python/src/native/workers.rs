@@ -14,6 +14,8 @@ use crate::pyarrow::{stream_from_pyarrow, to_pyarrow};
 use crate::shared::Table;
 use crate::workers::{Answer, Message, Region};
 
+type StageTables<'py> = Vec<(String, Vec<Bound<'py, PyAny>>)>;
+
 fn table_from_python(value: &Bound<'_, PyAny>) -> PyResult<Table> {
     let reader = stream_from_pyarrow(value)?;
     let schema = datafusion::arrow::array::RecordBatchReader::schema(&reader);
@@ -101,7 +103,7 @@ impl Workers {
     }
 
     #[pyo3(signature = (region, tables, graph, stages, report, ask))]
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn run_region<'py>(
         &mut self,
         py: Python<'py>,
@@ -111,7 +113,7 @@ impl Workers {
         stages: &str,
         report: Py<PyAny>,
         ask: Py<PyAny>,
-    ) -> PyResult<Vec<(String, Vec<Bound<'py, PyAny>>)>> {
+    ) -> PyResult<StageTables<'py>> {
         let graph: PhysicalGraph = from_json(graph)?;
         let cut: Vec<Stage> = from_json(stages)?;
         quail_planner::topology::validate_graph(&graph.nodes, &graph.root)

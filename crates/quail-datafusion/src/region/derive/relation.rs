@@ -1,6 +1,7 @@
-use super::binding::{AnswerColumn, Binder, negated_inward, unsupported};
+use super::binding::{AnswerColumn, Binder, check_labels, negated_inward, unsupported};
+use super::placement::{PlacedConditions, Term};
 use super::walk::{Kind, Walk};
-use super::{ByAlias, push};
+use super::{ByAlias, lookup, push};
 use crate::ai::{AiNode, WrittenPredicate};
 use crate::functions::is_quail_call;
 use crate::functions::options::{string_literal, unwrap_hint};
@@ -10,7 +11,8 @@ use datafusion::logical_expr::utils::{conjunction, split_conjunction};
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
 use quail_planner::error::{CompileError, compile_error};
 use quail_planner::expressions::{
-    asked_call, call_aliases, column_alias_of, equality_text, repr_list, repr_str,
+    aliased_call, asked_call, call_aliases, column_alias_of, column_name, equality_text, repr_list,
+    repr_str,
 };
 use quail_planner::operators::KeyJoin;
 use quail_planner::physical::{Asked, Equality, FilterPredicate, ModelCall, ValueExpression};
@@ -19,14 +21,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Relation {
-    pub(super) filters: ByAlias<FilterPredicate>,
-    pub(super) joins: BTreeMap<usize, JoinSpec>,
-    pub(super) label_tests: ByAlias<(String, Value, Option<f64>)>,
-    pub(super) conditions: Vec<(ValueExpression, Option<f64>)>,
-    pub(super) equalities: Vec<(String, Vec<Equality>)>,
-    pub(super) join_filters: Vec<(String, Vec<Expr>)>,
+    filters: ByAlias<FilterPredicate>,
+    joins: BTreeMap<usize, JoinSpec>,
+    label_tests: ByAlias<(String, Value, Option<f64>)>,
+    conditions: Vec<(ValueExpression, Option<f64>)>,
+    equalities: Vec<(String, Vec<Equality>)>,
+    join_filters: Vec<(String, Vec<Expr>)>,
     claimed: Vec<String>,
-    pub(super) tables: Vec<String>,
+    tables: Vec<String>,
     pub(super) unplaced: bool,
     answers: Vec<(String, Option<f64>)>,
     or_terms: BTreeMap<String, OrTerm>,
@@ -76,6 +78,59 @@ pub(crate) fn is_join_filter(term: &Expr) -> bool {
 }
 
 impl Relation {
+    pub(super) fn filters(&self, alias: &str) -> &[FilterPredicate] {
+        lookup(&self.filters, alias)
+    }
+
+    pub(super) fn join(&self, id: usize) -> Option<&JoinSpec> {
+        self.joins.get(&id)
+    }
+
+    pub(super) fn num_joins(&self) -> usize {
+        self.joins.len()
+    }
+
+    pub(super) fn key_joins(
+        &self,
+        columns: &[ValueExpression],
+        binder: &mut Binder,
+    ) -> Result<Vec<KeyJoin>, CompileError> {
+        let projected: Vec<(&ModelCall, String)> = columns
+            .iter()
+            .filter_map(|column| Some((aliased_call(column, &[])?, column_name(column, true))))
+            .collect();
+        let joins: Vec<&JoinSpec> = self.joins.values().collect();
+        let found = key_joins(&self.equalities, &self.join_filters, &projected, binder)?;
+        check_joins(&self.tables, &joins, &projected)?;
+        check_calls(&self.filters, &joins)?;
+        Ok(found)
+    }
+
+    pub(super) fn placed_conditions(
+        &self,
+        binder: &mut Binder,
+    ) -> Result<PlacedConditions, CompileError> {
+        let (names, computed) = binder.column_operators();
+        let mut terms: Vec<Term> = (self.conditions.iter().cloned())
+            .map(|(condition, selectivity)| Term::new(condition, selectivity, None))
+            .collect();
+        for (alias, found) in &self.label_tests {
+            for (name, labels, selectivity) in found {
+                let (call, _) = names
+                    .iter()
+                    .find(|(_, found)| found == name)
+                    .expect("a named label");
+                check_labels(name, labels, call)?;
+                terms.push(Term::new(
+                    binder.label_condition(alias, name, labels)?,
+                    *selectivity,
+                    Some(labels.clone()),
+                ));
+            }
+        }
+        PlacedConditions::place(terms, &computed)
+    }
+
     pub(super) fn in_or(&self, answer: &str) -> bool {
         self.or_terms.contains_key(answer)
     }
@@ -687,7 +742,7 @@ fn pair_calls(projected: &[(&ModelCall, String)]) -> Vec<Vec<String>> {
         .collect()
 }
 
-pub(super) fn key_joins(
+fn key_joins(
     equalities: &[(String, Vec<Equality>)],
     join_filters: &[(String, Vec<Expr>)],
     projected: &[(&ModelCall, String)],
@@ -769,7 +824,7 @@ pub(super) fn key_joins(
     Ok(found)
 }
 
-pub(super) fn check_joins(
+fn check_joins(
     tables: &[String],
     joins: &[&JoinSpec],
     projected: &[(&ModelCall, String)],
@@ -826,7 +881,7 @@ pub(super) fn check_joins(
     Ok(())
 }
 
-pub(super) fn check_calls(
+fn check_calls(
     filters: &ByAlias<FilterPredicate>,
     joins: &[&JoinSpec],
 ) -> Result<(), CompileError> {

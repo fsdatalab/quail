@@ -155,7 +155,6 @@ class JoinOperator(ModelOperator):
         """
         self.settled[anchor] = True
         final = row if self.final_rows[anchor] is None else self.final_rows[anchor]
-        self.inputs["anchor_done"](anchor, final)
         node = self.node
         if (len(self.nodes) == 1 and node.semantics == "anti" and not any(final)
                 and finished_rows() is not None):
@@ -163,6 +162,8 @@ class JoinOperator(ModelOperator):
             self.finished.append(finished_table(
                 node.node_id, f"rows:{node.anchor}",
                 Rows({node.anchor: np.asarray([anchor_id], dtype=np.int32)}).table()))
+
+        return self.inputs["anchor_done"](anchor, final)
 
     def read_answers(self, every) -> int:
         """Map predicate answers to reached anchors and count suffix work."""
@@ -714,10 +715,10 @@ def join_inputs(nodes, documents, indices, prefixes, arena, retention, pair_tabl
 
     def anchor_done(local_index, row):
         key = anchor_keys[local_index]
-        settle(local_index, row)
         sink = answer_sink() if report_answers else None
         if sink is not None:
             sink(finished_answers(key[1], row))
+        return settle(local_index, row)
 
     return {
         "prefixes": prefixes,

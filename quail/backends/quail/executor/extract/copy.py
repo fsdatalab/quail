@@ -824,8 +824,8 @@ class CopyConstraint:
                 start += 1
             while end > start and text[end - 1].isspace():
                 end -= 1
-            values.append(text[start:end])
-            spans.append((start, end))
+            values.append(text[start:end] if start < end else None)
+            spans.append((start, end) if start < end else None)
         return values, spans
 
     def _span(self, position, option, length):

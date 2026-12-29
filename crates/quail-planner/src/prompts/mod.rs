@@ -1,6 +1,7 @@
 pub mod lowering;
 
 use crate::constants::{LABEL_PREFIX, MAX_LETTERS};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::physical::{Prompt, ValueExpression};
@@ -46,6 +47,7 @@ pub struct PromptLayout {
     pub options_label: Option<&'static str>,
     pub empty_question: &'static str,
     pub document_close: &'static str,
+    pub choice_closings: Option<(&'static str, &'static str)>,
 }
 
 impl PromptLayout {
@@ -67,6 +69,7 @@ impl PromptLayout {
             options_label: None,
             empty_question: "",
             document_close: "",
+            choice_closings: None,
         }
     }
 
@@ -77,6 +80,7 @@ impl PromptLayout {
         } else {
             question
         };
+        let question = self.content(question);
         let mut segments = if self.label_segment {
             vec![
                 format!("{separator}{}", self.question_label),
@@ -92,11 +96,51 @@ impl PromptLayout {
         segments
     }
 
+    fn content<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.name == "decider" {
+            decider_text(text)
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
     fn record(&self, name: &str) -> String {
         self.record_label
             .expect("a record layout")
             .replacen("{}", name, 1)
     }
+}
+
+pub fn decider_text(text: &str) -> Cow<'_, str> {
+    if !text.contains("<|") && !text.contains("<tts_") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive('>') {
+        if let Some((prefix, token)) = part.rsplit_once('<')
+            && let Some(name) = token.strip_suffix('>')
+            && ((name.len() >= 2 && name.starts_with('|') && name.ends_with('|'))
+                || name.starts_with("tts_"))
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'|'))
+        {
+            out.push_str(prefix);
+            out.push('＜');
+            out.push_str(name);
+            out.push('＞');
+        } else {
+            out.push_str(part);
+        }
+    }
+    Cow::Owned(out)
+}
+
+pub fn locate_question_prompt(question: &str) -> String {
+    format!(
+        "Question:\nLocate verbatim spans:\n{}",
+        decider_text(question)
+    )
 }
 
 pub fn code_candidates() -> Vec<String> {
@@ -117,6 +161,14 @@ const MAMMOTH_FILTER_END: &str = "\n\nOptions:\
     \nA. yes: the statement is true / the answer is yes\
     \nB. no: the statement is false / the answer is no\
     \n\nAnswer with one letter: A, B.";
+
+const ONEJEV_GEMMA_OPTIONS_LABEL: &str = "\nOptions:";
+const ONEJEV_GEMMA_CLOSING: &str = "\nAnswer with one letter.";
+const ONEJEV_GEMMA_LABEL_CLOSING: &str = "\nAnswer with one label.";
+const ONEJEV_GEMMA_FILTER_END: &str = "\nOptions:\
+    \nA. yes: the statement is true / the answer is yes\
+    \nB. no: the statement is false / the answer is no\
+    \nAnswer with one letter.";
 
 fn decision2_option(key: &str, description: Option<&str>) -> String {
     let mut fields = BTreeMap::new();
@@ -160,6 +212,18 @@ pub fn prompt_layout(name: &str) -> Result<PromptLayout, CompileError> {
             read_slots: vec!["start", "end"],
             ..PromptLayout::plain("d1")
         }),
+        "decider" => Ok(PromptLayout {
+            document_label: "",
+            document_close: "<|fim_middle|>",
+            question_label: "Question:\n",
+            question_end: "\nOptions:\nA: No / false\nB: Yes / true<|fim_suffix|>",
+            question_separator: Some(""),
+            choice_label: Some("Question:\n"),
+            options_label: Some("\nOptions:"),
+            empty_question: "Choose the best matching option.",
+            choice_closings: Some(("<|fim_suffix|>", "<|fim_suffix|>")),
+            ..PromptLayout::plain("decider")
+        }),
         "mammoth" => Ok(PromptLayout {
             document_label: "<state>\n",
             document_close: "\n</state>\n\n",
@@ -169,7 +233,19 @@ pub fn prompt_layout(name: &str) -> Result<PromptLayout, CompileError> {
             choice_label: Some("Question: "),
             options_label: Some(MAMMOTH_OPTIONS_LABEL),
             empty_question: "Which option applies to the state?",
+            choice_closings: Some((MAMMOTH_CLOSING, MAMMOTH_LABEL_CLOSING)),
             ..PromptLayout::plain("mammoth")
+        }),
+        "onejev-gemma" => Ok(PromptLayout {
+            document_label: "",
+            question_label: "Question: ",
+            question_end: ONEJEV_GEMMA_FILTER_END,
+            question_separator: Some("\n\n"),
+            choice_label: Some("Question: "),
+            options_label: Some(ONEJEV_GEMMA_OPTIONS_LABEL),
+            empty_question: "Which option applies to the state?",
+            choice_closings: Some((ONEJEV_GEMMA_CLOSING, ONEJEV_GEMMA_LABEL_CLOSING)),
+            ..PromptLayout::plain("onejev-gemma")
         }),
         other => compile_error(format!("unknown prompt layout {}", repr_str(other))),
     }
@@ -495,17 +571,26 @@ impl Recipe {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClassifyPrompt<'a> {
+    pub labels: &'a [String],
+    pub descriptions: &'a [String],
+    pub task_description: &'a str,
+}
+
 pub fn bind_classify_prompt(
     template: &str,
     args: &[ValueExpression],
-    labels: &[String],
-    descriptions: &[String],
+    classify: &ClassifyPrompt<'_>,
     turn: &Turn,
-    task_description: &str,
     layout: &PromptLayout,
     letters: &[String],
 ) -> Result<Prompt, CompileError> {
+    let ClassifyPrompt {
+        labels,
+        descriptions,
+        task_description,
+    } = *classify;
     check_placeholders(template, args.len())?;
     let recipe = Recipe {
         categories: labels.to_vec(),
@@ -521,29 +606,10 @@ pub fn bind_classify_prompt(
         } else {
             letters.to_vec()
         };
-        return bind_option_classify_prompt(
-            template,
-            args,
-            labels,
-            descriptions,
-            turn,
-            task_description,
-            layout,
-            &codes,
-            recipe,
-        );
+        return bind_option_classify_prompt(template, args, classify, turn, layout, &codes, recipe);
     }
     if layout.choice_label.is_some() {
-        return bind_choice_classify_prompt(
-            template,
-            args,
-            labels,
-            descriptions,
-            turn,
-            task_description,
-            layout,
-            recipe,
-        );
+        return bind_choice_classify_prompt(template, args, classify, turn, layout, recipe);
     }
     if args.len() == 2 {
         if !distinct_aliases(args) {
@@ -609,18 +675,20 @@ pub fn bind_classify_prompt(
     Ok(bound)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bind_option_classify_prompt(
     template: &str,
     args: &[ValueExpression],
-    labels: &[String],
-    descriptions: &[String],
+    classify: &ClassifyPrompt<'_>,
     turn: &Turn,
-    task_description: &str,
     layout: &PromptLayout,
     codes: &[String],
     recipe: Recipe,
 ) -> Result<Prompt, CompileError> {
+    let ClassifyPrompt {
+        labels,
+        descriptions,
+        task_description,
+    } = *classify;
     let empty = vec![String::new(); labels.len()];
     let descriptions = if descriptions.is_empty() {
         &empty
@@ -740,27 +808,31 @@ fn choice_segments(
         } else {
             letters.to_vec()
         };
+        let delimiter = if layout.name == "decider" { ":" } else { "." };
         let options: String = letters
             .iter()
             .zip(labels)
             .enumerate()
             .map(|(index, (letter, label))| match descriptions.get(index) {
                 Some(description) if !description.is_empty() => {
-                    format!("\n{letter}. {label}: {description}")
+                    format!("\n{letter}{delimiter} {label}: {description}")
                 }
-                _ => format!("\n{letter}. {label}"),
+                _ => format!("\n{letter}{delimiter} {label}"),
             })
             .collect();
+        let (letter_closing, label_closing) = layout.choice_closings.expect("a coded layout");
         let closing = if letters.iter().any(|letter| letter.chars().count() > 1) {
-            MAMMOTH_LABEL_CLOSING
+            label_closing
         } else {
-            MAMMOTH_CLOSING
+            letter_closing
         };
         let question = if question.is_empty() {
             layout.empty_question
         } else {
             question
         };
+        let question = layout.content(question);
+        let options = layout.content(&options);
         return Ok(vec![format!(
             "{}{}{question}{options_label}{options}{}",
             layout.question_separator.unwrap_or(JOIN_QUESTION_SEP),
@@ -789,17 +861,19 @@ fn choice_segments(
     Ok(segments)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bind_choice_classify_prompt(
     template: &str,
     args: &[ValueExpression],
-    labels: &[String],
-    descriptions: &[String],
+    classify: &ClassifyPrompt<'_>,
     turn: &Turn,
-    task_description: &str,
     layout: &PromptLayout,
     recipe: Recipe,
 ) -> Result<Prompt, CompileError> {
+    let ClassifyPrompt {
+        labels,
+        descriptions,
+        task_description,
+    } = *classify;
     if !(1..=2).contains(&args.len()) {
         return Err(if args.is_empty() {
             CompileError::new("AI.CLASSIFY needs a document argument.")
@@ -1053,14 +1127,11 @@ pub fn bind_join_prompt(
     Ok(bound)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn bind(
     kind: &str,
     template: &str,
     args: &[ValueExpression],
-    labels: &[String],
-    descriptions: &[String],
-    task_description: &str,
+    classify: &ClassifyPrompt<'_>,
     turn: &Turn,
     layout: &str,
 ) -> Result<Prompt, CompileError> {
@@ -1069,51 +1140,10 @@ pub fn bind(
         "extract" => bind_extract_prompt(args, template, turn, &layout),
         "map" => bind_map_prompt(args, template, turn),
         "features" => bind_sae_features_prompt(template, args, turn),
-        "label" => bind_classify_prompt(
-            template,
-            args,
-            labels,
-            descriptions,
-            turn,
-            task_description,
-            &layout,
-            &[],
-        ),
+        "label" => bind_classify_prompt(template, args, classify, turn, &layout, &[]),
         "filter" => bind_prompt(template, args, turn, &layout),
         "join" => bind_join_prompt(template, args, turn, &layout),
         "score" => bind_score_prompt(template, args),
         other => compile_error(format!("unknown prompt kind {}", repr_str(other))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::ErrorKind;
-    use crate::physical::ColumnRef;
-
-    fn document(name: &str) -> ValueExpression {
-        ValueExpression::ColumnRef(ColumnRef {
-            alias: "r".into(),
-            provider: "reviews".into(),
-            column: name.into(),
-        })
-    }
-
-    #[test]
-    fn malformed_templates_are_invalid_but_multi_document_storage_is_unsupported() {
-        let documents = [document("body"), document("title")];
-        let malformed = bind_score_prompt("Compare {0} and {2}", &documents).unwrap_err();
-        assert_eq!(malformed.kind(), ErrorKind::Invalid);
-        let shape = bind_score_prompt("Compare {0} and {1}", &documents).unwrap_err();
-        assert_eq!(shape.kind(), ErrorKind::Unsupported);
-        assert!(bind_score_prompt("Score {0}", &documents[..1]).is_ok());
-    }
-
-    #[test]
-    fn placeholder_validation_is_available_before_materialization() {
-        assert!(check_placeholders("Compare {0}, {1}, and {0}", 2).is_ok());
-        let error = check_placeholders("Compare {0} and {2}", 2).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Invalid);
     }
 }

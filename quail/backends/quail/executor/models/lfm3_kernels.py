@@ -95,9 +95,9 @@ def _kernels() -> dict:
     @triton.jit(do_not_specialize=["count"])
     def merge_questions(out_ptr, rows_ptr, a_ptr, lse_a_ptr, b_ptr, lse_b_ptr,
                         count, stride_out, stride_a, stride_b, stride_lse_a,
-                        stride_lse_b, HEADS: tl.constexpr, D: tl.constexpr):
+                        stride_lse_b, BLOCK_H: tl.constexpr, D: tl.constexpr):
         index = tl.program_id(0)
-        heads = tl.arange(0, HEADS)
+        heads = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
         dims = tl.arange(0, D)
         lse_a = tl.load(lse_a_ptr + heads * stride_lse_a + index)
         lse_b = tl.load(lse_b_ptr + heads * stride_lse_b + index)
@@ -208,8 +208,9 @@ def merge_questions(out, rows, over_state, lse_state, own, lse_own):
     count, heads, dim = over_state.shape
     if not count:
         return out
-    _kernels()["merge_questions"][(count,)](
+    block_h = heads & -heads
+    _kernels()["merge_questions"][(count, heads // block_h)](
         out, rows, over_state, lse_state, own, lse_own, count, out.stride(0),
         over_state.stride(0), own.stride(0), lse_state.stride(0),
-        lse_own.stride(0), HEADS=heads, D=dim, num_warps=4)
+        lse_own.stride(0), BLOCK_H=block_h, D=dim, num_warps=4)
     return out

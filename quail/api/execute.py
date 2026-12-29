@@ -25,17 +25,17 @@ class _BackendState:
     """
 
     def __init__(self):
-        self.configuration = None
+        self.engine_key = None
         self.state = {}
         self.release = None
 
     def bind(self, envelope, backend) -> dict:
         """Return the runtime state for the plan, releasing another engine."""
-        configuration = (getattr(backend, "engine_name", backend.name),
-                         envelope["model"], envelope["device"], envelope["gpus"])
-        if configuration != self.configuration:
+        engine_key = (getattr(backend, "engine_name", backend.name),
+                      envelope["model"], envelope["device"], envelope["gpus"])
+        if engine_key != self.engine_key:
             self.close()
-            self.configuration = configuration
+            self.engine_key = engine_key
             self.release = getattr(backend, "release_request", None)
         return self.state
 
@@ -43,7 +43,7 @@ class _BackendState:
         if self.release is not None:
             self.release(self.state)
         self.state.clear()
-        self.configuration = self.release = None
+        self.engine_key = self.release = None
 
 
 _BACKEND_STATE = _BackendState()
@@ -257,7 +257,8 @@ def _start_workers(session, source):
                 f"cannot run the model on this machine: {problem}. "
                 "Run your Session on a machine with a CUDA GPU "
                 "and the backend installed.")
-        workers = session.registry.backend(config.backend).workers(config)
+        workers = session.registry.backend(config.backend).workers(
+            session.model, session.device, config.gpus)
     else:
         workers = source.start_workers(config.gpus)["workers"]
     _ = session.planner
@@ -304,32 +305,41 @@ def stream_query(query, physical_executor=None, batch_rows: int = 65_536,
     from quail.api.compile import DATAFUSION_DIALECTS, compile_message
     from quail.api.context import SessionContext
 
-    session = query.session
-    workers = _start_workers(session, physical_executor)
-    with contextlib.ExitStack() as stack:
-        if physical_executor is not None:
-            stack.callback(physical_executor.close)
-        context = SessionContext(session, order=query.order, workers=workers)
-        try:
-            rows = context._native.sql_stream(
-                query.text, DATAFUSION_DIALECTS[query.dialect])
-        except RuntimeError as error:
-            raise RuntimeError(compile_message(error, query.text)) from None
-        schema = rows.schema
-        closing = stack.pop_all()
-
     def batches():
-        with closing:
+        session = query.session
+        workers = _start_workers(session, physical_executor)
+        with contextlib.ExitStack() as stack:
+            if physical_executor is not None:
+                stack.callback(physical_executor.close)
+            context = SessionContext(session, order=query.order, workers=workers)
+            try:
+                rows = context._native.sql_stream(
+                    query.text, DATAFUSION_DIALECTS[query.dialect])
+            except RuntimeError as error:
+                raise RuntimeError(compile_message(error, query.text)) from None
+            yield rows.schema
             yield from limited_batches(
                 (batch for table in rows for batch in table.to_batches()),
                 batch_rows, limit)
 
-    return pa.RecordBatchReader.from_batches(schema, batches())
+    stream = batches()
+    try:
+        reader = pa.RecordBatchReader.from_batches(next(stream), stream)
+        return pa.RecordBatchReader.from_stream(reader)
+    except BaseException:
+        stream.close()
+        raise
 
 
 def _query_result(query, context, table, whole, started, results, region_tables,
                   region_s, region_results):
     """Return a query's result from its rows and its regions' results."""
+    kinds = table.column(0).to_pylist() if query.analyzes is not None else None
+    if kinds is not None and "model_region_1" not in kinds:
+        measured = query.measured_regions(region_results)
+        columns = [pa.array([row[column] for row in measured], pa.string())
+                   for column in range(2)]
+        table = pa.concat_tables([table, pa.table(columns, schema=table.schema)])
     if len(results) != 1:
         result = QueryResult.from_table(table, report={
             "regions": [region_results[key].report for key in sorted(region_results)]
@@ -350,8 +360,9 @@ def _query_result(query, context, table, whole, started, results, region_tables,
     result.survivor_indices = region.survivor_indices
     result.true_join_tables = region.true_join_tables
     result.region_rows = region_tables[0].num_rows
-    if not whole:
-        result.datafusion_plan = context.explain(query.text, query.dialect)
+    if not whole and query.analyzes is None:
+        result.datafusion_plan = dict(context.explain(
+            query.text, query.dialect, regions=False)).get("physical_plan")
     return result
 
 

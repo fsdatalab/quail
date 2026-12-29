@@ -143,7 +143,11 @@ fn queries_own_their_caller_route_until_success_or_failure() -> Result<()> {
             );
             let two = run(Arc::clone(&second), 1);
             assert_eq!(starting.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
-            std::thread::sleep(Duration::from_millis(100));
+            let early = finished.recv_timeout(Duration::from_millis(100));
+            assert!(
+                early.is_err(),
+                "a query finished while the first held the engine: {early:?}"
+            );
             Python::attach(|py| {
                 engine
                     .bind(py)

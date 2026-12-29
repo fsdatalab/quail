@@ -18,6 +18,8 @@ import numpy as np
 from quail.backends.quail.executor.model_loading import answer_weights
 from quail.common.budgets import READOUT_BLOCK_ROWS
 
+HEAD_TENSORS = ("lm_head.weight", "model.language_model.embed_tokens.weight")
+
 
 class AnswerRows:
     """The retained output rows for one query's two answer classes.
@@ -541,6 +543,30 @@ class DecisionHead:
         return bilinear / math.sqrt(self.head_dim) + mlp
 
 
+class DeciderReadout:
+    """Read answer codes from the marker row using the checkpoint temperature."""
+
+    def __init__(self, F, path):
+        import json
+
+        from safetensors.torch import load_file
+
+        path = Path(path)
+        config = json.loads((path / "decision_config.json").read_text())
+        rows = load_file(str(path / "readout.safetensors"), device="cuda")
+        self.weight = rows["weight"].bfloat16()
+        self.temperature = config["temperature"]
+        self.F = F
+
+    def logits(self, last, count):
+        if count > len(self.weight):
+            raise ValueError(f"Decider supports at most {len(self.weight)} choices")
+        return self.F.linear(last, self.weight[:count]).float() / self.temperature
+
+    def scores(self, options, last):
+        return self.logits(last, options.shape[1])
+
+
 class LetterReadout:
     """The slot_lm readout of mammoth-1 and elephant-1, in fp32.
 
@@ -552,11 +578,14 @@ class LetterReadout:
     Args:
         F: torch.nn.functional.
         weight: The (letters, hidden) rows of the output head.
+        softcap: The cap c of a model that reads tanh(x / c) * c of
+            its logits, as Gemma 4 does; 0 reads the logits.
     """
 
-    def __init__(self, F, weight):
+    def __init__(self, F, weight, softcap=0.0):
         self.F = F
         self.weight = weight.float()
+        self.softcap = softcap
 
     @classmethod
     def load(cls, torch, F, path, letters=None, *, turn_suffix="",
@@ -567,8 +596,10 @@ class LetterReadout:
             torch: The torch module.
             F: torch.nn.functional.
             path: The checkpoint directory, with tokenizer.json and
-                either a safetensors index naming lm_head.weight's shard
-                or one model.safetensors holding it.
+                either a safetensors index naming the output head's
+                shard or one model.safetensors holding it. A checkpoint
+                with a tied head stores the embedding table alone. Its
+                config.json names the logit cap, final_logit_softcapping.
             letters: The option letters in option order, or None to
                 select MAX_LETTERS codes with code_letters.
             turn_suffix: The assistant turn opener code_letters checks.
@@ -592,16 +623,29 @@ class LetterReadout:
         ids = [encode(letter) for letter in letters]
         assert all(len(token) == 1 for token in ids)
         index_path = path / "model.safetensors.index.json"
-        shard = (json.loads(index_path.read_text())["weight_map"]["lm_head.weight"]
-                 if index_path.exists() else "model.safetensors")
+        shards = (json.loads(index_path.read_text())["weight_map"]
+                  if index_path.exists() else {})
+        shard = next((shards[name] for name in HEAD_TENSORS if name in shards),
+                     "model.safetensors")
         with safe_open(str(path / shard), framework="pt") as tensors:
-            head = tensors.get_slice("lm_head.weight")
+            head = tensors.get_slice(next(
+                name for name in HEAD_TENSORS if name in tensors.keys()))
             rows = torch.cat([head[token:token + 1] for (token,) in ids])
-        return cls(F, rows.to(device))
+        config_path = path / "config.json"
+        config = json.loads(config_path.read_text()) if config_path.exists() else {}
+        softcap = config.get("text_config", config).get("final_logit_softcapping")
+        return cls(F, rows.to(device), softcap or 0.0)
 
     def reordered(self, order):
         """Return a LetterReadout with rows taken in the given order."""
-        return type(self)(self.F, self.weight[list(order)])
+        return type(self)(self.F, self.weight[list(order)], self.softcap)
+
+    def logits(self, last, count):
+        """Per prompt, one float32 score for each of the first count options."""
+        scores = self.F.linear(last.float(), self.weight[:count])
+        if self.softcap:
+            return (scores / self.softcap).tanh() * self.softcap
+        return scores
 
     def scores(self, options, last):
         """Per prompt, one score per option.
@@ -613,7 +657,7 @@ class LetterReadout:
         Returns:
             (prompts, options) float32 scores.
         """
-        return self.F.linear(last.float(), self.weight[:options.shape[1]])
+        return self.logits(last, options.shape[1])
 
 
 class DecisionRows:
@@ -629,18 +673,32 @@ class DecisionRows:
         torch: The torch module.
         head: The model's DecisionHead.
         offsets: Distances before the last row, options first, ending in 0.
+        num_options: Option count for single-row readout heads without offsets.
     """
 
     normalize = False
 
-    def __init__(self, torch, head, offsets):
+    def __init__(self, torch, head, offsets=None, *, num_options=None):
         self.torch = torch
         self.head = head
-        self.offsets = np.asarray(offsets, dtype=np.int64)
-        self.trailing_rows = int(self.offsets.max()) + 1
+        if num_options is not None:
+            self.offsets = np.zeros(num_options + 1, dtype=np.int64)
+            self.num_options = num_options
+            self.trailing_rows = 1
+        else:
+            self.offsets = np.asarray(offsets, dtype=np.int64)
+            self.num_options = len(self.offsets) - 1
+            self.trailing_rows = int(self.offsets.max()) + 1
 
     def scores(self, normed, rows_per_answer=None):
         """Per answer, one float32 score per option."""
+        if self.trailing_rows == 1 and hasattr(self.head, "logits"):
+            if rows_per_answer is not None and normed.shape[0] != len(rows_per_answer):
+                last = np.cumsum(np.asarray(rows_per_answer, dtype=np.int64)) - 1
+                index = self.torch.from_numpy(last).to(
+                    normed.device, non_blocking=True)
+                normed = normed.index_select(0, index)
+            return self.head.logits(normed, self.num_options)
         if rows_per_answer is None:
             rows_per_answer = [self.trailing_rows] * (
                 normed.shape[0] // self.trailing_rows)
@@ -704,9 +762,9 @@ class AsyncDecisionScores(DecisionRows):
 class AsyncDecisionChoices(DecisionRows):
     """Non-blocking AI.CLASSIFY readout of a decision head: one score per label."""
 
-    def __init__(self, torch, head, offsets):
-        super().__init__(torch, head, offsets)
-        self.dtype = np.dtype((np.float32, (len(self.offsets) - 1,)))
+    def __init__(self, torch, head, offsets=None, *, num_options=None):
+        super().__init__(torch, head, offsets, num_options=num_options)
+        self.dtype = np.dtype((np.float32, (self.num_options,)))
 
     def submit(self, normed, rows_per_answer=None):
         return self._copy(self.scores(normed, rows_per_answer), self.torch.float32)

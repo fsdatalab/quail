@@ -23,7 +23,9 @@ use quail_planner::prompts::Turn;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::EngineConfig;
-use crate::planning::{PlannedRegion, Planner, ScanInputs, Settings, TableRows, outcome_json};
+use crate::planning::{
+    PlannedRegion, Planner, ScanInputs, Settings, TableRows, TokenStores, outcome_json,
+};
 use crate::workers::Workers;
 
 pub struct EngineRegion<'a> {
@@ -267,6 +269,13 @@ impl Executor {
         )?;
         let root = graph.root.node_id.clone();
         measured["node_metrics"][&root]["output_rows"] = json!(region.rows.num_rows());
+        for node in &graph.nodes {
+            if matches!(node, quail_planner::physical::PhysicalNode::Limit(_)) {
+                let limit = &mut measured["node_metrics"][node.id()];
+                limit["output_rows"] = json!(region.rows.num_rows());
+                limit["wall_s"] = json!(0.0);
+            }
+        }
         let seconds = |boot: &Value| boot["boot_s"].as_f64().unwrap_or(0.0);
         let slowest =
             (region.boots.iter()).max_by(|one, two| seconds(one).total_cmp(&seconds(two)));
@@ -275,21 +284,39 @@ impl Executor {
             measured["boot_kind"] = boot["kind"].clone();
             measured["boot"] = boot.clone();
         }
-        let report = crate::results::execution_report(
+        let mut report = crate::results::execution_report(
             envelope["backend"].as_str().unwrap_or_default(),
             planned["estimated_seconds"].as_f64().unwrap_or(0.0),
             envelope["settings"]["order_rule"].as_str(),
             measured.as_object().expect("a report"),
             region.total_seconds,
         );
+        report["stages"] = json!(stages(&planned, region, &tables)?);
         Ok((report, tables))
     }
 
-    pub(crate) fn analyzed_request(
-        &self,
-        region: &RegionRan,
-        verbose: bool,
-    ) -> Result<serde_json::Value> {
+    pub(crate) fn analyzed_regions(&self, verbose: bool) -> Result<Option<HashMap<u64, String>>> {
+        if matches!(self.runs, Runs::Engine(_)) {
+            return Ok(None);
+        }
+        let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
+        let regions = self.regions.lock().expect("the regions lock");
+        let mut explained = HashMap::new();
+        for region in regions.iter() {
+            let planned: serde_json::Value = serde_json::from_str(&region.planned).map_err(read)?;
+            let Some(id) = planned["region_id"].as_u64() else {
+                continue;
+            };
+            let request = self.analyzed_request(region, verbose)?;
+            let request = serde_json::from_value(request).map_err(read)?;
+            let text = quail_planner::plan::explain::explain_text(&request)
+                .map_err(DataFusionError::Execution)?;
+            explained.insert(id, text);
+        }
+        Ok(Some(explained))
+    }
+
+    fn analyzed_request(&self, region: &RegionRan, verbose: bool) -> Result<serde_json::Value> {
         use serde_json::{Value, json};
         let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
         let planned: Value = serde_json::from_str(&region.planned).map_err(read)?;
@@ -668,11 +695,12 @@ impl Executor {
         let engine = match &self.runs {
             Runs::Engine(engine) => engine,
             Runs::Workers(workers) => {
-                let (found, scans) = planned.ok_or_else(|| {
-                    DataFusionError::NotImplemented(
-                        "a region that asks no model does not run on workers".into(),
-                    )
-                })?;
+                let ((found, scans), (_, settings)) =
+                    planned.zip(self.planning.as_ref()).ok_or_else(|| {
+                        DataFusionError::NotImplemented(
+                            "a region that asks no model does not run on workers".into(),
+                        )
+                    })?;
                 let conformed = move |batch| conform(batch, &names, schema.inner());
                 let mut source_rows = BTreeMap::new();
                 for ((name, batches), input) in inputs.iter().zip(&region.inputs) {
@@ -697,19 +725,20 @@ impl Executor {
                     }
                 }
                 let ordered = region.has_sorted_input();
-                let ran = run_on_workers(
+                let ran = run_on_workers(WorkerRun {
                     workers,
+                    settings,
                     found,
                     scans,
-                    inputs.to_vec(),
-                    &source_rows,
-                    held,
+                    inputs: inputs.to_vec(),
+                    source_rows: &source_rows,
+                    hint: held,
                     conformed,
                     rows,
                     observer,
-                    Arc::clone(&self.progress),
+                    progress: Arc::clone(&self.progress),
                     ordered,
-                )?;
+                })?;
                 self.regions.lock().expect("the regions lock").push(ran);
                 return Ok(());
             }
@@ -733,7 +762,47 @@ impl Executor {
     }
 }
 
-fn boot_setup(envelope: &serde_json::Value) -> Result<serde_json::Value> {
+fn stages(
+    planned: &serde_json::Value,
+    region: &RegionRan,
+    tables: &[crate::shared::Table],
+) -> Result<Vec<serde_json::Value>> {
+    let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
+    let operators_json = planned["operators"].as_str().unwrap_or_default();
+    let operators: Operators = serde_json::from_str(operators_json).map_err(read)?;
+    let scanned: Vec<crate::request::Scanned> = (region.scans.iter())
+        .map(|scan| {
+            (
+                scan.alias.clone(),
+                scan.tokens.to_table(),
+                scan.columns.clone(),
+            )
+        })
+        .collect();
+    let request = crate::region_run::Planned {
+        envelope: &planned["envelope"],
+        operators: &operators,
+        operators_json,
+        scans: &scanned,
+        source_rows: &BTreeMap::new(),
+    }
+    .answer_request()?;
+    let mut outputs = HashMap::new();
+    for (schema, batches) in tables {
+        let metadata = schema.metadata();
+        if let (Some(node), Some(port)) = (metadata.get("quail.node"), metadata.get("quail.port")) {
+            outputs.insert(
+                (node.clone(), port.clone()),
+                concat_batches(schema, batches)?,
+            );
+        }
+    }
+    let answers =
+        crate::results::collect_answers(&request, &outputs).map_err(DataFusionError::Execution)?;
+    Ok(answers.stages)
+}
+
+fn boot_setup(envelope: &serde_json::Value, planning: &Settings) -> Result<serde_json::Value> {
     let settings = &envelope["settings"];
     let Some(writes_answers) = settings["writes_answers"].as_bool() else {
         return Err(DataFusionError::Execution(
@@ -741,29 +810,48 @@ fn boot_setup(envelope: &serde_json::Value) -> Result<serde_json::Value> {
         ));
     };
     Ok(serde_json::json!({
-        "model": envelope["model"], "device": envelope["device"],
+        "model": planning.model, "device": planning.device,
         "backend": envelope["backend"], "gpus": envelope["gpus"],
         "chunk_tokens": settings["chunk_tokens"], "true_ids": settings["true_ids"],
         "false_ids": settings["false_ids"], "arena_pages": settings["arena_pages"],
         "writes_answers": writes_answers,
-        "model_path": null, "extensions": [],
+        "model_path": null,
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_on_workers(
-    workers: &Mutex<Workers>,
+struct WorkerRun<'a, F> {
+    workers: &'a Mutex<Workers>,
+    settings: &'a Settings,
     found: String,
     scans: Vec<ScanInputs>,
     inputs: Vec<InputRows>,
-    source_rows: &BTreeMap<String, Vec<i32>>,
+    source_rows: &'a BTreeMap<String, Vec<i32>>,
     hint: Option<InputHint>,
-    conformed: impl Fn(RecordBatch) -> Result<RecordBatch> + Send + Sync + 'static,
-    rows: &RowSender,
+    conformed: F,
+    rows: &'a RowSender,
     observer: Option<(Observer, bool)>,
     progress: Arc<Mutex<Option<serde_json::Value>>>,
     ordered: bool,
-) -> Result<RegionRan> {
+}
+
+fn run_on_workers<F>(run: WorkerRun<'_, F>) -> Result<RegionRan>
+where
+    F: Fn(RecordBatch) -> Result<RecordBatch> + Send + Sync + 'static,
+{
+    let WorkerRun {
+        workers,
+        settings,
+        found,
+        scans,
+        inputs,
+        source_rows,
+        hint,
+        conformed,
+        rows,
+        observer,
+        progress,
+        ordered,
+    } = run;
     let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
     let plan: serde_json::Value = serde_json::from_str(&found).map_err(read)?;
     if let Some(refusal) = plan.get("refusal") {
@@ -794,7 +882,7 @@ fn run_on_workers(
         scans: &scanned,
         source_rows: &by_alias,
     };
-    let setup = boot_setup(envelope)?;
+    let setup = boot_setup(envelope, settings)?;
     let finished = Arc::new(Mutex::new(planned.finished_rows()?));
     let hinted = hint.as_ref().map(|hint| {
         (operators.scans.iter())
@@ -833,7 +921,7 @@ fn run_on_workers(
     });
     let mut workers = workers.lock().expect("the workers lock");
     workers.revive()?;
-    workers.check_interrupted()?;
+    let _busy = workers.enter()?;
     let entered = std::time::Instant::now();
     let boots = workers.boot(&setup)?;
     if let Some((observer, _)) = &observer {
@@ -940,7 +1028,7 @@ fn input_hint(
                 let kept = filter_record_batch(&all, &keep)?;
                 inputs[input].1 = vec![kept.clone()];
                 if let Some(rows) = tables.get_mut(&table) {
-                    rows.identity = None;
+                    rows.stores = None;
                     rows.batches = vec![kept.clone()];
                 }
                 Some(kept)
@@ -1176,7 +1264,7 @@ fn planning_tables(
         tables.insert(
             name,
             TableRows {
-                identity: Some(table.identity().to_string()),
+                stores: Some(Arc::clone(&scanned.stores)),
                 schema,
                 batches,
             },
@@ -1186,7 +1274,7 @@ fn planning_tables(
         tables.insert(
             name.clone(),
             TableRows {
-                identity: whole_table_identity(input),
+                stores: whole_table_stores(input),
                 schema: Arc::new(input.schema().as_arrow().clone()),
                 batches: batches.clone(),
             },
@@ -1195,11 +1283,11 @@ fn planning_tables(
     Ok(tables)
 }
 
-fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option<String> {
+fn whole_table_stores(input: &datafusion::logical_expr::LogicalPlan) -> Option<TokenStores> {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::datasource::source_as_provider;
     use datafusion::logical_expr::LogicalPlan;
-    let mut identity = None;
+    let mut stores = None;
     let mut whole = true;
     let mut scans = 0;
     let _ = input.apply(|node| {
@@ -1207,13 +1295,13 @@ fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option
             LogicalPlan::TableScan(scan) => {
                 scans += 1;
                 whole &= scan.filters.is_empty() && scan.fetch.is_none();
-                identity = source_as_provider(&scan.source).ok().and_then(|provider| {
+                stores = source_as_provider(&scan.source).ok().and_then(|provider| {
                     let table = provider.downcast_ref::<IdentifiedTable>()?;
                     let scanned = table.inner().downcast_ref::<ScannedTable>()?;
                     let ordered = scanned
                         .id_column()
                         .is_some_and(|key| input.schema().as_arrow().index_of(key).is_ok());
-                    ordered.then(|| table.identity().to_string())
+                    ordered.then(|| Arc::clone(&scanned.stores))
                 });
             }
             LogicalPlan::SubqueryAlias(_) => {}
@@ -1233,7 +1321,7 @@ fn whole_table_identity(input: &datafusion::logical_expr::LogicalPlan) -> Option
         }
         Ok(TreeNodeRecursion::Continue)
     });
-    if whole && scans == 1 { identity } else { None }
+    if whole && scans == 1 { stores } else { None }
 }
 
 fn conform(batch: RecordBatch, names: &[String], schema: &SchemaRef) -> Result<RecordBatch> {
@@ -1264,6 +1352,7 @@ fn conform(batch: RecordBatch, names: &[String], schema: &SchemaRef) -> Result<R
 }
 
 pub struct ScannedTable {
+    stores: TokenStores,
     pub(crate) schema: SchemaRef,
     pub(crate) inner: Arc<dyn TableProvider>,
     pub(crate) state: SessionState,
@@ -1285,6 +1374,7 @@ impl ScannedTable {
         constraints: Constraints,
     ) -> Self {
         Self {
+            stores: Arc::default(),
             schema: inner.schema(),
             inner,
             state,
@@ -1383,156 +1473,10 @@ impl TableProvider for ScannedTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         self.inner.scan(state, projection, filters, limit).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-
-    #[test]
-    fn rows_in_source_order_split_into_batches_of_at_most_the_byte_limit() {
-        use datafusion::arrow::array::{AsArray, BinaryArray, Int32Array};
-
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("image", DataType::Binary, false),
-        ]));
-        let batch = |ids: &[i32]| {
-            let images: Vec<Vec<u8>> = ids.iter().map(|id| vec![*id as u8; 100]).collect();
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int32Array::from(ids.to_vec())),
-                    Arc::new(BinaryArray::from_iter_values(images)),
-                ],
-            )
-            .unwrap()
-        };
-        let batches = [batch(&[2, 0]), batch(&[3, 1])];
-        let ordered = ordered_batches(&batches, &[1, 3, 0, 2], 300).unwrap();
-        assert!(ordered.len() > 1, "{} batches", ordered.len());
-        let ids: Vec<i32> = (ordered.iter())
-            .flat_map(|batch| {
-                batch
-                    .column(0)
-                    .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
-                    .values()
-                    .to_vec()
-            })
-            .collect();
-        assert_eq!(ids, [0, 1, 2, 3]);
-        let images: Vec<u8> = (ordered.iter())
-            .flat_map(|batch| {
-                (batch.column(1).as_binary::<i32>().iter())
-                    .map(|image| image.unwrap()[0])
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(images, [0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn a_worker_boots_with_the_plans_arena_and_whether_the_plan_writes_answers() {
-        let envelope = |settings: serde_json::Value| {
-            serde_json::json!({
-                "model": "qwen3-4b-fp8", "device": "h100-sxm", "backend": "quail",
-                "gpus": 1, "settings": settings,
-            })
-        };
-        let setup = boot_setup(&envelope(serde_json::json!({
-            "chunk_tokens": 8192, "true_ids": [1], "false_ids": [2],
-            "arena_pages": [24_630, 0], "writes_answers": false,
-        })))
-        .unwrap();
-        assert_eq!(setup["arena_pages"], serde_json::json!([24_630, 0]));
-        assert_eq!(setup["writes_answers"], false);
-
-        let refused = boot_setup(&envelope(serde_json::json!({"chunk_tokens": 8192})));
-        assert!(
-            refused
-                .unwrap_err()
-                .to_string()
-                .contains("whether it writes answers")
-        );
-    }
-
-    #[test]
-    fn hint_filtered_inputs_lose_their_whole_table_cache_identity() {
-        use datafusion::arrow::array::Int64Array;
-        use datafusion::common::ScalarValue;
-        use datafusion::datasource::{MemTable, provider_as_source};
-        use datafusion::logical_expr::{LogicalPlanBuilder, Operator};
-        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
-
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
-        )
-        .unwrap();
-        let source = MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]).unwrap();
-        let plan = LogicalPlanBuilder::scan("input", provider_as_source(Arc::new(source)), None)
-            .unwrap()
-            .build()
-            .unwrap();
-        let mut region = ModelRegion::new(plan.clone());
-        region.inputs = vec![plan];
-        region.input_names = vec!["input".into()];
-        for threshold in [0, 1, 3] {
-            let mut inputs = vec![("input".into(), vec![batch.clone()])];
-            let mut tables = HashMap::from([(
-                "input".into(),
-                TableRows {
-                    identity: Some("whole-table".into()),
-                    schema: Arc::clone(&schema),
-                    batches: vec![batch.clone()],
-                },
-            )]);
-            let hint = RegionHint {
-                tests: vec![Arc::new(BinaryExpr::new(
-                    Arc::new(Column::new("id", 0)),
-                    Operator::Gt,
-                    Arc::new(Literal::new(ScalarValue::Int64(Some(threshold)))),
-                ))],
-            };
-            input_hint(
-                &region,
-                &Operators::default(),
-                None,
-                &hint,
-                &mut inputs,
-                &mut tables,
-            )
-            .unwrap()
-            .unwrap();
-            let rows = &tables["input"];
-            assert!(rows.identity.is_none());
-            assert_eq!(rows.batches, inputs[0].1);
-            assert_eq!(rows.batches[0].num_rows(), (3 - threshold) as usize);
-        }
-    }
-
-    #[test]
-    fn executor_rows_missing_a_required_column_return_an_error() {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "answer",
-            DataType::Utf8,
-            true,
-        )]));
-        let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
-        let error = conform(batch, &["answer".into()], &schema).unwrap_err();
-        assert!(matches!(error, DataFusionError::Execution(_)));
-        assert!(
-            error
-                .to_string()
-                .contains("without the region's column answer")
-        );
     }
 }

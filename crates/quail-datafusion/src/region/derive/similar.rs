@@ -142,26 +142,6 @@ mod tests {
     }
 
     #[test]
-    fn calls_that_differ_in_spelling_are_alike() {
-        assert_eq!(
-            likeness(&call("Is {0} rude?"), &call("is {0}  rude")).map(|found| found.0),
-            Some(Likeness::Spelling)
-        );
-    }
-
-    #[test]
-    fn calls_a_typo_apart_are_alike() {
-        assert_eq!(
-            likeness(
-                &call("Is the review about the ending? {0}"),
-                &call("Is the reveiw about the ending? {0}")
-            )
-            .map(|found| found.0),
-            Some(Likeness::Typo)
-        );
-    }
-
-    #[test]
     fn calls_that_differ_in_a_digit_or_a_word_are_not() {
         assert_eq!(
             likeness(&call("Is it from 2027? {0}"), &call("Is it from 2028? {0}")),

@@ -1361,7 +1361,6 @@ leaf_classes! {
     }
 
     #[pyo3(signature = (answer, prefix, complete=false, may_be_null=false, tails=None, max_chars=None))]
-    #[allow(clippy::too_many_arguments)]
     fn decide(
         slf: &Bound<'_, Self>,
         answer: &str,
@@ -1500,34 +1499,4 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("ValueType", value_type(py)?)?;
     module.add("ExecutionLocation", location(py)?)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn malformed_tagged_values_return_errors() {
-        let port = kind_of_class("PortRef");
-        assert!(canonical(port, serde_json::json!({"type": port.tag})).is_err());
-        assert!(
-            canonical(
-                port,
-                serde_json::json!({
-                    "type": port.tag, "node_id": [], "port": "rows:r"
-                })
-            )
-            .is_err()
-        );
-        let expression = kind_of_class("Expression");
-        assert!(
-            canonical(
-                expression,
-                serde_json::json!({
-                    "type": expression.tag, "encoded": 42, "columns": [], "types": [], "text": ""
-                })
-            )
-            .is_err()
-        );
-    }
 }

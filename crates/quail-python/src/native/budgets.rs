@@ -382,14 +382,16 @@ pub fn draft_lengths<'py>(
     accepts: PyBuffer<i64>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let lengths: Vec<i64> = draft_policy::draft_lengths(
-        cap,
-        limit,
-        &survival.to_vec(py)?,
-        &written.to_vec(py)?,
-        &num_streams.to_vec(py)?,
+        &draft_policy::DraftState {
+            cap,
+            limit,
+            survival: &survival.to_vec(py)?,
+            written: &written.to_vec(py)?,
+            num_streams: &num_streams.to_vec(py)?,
+            trials: &trials.to_vec(py)?,
+            accepts: &accepts.to_vec(py)?,
+        },
         &rho.to_vec(py)?,
-        &trials.to_vec(py)?,
-        &accepts.to_vec(py)?,
     )
     .into_iter()
     .map(|length| length as i64)
@@ -402,6 +404,8 @@ pub fn model_properties(model: &str) -> PyResult<String> {
     let model: ModelSpec =
         serde_json::from_str(model).map_err(|error| PyValueError::new_err(error.to_string()))?;
     Ok(serde_json::json!({
+        "is_decider": model.is_decider(),
+        "uses_kv_arena": model.uses_kv_arena(),
         "reuses_kv": model.reuses_kv(),
         "attention_layers": model.attention_layers(),
         "gdn_layers": model.gdn_layers(),

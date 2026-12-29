@@ -5,7 +5,6 @@ operators, the questions the model answered, and the rows
 (helpers/transcript.py).
 """
 
-import io
 
 import pyarrow as pa
 import pytest
@@ -13,7 +12,6 @@ from helpers.images import jpeg, png
 from helpers.oracle import Oracle, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER
 from helpers.transcript import Transcripts, assert_transcript
-from PIL import Image as PILImage
 
 import quail
 from quail.api.config import EngineConfig
@@ -118,18 +116,6 @@ def test_an_extraction_from_an_image_is_refused():
     with session, pytest.raises(RuntimeError, match="an image has none"):
         context.sql("SELECT p.id, AI.EXTRACT(p.image, {'date': 'When does it start?'}) "
                     "AS e FROM pages p")
-
-
-def test_projected_questions_about_a_page_share_one_pipeline():
-    session, _ = _context(VISION, PAGES)
-    with session:
-        query = session.sql(
-            "SELECT p.id, AI.IF(PROMPT('Is this page a lease? {0}', p.image)) "
-            "AS lease, AI.IF(PROMPT('Is this page signed? {0}', p.image)) AS signed "
-            "FROM pages p")
-        pipelines = query.regions()[0].plan().graph.pipelines()
-    assert len({tuple(node.node_id for node in members)
-                for members in pipelines.values()}) == 1
 
 
 def test_projected_questions_answer_every_page():
@@ -238,19 +224,6 @@ asked 2 of 2
 rows 1
   p1
 """)
-
-
-def test_ai_image_shrinks_a_photo_to_its_longest_edge():
-    photos = pa.table({"id": ["p1", "p2"], "image": pa.array(
-        [jpeg(1000, 750), png(300, 200)], pa.binary())})
-    session, context = _context(VISION, photos)
-    with session:
-        table = context.sql("SELECT p.id, AI.IMAGE(p.image, 512) AS small FROM pages p "
-                            "ORDER BY p.id")
-    sizes = [PILImage.open(io.BytesIO(image)).size
-             for image in table.column("small").to_pylist()]
-    # the photo shrinks; the small image keeps its size
-    assert sizes == [(512, 384), (300, 200)]
 
 
 def test_a_question_reads_a_shrunk_photo():

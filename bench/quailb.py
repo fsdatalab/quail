@@ -348,7 +348,10 @@ def prompt_pieces(query, info: PlanInfo, anchors) -> dict | None:
              *(prompt for prompt, _ in classifies.values()), *joins]
     preamble = next((list(lower(prompt).preamble_token_ids)
                      for prompt in every if lower(prompt).preamble_token_ids), [])
-    pieces = {"tokenizer": query.session.model.hf_name, "preamble": preamble,
+    tokenizer = query.session.tokenizer_file
+    if Path(tokenizer).parent.name != "tokenizer-compat":
+        tokenizer = query.session.model.hf_name
+    pieces = {"tokenizer": tokenizer, "preamble": preamble,
               "filters": [], "joins": [], "classifies": [], "scores": [],
               "extracts": [], "features": [], "maps": []}
     for alias, written_prompts in filters.items():

@@ -151,6 +151,8 @@ pub struct ModelSpec {
     #[serde(default = "causal")]
     pub attention_mask: String,
     #[serde(default)]
+    pub decider_attention: String,
+    #[serde(default)]
     pub answer_spellings: Vec<Vec<String>>,
     #[serde(default = "raw_v1")]
     pub prompt_format: String,
@@ -256,8 +258,17 @@ impl ModelSpec {
         self.attention_mask == "document_isolated"
     }
 
-    pub fn reuses_kv(&self) -> bool {
+    pub fn is_decider(&self) -> bool {
+        self.readout == "locate"
+    }
+
+    pub fn uses_kv_arena(&self) -> bool {
         self.attention_mask != "set"
+            && (!self.is_decider() || self.decider_attention == "two_block")
+    }
+
+    pub fn reuses_kv(&self) -> bool {
+        self.uses_kv_arena()
     }
 
     fn layers_of(&self, kinds: &[&str]) -> Vec<i64> {
@@ -296,8 +307,19 @@ impl ModelSpec {
         2 * self.gdn_key_heads * self.gdn_key_dim + self.gdn_value_heads * self.gdn_value_dim
     }
 
+    pub fn gdn_state_element_bytes(&self) -> i64 {
+        if self.arch == "qwen4" {
+            2
+        } else {
+            GDN_STATE_ELEMENT_BYTES
+        }
+    }
+
     pub fn gdn_state_bytes(&self) -> i64 {
-        self.gdn_value_heads * self.gdn_value_dim * self.gdn_key_dim * GDN_STATE_ELEMENT_BYTES
+        self.gdn_value_heads
+            * self.gdn_value_dim
+            * self.gdn_key_dim
+            * self.gdn_state_element_bytes()
     }
 
     pub fn conv_state_bytes(&self) -> i64 {

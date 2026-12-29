@@ -581,22 +581,29 @@ def _describe_loaded_gpu(gpu) -> dict:
     if attn_layer is not None:
         attn = attn_layer.self_attn
         mlp = attn_layer.mlp
-        info["attn"] = {
+        attn_info = {
             "qkv_quant": type(attn.qkv_proj.quant_method).__name__,
             "o_quant": type(attn.o_proj.quant_method).__name__,
             "q_norm": type(attn.q_norm).__name__,
             "rotary": type(attn.rotary_emb).__name__,
             "rotary_dim": getattr(attn.rotary_emb, "rotary_dim", None),
-            "mlp_gate_up_quant": type(mlp.gate_up_proj.quant_method).__name__,
-            "mlp_down_quant": type(mlp.down_proj.quant_method).__name__,
-            "mlp_act": type(mlp.act_fn).__name__,
-            "input_norm": type(attn_layer.input_layernorm).__name__,
             "qkv_apply_src": inspect.getsource(attn.qkv_proj.quant_method.apply),
-            "mlp_apply_src": inspect.getsource(mlp.gate_up_proj.quant_method.apply),
         }
-        for label, module in (("qkv_proj", attn.qkv_proj),
-                              ("gate_up_proj", mlp.gate_up_proj),
-                              ("down_proj", mlp.down_proj)):
+        if hasattr(mlp, "gate_up_proj"):
+            attn_info.update({
+                "mlp_gate_up_quant": type(mlp.gate_up_proj.quant_method).__name__,
+                "mlp_down_quant": type(mlp.down_proj.quant_method).__name__,
+                "mlp_act": type(mlp.act_fn).__name__,
+                "mlp_apply_src": inspect.getsource(mlp.gate_up_proj.quant_method.apply),
+            })
+        if hasattr(attn_layer, "input_layernorm"):
+            attn_info["input_norm"] = type(attn_layer.input_layernorm).__name__
+        info["attn"] = attn_info
+        named = [("qkv_proj", attn.qkv_proj)]
+        if hasattr(mlp, "gate_up_proj"):
+            named.extend([("gate_up_proj", mlp.gate_up_proj),
+                          ("down_proj", mlp.down_proj)])
+        for label, module in named:
             info[label] = {
                 key: (list(val.shape), str(val.dtype))
                 for key, val in module.named_parameters(recurse=False)

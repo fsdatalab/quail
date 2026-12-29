@@ -64,7 +64,9 @@ class _ConsoleHandler(logging.Handler):
         tag, text = getattr(record, "gpu", ""), self.format(record)
         if not found.is_terminal:
             stamp = time.strftime("%m-%d %H:%M:%S", time.localtime(record.created))
-            print(f"{record.levelname} {stamp} [quail]{tag} {text}",
+            line = f"{record.levelname} {stamp} [quail]{tag} {text}"
+            encoding = getattr(found.file, "encoding", None) or "utf-8"
+            print(line.encode(encoding, "replace").decode(encoding),
                   file=found.file, flush=True)
         elif not getattr(record, "detail", False):
             done = getattr(record, "done", False)

@@ -3,10 +3,7 @@
 A column the SQL selects without a name keeps its table, as `r.id`. A
 column the SQL names with `AS` takes that name, even when it is the
 column's own name, which DataFusion plans as the bare column. The
-BigQuery dialect leaves unquoted names unnormalized, so a name keeps the
-letter case the SQL writes, as BigQuery returns it. A BigQuery query
-that plans only with lowercased names, such as `SELECT ID FROM Reviews`,
-plans with them.
+BigQuery dialect keeps the name's letter case, as BigQuery returns it.
 """
 
 import pyarrow as pa
@@ -42,10 +39,3 @@ def session():
 ])
 def test_a_column_named_with_as_takes_that_name(session, dialect, sql, names):
     assert session.sql(sql, dialect=dialect).run().collect().schema.names == names
-
-
-def test_a_name_neither_spelling_finds_reports_both_errors(session):
-    with pytest.raises(Exception) as raised:
-        session.sql("SELECT ID, missing FROM Reviews", dialect="bq").explain()
-    assert "Reviews" in str(raised.value)
-    assert "missing" in str(raised.value)

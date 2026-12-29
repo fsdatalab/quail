@@ -1,5 +1,5 @@
 use crate::budgets::parallel_copies;
-use crate::cost::score::{python_min, score_work};
+use crate::cost::score::{ScoreWorkInputs, python_min, score_work};
 use crate::cost::sol::speed_of_light;
 use crate::cost::statistics::AliasStats;
 use crate::cost::work::Quantity;
@@ -46,21 +46,21 @@ impl SaeFeaturesCost {
         } else {
             python_min(self.gpus as f64, expected_rows)
         };
-        let mut work = score_work(
-            expected_rows,
-            mean,
-            fixed,
-            if resident {
+        let mut work = score_work(&ScoreWorkInputs {
+            count: expected_rows,
+            mean_tokens: mean,
+            fixed_tokens: fixed,
+            variance: if resident {
                 0.0
             } else {
                 self.summary.variance()
             },
-            prefix,
-            0.0,
+            prefix_tokens: prefix,
+            prefix_variance: 0.0,
             groups,
-            shared,
-            self.gpus,
-        );
+            shared_tokens: shared,
+            copies: self.gpus,
+        });
         let tokens_per_row = if resident {
             self.token_lengths[1] as f64
         } else {

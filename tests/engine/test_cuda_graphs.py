@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
-from test_kv_reads import named
+from helpers.fakes import named
 
 from quail.backends.quail.executor.cuda_graphs import (
     CapturedPieces,
@@ -108,6 +108,16 @@ def test_padding_never_reaches_attention_and_buckets_share_the_largest_buckets_r
     assert largest.ids[:3].tolist() == [12, 13, 0]
     with pytest.raises(ValueError, match="at least num_tokens"):
         PiecewiseBuffers(model, 9, device="cpu", storage=largest)
+
+
+def test_a_smaller_replay_clears_writes_beyond_its_bucket():
+    model = pipeline()
+    large = PiecewiseBuffers(model, 8, device="cpu")
+    small = PiecewiseBuffers(model, 2, device="cpu", storage=large)
+    large.copy(chunk(8))
+    small.copy(chunk(2))
+    large.copy(chunk(5))
+    assert large.writes.meta["dst"].tolist() == [0, 1, 2, 3, 4, -1, -1, -1]
 
 
 def test_captured_kv_mappings_mask_padding_and_keep_partial_page_order():
@@ -215,7 +225,7 @@ def test_graphs_replay_supported_batches_and_fall_back_on_the_rest():
     assert graphs.replays == graphs.passes == 1
 
 
-def test_a_pass_captures_its_own_bucket_once_and_runs_eagerly_past_the_reserve():
+def test_a_pass_captures_within_reserve_and_reuses_captured_bucket_past_it():
     model = pipeline()
     model.engine.attention = lambda q, k, v, chunk, **kw: None
     graphs = PiecewiseGraphs(model, token_buckets=(1, 2, 4, 8), memory_bytes=1000)
@@ -224,20 +234,135 @@ def test_a_pass_captures_its_own_bucket_once_and_runs_eagerly_past_the_reserve()
     graphs.graphs = [CapturedPieces(PiecewiseBuffers(
         model, n, device="cpu", storage=large), None) for n in (1, 2, 4)]
     graphs.graphs.append(CapturedPieces(large, [SimpleNamespace(replay=lambda: None)]))
-    # the largest bucket used 600 bytes; a later capture needs 10 per token
-    # plus a fixed 200
     graphs.captured_bytes, graphs.growth_bytes, graphs.token_bytes = 600, 200, 10.0
     captured = []
+    replayed = []
 
     def capture(pieces):
         captured.append(pieces.buffers.num_tokens)
-        pieces.graphs = [SimpleNamespace(replay=lambda: None)]
+        size = pieces.buffers.num_tokens
+        pieces.graphs = [SimpleNamespace(
+            replay=lambda size=size: replayed.append(size))]
         graphs.captured_bytes += 300
 
     graphs.capture = capture
     for num_tokens in (3, 3, 2, 1):
         graphs.forward(chunk(num_tokens))
-    # 600 + 300 leaves no room for another fixed growth of 260
+    # 600 + 300 leaves no room for another capture, so smaller chunks reuse bucket 4
     assert captured == [4]
-    assert graphs.replays == 2
+    assert replayed == [4, 4, 4, 4]
+    assert graphs.replays == 4
     assert graphs.passes == 4
+
+    # when tails are required and no captured bucket has tail_graphs, fall back eagerly
+    tail_chunk = chunk(2)
+    tail_chunk.attention_mode = "unified"
+    tail_chunk.meta["unified"] = dict(
+        src=torch.arange(2), dst=torch.arange(2),
+        tail_src=torch.tensor([0]), tail_dst=torch.tensor([1]))
+    assert graphs.forward(tail_chunk) == "eager"
+    assert graphs.replays == 4
+    assert graphs.passes == 5
+
+
+def test_decode_graph_dispatch_shares_supports_gate_reserve_and_invalidation():
+    model = pipeline()
+    decode_calls = []
+    invalidated = []
+    model.invalidate_decode_graphs = lambda: invalidated.append(True)
+
+    def forward_decode_graph(source, graphs):
+        decode_calls.append(source.tokens)
+        return "decode-graph"
+
+    model.forward_decode_graph = forward_decode_graph
+    graphs = PiecewiseGraphs(model, token_buckets=(8,), memory_bytes=1000)
+    graphs.storage = model.engine.arena.k
+    graphs.graphs = [CapturedPieces(PiecewiseBuffers(model, 8, device="cpu"), [
+        SimpleNamespace(replay=lambda: None)])]
+
+    assert graphs.forward(chunk(4)) == "decode-graph"
+    assert decode_calls == [4]
+    assert graphs.replays == 1
+
+    # storage mismatch, disabled flag, and forward hook all block decode graphs
+    graphs.storage = []
+    assert graphs.forward(chunk(4)) == "eager"
+    graphs.storage = model.engine.arena.k
+    graphs.enabled = False
+    assert graphs.forward(chunk(4)) == "eager"
+    graphs.enabled = True
+    model.forward_hook = lambda: None
+    assert graphs.forward(chunk(4)) == "eager"
+    model.forward_hook = None
+    assert decode_calls == [4]
+
+    # capture_full_graph enforces reserve before allocating buffers
+    graphs.captured_bytes, graphs.growth_bytes, graphs.token_bytes = 900, 50, 1.0
+    prepared = []
+    assert graphs.capture_full_graph(
+        (8, False, 64), 8, lambda: prepared.append(True), extra_bytes=200) is None
+    assert prepared == []
+
+    # invalidation clears full graphs, reserve counters, and pipeline decode buffers
+    graphs._full_graphs[(8, False, 64)] = SimpleNamespace(replay=lambda: None)
+    graphs.invalidate()
+    assert graphs._full_graphs == {}
+    assert graphs.captured_bytes == 0
+    assert graphs.buffer_bytes == 0
+    assert invalidated == [True]
+
+    # capture_full_graph returns None when pool or stream is uninitialized
+    assert graphs.pool is None and graphs.stream is None
+    assert (
+        graphs.capture_full_graph((8, False, 64), 8, lambda: prepared.append(1))
+        is None
+    )
+    assert prepared == []
+
+
+def test_piecewise_capture_masks_writes_before_capture_stream_waits_on_current():
+    from contextlib import nullcontext
+
+    events = []
+    model = pipeline()
+    model.layers = [object()]
+    model.forward_context = lambda _n: nullcontext()
+    current_stream = SimpleNamespace(
+        wait_stream=lambda _s: events.append("current_wait")
+    )
+    capture_stream = SimpleNamespace(
+        wait_stream=lambda _s: events.append("capture_wait"),
+        synchronize=lambda: events.append("sync"),
+    )
+    fake_cuda = SimpleNamespace(
+        current_stream=lambda: current_stream,
+        stream=lambda _s: nullcontext(),
+        CUDAGraph=lambda: SimpleNamespace(replay=lambda: None),
+        graph=lambda _g, pool, stream: nullcontext(),
+        memory_allocated=lambda: 0,
+        memory_snapshot=lambda: [],
+    )
+    model.engine.torch = SimpleNamespace(
+        cuda=fake_cuda,
+        inference_mode=lambda: nullcontext(),
+    )
+    buffers = SimpleNamespace(
+        num_tokens=4,
+        writes=SimpleNamespace(copy=lambda _m: events.append("mask_writes")),
+        sliding_writes=SimpleNamespace(copy=lambda _m: events.append("mask_sliding")),
+        piece=lambda _p, index, copy_tail=False: events.append(f"piece_{index}"),
+    )
+    graphs = PiecewiseGraphs(model, token_buckets=(4,), memory_bytes=1024)
+    graphs.pool = object()
+    graphs.stream = capture_stream
+    captured = CapturedPieces(buffers, None)
+    graphs.capture(captured)
+    assert events[:4] == [
+        "mask_writes",
+        "mask_sliding",
+        "capture_wait",
+        "piece_0",
+    ]
+
+

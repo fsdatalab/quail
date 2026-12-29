@@ -74,9 +74,8 @@ class Borrowing:
     Args:
         n: Documents.
         tree: A PrefixTree over the documents, or None.
-        can_borrow: Callable(document, parent, same_chunk) -> bool, asked
-            before a borrow; same_chunk says the parent is admitted in
-            the chunk being built. None allows every borrow.
+        can_borrow: Callable(document, parent) -> bool, asked before a borrow.
+            None allows every borrow.
     """
 
     WAIT = "wait"
@@ -109,23 +108,14 @@ class Borrowing:
         """The document never runs a chunk, so its borrowers pack whole."""
         self.skipped.add(document)
 
-    def borrowers(self):
-        """Per document, how many documents the tree has borrow from it."""
-        counts = [0] * len(self.tree_parent)
-        for parent in self.tree_parent:
-            if parent is not None:
-                counts[parent] += 1
-        return counts
-
-    def decide(self, document, chunk):
+    def decide(self, document):
         """WAIT, None to pack the whole document, or (parent, shared)."""
         parent = self.tree_parent[document]
         if parent is None or parent in self.skipped:
             return None
         if parent not in self.admitted or parent in self.prefilling:
             return self.WAIT
-        if self.can_borrow is not None and not self.can_borrow(
-                document, parent, parent in chunk):
+        if self.can_borrow is not None and not self.can_borrow(document, parent):
             return None
         return parent, self.tree_shared[document]
 
@@ -213,9 +203,8 @@ class JoinAdmission:
             parent is still queued waits, one whose parent's pages can
             be borrowed packs and pays for only the tokens past its
             shared length, and one whose parent has left packs whole.
-        can_borrow: Callable(anchor, parent, same_chunk) -> bool, asked
-            before a borrow; same_chunk says the parent is admitted in
-            the chunk being built. None allows every borrow.
+        can_borrow: Callable(anchor, parent) -> bool, asked before a borrow.
+            None allows every borrow.
         advance: Callable(anchor, stage, row) -> bool deciding, once an
             anchor's whole row at a stage is in, whether it goes on to
             the next stage, or at the last stage whether it survives.
@@ -254,6 +243,7 @@ class JoinAdmission:
             one suffix is written into the anchor's own pages.
         answer_dtype: The answer array type, one for every stage or a
             list per stage; None records 0/1 lists.
+        together: Stages that pack all of a document's suffixes in one pass.
         gated: The stages whose conditions decide the anchors entering
             them together. An anchor entering one waits in the ready
             queue, in its place, until decide_waiting runs the stage's
@@ -301,7 +291,8 @@ class JoinAdmission:
                  frame_writes=None, limit=None, survival=None, extra_tokens=None,
                  stop_groups=None, stop_width=1, reserve=None, dependencies=None,
                  gated=(), num_key_survivors=1, skip=None,
-                 chunked_prefill=False, start_stages=None, one_stage=False):
+                 chunked_prefill=False, start_stages=None, one_stage=False,
+                 together=()):
         k = len(stage_suffixes)
         self.answer_dtypes = (list(answer_dtype) if isinstance(answer_dtype, list)
                               else [answer_dtype] * k)
@@ -358,10 +349,13 @@ class JoinAdmission:
         self.arena_pages = arena_pages
         self.page_tokens = page_tokens
         k = len(self.stages)
+        self.together = frozenset(together)
         self._cum = []
         for j, (lens, frame) in enumerate(zip(self.stages, self.frame_rows)):
             self._cum.append(np.concatenate(([0], np.cumsum(lens))))
             longest = int(lens.max()) if len(lens) else 0
+            if j in self.together:
+                longest = int(self._cum[j][-1])
             if len(lens) and frame + longest > chunk_budget:
                 raise ValueError(
                     f"stage {j}: a {frame + longest}-token partner "
@@ -548,7 +542,7 @@ class JoinAdmission:
                 f"more than the {self.arena_pages} pages of the whole arena"))
         cum = self._cum[j] if lists[j] is None else cums[j]
         if resident_pages is None and len(cum) > 1 and not self.chunked_prefill:
-            first = self.frame_rows[j] + int(cum[1] - cum[0])
+            first = self.frame_rows[j] + int(cum[-1 if j in self.together else 1])
             if fresh + first > self.chunk_budget:
                 raise OversizedDocumentError(a, (
                     f"its {fresh}-token prefix and {first}-token first request "
@@ -571,7 +565,7 @@ class JoinAdmission:
                 "finished" if k == 1 or skipped else "dropped", a, skipped))
             self.borrowing.skip(a)
             return a
-        first = self.frame_rows[j] + self._suffix(a, j, 0)
+        first = self._first_cost(a, j, 0)
         if self.temporary_suffix_pages:
             largest = max(
                 (self._suffix_page_cost(a, j, i)
@@ -584,6 +578,8 @@ class JoinAdmission:
                     partner_pages(self.page_cost, self.page_tokens, prefix,
                                   self.frames[j], int(self.stages[j].max()))
                     for j in range(1, k) if len(self.stages[j])])
+            for stage in self.together:
+                largest = max(largest, self._request_pages(a, stage, 0))
             needed = self.page_cost(fresh + self._extra) + largest + reserve
             if needed > self.arena_pages:
                 raise ValueError("anchor and one suffix exceed the KV arena")
@@ -596,6 +592,13 @@ class JoinAdmission:
         if not need:
             self._zero_cost += 1
         return a
+
+    def cache_miss(self, a):
+        """Charge a queued document for prefill after its prefix was evicted."""
+        if not self._page_cost[a] and self._stage[a] != _DONE:
+            self._zero_cost -= 1
+        self._page_cost[a] = self.page_cost(self.prefix[a] + self._extra)
+        self._carried[a] = self.prefix[a]
 
     def take_prefills(self):
         """Remove and return this pass's chunked prefill pieces.
@@ -647,7 +650,15 @@ class JoinAdmission:
         return events
 
     def _first_cost(self, a, j, i):
+        if j in self.together:
+            return self.frame_rows[j] + int(self._cum_of(a, j)[-1])
         return self._suffix(a, j, i) + (self.frame_rows[j] if i == 0 else 0)
+
+    def _request_pages(self, a, j, i):
+        if j in self.together:
+            return sum(self._suffix_page_cost(a, j, p)
+                       for p in range(self.num_partners(a, j)))
+        return self._suffix_page_cost(a, j, i)
 
     def _suffix_page_cost(self, a, j, i):
         return partner_pages(self.page_cost, self.page_tokens, self.prefix[a],
@@ -669,6 +680,8 @@ class JoinAdmission:
             costs = self._page_cums[key]
             end = min(end, bisect_right(costs, costs[i] + page_room) - 1)
             pages = costs[end] - costs[i]
+        if j in self.together and end < self.num_partners(a, j):
+            return i, 0, 0
         return end, frame + cum[end] - cum[i], pages
 
     def _launch(self, a, j, end):
@@ -718,7 +731,7 @@ class JoinAdmission:
                 continue
             end, tokens, pages = self._take(a, j, i, room, free_pages)
             if end == i:
-                self.blocked_pages = self._suffix_page_cost(a, j, i) - free_pages
+                self.blocked_pages = self._request_pages(a, j, i) - free_pages
                 self.ready.appendleft(a)
                 break
             free_pages -= pages
@@ -731,7 +744,6 @@ class JoinAdmission:
             room = self._continue_prefills(room)
         held = []
         blocked = False
-        admitted = set()
         paced = self.limit is not None and self.survival is not None
         expected_rows = self._live() if paced else 0
         held_waiting = []
@@ -769,7 +781,7 @@ class JoinAdmission:
                     for group in self.groups[a] if group not in self._group_done):
                 hold.append(a)
                 continue
-            borrow = self.borrowing.decide(a, admitted)
+            borrow = self.borrowing.decide(a)
             if borrow == Borrowing.WAIT:
                 hold.append(a)
                 continue
@@ -807,7 +819,7 @@ class JoinAdmission:
                 if end == 0:
                     hold.append(a)
                     self.blocked_pages = (
-                        need + self._suffix_page_cost(a, j, 0) - free_pages)
+                        need + self._request_pages(a, j, 0) - free_pages)
                     break
             if self.reserve is not None and not self.reserve(
                     a, borrow, self.chunk_budget - room):
@@ -818,7 +830,6 @@ class JoinAdmission:
             if not self._page_cost[a]:
                 self._zero_cost -= 1
             self._stage[a] = j
-            admitted.add(a)
             expected_rows += int(dependency is None)
             if self.groups is not None:
                 for group in self.groups[a]:

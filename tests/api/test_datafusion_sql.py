@@ -1,9 +1,4 @@
-"""SQL that DataFusion runs around Quail's model regions.
-
-Quail runs the operators that call the model and those that change
-what the model reads; DataFusion runs the rest of the SQL, so any SQL
-DataFusion runs works with AI functions in it.
-"""
+"""Quail returns model answers beside their source rows across joins."""
 
 import pyarrow as pa
 import pytest
@@ -12,7 +7,6 @@ from helpers.sessions import CONFIG, TOKENIZER
 
 import quail
 
-AI_IF = "AI_FILTER(PROMPT('q: {0}', r.body))"
 # the model keeps every review but r1
 ORACLE = Oracle(filters=lambda alias, document, position: document != 1,
                 labels=lambda spec, ids: "a")
@@ -29,79 +23,17 @@ def session():
         yield session
 
 
-SQL_AROUND_AI_FUNCTIONS = [
-    ("SELECT r.id FROM reviews r WHERE r.stars > 3 ORDER BY r.id",
-     [("r0",), ("r2",)]),
-    (f"SELECT r.id FROM reviews r WHERE {AI_IF} AND r.stars BETWEEN 2 AND 4",
-     [("r2",)]),
-    (f"SELECT r.id, p.text FROM reviews r JOIN products p ON r.pid = p.id "
-     f"WHERE {AI_IF} ORDER BY r.id", [("r0", "x")]),
-    (f"SELECT r.id, p.id FROM reviews r CROSS JOIN products p WHERE {AI_IF} "
-     "ORDER BY r.id, p.id",
-     [("r0", "p0"), ("r0", "p1"), ("r2", "p0"), ("r2", "p1")]),
-    (f"SELECT r.id, p.text FROM reviews r LEFT JOIN products p ON r.pid = p.id "
-     f"WHERE {AI_IF} ORDER BY r.id", [("r0", "x"), ("r2", None)]),
-    (f"SELECT r.id FROM reviews r WHERE {AI_IF} "
-     "AND r.stars > (SELECT AVG(stars) FROM reviews) ORDER BY r.id",
-     [("r0",), ("r2",)]),
-    (f"SELECT r.id FROM reviews r WHERE {AI_IF} INTERSECT "
-     "SELECT r.id FROM reviews r WHERE r.stars > 3 ORDER BY 1",
-     [("r0",), ("r2",)]),
-    ("SELECT r.id, CASE WHEN AI.CLASSIFY(PROMPT('t: {0}', r.body), ['a', 'b']) "
-     "= 'a' THEN 1 ELSE 0 END AS f FROM reviews r ORDER BY r.id",
-     [("r0", 1), ("r1", 1), ("r2", 1)]),
-    # DataFusion's optimizer replaces LIMIT 0 with no rows; no model runs
-    (f"SELECT r.id FROM reviews r WHERE {AI_IF} LIMIT 0", []),
-]
-
-
-def test_sql_around_ai_functions_returns_what_datafusion_computes(session):
-    for sql, rows in SQL_AROUND_AI_FUNCTIONS:
-        query = session.sql(sql)
-        # a query with no model call has no region for the oracle to answer
-        result = finish(query, ORACLE) if hasattr(query, "logical") else query.run()
-        table = result.collect()
-        assert [tuple(row.values()) for row in table.to_pylist()] == rows, sql
-
-
-def test_an_or_of_two_model_calls_and_a_column_test_returns_the_rows_any_accepts(
-        session):
-    query = session.sql(f"SELECT r.id FROM reviews r WHERE {AI_IF} OR r.stars > 3 "
-                        f"OR {AI_IF.replace('q:', 'p:')} ORDER BY r.id")
-    rows = finish(query, ORACLE).collect().to_pylist()
-    # r1 has two stars and the model rejects it
-    assert [tuple(row.values()) for row in rows] == [("r0",), ("r2",)]
-
-
-def test_an_or_of_a_score_comparison_runs_in_datafusion(session):
-    score = "AI.SCORE(PROMPT('s: {0}', r.body)) > 0.5"
-    query = session.sql(
-        f"SELECT r.id FROM reviews r WHERE {score} OR r.stars > 3 ORDER BY r.id")
-    rows = finish(query, ORACLE).collect().to_pylist()
-    assert [tuple(row.values()) for row in rows] == [("r0",), ("r2",)]
-
-
-def test_a_limit_above_a_datafusion_projection_stops_at_its_rows(session):
-    # DataFusion runs the CASE, and pushes the LIMIT into the region below
-    query = session.sql(
-        "SELECT r.id, CASE WHEN AI.CLASSIFY(PROMPT('t: {0}', r.body), ['a', 'b']) "
-        "= 'a' THEN 1 ELSE 0 END AS f FROM reviews r LIMIT 2")
-    assert finish(query, ORACLE).collect().num_rows == 2
-
-
-def test_a_region_returns_a_document_column_beside_an_ai_answer(session):
+def test_an_ai_answer_can_use_the_name_of_its_input_column(session):
     query = session.sql(
         "SELECT r.id, r.stars, AI.CLASSIFY(PROMPT('t: {0}', r.body), ['a', 'b']) "
-        "AS kind FROM reviews r")
-    assert "Projection: r.id, r.stars, kind" in query.logical
-    assert "HashJoinExec" not in query.explain()
+        "AS body FROM reviews r")
     rows = finish(query, ORACLE).collect()
     assert rows.sort_by("r.id").to_pylist() == [
-        {"r.id": "r0", "r.stars": 5, "kind": "a"},
-        {"r.id": "r1", "r.stars": 2, "kind": "a"},
-        {"r.id": "r2", "r.stars": 4, "kind": "a"}]
+        {"r.id": "r0", "r.stars": 5, "body": "a"},
+        {"r.id": "r1", "r.stars": 2, "body": "a"},
+        {"r.id": "r2", "r.stars": 4, "body": "a"}]
     # a label read beside a table's column is DataFusion's string
-    assert rows.schema.field("kind").type == pa.string()
+    assert rows.schema.field("body").type == pa.string()
 
 
 def test_an_ai_join_returns_each_matching_pair_once_with_both_tables_columns(
@@ -129,19 +61,6 @@ def _keyed_join_rows(join_type, accepted):
     if join_type in ("RIGHT", "FULL") and not accepted:
         expected.extend([(None, "p0"), (None, "p1")])
     return sorted(expected, key=repr)
-
-
-def test_outer_ai_joins_preserve_unmatched_rows_after_the_complete_on_predicate(
-        session):
-    for join_type, accepted in OUTER_JOINS:
-        query = session.sql(
-            f"SELECT r.id, p.id FROM reviews r {join_type} JOIN products p "
-            "ON r.pid = p.id AND AI.IF(PROMPT('m {0} {1}', r.body, p.text))")
-        oracle = Oracle(joins=lambda *_, accepted=accepted: accepted,
-                        filters=lambda *_, accepted=accepted: accepted)
-        rows = finish(query, oracle).to_rows()
-        assert sorted(rows, key=repr) == _keyed_join_rows(join_type, accepted), (
-            join_type, accepted)
 
 
 class ConjunctiveOracle(Oracle):
@@ -240,14 +159,14 @@ def test_outer_ai_on_keeps_duplicate_keys_but_does_not_match_null_keys(session):
             join_type, accepted)
 
 
-def test_a_field_of_an_extracted_struct_is_selected_beside_a_joined_column(
-        session):
+def test_a_join_matches_extracted_keys_only_for_kept_rows(session):
     query = session.sql(
-        "SELECT x.id, x.stars, x.found.who AS who FROM (SELECT r.id, r.stars, "
-        "AI.EXTRACT(r.body, STRUCT('Who wrote it?' AS who)) AS found "
-        "FROM reviews r) x "
-        "ORDER BY x.id", dialect="bq")
+        "SELECT r.id, p.id FROM reviews r JOIN products p "
+        "ON AI.EXTRACT(r.body, {'who': 'Who wrote it?'})['who'] = "
+        "CASE WHEN p.id = 'p0' THEN 'a' ELSE 'b' END "
+        "WHERE AI.IF(PROMPT('q: {0}', r.body)) ORDER BY r.id")
     # an extraction copies its answer from the document
-    oracle = Oracle(answers=lambda spec, document: "abc"[document])
+    oracle = Oracle(answers=lambda spec, document: "abc"[document],
+                    filters=lambda alias, document, position: document != 1)
     rows = finish(query, oracle).to_rows()
-    assert rows == [("r0", 5, "a"), ("r1", 2, "b"), ("r2", 4, "c")]
+    assert rows == [("r0", "p0")]

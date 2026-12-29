@@ -1,0 +1,169 @@
+---
+title: Attaching external databases
+description: Query tables in an existing database from Quail using ADBC or ODBC drivers.
+---
+
+You can query tables in an existing database directly from Quail using an
+[ADBC](https://arrow.apache.org/adbc/current/) or
+[ODBC](https://learn.microsoft.com/en-us/sql/odbc/reference/what-is-odbc)
+driver. We recommend you use ADBC when available, since it returns Arrow
+directly.
+
+## Attach a database
+
+Attach a database with `session.attach(name, source)`, then query its tables
+under `name`. Queries read live rows on demand without copying data.
+
+```python
+import quail
+
+shop = quail.ADBC(driver="postgresql", uri="postgresql://localhost:5432/shop")
+config = quail.EngineConfig(
+    model="qwen3.8-27b-fp8",
+    device="h100-sxm",
+)
+
+with quail.Session(config=config) as session:
+    session.attach("shop", shop)
+    refunds = session.sql("""
+        SELECT r.id, p.name
+        FROM shop.reviews r
+        JOIN shop.products p ON r.product_id = p.id
+        WHERE r.rating <= 2
+          AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
+    """).collect()
+```
+
+| SQL name | Database table |
+| --- | --- |
+| `shop.reviews` | `reviews` in the default schema |
+| `shop.sales.reviews` | `reviews` in the `sales` schema |
+| `shop.sales."Reviews"` | `Reviews` (double-quote mixed-case names) |
+
+You can also attach a database by running `ATTACH` in SQL.
+
+```sql
+ATTACH 'postgresql://localhost:5432/shop' AS shop (TYPE postgresql)
+```
+
+- `TYPE` names the ADBC driver. Leave `TYPE` out when the scheme of the URI
+  names the driver.
+- Add the driver's other options after `TYPE`, as in
+  `(TYPE postgresql, username 'reader')`. Double-quote option names containing
+  a dot.
+- `TYPE odbc` attaches through ODBC, with the connection string in place of
+  the URI.
+- `ATTACH IF NOT EXISTS` does nothing when the name is already attached.
+
+## Configure a driver
+
+<Tabs items={['ADBC', 'ODBC']} groupId="database-driver" className="quail-code-tabs">
+<Tab value="adbc">
+
+Install a driver with [`dbc`](https://docs.columnar.tech/dbc/) (`dbc search`
+lists drivers), or pass a shared-library path to `driver`:
+
+```bash
+uv tool install dbc
+dbc install --level user postgresql
+```
+
+`quail.ADBC` takes `driver`, `uri`, and `db_kwargs` (same as
+[`adbc_driver_manager`](https://arrow.apache.org/adbc/current/python/api/adbc_driver_manager.html)).
+To keep credentials out of code, put options in a TOML profile and pass
+`uri="profile://shop.toml"` (relative to the working directory):
+
+```toml title="shop.toml"
+profile_version = 1
+driver = "postgresql"
+
+[Options]
+uri = "postgresql://localhost:5432/shop"
+```
+
+</Tab>
+<Tab value="odbc">
+
+`quail.ODBC` takes a standard ODBC connection string (same format as
+`pyodbc.connect`) with the full shared-library path for `Driver=`:
+
+```python
+shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
+```
+
+</Tab>
+</Tabs>
+
+## Querying large tables
+
+Quail does not copy whole tables over the network. Quail reads only referenced
+columns, pushes down simple filters (integer comparisons, string `=`, and `IN`
+lists) and unfiltered `LIMIT` clauses where supported, and runs remaining
+operations and AI functions in Quail. Create a database view and query the view
+when you want heavier work like joins or aggregations to run in your database.
+
+Call [`query.explain()`](/docs/user-guide/results#preview-the-plan) before
+running a query on a large table to check what Quail pushes down:
+
+```python
+query = session.sql("""
+    SELECT r.id
+    FROM shop.reviews r
+    WHERE r.rating <= 2 AND r.body LIKE '%refund%'
+""")
+print(query.explain())
+```
+
+```text title="Output"
+logical_plan:
+SubqueryAlias: r
+  Projection: shop.reviews.id
+    Filter: shop.reviews.rating <= Int64(2) AND shop.reviews.body LIKE Utf8("%refund%")
+      TableScan: shop.reviews projection=[id, rating, body], partial_filters=[shop.reviews.rating <= Int64(2)]
+
+physical_plan:
+FilterExec: rating@1 <= 2 AND body@2 LIKE %refund%, projection=[id@0]
+  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+    DatabaseScanExec: sql=SELECT reviews.id, reviews.rating, reviews.body FROM reviews WHERE (reviews.rating <= 2)
+```
+
+Look at the `DatabaseScanExec` line. It shows the `SELECT` Quail sends to the
+database: the columns Quail reads and the filters Quail pushes down. `LIKE`
+is absent from the `SELECT`, so Quail runs it in `FilterExec`. `FilterExec`
+also repeats `rating <= 2`, because Quail re-checks each pushed filter. A
+pushed `LIMIT` appears in the `SELECT` or as `fetch=` on the same line.
+
+`session.sql("EXPLAIN ...").collect()` returns the same plans as a table.
+A query with AI functions adds one `model_region` plan for each group of AI
+calls; [Query results and plans](/docs/user-guide/results) explains them.
+
+## Quail Server
+
+You can use `session.attach()` with [Quail Server](/docs/user-guide/server).
+For example, you can query the same PostgreSQL database from a remote
+session. Set up [authentication and TLS](/docs/user-guide/server#authentication-and-tls)
+before connecting from another machine.
+
+```python
+endpoint = "grpc+tls://gpu.example.com:50051"
+
+with quail.Session(config=config, endpoint=endpoint) as session:
+    session.attach("shop", shop)
+    rows = session.sql("SELECT r.id FROM shop.reviews r WHERE r.rating <= 2").collect()
+```
+
+The server opens the connection to the database. Install the driver on
+the server and use a URI the server can reach. For example, `localhost`
+in the URI for `shop` refers to the server. If you use
+`uri="profile://shop.toml"`, the server reads `shop.toml` from its working
+directory.
+
+All sessions on the server share attached databases. Once you've attached
+`shop`, you can [run queries in the background](/docs/user-guide/server#run-a-query-in-the-background)
+and retrieve the results from another session.
+
+## Known issues/caveats with specific drivers
+
+- **SQLite (ADBC):** Omit the schema prefix (`shop.reviews`, not `shop.main.reviews`).
+- **SQLite (ODBC):** Include `BigInt=1` in the connection string for 64-bit integers.
+- **ClickHouse (ADBC `0.1.2`):** Omit `Date` and `DateTime64` columns ([`Date`](https://github.com/ClickHouse/adbc_clickhouse/issues/123), [`DateTime64`](https://github.com/ClickHouse/adbc_clickhouse/issues/115)).

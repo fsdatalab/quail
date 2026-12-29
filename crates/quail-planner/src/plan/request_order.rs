@@ -16,7 +16,9 @@ use crate::operators::effective_selectivity;
 use crate::plan::graph::hash_join_nodes;
 use crate::pricing::costs::{join_specs, prepare_filter_costs};
 use crate::pricing::plan_statistics::CorpusStats;
-use crate::pricing::search::{TableStep, default_order_rule, order_steps, search_joins};
+use crate::pricing::search::{
+    JoinSearchInputs, TableStep, default_order_rule, order_steps, search_joins,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TableSize {
@@ -129,16 +131,20 @@ pub fn request_order(
         }
     }
     let specs = join_specs(&found.joins, &context.pair_fractions, 0, context, 0)?;
+    let empty_resident = BTreeSet::new();
+    let empty_work = Work::default();
     let searched = search_joins(
         &specs,
-        &expected,
-        &summaries,
-        &BTreeSet::new(),
-        pre,
-        chunk,
+        &JoinSearchInputs {
+            expected: &expected,
+            lengths: &summaries,
+            resident: &empty_resident,
+            pre,
+            chunk,
+            base: &empty_work,
+            fixed_order: rule == "as_written",
+        },
         context,
-        &Work::default(),
-        rule == "as_written",
     )?;
     let join_sequence = match searched {
         Some(search) => search.seq,

@@ -15,7 +15,11 @@ from quail.baselines.request_scheduling import (
 )
 from quail.common.budgets import GRAPH_TOKEN_BUCKETS, kv_pool_cap_tokens
 from quail.specs.base import DeviceSpec, ModelSpec
-from quail.specs.files import resolve_model_path
+from quail.specs.files import (
+    resolve_model_path,
+    scope_cute_dsl_cache,
+    tokenizer_file_in,
+)
 
 GPU_MEMORY_UTILIZATION = 0.91
 MAX_MODEL_LEN = -1
@@ -84,7 +88,8 @@ class GigatokenVLLMTokenizer:
         truncation_side = kwargs.pop("truncation_side", "left")
         path = resolve_model_path(path_or_repo_id, kwargs.get("revision"),
                                   include_weights=False)
-        tokenizer = Tokenizer(path).as_hf()
+        tokenizer = Tokenizer(tokenizer_file_in(path)).as_hf()
+        tokenizer.name_or_path = path
         tokenizer.truncation_side = truncation_side
         vocab = tokenizer.get_vocab()
         tokenizer.max_token_id = max(vocab.values())
@@ -309,7 +314,7 @@ class VLLMEngine:
     kind = "vllm"
     label = "vLLM"
     reads_document_text = True
-    runtime_package = "vllm==0.29.0"
+    runtime_package = "vllm==0.36.0"
     scores_labels = True
     reads_logprobs = True
     roles = frozenset({"generative", "decision"})
@@ -320,7 +325,11 @@ class VLLMEngine:
         A spec with its own chunk cap (a mixture-of-experts model)
         batches at least that many tokens per step. A one-row-canvas
         diffusion model runs more sequences per step than vLLM's
-        default for its 256-row canvas. Utilization is 0.91 unless
+        default for its 256-row canvas. Gemma 4 on a B200 attends
+        through vLLM's Triton backend, because FlashInfer ships no
+        kernel for its heads there, and Gemma 4 keeps vLLM's default
+        tokenizer, because its processor cannot copy Gigatoken's.
+        Utilization is 0.91 unless
         the model spec sets a reserve. ``max_model_len`` is -1, so
         vLLM uses the model's context length when leftover KV holds
         it and otherwise the longest length that fits.
@@ -353,10 +362,14 @@ class VLLMEngine:
         kwargs.update(diffusion_kwargs(spec))
         if device is not None:
             kwargs["block_size"] = device.page_tokens
+            if spec.arch == "gemma4" and device.name == "b200":
+                kwargs["attention_config"] = {"backend": "TRITON_ATTN"}
         cap = kv_pool_cap_tokens()
         if cap:
             kwargs["num_gpu_blocks_override"] = cap // kwargs.get("block_size", 16)
         kwargs.update(text_only_kwargs(spec))
+        if spec.arch == "gemma4":
+            del kwargs["tokenizer_mode"]
         return kwargs
 
     def boot(self, spec, allowed_ids: list[int],
@@ -371,6 +384,8 @@ class VLLMEngine:
             resources: Owns the engine; closing it stops the engine.
         """
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+        if device is not None:
+            scope_cute_dsl_cache(device.name)
         if spec.role == "decision":
             from quail.baselines.vllm_decision import boot_decision
 

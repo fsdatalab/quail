@@ -14,6 +14,61 @@ from quail.common.expressions import CompileError
 INPUT_SEPARATOR = "@"
 
 
+@dataclass(frozen=True, kw_only=True)
+class ADBC:
+    """A database that ``Session.attach`` reads through an ADBC driver.
+
+    Args:
+        uri: The database address or a connection profile such as
+            ``profile://shop.toml``.
+        driver: The driver's name, or the path of its shared library.
+        db_kwargs: The driver's other options, such as ``username``.
+
+    Raises:
+        ValueError: Neither ``driver`` nor the scheme of ``uri`` names
+            a driver.
+    """
+
+    uri: str | None = field(default=None, repr=False)
+    driver: str | None = None
+    db_kwargs: dict[str, str] | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        if self.driver is None and ":" not in (self.uri or ""):
+            raise ValueError(
+                "ADBC takes a driver, or a uri whose scheme names one, such "
+                "as postgresql://localhost/shop")
+
+
+@dataclass(frozen=True)
+class ODBC:
+    """A database that ``Session.attach`` reads through an ODBC driver.
+
+    Args:
+        connection_string: The ODBC connection string, as
+            ``pyodbc.connect`` takes it.
+    """
+
+    connection_string: str = field(repr=False)
+
+
+def attach_statement(name: str, database: ADBC | ODBC) -> str:
+    """Return the ``ATTACH`` statement that attaches ``database`` as ``name``."""
+    def quoted(text: str, mark: str = "'") -> str:
+        return mark + text.replace(mark, mark * 2) + mark
+
+    if isinstance(database, ODBC):
+        uri, options = database.connection_string, {"type": "odbc"}
+    else:
+        uri, options = database.uri or "", dict(database.db_kwargs or {})
+        if database.driver is not None:
+            options["type"] = database.driver
+    listed = ", ".join(f"{quoted(option, chr(34))} {quoted(value)}"
+                       for option, value in options.items())
+    return (f"ATTACH {quoted(uri)} AS {quoted(name, chr(34))}"
+            + (f" ({listed})" if listed else ""))
+
+
 def table_name(provider: str) -> str:
     """Return the registered table a scanned provider reads."""
     return provider.split(INPUT_SEPARATOR, 1)[0]
@@ -147,7 +202,7 @@ class HuggingFaceProvider:
             self.dataset_name, self.config or None,
             revision=self.revision or None,
         )
-        split = builder.info.splits.get(self.split)
+        split = (builder.info.splits or {}).get(self.split)
         count = None if split is None else int(split.num_examples)
         num_bytes = None if split is None else int(split.num_bytes)
         return TableStatistics(count, num_bytes)

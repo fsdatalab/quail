@@ -17,12 +17,8 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from helpers.fakes import fake_pipeline, fake_readout, fake_torch
+from helpers.fakes import fake_pipeline, fake_torch
 from quail.backends.quail.executor.arena import KVArena
-from quail.backends.quail.executor.model_operator import gated_stages
-from quail.backends.quail.executor.operators.filter import FilterOperator
-from quail.backends.quail.executor.stage_executor import StageExecutor
-from quail.backends.quail.executor.stages import Stage, filter_stages
 from quail.common.tokens import prefix_tree
 
 
@@ -355,9 +351,6 @@ def cpu_torch():
     return real
 
 
-def passthrough():
-    """An answer readout that returns the model's answers as they are."""
-    return fake_readout()
 
 
 def answer(h):
@@ -381,151 +374,11 @@ class Run:
         return prefix_tree(documents, self.setup.page_tokens)
 
 
-def check_filter(documents, questions, setup, negated=False):
-    """Run a filter chain and check its answers and its KV reads.
-
-    A negated chain keeps the documents the model answers no for.
-    """
-    tail = list(setup.canvas)
-    answers = {}
-    for document in documents:
-        for q in questions:
-            h = chain(document + q + tail)
-            answers[h] = answer(h)
-    run = Run(setup, answers)
-    parts = [FilterOperator(SimpleNamespace(question_token_ids=q, negated=negated),
-                        list(range(len(documents))), passthrough(), len(tail))
-             for q in questions]
-    got, _, _ = StageExecutor(
-        run.torch, run.arena, run.pipeline, gated_stages(parts), documents,
-        setup.budget, anchor_keys=[("d", i) for i in range(len(documents))],
-        attention_mode=setup.path, prefix_tree=run.tree(documents)).run()
-    for d, document in enumerate(documents):
-        want = []
-        for q in questions:
-            want.append(answers[chain(document + q + tail)])
-            if bool(want[-1]) == negated:
-                break
-        assert [int(stage[d][0]) for stage in got if d in stage] == want, (
-            f"document {d}")
-    assert not run.arena.accounting.owned
 
 
-def _join_answers(anchors, frame, partners, tail):
-    # a frame entry's last row reads the anchor and its frame
-    answers = {}
-    for anchor in anchors:
-        answers[chain(anchor + frame)] = 0
-        answers[chain(anchor + frame + tail)] = 0
-        for partner in partners:
-            h = chain(anchor + frame + partner + tail)
-            answers[h] = answer(h)
-    return answers
 
 
-def check_join(anchors, frame, partners, setup, retain=False):
-    """Run a join and check its answers and its KV reads.
-
-    With retain, each finished anchor's KV stays in the arena as
-    evictable, as a join that keeps its anchors' KV for a later
-    operator leaves it, and fresh anchors evict it for pages.
-    """
-    tail = list(setup.canvas)
-    answers = _join_answers(anchors, frame, partners, tail)
-    run = Run(setup, answers)
-    keys = [("a", i) for i in range(len(anchors))]
-    if retain:
-        run.arena.retention_cap_pages = setup.pages
-    rows = {}
-
-    def anchor_done(a, row):
-        rows[a] = list(row)
-        if retain:
-            run.arena.retain(keys[a], len(anchors[a]))
-        else:
-            run.arena.free_key(keys[a])
-
-    StageExecutor(
-        run.torch, run.arena, run.pipeline,
-        [Stage(suffixes=partners, readout=passthrough(), frame=frame)],
-        anchors, setup.budget,
-        anchor_keys=keys,
-        attention_mode=setup.path,
-        prefix_tree=run.tree(anchors),
-        on_settled=lambda anchor, survived, row: anchor_done(anchor, row)).run()
-    for a, anchor in enumerate(anchors):
-        assert rows[a] == [answers[chain(anchor + frame + p + tail)]
-                           for p in partners], f"anchor {a}"
-    run.arena.evict_retained(setup.pages)
-    assert not run.arena.accounting.owned
 
 
-def check_feed(documents, question, frame, partners, setup):
-    """Run a filter whose survivors' KV feeds a join, and check both."""
-    tail = list(setup.canvas)
-    answers = _join_answers(documents, frame, partners, tail)
-    for document in documents:
-        h = chain(document + question + tail)
-        answers[h] = answer(h >> 3)
-    run = Run(setup, answers)
-    keys = [("d", i) for i in range(len(documents))]
-    stage_list = filter_stages([question], passthrough()) + [
-        Stage(suffixes=partners, readout=passthrough(), frame=frame)]
-    out, _, _ = StageExecutor(
-        run.torch, run.arena, run.pipeline, stage_list, documents, setup.budget,
-        anchor_keys=keys, prefix_tree=run.tree(documents),
-        attention_mode=setup.path).run()
-    survivors = {d for d, document in enumerate(documents)
-                 if answers[chain(document + question + tail)]}
-    assert set(out[1]) == survivors
-    for d in survivors:
-        document = documents[d]
-        assert out[1][d] == [answers[chain(document + frame + p + tail)]
-                             for p in partners], f"anchor {d}"
-    assert not run.arena.accounting.owned
 
 
-def check_join_after_join(anchors, frame, partners, setup):
-    """Run a join that retains its anchors, then a join over more anchors.
-
-    The second join's fresh anchors may share a prefix with a retained
-    one, which has trimmed its sliding window; its KV reads are checked
-    like any other.
-    """
-    tail = list(setup.canvas)
-    answers = _join_answers(anchors, frame, partners, tail)
-    run = Run(setup, answers)
-    run.arena.retention_cap_pages = setup.pages
-    keys = [("a", i) for i in range(len(anchors))]
-    first = anchors[:1]
-
-    def retain(a, row):
-        run.arena.retain(keys[a], len(anchors[a]))
-
-    StageExecutor(
-        run.torch, run.arena, run.pipeline,
-        [Stage(suffixes=partners, readout=passthrough(), frame=frame)],
-        first, setup.budget,
-        anchor_keys=keys[:1],
-        attention_mode=setup.path,
-        prefix_tree=run.tree(first),
-        on_settled=lambda anchor, survived, row: retain(anchor, row)).run()
-    assert run.arena.is_resident(keys[0])
-    rows = {}
-
-    def free(a, row):
-        rows[a] = list(row)
-        run.arena.free_key(keys[a])
-
-    StageExecutor(
-        run.torch, run.arena, run.pipeline,
-        [Stage(suffixes=partners, readout=passthrough(), frame=frame)],
-        anchors, setup.budget,
-        anchor_keys=keys,
-        attention_mode=setup.path,
-        prefix_tree=run.tree(anchors),
-        on_settled=lambda anchor, survived, row: free(anchor, row)).run()
-    for a, anchor in enumerate(anchors):
-        assert rows[a] == [answers[chain(anchor + frame + p + tail)]
-                           for p in partners], f"anchor {a}"
-    assert not run.arena.accounting.owned

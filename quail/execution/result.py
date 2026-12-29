@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
-import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 
 import pyarrow as pa
 from pyarrow import acero
@@ -256,50 +255,6 @@ def build_result_declaration(
     return declaration, schema
 
 
-def bounded_reader(source: pa.RecordBatchReader, limit: int | None = None,
-                   batch_rows: int = DEFAULT_BATCH_ROWS, *,
-                   schema: pa.Schema | None = None,
-                   project: Callable | None = None) -> pa.RecordBatchReader:
-    """Return a reader of at most limit rows that owns the source reader.
-
-    The source is read only while rows are still wanted, so a limit
-    never reads a batch past itself, and it is closed when the
-    returned reader is closed, exhausted, or dropped unread.
-
-    Args:
-        source: The reader of the rows.
-        limit: Maximum rows to return, or every row when None.
-        batch_rows: Maximum rows in each returned batch.
-        schema: The returned batches' schema, when project changes it.
-        project: A function from a source batch to a returned batch.
-    """
-    if batch_rows <= 0:
-        raise ValueError("batch_rows must be positive")
-    if limit is not None and limit < 0:
-        raise ValueError("limit must be nonnegative")
-
-    def batches():
-        remaining = limit
-        try:
-            while remaining is None or remaining > 0:
-                batch = next(source, None)
-                if batch is None:
-                    return
-                if remaining is not None:
-                    batch = batch[:remaining]
-                    remaining -= len(batch)
-                for offset in range(0, len(batch), batch_rows):
-                    part = batch.slice(offset, batch_rows)
-                    yield part if project is None else project(part)
-        finally:
-            close()
-
-    iterator = batches()
-    close = weakref.finalize(iterator, source.close)
-    return pa.RecordBatchReader.from_stream(pa.RecordBatchReader.from_batches(
-        source.schema if schema is None else schema, iterator))
-
-
 def iter_rows(table: pa.Table):
     """Yield the rows of a table as tuples, by column position."""
     if table.num_columns == 0:
@@ -392,19 +347,20 @@ class QueryResult:
 
     def explain(self, *, verbose: bool = False) -> str:
         """Return the executed operator tree with measured rows and time."""
-        from quail.explain import physical_tree
+        from quail.explain import physical_tree, plan_sections
 
         if self.plan is None:
             if self.region_results:
-                return "\n\n".join(
-                    f"model region {key + 1}:\n{region.explain(verbose=verbose)}"
+                return plan_sections(
+                    (f"model_region_{key + 1}", region.explain(verbose=verbose))
                     for key, region in sorted(self.region_results.items()))
             return "no physical plan was executed"
         tree = physical_tree(self.plan, verbose=verbose,
                              node_metrics=self.node_metrics, report=self.report)
         if self.datafusion_plan is None:
             return tree
-        return f"DataFusion:\n{self.datafusion_plan}\n\nmodel region:\n{tree}"
+        return plan_sections([("physical_plan", self.datafusion_plan),
+                              ("model_region_1", tree)])
 
     def observer(self, observer) -> dict:
         """Return the report one execution observer attached.

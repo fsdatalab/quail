@@ -8,12 +8,12 @@ repository = "https://github.com/fsdatalab/quail"
 
 [dependencies]
 async-trait = "0.1"
-datafusion = { version = "55.2.0", default-features = false, features = ["sql", "nested_expressions", "string_expressions", "unicode_expressions", "math_expressions", "regex_expressions", "parquet"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions", "string_expressions", "unicode_expressions", "math_expressions", "regex_expressions", "parquet"] }
 base64 = "0.23"
 # a region's expressions cross to the executor as datafusion-proto bytes
-datafusion-proto = { version = "55.2.0", default-features = false }
+datafusion-proto = { version = "56.0.0", default-features = false }
 # json_get, json_get_str, ->, ->> and the other JSON functions
-datafusion-functions-json = "0.55.6"
+datafusion-functions-json = "0.56.0"
 futures = "0.3"
 # the text a PDF stores, for AI.PARSE_DOCUMENT
 pdf-extract = "0.12.1"
@@ -27,7 +27,7 @@ png = "0.18"
 rayon = "1.12"
 quail-planner.workspace = true
 serde_json = { version = "1", features = ["float_roundtrip"] }
-sqlparser = { version = "0.62.0", features = ["visitor"] }
+sqlparser = { version = "0.63.0", features = ["visitor"] }
 
 [dev-dependencies]
 quail-dylib = { path = "../quail-dylib" }

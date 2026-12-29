@@ -317,16 +317,20 @@ def verdict_columns(pipeline, rows: Rows, alias: str, context) -> pa.Table | Non
         if _document_alias(node) != alias:
             return None
         (port,) = node.inputs
-        if _reads_outside(node, rows, alias, context) and not any(
-                getattr(earlier, "disjunction", None) == node.disjunction
-                for earlier in pipeline[:position] if node.disjunction is not None):
+        disjunction = getattr(node, "disjunction", None)
+        if _reads_outside(node, rows, alias, context) and (
+                disjunction is None or not any(
+                    getattr(earlier, "disjunction", None) == disjunction
+                    for earlier in pipeline[:position])):
             verdict = preconditioned(node, {port.name: rows}, context,
                                      runtime_answers=True)
             found = found.append_column(f"{position}:asked", verdict.asked)
             found = found.append_column(f"{position}:kept", verdict.kept())
             continue
-        conditions = [condition for condition in (node.precondition, getattr(
-            node, "alternative", None)) if condition is not None]
+        conditions = [condition for condition in (
+            getattr(node, "precondition", None),
+            getattr(node, "alternative", None),
+        ) if condition is not None]
         read = _read(node, rows, alias, context, conditions, missing=True)
         for name in read.column_names:
             found = found.append_column(f"{position}:{name}", read.column(name))

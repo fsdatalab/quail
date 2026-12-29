@@ -69,7 +69,11 @@ root = Path(artifacts.FLASHINFER_CUBIN_DIR)
 headers = artifacts.get_available_header_files(artifacts.safe_urljoin(base, bmm))
 cubins = [
     c for c in artifacts.get_available_cubin_files(artifacts.safe_urljoin(base, bmm))
-    if "E4m3E4m3" in c and "sm100" in c and "E2m1" not in c and "Mx" not in c
+    if "sm100" in c and "Mx" not in c and (
+        ("E4m3E4m3" in c and "E2m1" not in c)
+        or ("E2m1E2m1" in c and "_Bb16_" in c and "_bFp32M_" in c
+            and ("_swiGlu_" in c or "Bmm_Bf16_" in c))
+    )
 ]
 names = [bmm + "checksums.txt", *(bmm + f for f in headers), *(bmm + f for f in cubins)]
 def fetch(name):
@@ -81,7 +85,7 @@ def fetch(name):
 with ThreadPoolExecutor(32) as pool:
     ok = list(pool.map(fetch, names))
 assert all(ok), f"failed {ok.count(False)} of {len(ok)} cubin downloads"
-print(f"baked {len(ok)} FlashInfer SM100 FP8 MoE artifacts into {root}")
+print(f"baked {len(ok)} FlashInfer SM100 FP8 and NVFP4 MoE artifacts into {root}")
 """
 
 

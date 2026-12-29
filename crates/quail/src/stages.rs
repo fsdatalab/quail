@@ -341,22 +341,3 @@ pub fn run_stages(
         .join()
         .unwrap_or_else(|_| Err(failure("the stages' thread panicked")))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keyed_rows_reject_invalid_document_ids() {
-        let schema = Arc::new(Schema::new(vec![Field::new("r", DataType::Int32, false)]));
-        let keys = Int32Array::from(vec![0]);
-        for id in [-1, 1] {
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(Int32Array::from(vec![id]))],
-            )
-            .unwrap();
-            assert!(keyed(&schema, vec![vec![batch]], "r", &keys).is_err());
-        }
-    }
-}

@@ -48,7 +48,7 @@ def run_query():
     reviews = load_reviews()
     config = quail.EngineConfig(
         gpus=1,
-        model="qwen3-4b-fp8",
+        model="qwen3.8-27b-fp8",
         backend="quail",
         device="h100-sxm",
     )

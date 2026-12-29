@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 
 import _quail_native
 
@@ -11,7 +12,13 @@ from quail.api.config import EngineConfig, resolve_model
 from quail.api.context import as_provider, register_provider
 from quail.api.query import QueryLike
 from quail.builtins import built_in_registry
-from quail.catalog import ArrowDatasetProvider, Catalog
+from quail.catalog import (
+    ADBC,
+    ODBC,
+    ArrowDatasetProvider,
+    Catalog,
+    attach_statement,
+)
 from quail.common.expressions import CompileError
 from quail.common.tokens import Tokenizer
 from quail.extensions import ExtensionRegistry
@@ -24,7 +31,8 @@ class Session:
 
     Without ``endpoint`` every query runs in this process. With one,
     such as ``grpc://127.0.0.1:8642``, ``register`` uploads each table
-    to the server over Arrow Flight, ``sql`` returns a query that
+    to the server over Arrow Flight, ``attach`` has the server open the
+    database, ``sql`` returns a query that
     ``submit()`` sends there, and ``get_run`` reattaches to a submitted
     query by id. The query API is the same either way.
     """
@@ -37,6 +45,13 @@ class Session:
         model = resolve_model(config.model, self.registry.models)
         if isinstance(model, Refusal):
             raise RefusalError(model)
+        if config.decider_attention is not None:
+            if not model.is_decider:
+                raise ValueError("decider_attention requires a Decider model")
+            if config.decider_attention not in ("native", "two_block"):
+                raise ValueError(
+                    "decider_attention must be native or two_block")
+            model = replace(model, decider_attention=config.decider_attention)
         self.config = config
         self.model = model
         self.device = self.registry.device(config.device)
@@ -79,13 +94,15 @@ class Session:
         return None if self._remote is None else self._remote.client.endpoint
 
     def close(self):
-        """Wait for background tokenization and remove temporary token files.
+        """Release the local tables and their database connections.
 
-        Closing a remote session closes its connection only; the
-        server keeps its tables and every submitted query.
+        Closing a remote session drops the tables it registered. The
+        server keeps the attached databases and every submitted query,
+        and a submitted query still reads the session's tables.
         """
         if self._remote is not None:
             self._remote.close()
+        self.datafusion = None
 
     def __enter__(self):
         return self
@@ -107,8 +124,12 @@ class Session:
                 is not a ``TableProvider``; Quail numbers the rows
                 without one.
 
-        A remote session uploads the table's rows to the server.
+        A remote session uploads the table's rows to the server, where
+        only the session's queries read them.
         """
+        if isinstance(table, ADBC | ODBC):
+            raise TypeError(
+                "register takes a table; attach a database with Session.attach")
         if hasattr(table, "__datafusion_table_provider__"):
             if self._remote is None:
                 self.datafusion.register_foreign(name, table)
@@ -126,6 +147,23 @@ class Session:
         except Exception:
             del self.catalog.providers[name]
             raise
+
+    def attach(self, name: str, database: ADBC | ODBC) -> None:
+        """Attach a database, whose tables SQL then names under ``name``.
+
+        Use ``shop.reviews`` for the default schema or ``shop.sales.reviews``
+        for the ``sales`` schema. Quail opens each table when a query names
+        it. In a remote session the server opens the database, with the
+        server's drivers, files, and network.
+
+        Args:
+            name: The database's name in SQL.
+            database: A ``quail.ADBC`` or ``quail.ODBC``.
+        """
+        try:
+            self.sql(attach_statement(name, database)).collect()
+        except CompileError as error:
+            raise RuntimeError(str(error)) from None
 
     def register_parquet(self, name: str, path: str, id_col: str = "") -> None:
         """Register the Parquet file or folder at ``path``.
@@ -163,14 +201,15 @@ class Session:
 
     def sql(self, text: str, order: str | None = None,
             dialect: SQLDialect | str = SQLDialect.SNOWFLAKE) -> QueryLike:
-        """Compile SQL locally or prepare it for remote submission.
+        """Compile SQL locally or prepare it for remote execution.
 
         Returns:
             A ``Query`` that this process plans and runs, or a
-            ``RemoteQuery`` the server compiles when the session has an
-            endpoint.
+            ``RemoteQuery`` the server plans when ``schema``,
+            ``collect()``, ``explain()``, or ``submit()`` runs.
 
         Raises:
+            CompileError: The SQL does not plan locally.
             ValueError: ``order`` is given on a remote session; the
                 server chooses each query's order.
         """

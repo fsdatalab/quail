@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, Int64Array, LargeListArray, RecordBatch, StringArray};
@@ -12,7 +11,6 @@ pub const COUNT_COLUMN: &str = "__quail_token_count";
 pub const OFFSET_COLUMN: &str = "__quail_token_offsets";
 
 fn store_schema(with_offsets: bool) -> SchemaRef {
-    let metadata = HashMap::from([("quail.kind".to_string(), "token_store".to_string())]);
     let mut fields = vec![
         Field::new(
             TOKEN_COLUMN,
@@ -30,7 +28,10 @@ fn store_schema(with_offsets: bool) -> SchemaRef {
             true,
         ));
     }
-    Arc::new(Schema::new(fields).with_metadata(metadata))
+    Arc::new(Schema::new_with_metadata(
+        fields,
+        [("quail.kind", "token_store")],
+    ))
 }
 
 pub struct TokenStoreWriter {

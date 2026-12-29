@@ -14,9 +14,8 @@ import numpy as np
 import pyarrow as pa
 import torch
 from helpers.conditions import condition as sql_condition
-from helpers.fakes import cpu_staging, fake_pipeline
+from helpers.fakes import cpu_staging, fake_pipeline, named
 from helpers.kv_checker import HashModel, Setup, chain, cpu_torch, make_arena
-from test_kv_reads import named
 
 from quail.backends.quail.executor.admission import pages_for
 from quail.backends.quail.executor.answer_admission import (
@@ -272,7 +271,6 @@ def check_conditions_gate_all_branches_and_limits_wait_for_every_answer(
     def settled(anchor, survived, row):
         if anchor < len(documents) and survived:
             survivors.append(anchor)
-        arena.free_key(keys[anchor])
 
     stats = {}
     StageExecutor(torch_, arena, pipeline, stages, prefixes, setup.budget,
@@ -932,9 +930,13 @@ def test_a_replay_that_cannot_reserve_lets_resident_replays_go_on():
     executor = SimpleNamespace(
         decoder=decoder, arena=arena, keys=[("m", 0), ("m", 1)],
         prefix_lengths=[4, 4], capacity_extra=2, _extends=False,
-        recomputing={0: 0, 1: 0})
+        recomputing={0: 0, 1: 0}, writers={})
     replays = StageExecutor._replays.__get__(executor)
-    for a, _, end in replays(3)[0]:
-        executor.recomputing[a] = end
-    decoder.copy_pending[:] = False
-    assert replays(3)[0] == [(1, 3, 6)]
+    try:
+        for a, _, end in replays(3)[0]:
+            executor.recomputing[a] = end
+        decoder.copy_pending[:] = False
+        assert replays(3)[0] == [(1, 3, 6)]
+    finally:
+        for handle in executor.writers.values():
+            arena.release(handle)

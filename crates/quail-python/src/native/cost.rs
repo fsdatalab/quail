@@ -164,17 +164,17 @@ impl CostModel {
         set_size: usize,
         header: i64,
     ) -> PyResult<Vec<usize>> {
-        packing::choose_pass_groups(
-            &question_tokens,
-            &rows,
+        packing::choose_pass_groups(&packing::PassGroupInputs {
+            question_tokens: &question_tokens,
+            rows: &rows,
             state_tokens,
             longest_state,
-            self.model(model)?,
-            self.device(device)?,
+            model: self.model(model)?,
+            device: self.device(device)?,
             chunk_tokens,
             set_size,
             header,
-        )
+        })
         .map_err(PyValueError::new_err)
     }
 
@@ -269,10 +269,12 @@ impl CostModel {
             &lengths,
             &shared,
             &inputs,
-            chunk,
-            self.model(model)?,
-            self.device(device)?,
-            gpus,
+            &extract::ExtractBudget {
+                chunk,
+                model: self.model(model)?,
+                device: self.device(device)?,
+                gpus,
+            },
         )
         .map_err(PyValueError::new_err)?;
         Ok((

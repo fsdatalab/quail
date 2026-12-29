@@ -108,10 +108,16 @@ const guides: Guide[] = [
     description: 'Run your first query.',
   },
   {
+    title: 'Models and GPUs',
+    href: '/docs/user-guide/models',
+    icon: Cpu,
+    description: 'Choose a model and configure your GPUs.',
+  },
+  {
     title: 'Running queries',
     href: '/docs/user-guide/sessions',
     icon: Terminal,
-    description: 'Choose a model, register tables, and run SQL.',
+    description: 'Register tables and run SQL in a session.',
   },
   {
     title: 'SQL reference',
@@ -124,12 +130,6 @@ const guides: Guide[] = [
     href: '/docs/user-guide/multimodal-data',
     icon: Images,
     description: 'Query images and PDFs.',
-  },
-  {
-    title: 'Models and GPUs',
-    href: '/docs/user-guide/models',
-    icon: Cpu,
-    description: 'Supported models and GPUs, and Modal.',
   },
   {
     title: 'Quail Server',

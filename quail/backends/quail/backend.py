@@ -21,7 +21,7 @@ class QuailBackend:
 
     name = "quail"
     engine_name = "quail"
-    runtime_package = "vllm==0.29.0"
+    runtime_package = "vllm==0.36.0"
     reads_document_text = False
     locates_answers_in_text = True
 
@@ -57,10 +57,9 @@ class QuailBackend:
     def start(self, context: GpuContext) -> QuailModelExecution:
         return QuailModelExecution(context)
 
-    def workers(self, config):
+    def workers(self, model, device, gpus: int):
         """Return the GPUs' workers for a session's configuration."""
-        return quail_workers(config.model, config.device, config.backend,
-                             config.gpus)
+        return quail_workers(model, device, self.name, gpus)
 
     def report_region(self, plan, ran: list, boots: list, seconds: float,
                       device) -> dict:

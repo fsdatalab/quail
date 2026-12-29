@@ -24,26 +24,33 @@ query = session.sql("""
 
 ## Preview the plan
 
-`query.explain()` returns the estimated plan without running the model:
+You can inspect the column names and types with `query.schema` and get
+the estimated plan with `query.explain()`. Neither operation runs the model.
 
 ```python
 print(query.explain())
 ```
 
-```text title="Output"
+```text title="Output (excerpt)"
+logical_plan:
+ModelRegion: calls=[ai_filter], tables=[reviews]
+
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_filter], tables=[reviews]
+
+model_region_1:
 logical:
   Projection: r.id
     AiNode: __quail_answer_1 = ai_filter(prompt(Utf8("Is the following review positive? {0}"), r.body)), inline_predicate: __quail_answer_1, returns: []
       SubqueryAlias: r
         TableScan: reviews projection=[id, body]
 
-physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
-  architecture=qwen3 (36 layers), weights=fp8
-  kernels: linear layers: fp8 GEMM (DeepGEMM)
+physical: backend=quail, model=qwen3.8-27b-fp8, gpus=1
+  …
 
                                                                   est. rows   est. pass   est. time
-  AiFilter: r                                                           0.4                 1.09 ms
+  AiFilter: r                                                           0.4                 7.41 ms
     KV: not stored
     predicate 1  PROMPT('DOCUMENT:\n{0}\n\nIs the following …')           2        20%*
     Scan reviews as r                                                     2
@@ -52,6 +59,11 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   est. time is each node's work alone; node times do not add up to the plan estimate
   because chunk packing shares forward passes across nodes
 ```
+
+`logical_plan` and `physical_plan` are DataFusion's plans of the whole
+query, as DataFusion's `EXPLAIN` prints them. Each `ModelRegionExec` line is
+one model region: a group of AI calls that run together on the GPU.
+`model_region_1` is the plan of the first model region, in two parts.
 
 The logical plan describes the SQL operations. Read the logical plan from
 the bottom upward:
@@ -71,6 +83,20 @@ The physical plan describes the GPU work. The estimated columns mean:
 The `*` marks the default pass estimate of 20%. The estimate does not
 include model startup or DataFusion work.
 
+SQL `EXPLAIN` returns the same plans as a table, one row for each plan:
+
+```python
+plans = session.sql("EXPLAIN " + query.text, dialect="bq").collect()
+print(plans.column("plan_type").to_pylist())
+```
+
+```text title="Output"
+['logical_plan', 'physical_plan', 'model_region_1']
+```
+
+Neither call starts the model. Both read the input rows of each model
+region to count tokens.
+
 ## Run the query
 
 `query.run()` runs the query and returns a `QueryResult`. The result keeps
@@ -82,7 +108,7 @@ print(result.collect().to_pydict())
 ```
 
 ```text title="Output"
-{'r.id': ['r1', 'r2']}
+{'r.id': ['r1']}
 ```
 
 `result.collect()` returns a PyArrow table without running the model again.
@@ -104,7 +130,7 @@ with result.execute_stream(batch_rows=1024) as reader:
 ```
 
 ```text title="Output"
-{'r.id': ['r1', 'r2']}
+{'r.id': ['r1']}
 ```
 
 `execute_stream()` returns rows while the model runs. A query with an AI
@@ -133,11 +159,11 @@ print(result.explain())
 ```
 
 ```text title="Output"
-                    est. rows   rows   est. pass   pass      time   fresh tokens
-AiFilter: r                0.4      2                      11.3 ms            100
+                                        est. rows   rows   est. pass   pass      time   fresh tokens
+AiFilter: r                                   0.4      1                       116 ms            104
   KV: not stored
-  predicate 1                2      2        20%*   100%
-  Scan: r                    2      2                      1.21 ms
+  predicate 1                                   2      2        20%*    50%
+  Scan: r                                       2      2                      3.78 ms
     tokens=10, mean_document_tokens=5
 * no selectivity was given; the planner assumes 20%
 ```
@@ -151,13 +177,19 @@ The measured columns mean:
 | `time` | Time spent in one operation. |
 | `fresh tokens` | Token positions computed by the model instead of read from KV. KV is the cached attention state. |
 
-Compare `rows` and `pass` with their estimates before you compare times.
-More passing rows give later operations more work. `result.report` holds
-the totals for the same run. [Metrics](/docs/user-guide/metrics) explains
-each total and the GPU cost.
+The planner used its default pass rate of 20%. Qwen3.8 kept one of the
+two reviews (50%). When more rows pass a filter, later operations have
+more work to do.
 
-Use `query.explain(verbose=True)` when you need operator IDs, node
-connections, or KV settings.
+`result.report` holds the totals for the same run.
+[Metrics](/docs/user-guide/metrics) explains each total and the GPU cost.
+
+`query.explain(analyze=True)` runs the query and returns the rows of SQL
+`EXPLAIN ANALYZE`: DataFusion's plan with each operator's metrics, then
+each model region's measured plan.
+
+Use `query.explain(verbose=True)` or `EXPLAIN VERBOSE` when you need each
+optimizer pass, operator IDs, node connections, or KV settings.
 
 ## Handle a refusal
 

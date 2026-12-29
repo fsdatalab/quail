@@ -5,112 +5,67 @@
 <h1 align="center">Quail</h1>
 
 <p align="center">
-  <b>A fast engine for AI functions in SQL</b><br>
-  from the <a href="https://fsdatalab.github.io/">Full Stack Data Lab</a> at CMU
-</p>
-
-<p align="center">
   <a href="https://pypi.org/project/quail-engine/"><img src="https://img.shields.io/pypi/v/quail-engine" alt="PyPI"></a>
   <a href="https://crates.io/crates/quail-engine"><img src="https://img.shields.io/crates/v/quail-engine" alt="crates.io"></a>
   <a href="https://fsdatalab.github.io/quail/docs"><img src="https://img.shields.io/badge/docs-fsdatalab.github.io%2Fquail-blue" alt="Docs"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
 
-Quail runs SQL with AI functions. An AI function, such as
-`AI.IF`, sends a row's text to a model and returns the model's answer.
-Quail is an [Apache DataFusion](https://datafusion.apache.org) extension:
-we use DataFusion to parse, plan, and run the rest of the SQL.
+Quail is a high-performance inference engine for AI functions in SQL.
+It provides Python and Rust APIs and supports a range of AI functions
+for filtering, joining, classifying, and extracting information from text.
+You can use AI functions on any text column, from customer reviews to
+entire documents and agent traces.
 
-[Documentation](https://fsdatalab.github.io/quail/docs) |
-[Quickstart](https://fsdatalab.github.io/quail/docs/user-guide/quickstart) |
-[QUAIL-B](https://github.com/fsdatalab/quail-bench) |
-[When to use Quail](https://fsdatalab.github.io/quail/docs/when-to-use)
+## Example Query with AI functions in SQL
 
-## Install
+What do coding agents edit first after a test fails? The following query
+counts traces by the type of file the agent edits next.
 
-Quail needs Python 3.12 and a
-[supported CUDA GPU](https://fsdatalab.github.io/quail/docs/user-guide/models).
+```sql
+SELECT AI.CLASSIFY(
+           PROMPT('After the first test failure, what did the agent edit next? {0}', trace),
+           ['implementation', 'tests', 'other files', 'no further edits']
+       ) AS next_edit,
+       COUNT(*) AS num_traces
+FROM traces
+WHERE AI.IF(PROMPT('Did any tests fail? {0}', trace))
+GROUP BY next_edit
+ORDER BY num_traces DESC;
+```
 
-```bash
+Quail can evaluate `AI.IF` first, skip classification for traces without
+test failures, and reuse the KV cache for the remaining traces.
+
+## Getting started
+
+Install Quail with [uv](https://docs.astral.sh/uv/).
+
+```sh
 uv pip install quail-engine
 ```
 
-The package is `quail-engine`, and you import it as `quail`.
-[Install from source](https://fsdatalab.github.io/quail/docs/contributing)
-to run the code on `main`, which can be ahead of the last release.
+## Documentation
 
-## Example
+- [Start here](https://fsdatalab.github.io/quail/docs/user-guide/quickstart) to run your first query in Python or Rust.
+- [Building and contributing](https://fsdatalab.github.io/quail/docs/contributing)
 
-The query below keeps the reviews that discuss the ending, and labels
-each one as praise or a complaint. It runs Qwen3 4B on one H100:
+### How it works
 
-```python
-import pyarrow as pa
-import quail
+Quail builds on [Apache DataFusion](https://datafusion.apache.org/) and
+[jointly optimizes query execution and model inference](https://fsdatalab.github.io/quail/docs/contributing/query-planning).
+It is designed to minimize [KV cache regret](https://fsdatalab.github.io/blog/introducing-quail/),
+maximize model FLOP/s utilization (MFU), and reduce host overhead.
+To this end, Quail implements custom KV cache management, scheduling
+and batching algorithms, and specialized GPU kernels for
+[shared-prefix attention](https://fsdatalab.github.io/blog/ai-map/).
 
-reviews = pa.table({
-    "id": ["r1", "r2", "r3"],
-    "body": [
-        "The ending was perfect and the cast was great.",
-        "Too long, and the ending made no sense.",
-        "Great music, but I want my money back.",
-    ],
-})
-config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
-with quail.Session(config=config) as session:
-    session.register("reviews", quail.DocumentProvider.from_table(reviews, id_col="id"))
-    result = session.sql("""
-        SELECT r.id, AI.CLASSIFY(r.body, ['praise', 'complaint']) AS kind
-        FROM reviews r
-        WHERE AI.IF(PROMPT('Does the review discuss the ending? {0}', r.body))
-    """).collect()
-    print(result)
-```
+Quail also draws on techniques from adaptive query processing to learn
+efficient inference strategies during query execution. Examples include
+[adaptive draft lengths for speculative decoding](https://fsdatalab.github.io/blog/ai-extract/)
+and [adaptive KV memory allocation](https://fsdatalab.github.io/blog/ai-map/).
 
-`AI.IF` keeps a review when the model answers yes, and `AI.CLASSIFY`
-returns one of the two labels. Quail reads each review once for both
-functions, and classifies only the reviews that `AI.IF` keeps.
+---
 
-## AI functions
-
-| Function | Returns |
-| --- | --- |
-| `AI.IF` | `TRUE` when the model answers yes; use it in a filter or a join |
-| `AI.SCORE` | A number from 0 to 1; a higher number is a stronger yes |
-| `AI.CLASSIFY` | The one label the model chooses from your list |
-| `AI.EXTRACT` | Each question's answer, as text copied from the document |
-| `AI.EXTRACT_SPAN` | The position of each `AI.EXTRACT` answer in the document |
-| `AI.MAP` | Open-ended text: the model's answer to your instruction, up to a token limit |
-| `AI.SAE_FEATURES` | The model's strongest internal features for the prompt |
-
-The [SQL reference](https://fsdatalab.github.io/quail/docs/user-guide/sql)
-describes each function. The model decides which functions you can use;
-[Supported models and GPUs](https://fsdatalab.github.io/quail/docs/user-guide/models)
-lists the models and the GPU each one needs. They include Qwen3, Qwen3.5
-(4B, 9B, and 27B), Qwen3.6, Qwen3.8, and LFM2, and Base Labs' decision
-models mammoth-1 and elephant-1. mammoth-1 and elephant-1 are fine-tunes
-of Qwen3.5 27B and 9B, and run `AI.IF` filters, `AI.SCORE`, and
-`AI.CLASSIFY` on H100 and B200.
-
-## Quail Server
-
-[Quail Server](https://fsdatalab.github.io/quail/docs/user-guide/server)
-runs your queries on a remote GPU. Start `quail-server` on the GPU
-machine, and pass its address as `endpoint` when you create the session.
-The server keeps a submitted query running after the client disconnects.
-
-## Rust
-
-A Rust program adds the `quail-engine` crate and calls `quail::Session`.
-A program with its own DataFusion session adds Quail's AI functions to
-the session.
-[Use Quail from Rust](https://fsdatalab.github.io/quail/docs/contributing#use-quail-from-rust)
-shows both.
-
-## Contributing
-
-[Report a bug](https://github.com/fsdatalab/quail/issues) on GitHub.
-Follow the
-[developer guide](https://fsdatalab.github.io/quail/docs/contributing)
-to contribute to Quail; the guide says how to build from source and
-which checks to run.
+Quail is a project of the [Full Stack Data Lab](https://fsdatalab.github.io/)
+at Carnegie Mellon University and is available under the [MIT license](LICENSE).

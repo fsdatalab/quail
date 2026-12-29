@@ -77,17 +77,27 @@ pub fn set_score_parts(
     crate::prompts::lowering::set_question_parts(&lowered, &model.prompt_layout, context.tokenizer)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub struct ScoreSizing {
+    pub expected_rows: f64,
+    pub mean_tokens: Option<f64>,
+    pub pair_fraction: f64,
+    pub prefix_groups: Option<f64>,
+}
+
 pub fn score_spec(
     prompt: &Prompt,
     name: &str,
-    expected_rows: f64,
-    mean_tokens: Option<f64>,
+    sizing: &ScoreSizing,
     context: &PlanningContext,
     chunk: i64,
-    pair_fraction: f64,
-    prefix_groups: Option<f64>,
 ) -> Result<(ScoreSpec, Work), CompileError> {
+    let ScoreSizing {
+        expected_rows,
+        mean_tokens,
+        pair_fraction,
+        prefix_groups,
+    } = *sizing;
     let (parts, cost) = score_statistics(prompt, context, chunk, mean_tokens)?;
     let (work, seconds) = cost.estimate(expected_rows, prefix_groups);
     let (state_tail_tokens, question_header_token_ids) = set_score_parts(prompt, context)?;

@@ -130,10 +130,6 @@ def run_filter(torch, arena, pipeline, answers, documents, questions, budget,
     arena.retention_cap_pages = max(
         0, arena.num_pages - arena.pages_needed(2 * budget))
 
-    def on_settled(document, survived, row):
-        if arena.is_resident(document):
-            arena.free_key(document)
-
     def on_chunk(transitions):
         finished = [(document, stage, passed)
                     for document, stage, passed in transitions
@@ -143,7 +139,7 @@ def run_filter(torch, arena, pipeline, answers, documents, questions, budget,
 
     stage_answers, _, _ = StageExecutor(
         torch, arena, pipeline, stages, documents, budget,
-        anchor_keys=list(range(len(documents))), on_settled=on_settled,
+        anchor_keys=list(range(len(documents))), retains_kv=True,
         attention_mode="unified", default_attention="unified",
         on_chunk=on_chunk if document_done is not None else None).run()
     bits = {}

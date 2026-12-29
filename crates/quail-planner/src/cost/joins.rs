@@ -84,17 +84,28 @@ fn check_window(stats: &AliasStats, window: i64) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct JoinStage<'a> {
+    pub anchor: &'a str,
+    pub documents: f64,
+    pub tuples: f64,
+    pub lengths: &'a BTreeMap<String, AliasStats>,
+    pub pre: i64,
+    pub window: i64,
+}
+
 pub fn stage_work(
     spec: &PricedJoin,
-    anchor: &str,
-    n: f64,
-    tuples: f64,
-    lengths: &BTreeMap<String, AliasStats>,
-    pre: i64,
+    stage: &JoinStage<'_>,
     resident: bool,
-    window: i64,
 ) -> Result<Work, String> {
+    let JoinStage {
+        anchor,
+        documents: n,
+        tuples,
+        lengths,
+        pre,
+        window,
+    } = *stage;
     let stats = &lengths[anchor];
     check_window(stats, window)?;
     if stats.count == 0 || n <= 0.0 {
@@ -183,17 +194,19 @@ pub fn stage_work(
     Ok(&(&start + &stream) * fraction)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn packed_join_work(
     spec: &PricedJoin,
-    anchor: &str,
-    n: f64,
-    tuples: f64,
-    lengths: &BTreeMap<String, AliasStats>,
-    pre: i64,
-    window: i64,
+    stage: &JoinStage<'_>,
     set_size: i64,
 ) -> Result<Work, String> {
+    let JoinStage {
+        anchor,
+        documents: n,
+        tuples,
+        lengths,
+        pre,
+        window,
+    } = *stage;
     let stats = &lengths[anchor];
     check_window(stats, window)?;
     if stats.count == 0 || n <= 0.0 {

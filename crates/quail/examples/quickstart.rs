@@ -22,7 +22,7 @@ fn main() -> datafusion::common::Result<()> {
         ],
     )?;
 
-    let config = quail::EngineConfig::new("qwen3-4b-fp8", "h100-sxm");
+    let config = quail::EngineConfig::new("qwen3.8-27b-fp8", "h100-sxm");
     let session = quail::Session::new(&config)?;
     session.register_table(
         "reviews",

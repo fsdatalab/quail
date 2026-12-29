@@ -1,0 +1,11 @@
+name = "rtx-4090"
+# 24,564 MiB physical (23.52 GiB CUDA total); leaves ~2.29 GiB headroom
+# at the 0.95 pool fraction
+mem_bytes = 24e9
+hbm_bw = 1.008e12  # 384-bit GDDR6X at 21 Gbps
+# Dense FP8 and BF16 with FP32 accumulate at 2520 MHz reference boost
+# (NVIDIA Ada Lovelace whitepaper)
+fp8_flops = 0.3303e15
+bf16_flops = 0.1652e15
+fp32_flops = 82.6e12  # FP32 on the CUDA cores
+cuda_name = "GeForce RTX 4090"

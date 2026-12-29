@@ -19,7 +19,10 @@ path = sys.argv[1] if len(sys.argv) > 1 else "reviews.arrow"
 with pa.memory_map(path, "r") as source:
     reviews = pa.ipc.open_file(source).read_all()
 
-config = quail.EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
+config = quail.EngineConfig(
+    model="qwen3.8-27b-fp8",
+    device="h100-sxm",
+)
 provider = quail.DocumentProvider.from_table(reviews, id_col="id")
 
 with quail.Session(config=config) as session:
@@ -27,4 +30,5 @@ with quail.Session(config=config) as session:
     table = session.sql(SQL, dialect="bq").collect()
 
 print(f"Matching reviews: {table.num_rows}")
-print(table.slice(0, 10).to_pandas().to_markdown(index=False))
+for review_id in table.column(0).slice(0, 10):
+    print(review_id.as_py())

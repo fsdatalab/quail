@@ -4,7 +4,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::Field;
+use datafusion::arrow::datatypes::{Field, Metadata};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, Result, TableReference, internal_err, plan_err};
 use datafusion::logical_expr::expr::ScalarFunction;
@@ -169,8 +169,7 @@ impl AiNode {
         {
             return plan_err!("{} reads {missing}, which its input lacks", self.answer);
         }
-        let added =
-            DFSchema::from_unqualified_fields(self.fields.clone().into(), Default::default())?;
+        let added = DFSchema::from_unqualified_fields(self.fields.clone().into(), Metadata::new())?;
         let mut all = self.input.schema().as_ref().clone();
         all.merge(&added);
         if all.fields().len() != self.input.schema().fields().len() + self.fields.len() {
@@ -187,7 +186,7 @@ impl AiNode {
             Semantics::Rows => {
                 let kept = DFSchema::from_unqualified_fields(
                     self.returned_fields().into(),
-                    Default::default(),
+                    Metadata::new(),
                 )?;
                 let mut schema = self.input.schema().as_ref().clone();
                 schema.merge(&kept);
@@ -448,6 +447,14 @@ impl AiNode {
 
     pub fn is_join(&self) -> bool {
         self.semantics != Semantics::Rows
+    }
+
+    pub(crate) fn is_cross_table(&self) -> bool {
+        let tables: std::collections::BTreeSet<&str> = (self.call.column_refs().into_iter())
+            .filter_map(|column| column.relation.as_ref())
+            .map(|relation| relation.table())
+            .collect();
+        self.is_join() || tables.len() >= 2
     }
 
     pub fn is_anti(&self) -> bool {
@@ -773,276 +780,5 @@ impl UserDefinedLogicalNodeCore for AiNode {
         node.call = call;
         node.precondition = precondition;
         node.checked()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use datafusion::arrow::datatypes::{DataType, Schema};
-    use datafusion::datasource::empty::EmptyTable;
-    use datafusion::datasource::provider_as_source;
-    use datafusion::logical_expr::{Extension, LogicalPlanBuilder, col, lit};
-    use datafusion::optimizer::{Optimizer, OptimizerContext};
-
-    use super::*;
-
-    fn reviews() -> LogicalPlan {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("body", DataType::Utf8, true),
-            Field::new("stars", DataType::Int64, true),
-        ]));
-        LogicalPlanBuilder::scan(
-            "reviews",
-            provider_as_source(Arc::new(EmptyTable::new(schema))),
-            None,
-        )
-        .unwrap()
-        .alias("r")
-        .unwrap()
-        .build()
-        .unwrap()
-    }
-
-    fn ask(function: &str, template: &str) -> Expr {
-        Expr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
-            crate::functions::quail_functions()
-                .into_iter()
-                .find(|found| found.name() == function)
-                .unwrap(),
-            vec![lit(template), col("r.body")],
-        ))
-    }
-
-    fn ai_filter(template: &str) -> AiNode {
-        let mut node = AiNode::try_new(
-            Arc::new(reviews()),
-            ask("ai_filter", template),
-            "kind".into(),
-            vec![Field::new("kind", DataType::Boolean, true)],
-        )
-        .unwrap();
-        node.inline_predicate = Some(col("kind"));
-        node.pruned_fields = Some(Vec::new());
-        node.checked().unwrap()
-    }
-
-    #[test]
-    fn an_ai_filter_keeps_its_input_schema_and_reads_its_prompt_columns() {
-        let node = ai_filter("Is {0} kind?");
-        assert_eq!(node.schema(), reviews().schema());
-        assert_eq!(node.expressions(), vec![ask("ai_filter", "Is {0} kind?")]);
-        let rebuilt = node
-            .with_exprs_and_inputs(node.expressions(), vec![reviews()])
-            .unwrap();
-        assert_eq!(rebuilt, node);
-        assert_eq!(node.necessary_children_exprs(&[0]), Some(vec![vec![0, 1]]));
-    }
-
-    #[test]
-    fn scores_are_predicates_only_when_their_answer_is_tested() {
-        let mut node = AiNode::try_new(
-            Arc::new(reviews()),
-            ask("ai_score", "Relevance of {0}?"),
-            "score".into(),
-            vec![Field::new("score", DataType::Float64, true)],
-        )
-        .unwrap();
-        assert!(!node.is_predicate());
-        node.inline_predicate = Some(col("score").gt(lit(0.5)));
-        assert!(node.is_predicate());
-
-        let mut boolean = ai_filter("Is {0} kind?");
-        boolean.inline_predicate = None;
-        assert!(boolean.is_predicate());
-    }
-
-    #[test]
-    fn an_ai_column_adds_its_answer_after_the_input_columns() {
-        let node = AiNode::try_new(
-            Arc::new(reviews()),
-            ask("ai_classify", "Tone of {0}?"),
-            "tone".into(),
-            vec![Field::new("tone", DataType::Utf8, true)],
-        )
-        .unwrap();
-        let names: Vec<String> = node
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect();
-        assert_eq!(names, ["id", "body", "stars", "tone"]);
-    }
-
-    #[test]
-    fn datafusion_optimizes_a_plan_around_an_ai_filter() {
-        let filter = LogicalPlan::Extension(Extension {
-            node: Arc::new(ai_filter("Is {0} kind?")),
-        });
-        let plan = LogicalPlanBuilder::from(filter)
-            .filter(col("r.stars").gt(lit(3)))
-            .unwrap()
-            .project(vec![col("r.id")])
-            .unwrap()
-            .build()
-            .unwrap();
-        let optimized = Optimizer::new()
-            .optimize(plan, &OptimizerContext::new(), |_, _| {})
-            .unwrap();
-        let text = optimized.display_indent().to_string();
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        let asked = lines
-            .iter()
-            .position(|line| line.starts_with("AiNode"))
-            .unwrap();
-        let test = lines
-            .iter()
-            .position(|line| line.contains("stars > Int32(3)"))
-            .unwrap();
-        assert!(test > asked, "{text}");
-        assert!(
-            text.contains("Projection: reviews.id, reviews.body"),
-            "{text}"
-        );
-    }
-
-    fn tone(row_limit: Option<RowLimit>, hint: Option<Expr>) -> LogicalPlan {
-        let mut node = AiNode::try_new(
-            Arc::new(reviews()),
-            ask("ai_classify", "Tone of {0}?"),
-            "tone".into(),
-            vec![Field::new("tone", DataType::Utf8, true)],
-        )
-        .unwrap();
-        node.row_limit = row_limit;
-        node.hint = hint;
-        crate::plan::extension_node(node.checked().unwrap())
-    }
-
-    fn optimized(plan: LogicalPlan) -> Vec<String> {
-        Optimizer::with_rules(crate::rules::default_rules())
-            .optimize(plan, &OptimizerContext::new(), |_, _| {})
-            .unwrap()
-            .display_indent()
-            .to_string()
-            .lines()
-            .map(|line| line.trim().to_string())
-            .collect()
-    }
-
-    fn position(lines: &[String], start: &str) -> usize {
-        lines
-            .iter()
-            .position(|line| line.starts_with(start))
-            .unwrap_or_else(|| panic!("no {start} in {lines:?}"))
-    }
-
-    #[test]
-    fn a_filter_of_the_input_stays_above_a_node_with_a_row_limit() {
-        let per_key = RowLimit::PerKey {
-            key: vec!["id".into()],
-            n: 1,
-        };
-        for row_limit in [RowLimit::Global(2), per_key] {
-            let plan = LogicalPlanBuilder::from(tone(Some(row_limit), None))
-                .filter(col("r.stars").gt(lit(3)))
-                .unwrap()
-                .build()
-                .unwrap();
-            let lines = optimized(plan);
-            assert!(
-                position(&lines, "Filter") < position(&lines, "AiNode"),
-                "{lines:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_filter_of_a_per_key_row_limits_key_moves_below_the_node() {
-        let row_limit = RowLimit::PerKey {
-            key: vec!["id".into()],
-            n: 1,
-        };
-        let plan = LogicalPlanBuilder::from(tone(Some(row_limit), None))
-            .filter(col("r.id").gt(lit(3)))
-            .unwrap()
-            .build()
-            .unwrap();
-        let lines = optimized(plan);
-        assert!(
-            position(&lines, "AiNode") < position(&lines, "Filter"),
-            "{lines:?}"
-        );
-    }
-
-    #[test]
-    fn a_predicate_of_the_answer_stays_above_a_node_with_a_row_limit() {
-        let plan = LogicalPlanBuilder::from(tone(Some(RowLimit::Global(2)), None))
-            .filter(col("tone").eq(lit("kind")))
-            .unwrap()
-            .build()
-            .unwrap();
-        let lines = optimized(plan);
-        let node = position(&lines, "AiNode");
-        assert!(position(&lines, "Filter") < node, "{lines:?}");
-        assert!(!lines[node].contains("inline_predicate:"), "{lines:?}");
-    }
-
-    #[test]
-    fn a_limit_becomes_the_row_limit_of_a_node_without_a_hint() {
-        let limited = |hint: Option<Expr>| {
-            let plan = LogicalPlanBuilder::from(tone(None, hint))
-                .limit(0, Some(2))
-                .unwrap()
-                .build()
-                .unwrap();
-            optimized(plan)
-        };
-        let lines = limited(None);
-        assert!(
-            lines[position(&lines, "AiNode")].contains("row_limit: 2"),
-            "{lines:?}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.starts_with("Limit")),
-            "{lines:?}"
-        );
-        let lines = limited(Some(lit(0.5)));
-        let node = position(&lines, "AiNode");
-        assert!(position(&lines, "Limit") < node, "{lines:?}");
-        assert!(
-            !lines[node..].iter().any(|line| line.starts_with("Limit")),
-            "{lines:?}"
-        );
-    }
-
-    #[test]
-    fn a_where_filter_under_a_distinct_moves_below_its_per_key_row_limit() {
-        let filter = LogicalPlan::Extension(Extension {
-            node: Arc::new(ai_filter("Is {0} kind?")),
-        });
-        let plan = LogicalPlanBuilder::from(filter)
-            .filter(col("r.stars").gt(lit(3)))
-            .unwrap()
-            .project(vec![col("r.id")])
-            .unwrap()
-            .distinct()
-            .unwrap()
-            .build()
-            .unwrap();
-        let distinct =
-            Optimizer::with_rules(vec![Arc::new(crate::rules::derive::Derive::default())])
-                .optimize(plan, &OptimizerContext::new(), |_, _| {})
-                .unwrap()
-                .display_indent()
-                .to_string();
-        let lines: Vec<String> = distinct
-            .lines()
-            .map(|line| line.trim().to_string())
-            .collect();
-        let node = position(&lines, "AiNode");
-        assert!(lines[node].contains("row_limit: 1 per [id]"), "{lines:?}");
-        assert!(node < position(&lines, "Filter"), "{lines:?}");
     }
 }

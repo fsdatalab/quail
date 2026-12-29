@@ -1,3 +1,11 @@
+logical_plan:
+ModelRegion: calls=[ai_filter, ai_filter], tables=[policies]
+
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_filter, ai_filter], tables=[policies]
+
+model_region_1:
 logical:
   Projection: p.id
     AiNode: __quail_answer_2 = ai_filter(prompt(Utf8("Judge strictly from the policy above whether this service would keep track of the user's physical location, even when the user is not actively using the service.\n\n{0}\n\nInstruction: answer TRUE if the service would track the user's location while they are not using it, FALSE otherwise."), p.policy_text)), inline_predicate: __quail_answer_2, returns: []
@@ -6,15 +14,15 @@ logical:
           TableScan: policies projection=[id, policy_text]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                     est. rows   est. pass   est. time
-  AiFilter: p                                                            0.32                 2.04 ms
+  AiFilter: p                                                            0.32                 1.69 ms
     KV rewind=on
     predicate 2  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')           1.6        20%*
-    AiFilter: p                                                           1.6                 9.69 ms
+    AiFilter: p                                                           1.6                 8.02 ms
       KV rewind=on
       predicate 1  PROMPT('DOCUMENT:\n{0}\n\nJudge strictly fr…')           8        20%*
       Scan policies as p                                                    8

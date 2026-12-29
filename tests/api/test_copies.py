@@ -23,7 +23,7 @@ def _answer(kind, prompt, rows):
     bodies = [BODIES[int(row.split("/")[0][1:])] for row in rows]
     if kind == "label":
         return "room" if "room" in bodies[0] else "lift"
-    if kind == "map":
+    if kind in ("map", "extract"):
         return bodies[0].split()[0]
     if len(bodies) == 1:
         return not bodies[0].startswith("slow")
@@ -100,4 +100,53 @@ rows 6
   r3, 'lift', 'slow'
   r4, NULL, 'noisy'
   r5, 'room', 'cold'
+""")
+
+
+def test_deduplication_runs_with_conditional_ai_extract():
+    place = "AI_CLASSIFY(PROMPT('place: {0}', r.body), ['room', 'lift'])"
+    extract = "AI.EXTRACT(r.body, {'w': 'Which word?'})"
+    with Transcripts({"reviews": REVIEWS}, _answer) as runs:
+        outside = runs.query(
+            f"SELECT r.id, {place} AS p, "
+            f"CASE WHEN r.hotel = 'h1' THEN {extract} END AS e FROM reviews r")
+        classified = runs.query(
+            f"SELECT r.id, {place} AS p, "
+            f"CASE WHEN {place} != 'lift' THEN {extract} END AS e FROM reviews r")
+    assert_transcript(outside + "\n" + classified, """\
+--- SELECT r.id, AI_CLASSIFY(PROMPT('place: {0}', r.body), ['room', 'lift']) AS p, CASE
+    WHEN r.hotel = 'h1' THEN AI.EXTRACT(r.body, {'w': 'Which word?'}) END AS e FROM
+    reviews r ---
+plan
+  __quail_call_1 = ai_extract(r.body, named_struct('w', 'Which word?')), precondition:
+      r.hotel = 'h1' IS TRUE, returns: [__quail_call_1]
+  p = ai_classify('place: {0}', r.body, make_array('room', 'lift'))
+asked 8 of 12
+  'place: {0}': r0/r2/r4 'room', r0/r2/r4 'room', r1/r5 'room', r1/r5 'room', r3 'lift'
+  'Which word?': r0/r2/r4 'noisy', r1/r5 'cold', r3 'slow'
+rows 6
+  r0, 'room', {'w': 'noisy'}
+  r1, 'room', NULL
+  r2, 'room', NULL
+  r3, 'lift', {'w': 'slow'}
+  r4, 'room', NULL
+  r5, 'room', {'w': 'cold'}
+
+--- SELECT r.id, AI_CLASSIFY(PROMPT('place: {0}', r.body), ['room', 'lift']) AS p, CASE
+    WHEN AI_CLASSIFY(PROMPT('place: {0}', r.body), ['room', 'lift']) != 'lift' THEN
+    AI.EXTRACT(r.body, {'w': 'Which word?'}) END AS e FROM reviews r ---
+plan
+  __quail_call_2 = ai_extract(r.body, named_struct('w', 'Which word?')), precondition: p
+      != 'lift' IS TRUE, returns: [__quail_call_2]
+  p = ai_classify('place: {0}', r.body, make_array('room', 'lift'))
+asked 5 of 12
+  'place: {0}': r0/r2/r4 'room', r1/r5 'room', r3 'lift'
+  'Which word?': r0/r2/r4 'noisy', r1/r5 'cold'
+rows 6
+  r0, 'room', {'w': 'noisy'}
+  r1, 'room', {'w': 'cold'}
+  r2, 'room', {'w': 'noisy'}
+  r3, 'lift', NULL
+  r4, 'room', {'w': 'noisy'}
+  r5, 'room', {'w': 'cold'}
 """)

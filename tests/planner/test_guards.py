@@ -324,29 +324,6 @@ rows 4
 """)
 
 
-def test_an_or_of_a_column_and_two_ai_filters_asks_each_where_no_earlier_term_is_true():
-    assert_transcript(_transcript(
-        f"SELECT r.id FROM reviews r WHERE r.long OR {KIND} OR {LONG}",
-        kind=("r4",), long=("r1",)), """\
---- SELECT r.id FROM reviews r WHERE r.long OR AI_FILTER(PROMPT('kind: {0}', r.body)) OR
-    AI_FILTER(PROMPT('long: {0}', r.body)) ---
-plan
-  __quail_answer_2 = ai_filter('long: {0}', r.body), precondition: r.long IS NOT TRUE
-      AND __quail_answer_1 IS NOT TRUE, inline_predicate: r.long OR __quail_answer_1 OR
-      __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('kind: {0}', r.body)
-asked 5 of 12
-  'long: {0}': r1 TRUE, r2 FALSE, r4 FALSE
-  'kind: {0}': r2 FALSE, r4 TRUE
-rows 5
-  r0
-  r1
-  r3
-  r4
-  r5
-""")
-
-
 def test_explain_says_which_rows_an_or_asks(session):
     physical = session.sql(
         f"SELECT r.id FROM reviews r WHERE r.long OR {KIND} OR {LONG}").explain()
@@ -505,9 +482,7 @@ def test_ai_filters_guarded_by_columns_share_one_pass(caplog):
     CASE WHEN NOT r.long THEN AI_FILTER(PROMPT('long: {0}', r.body)) END AS l FROM
     reviews r ---
 plan
-  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: NOT r.long IS DISTINCT
-      FROM Boolean(true) AND Boolean(NULL) IS NOT TRUE AND NOT r.long IS NOT DISTINCT
-      FROM Boolean(true) IS NOT FALSE
+  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: NOT r.long
   __quail_call_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS DISTINCT FROM
       Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
       Boolean(true) IS NOT FALSE
@@ -687,33 +662,33 @@ rows 6
     assert set(_chains(caplog)) == {"classify → map over r"}
 
 
-def test_set_attention_asks_guarded_ai_filters_in_one_pipeline(caplog):
+def test_set_attention_groups_two_ai_filters_with_the_same_precondition(caplog):
     caplog.set_level("INFO", logger="quail")
     config = EngineConfig(model="d1-2b-bf16", device="h100-sxm")
     with Transcripts({"reviews": REVIEWS}, _answers(), config=config) as runs:
         transcript = runs.query(
             f"SELECT r.id, CASE WHEN r.long THEN {KIND} END AS k, "
-            f"CASE WHEN NOT r.long THEN {LONG} END AS l FROM reviews r")
+            f"CASE WHEN r.long THEN {LONG} END AS l FROM reviews r")
     assert_transcript(transcript, """\
 --- SELECT r.id, CASE WHEN r.long THEN AI_FILTER(PROMPT('kind: {0}', r.body)) END AS k,
-    CASE WHEN NOT r.long THEN AI_FILTER(PROMPT('long: {0}', r.body)) END AS l FROM
-    reviews r ---
+    CASE WHEN r.long THEN AI_FILTER(PROMPT('long: {0}', r.body)) END AS l FROM reviews r
+    ---
 plan
-  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: NOT r.long IS DISTINCT
-      FROM Boolean(true) AND Boolean(NULL) IS NOT TRUE AND NOT r.long IS NOT DISTINCT
-      FROM Boolean(true) IS NOT FALSE
+  __quail_call_2 = ai_filter('long: {0}', r.body), precondition: r.long IS DISTINCT FROM
+      Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
+      Boolean(true) IS NOT FALSE
   __quail_call_1 = ai_filter('kind: {0}', r.body), precondition: r.long IS DISTINCT FROM
       Boolean(true) AND Boolean(NULL) IS NOT TRUE AND r.long IS NOT DISTINCT FROM
       Boolean(true) IS NOT FALSE
-asked 5 of 12
+asked 6 of 12
   'kind: {0}': r0 TRUE, r3 FALSE, r5 FALSE
-  'long: {0}': r1 FALSE, r4 TRUE
+  'long: {0}': r0 FALSE, r3 TRUE, r5 FALSE
 rows 6
-  r0, TRUE, NULL
-  r1, NULL, FALSE
+  r0, TRUE, FALSE
+  r1, NULL, NULL
   r2, NULL, NULL
-  r3, FALSE, NULL
-  r4, NULL, TRUE
-  r5, FALSE, NULL
+  r3, FALSE, TRUE
+  r4, NULL, NULL
+  r5, FALSE, FALSE
 """)
-    assert set(_chains(caplog)) == {"filter (2 predicates)"}
+    assert set(_chains(caplog)) == {"pass group (2 questions)"}

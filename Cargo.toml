@@ -5,6 +5,7 @@ members = [
     "crates/quail-planner",
     "crates/quail",
     "crates/quail-dylib",
+    "crates/quail-database",
     "crates/quail-server",
     "crates/quail-python",
 ]
@@ -16,6 +17,7 @@ default-members = [
     "crates/quail-datafusion",
     "crates/quail-planner",
     "crates/quail",
+    "crates/quail-database",
     "crates/quail-server",
     "crates/quail-python",
 ]

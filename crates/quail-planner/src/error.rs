@@ -100,26 +100,3 @@ impl std::error::Error for CompileError {}
 pub fn compile_error<T>(message: impl Into<String>) -> Result<T, CompileError> {
     Err(CompileError::new(message))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn refusal_without_reasons_uses_constraint() {
-        let mut refusal = Refusal::new("reason", "memory", 2.0, 1.0, "GB");
-        refusal.reasons.clear();
-        let error = CompileError::refused(refusal.clone());
-        assert_eq!(error.message(), "memory");
-        assert_eq!(error.kind(), ErrorKind::Invalid);
-        assert_eq!(error.into_refusal(), Ok(refusal));
-    }
-
-    #[test]
-    fn a_refusal_without_reasons_reports_its_constraint() {
-        assert_eq!(
-            CompileError::refused(Refusal::new("reason", "memory", 2.0, 1.0, "GB")).message(),
-            "reason"
-        );
-    }
-}

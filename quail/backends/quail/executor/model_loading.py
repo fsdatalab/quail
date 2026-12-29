@@ -19,6 +19,7 @@ instead of starting NCCL or gloo.
 import json
 from pathlib import Path
 
+from quail.backends.quail.executor.attention import deep_gemm_supported
 from quail.backends.quail.executor.models.lfm3 import is_lfm3, load_lfm3
 from quail.backends.quail.executor.moe_configs import write_configs
 from quail.specs.files import resolve_model_path
@@ -31,11 +32,15 @@ def is_decision2(path) -> bool:
             and json.loads(config.read_text()).get("model_type") == "decision2")
 
 
-def is_qwen4(path) -> bool:
-    """Whether a checkpoint directory holds a Qwen4 MoE model."""
-    config = Path(path) / "config.json"
-    return (config.is_file()
-            and json.loads(config.read_text()).get("model_type") == "qwen4_moe")
+def _default_vision_rope(config):
+    """Return config with its vision tower's rotary type named "default".
+
+    vLLM also passes configs without a vision tower, which stay as they are.
+    """
+    vision = getattr(config, "vision_config", None)
+    if vision is not None:
+        vision.rope_parameters["rope_type"] = "default"
+    return config
 
 
 def engine_args(path, architecture: str = "") -> dict:
@@ -47,8 +52,13 @@ def engine_args(path, architecture: str = "") -> dict:
     with `decision2.register_backbone()`. The tokenizer stays at the
     package root.
 
+    A Gemma 4 checkpoint saved by transformers 5.17 names its vision
+    tower's rotary type "axial", which transformers 5.15 cannot build;
+    the tower loads under the older name, "default".
+
     A checkpoint whose text config names another dtype than its top
-    level loads in the text config's dtype.
+    level loads in the text config's dtype. A float32 text config loads
+    in bfloat16, the dtype the executor runs.
 
     Args:
         path: The local checkpoint directory.
@@ -73,8 +83,13 @@ def engine_args(path, architecture: str = "") -> dict:
     if not config.is_file():
         return settings
     fields = json.loads(config.read_text())
+    vision_rope = (fields.get("vision_config") or {}).get("rope_parameters") or {}
+    if vision_rope.get("rope_type") == "axial":
+        settings["hf_overrides"] = _default_vision_rope
     text_dtype = fields.get("text_config", {}).get("dtype")
-    if text_dtype and fields.get("dtype", text_dtype) != text_dtype:
+    if text_dtype == "float32":
+        settings["dtype"] = "bfloat16"
+    elif text_dtype and fields.get("dtype", text_dtype) != text_dtype:
         settings["dtype"] = text_dtype
     return settings
 
@@ -97,7 +112,8 @@ class _SingleRank:
     torch_distributed_backend = None
 
     def __init__(self, torch):
-        self.device = torch.device("cuda:0")
+        index = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        self.device = torch.device("cuda", index)
         self.device_group = self
 
     def size(self):
@@ -148,6 +164,8 @@ def _install_single_rank_groups(torch):
     ps._WORLD = group
     ps._INNER_DP_WORLD = group
     ps._TP = group
+    ps._ETP = group
+    ps._ENGRAM_DP = None
     ps._PP = group
     ps._DP = group
     ps._EP = group
@@ -302,8 +320,9 @@ def load_model(model_name: str, revision: str | None = None, *,
     image input unless images is True, which loads its vision encoder.
     num_layers keeps only the first decoder layers after the load, for a
     spec that reads an intermediate layer's residual stream.
-    quantize_fp8 quantizes a bf16 LFM3 checkpoint's linear weights to fp8
-    as they load; vLLM's checkpoints carry their own precision.
+    quantize_fp8 quantizes a bf16 checkpoint's linear weights to fp8 as
+    they load; a checkpoint with a quantization config keeps the weights
+    it stores.
     """
     import os
     import tempfile
@@ -321,7 +340,8 @@ def load_model(model_name: str, revision: str | None = None, *,
         model = load_lfm3(model_path, quantize_fp8=quantize_fp8)
     else:
         model = _load_vllm_model(model_path, max_batched_tokens, moe_backend,
-                                 text_only, images)
+                                 text_only, images,
+                                 quantize_fp8 and not _quantized(model_path))
     if num_layers is not None:
         keep_layers(torch, model, num_layers)
     retain_answer_head(torch, model, answer_token_ids,
@@ -331,9 +351,20 @@ def load_model(model_name: str, revision: str | None = None, *,
     return model
 
 
+def _quantized(model_path) -> bool:
+    """Whether the checkpoint at model_path stores quantized weights."""
+    config = Path(model_path) / "config.json"
+    return config.is_file() and bool(
+        json.loads(config.read_text()).get("quantization_config"))
+
+
 def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
-                     images=False):
-    """Load a checkpoint through vLLM's model loader, with no engine."""
+                     images=False, quantize_fp8=False):
+    """Load a checkpoint through vLLM's model loader, with no engine.
+
+    Triton keeps block FP8 weights in the layout Engine.gemm reads on
+    Ada GPUs. Automatic selection lets Marlin pack the weights into int32.
+    """
     import torch
     from vllm.config import set_current_vllm_config
     from vllm.engine.arg_utils import EngineArgs
@@ -345,19 +376,25 @@ def _load_vllm_model(model_path, max_batched_tokens, moe_backend, text_only,
         )
 
         register_backbone()
-    if is_qwen4(model_path):
-        from quail.backends.quail.executor.models.vendor_qwen4 import (
-            register_qwen4,
-        )
-
-        register_qwen4()
     args = {"dtype": "auto", "enforce_eager": True} | engine_args(model_path)
+    if (Path(model_path) / "locate-span/locate_config.json").is_file():
+        from vllm import ModelRegistry
+
+        name = "DeciderForLocate"
+        if name not in ModelRegistry.get_supported_archs():
+            module = "quail.backends.quail.executor.models.decider"
+            ModelRegistry.register_model(name, f"{module}:{name}")
+        args["hf_overrides"] = {"architectures": [name]}
+    if not deep_gemm_supported(torch.cuda.get_device_capability()):
+        args.setdefault("linear_backend", "triton")
     if max_batched_tokens is not None:
         args["max_num_batched_tokens"] = int(max_batched_tokens)
     if moe_backend is not None:
         args["moe_backend"] = moe_backend
     if text_only:
         args["limit_mm_per_prompt"] = {"image": int(images), "video": 0}
+    if quantize_fp8:
+        args["quantization"] = "fp8"
     config = EngineArgs(**args).create_engine_config()
     _install_single_rank_groups(torch)
     with set_current_vllm_config(config):

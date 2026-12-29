@@ -87,6 +87,7 @@ class Stage:
         read_rows: Optional count of trailing rows to read per suffix,
             overriding read_all_rows. None takes the readout's
             trailing_rows for every suffix when it has more than one.
+        together: Whether all suffixes of a document must share one pass.
         single: Whether each document has one request that can be packed
             with its prefix and frame as one entry.
         append: Whether the request's tokens join the document's KV after
@@ -145,6 +146,7 @@ class Stage:
     questions: tuple = ()
     question_slots: tuple = (0,)
     state_reads: Callable | None = None
+    together: bool = False
 
     def __post_init__(self):
         if self.own_suffixes:

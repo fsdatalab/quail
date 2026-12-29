@@ -1,9 +1,10 @@
 use quail_planner::constants::{NULL_DOCUMENT, SAMPLE_ROWS};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray};
 use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use arrow::row::{RowConverter, SortField};
@@ -37,8 +38,10 @@ pub struct Settings {
     pub request: Option<quail_planner::plan::request_plan::RequestSettings>,
 }
 
+pub(crate) type TokenStores = Arc<Mutex<HashMap<(usize, String, bool), Arc<TokenStore>>>>;
+
 pub struct TableRows {
-    pub identity: Option<String>,
+    pub(crate) stores: Option<TokenStores>,
     pub schema: arrow::datatypes::SchemaRef,
     pub batches: Vec<RecordBatch>,
 }
@@ -84,7 +87,7 @@ struct Measured {
 
 pub struct Planner {
     tokenizer: HfTokenizer,
-    stores: Mutex<HashMap<(String, String, bool), Arc<TokenStore>>>,
+    id: usize,
     images: Mutex<crate::images::ImageIds>,
 }
 
@@ -100,9 +103,10 @@ impl std::fmt::Debug for Planner {
 
 impl Planner {
     pub fn new(tokenizer_file: &Path) -> Result<Self, CompileError> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         Ok(Self {
             tokenizer: HfTokenizer::from_file(tokenizer_file).map_err(arrow_error)?,
-            stores: Mutex::new(HashMap::new()),
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             images: Mutex::new(crate::images::ImageIds::default()),
         })
     }
@@ -146,7 +150,13 @@ impl Planner {
                 .get(&scan.provider)
                 .ok_or_else(|| CompileError::new(format!("no rows for table {}", scan.provider)))?;
             let sizing = crate::images::ImageSizing::of_model(&settings.model);
-            let store = self.token_store(scan, rows, extracted.contains(&scan.alias), sizing)?;
+            let store = self.token_store(
+                scan,
+                rows,
+                extracted.contains(&scan.alias),
+                sizing,
+                settings.model["prompt_layout"] == "decider",
+            )?;
             let mut names = scan.columns.clone();
             if let Some(source) = source_column(&scan.column)
                 && !names.contains(&source)
@@ -317,20 +327,16 @@ impl Planner {
         rows: &TableRows,
         with_offsets: bool,
         sizing: Option<crate::images::ImageSizing>,
+        decider: bool,
     ) -> Result<Arc<TokenStore>, CompileError> {
-        let key = rows
-            .identity
-            .as_ref()
-            .map(|identity| (identity.clone(), format!("{:?}", scan.column), with_offsets));
-        if let Some((identity, column, _)) = &key {
-            let stores = self.stores.lock().expect("the stores lock");
-            let found = stores
-                .get(&(identity.clone(), column.clone(), true))
-                .or_else(|| {
-                    (!with_offsets)
-                        .then(|| stores.get(&(identity.clone(), column.clone(), false)))
-                        .flatten()
-                });
+        let column = format!("{decider}:{:?}", scan.column);
+        if let Some(stores) = &rows.stores {
+            let stores = stores.lock().expect("the stores lock");
+            let found = stores.get(&(self.id, column.clone(), true)).or_else(|| {
+                (!with_offsets)
+                    .then(|| stores.get(&(self.id, column.clone(), false)))
+                    .flatten()
+            });
             if let Some(store) = found {
                 return Ok(Arc::clone(store));
             }
@@ -365,17 +371,28 @@ impl Planner {
                 writer.write(tokens).map_err(arrow_error)?;
             } else {
                 let text = cast(&values, &DataType::Utf8).map_err(arrow_error)?;
+                let texts = text.as_string::<i32>();
+                let raw = texts.value_data();
+                let needs_escape = decider
+                    && (raw.windows(2).any(|w| w == b"<|")
+                        || raw.windows(5).any(|w| w == b"<tts_"));
+                let escaped: Option<StringArray> = needs_escape.then(|| {
+                    texts
+                        .iter()
+                        .map(|s| s.map(quail_planner::prompts::decider_text))
+                        .collect()
+                });
                 writer
-                    .write_texts(&self.tokenizer, text.as_string::<i32>())
+                    .write_texts(&self.tokenizer, escaped.as_ref().unwrap_or(texts))
                     .map_err(arrow_error)?;
             }
         }
         let store = Arc::new(writer.finish());
-        if let Some(key) = key {
-            self.stores
+        if let Some(stores) = &rows.stores {
+            stores
                 .lock()
                 .expect("the stores lock")
-                .insert(key, Arc::clone(&store));
+                .insert((self.id, column, with_offsets), Arc::clone(&store));
         }
         Ok(store)
     }

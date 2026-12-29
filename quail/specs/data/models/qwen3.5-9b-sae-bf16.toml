@@ -1,0 +1,25 @@
+base = "qwen3.5-9b-bf16"
+name = "qwen3.5-9b-sae-bf16"
+hf_name = "Qwen/Qwen3.5-9B-Base"
+revision = "68c46c4b3498877f3ef123c856ecfde50c39f404"
+params = 3_459_645_440
+layers = 16
+checkpoint_layers = 32
+w_mem_bytes = 18_579_067_392
+vision_mem_bytes = 0
+turn_prefix = ""
+turn_suffix = ""
+prompt_format = "raw-v1"
+layer_kinds = [
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+    "gated_delta_net", "gated_delta_net", "gated_delta_net", "full_attention",
+]
+
+[sae]
+hf_name = "Qwen/SAE-Res-Qwen3.5-9B-Base-W64K-L0_100"
+revision = "82761c1ce15887d3da629340cb9c1826bc71dc21"
+file = "layer15.sae.pt"
+num_features = 65_536
+keep = 100

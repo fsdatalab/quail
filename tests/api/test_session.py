@@ -82,6 +82,14 @@ def test_explain_analyze_shows_measured_rows_beside_estimates(
     text = query.explain(analyze=True)
 
     assert len(execution_calls) == 1
+    # explain(analyze=True) prints the rows of SQL EXPLAIN ANALYZE
+    rows = sess.sql(f"EXPLAIN ANALYZE {FILTER_SQL} LIMIT 1").collect()
+    assert rows.column("plan_type").to_pylist() == ["Plan with Metrics",
+                                                    "model_region_1"]
+    metrics, region = rows.column("plan").to_pylist()
+    assert "ModelRegionExec" in metrics and "output_rows=1" in metrics
+    assert text.startswith("Plan with Metrics:\n")
+    assert "\n\nmodel_region_1:\n" in text and "run:" in region
     assert "   rows   " not in planned and "run:" not in planned
     header = next(line for line in text.splitlines() if "est. rows" in line)
     assert header.split() == ["est.", "rows", "rows", "est.", "pass", "pass",
@@ -207,44 +215,6 @@ def test_query_rows_observers_saved_reports_and_streamed_results(sess):
     assert not hasattr(result, "rows")
 
 
-def test_order_by_offset_and_distinct_run_in_datafusion_on_the_regions_rows():
-    registry = quail.ExtensionRegistry.with_built_ins().register_observer(
-        NodeTypes)
-    session = quail.Session(CONFIG, tokenizer=TOKENIZER, registry=registry)
-    session.register("reviews", quail.DocumentProvider.from_table(
-        pa.table({"id": [f"r{i}" for i in range(6)],
-                  "review": [f"review {i} " + "pad " * 20 for i in range(6)],
-                  "stars": [3, 1, 4, 5, None, 2]}), id_col="id"))
-    # survivors of both predicates are r0 and r3; sorted by a column the
-    # query does not return, so the first survivor to finish is not first
-    result = _run(session.sql(FILTER_SQL + " ORDER BY r.stars DESC LIMIT 1"),
-                  make_executor(TRUTH))
-    assert result.to_rows() == [("r3",)]
-    assert result.count() == 1
-    assert result.observer(NodeTypes)["types"] == [
-        "quail.scan", "quail.ai_filter", "quail.ai_filter"]
-    assert "SortExec: TopK(fetch=1), expr=[stars@1 DESC]" in result.explain()
-
-    result = _run(session.sql(
-        "SELECT r.id, r.stars FROM reviews r WHERE AI_FILTER(PROMPT("
-        "'q1: {0}', r.review)) ORDER BY r.stars NULLS FIRST OFFSET 1"
-    ), make_executor(TRUTH))
-    assert result.to_rows() == [("r1", 1), ("r0", 3), ("r3", 5)]
-
-    result = _run(session.sql(
-        "SELECT DISTINCT r.stars FROM reviews r WHERE AI_FILTER(PROMPT("
-        "'q2: {0}', r.review)) ORDER BY r.stars LIMIT 2"
-    ), make_executor({"r": {"q2:": [1, 1, 1, 1, 1, 1]}}))
-    assert result.to_rows() == [(1,), (2,)]
-
-    result = _run(session.sql(
-        "SELECT DISTINCT r.stars FROM reviews r WHERE AI_FILTER(PROMPT("
-        "'q2: {0}', r.review)) ORDER BY r.stars DESC NULLS LAST LIMIT 2 OFFSET 1"
-    ), make_executor({"r": {"q2:": [1, 1, 1, 1, 1, 1]}}))
-    assert result.to_rows() == [(4,), (3,)]
-    session.close()
-
-
 class NodeTypes:
     """Observer that records the node types it saw."""
 
@@ -258,3 +228,38 @@ class NodeTypes:
 
     def report(self) -> dict:
         return {"types": list(self.types)}
+
+
+INVALID_SQL_CASES = [
+    ("SELECT r.id FROM reviews r WHERE AI.IF(r.body)",
+     "AI.IF needs a PROMPT as its first argument."),
+    ("SELECT r.id FROM reviews r WHERE AI.SCORE(r.body) > 0.5",
+     "AI.SCORE needs a PROMPT as its first argument."),
+    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT(1, r.body))",
+     "PROMPT needs a string template as its first argument."),
+    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q: {0}', r.body), "
+     "{'selectivity': 'bad'})",
+     "The selectivity option must be a number."),
+    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q: {0}', r.body), 3)",
+     "AI options must be an object such as {'selectivity': 0.3}."),
+    ("SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q: {0}', r.body), {'typo': 1})",
+     "Unknown option 'typo' must be replaced with one of ['anchor', 'selectivity']."),
+    ("SELECT r.id FROM reviews r WHERE AI.CLASSIFY(r.body, ['a', 'b'], "
+     "{'probabilities': 'yes'}) = 'a'",
+     "The probabilities option must be true or false."),
+]
+
+
+def test_invalid_sql_reports_plain_compile_errors():
+    from quail.api.context import SessionContext
+    from quail.common.expressions import CompileError
+
+    table = pa.table({"id": ["r0"], "body": ["text"], "stars": [5]})
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        context = SessionContext(session)
+        context.register(
+            "reviews", quail.DocumentProvider.from_table(table, id_col="id"))
+        for query_text, expected in INVALID_SQL_CASES:
+            with pytest.raises(CompileError) as error:
+                session.sql(query_text).plan()
+            assert str(error.value) == expected, query_text

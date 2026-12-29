@@ -329,6 +329,12 @@ figure.shiki code {
 }
 
 @media (max-width: 767px) {
+  .quail-prose pre:has(> code:not(.language-text)) {
+    width: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
   #nd-page {
     padding: 2rem 1.5rem 3rem;
   }

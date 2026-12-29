@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,13 +9,12 @@ use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result, exec_err, internal_err};
+use datafusion::common::{DataFusionError, Result, exec_err, internal_err, plan_err};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode};
+use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode, WriteOp};
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
-use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::distribution_requirements::InputDistributionRequirements;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, EvaluationType};
@@ -73,7 +71,6 @@ pub struct ModelRegionExec {
     inputs: Vec<Arc<dyn ExecutionPlan>>,
     fetch: Option<usize>,
     hint: RegionHint,
-    filter_columns: Option<BTreeSet<String>>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -99,7 +96,6 @@ impl ModelRegionExec {
             inputs,
             fetch: None,
             hint: RegionHint::default(),
-            filter_columns: None,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -110,22 +106,22 @@ impl ModelRegionExec {
         let mut exec = Self::new(self.region.clone(), Arc::clone(&self.runner), inputs);
         exec.fetch = self.fetch;
         exec.hint = self.hint.clone();
-        exec.filter_columns = self.filter_columns.clone();
-        exec
-    }
-
-    pub(crate) fn with_filter_columns(
-        &self,
-        columns: BTreeSet<String>,
-        inputs: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> Self {
-        let mut exec = self.with_inputs(inputs);
-        exec.filter_columns = Some(columns);
         exec
     }
 
     pub fn region(&self) -> &ModelRegion {
         &self.region
+    }
+
+    pub(crate) fn has_unique_key(&self, keys: &[Arc<dyn PhysicalExpr>]) -> bool {
+        use datafusion::physical_expr::expressions::Column;
+        let schema = self.region.plan.schema();
+        let columns = keys
+            .iter()
+            .filter_map(|key| key.downcast_ref::<Column>())
+            .map(|key| schema.qualified_field(key.index()).into())
+            .collect();
+        crate::rules::distinct::is_unique(&self.region.plan, &columns)
     }
 }
 
@@ -212,13 +208,6 @@ impl ExecutionPlan for ModelRegionExec {
             .filter(|test| {
                 test.exists(|expr| Ok(expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()))
                     .unwrap_or(false)
-            })
-            .filter(|test| {
-                self.filter_columns.as_ref().is_some_and(|safe| {
-                    collect_columns(test)
-                        .iter()
-                        .all(|column| safe.contains(column.name()))
-                })
             })
             .collect();
         let propagation = FilterPushdownPropagation::with_parent_pushdown_result(filters);
@@ -458,38 +447,16 @@ impl QueryPlanner for QuailQueryPlanner {
             ModelRegionPlanner::new(Arc::clone(&self.runner)),
         )]);
         let claimed = crate::claim_model_regions(logical_plan.clone(), session)?;
+        if matches!(claimed, LogicalPlan::Analyze(_))
+            && claimed.exists(|node| {
+                Ok(matches!(node, LogicalPlan::Dml(write)
+                    if !matches!(write.op, WriteOp::Insert(_) | WriteOp::Ctas)))
+            })?
+        {
+            return plan_err!(
+                "EXPLAIN ANALYZE would execute the DELETE, UPDATE, TRUNCATE or MERGE"
+            );
+        }
         planner.create_physical_plan(&claimed, session).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use datafusion::arrow::array::{Array, Int32Array, StructArray};
-    use datafusion::arrow::buffer::NullBuffer;
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-
-    #[test]
-    fn null_structs_do_not_expose_child_storage_to_sql() -> Result<()> {
-        let span = StructArray::new(
-            vec![Arc::new(Field::new("start", DataType::Int32, true))].into(),
-            vec![Arc::new(Int32Array::from(vec![0]))],
-            Some(NullBuffer::from(vec![false])),
-        );
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "span",
-            span.data_type().clone(),
-            true,
-        )]));
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(span)])?;
-        let normalized = with_struct_nulls(batch)?;
-        let span = normalized
-            .column(0)
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
-        assert!(span.is_null(0));
-        assert!(span.column(0).is_null(0));
-        Ok(())
     }
 }

@@ -382,7 +382,7 @@ def flash_attention_version(capability: tuple[int, int]) -> int:
 
 
 def deep_gemm_supported(capability: tuple[int, int]) -> bool:
-    """Whether vLLM 0.29.0 enables DeepGEMM on this CUDA capability.
+    """Whether vLLM 0.36.0 enables DeepGEMM on a CUDA capability.
 
     Matches CudaPlatform.support_deep_gemm: 9.0, 10.x, and 12.x.
     """
@@ -529,11 +529,14 @@ class Engine:
 
         x may have any rank; weight is a vector over the last
         dimension. Bypasses the module's own dispatch, which runs the
-        unfused PyTorch path on this build.
+        unfused PyTorch path on this build. An x with no rows comes back
+        as it is: the kernel cannot launch over zero rows.
         """
         from vllm import _custom_ops as ops
         width = x.shape[-1]
         rows = x.reshape(-1, width)
+        if not rows.shape[0]:
+            return x.clone()
         if not rows.is_contiguous():
             rows = rows.contiguous()
         out = self.torch.empty_like(rows)
@@ -599,7 +602,10 @@ class Engine:
         self._triton_kernels()["qkv"][(n,)](
             qkv, q, k, v, cos_sin_cache, positions, q_weight, k_weight,
             qkv.stride(0), q.stride(0), k.stride(0), v.stride(0), eps,
-            QH=num_q_heads, KH=num_kv_heads, HD=head_dim, HALF=head_dim // 2,
+            QH=num_q_heads, KH=num_kv_heads,
+            QH_POW2=1 << (num_q_heads - 1).bit_length(),
+            KH_POW2=1 << (num_kv_heads - 1).bit_length(),
+            HD=head_dim, HALF=head_dim // 2,
             num_warps=8 if head_dim > 256 else 4)
         return q, k, v
 
@@ -621,7 +627,10 @@ class Engine:
         self._triton_kernels()["qk"][(n,)](
             qkv, q, k, cos_sin_cache, positions, q_weight, k_weight,
             qkv.stride(0), q.stride(0), k.stride(0), eps,
-            QH=num_q_heads, KH=num_kv_heads, HD=head_dim, HALF=head_dim // 2)
+            QH=num_q_heads, KH=num_kv_heads,
+            QH_POW2=1 << (num_q_heads - 1).bit_length(),
+            KH_POW2=1 << (num_kv_heads - 1).bit_length(),
+            HD=head_dim, HALF=head_dim // 2)
         return q, k
 
     def gelu_mul_quant(self, gate_up):
@@ -813,6 +822,7 @@ class Engine:
         def qk_norm_rope(qkv_ptr, q_out_ptr, k_out_ptr, cs_ptr, position_ptr,
                          qw_ptr, kw_ptr, stride_qkv, stride_qo, stride_ko,
                          eps, QH: tl.constexpr, KH: tl.constexpr,
+                         QH_POW2: tl.constexpr, KH_POW2: tl.constexpr,
                          HD: tl.constexpr, HALF: tl.constexpr):
             t = tl.program_id(0)
             position = tl.load(position_ptr + t)
@@ -824,11 +834,14 @@ class Engine:
             kw_a = tl.load(kw_ptr + half_offs).to(tl.float32)
             kw_b = tl.load(kw_ptr + HALF + half_offs).to(tl.float32)
 
-            q_heads = tl.arange(0, QH)
+            q_heads = tl.arange(0, QH_POW2)
+            q_mask = q_heads[:, None] < QH
             qa_offs = q_heads[:, None] * HD + half_offs[None, :]
             qb_offs = qa_offs + HALF
-            qa = tl.load(qkv_ptr + t * stride_qkv + qa_offs).to(tl.float32)
-            qb = tl.load(qkv_ptr + t * stride_qkv + qb_offs).to(tl.float32)
+            qa = tl.load(qkv_ptr + t * stride_qkv + qa_offs,
+                         mask=q_mask, other=0.0).to(tl.float32)
+            qb = tl.load(qkv_ptr + t * stride_qkv + qb_offs,
+                         mask=q_mask, other=0.0).to(tl.float32)
             ms = (tl.sum(qa * qa, axis=1) + tl.sum(qb * qb, axis=1)) / HD
             rstd = 1.0 / tl.sqrt(ms + eps)
             qa = qa * rstd[:, None] * qw_a[None, :]
@@ -836,16 +849,17 @@ class Engine:
             out_a = qa * cos[None, :] - qb * sin[None, :]
             out_b = qb * cos[None, :] + qa * sin[None, :]
             tl.store(q_out_ptr + t * stride_qo + qa_offs,
-                     out_a.to(q_out_ptr.dtype.element_ty))
+                     out_a.to(q_out_ptr.dtype.element_ty), mask=q_mask)
             tl.store(q_out_ptr + t * stride_qo + qb_offs,
-                     out_b.to(q_out_ptr.dtype.element_ty))
+                     out_b.to(q_out_ptr.dtype.element_ty), mask=q_mask)
 
-            k_heads = tl.arange(0, KH)
+            k_heads = tl.arange(0, KH_POW2)
+            k_mask = k_heads[:, None] < KH
             ka_offs = k_heads[:, None] * HD + half_offs[None, :]
             kb_offs = ka_offs + HALF
             base = qkv_ptr + t * stride_qkv + QH * HD
-            ka = tl.load(base + ka_offs).to(tl.float32)
-            kb = tl.load(base + kb_offs).to(tl.float32)
+            ka = tl.load(base + ka_offs, mask=k_mask, other=0.0).to(tl.float32)
+            kb = tl.load(base + kb_offs, mask=k_mask, other=0.0).to(tl.float32)
             ms = (tl.sum(ka * ka, axis=1) + tl.sum(kb * kb, axis=1)) / HD
             rstd = 1.0 / tl.sqrt(ms + eps)
             ka = ka * rstd[:, None] * kw_a[None, :]
@@ -853,9 +867,9 @@ class Engine:
             out_a = ka * cos[None, :] - kb * sin[None, :]
             out_b = kb * cos[None, :] + ka * sin[None, :]
             tl.store(k_out_ptr + t * stride_ko + ka_offs,
-                     out_a.to(k_out_ptr.dtype.element_ty))
+                     out_a.to(k_out_ptr.dtype.element_ty), mask=k_mask)
             tl.store(k_out_ptr + t * stride_ko + kb_offs,
-                     out_b.to(k_out_ptr.dtype.element_ty))
+                     out_b.to(k_out_ptr.dtype.element_ty), mask=k_mask)
 
         @triton.jit
         def kv_row_scatter(k_src_ptr, v_src_ptr, k_dst_ptr, v_dst_ptr,
@@ -1010,25 +1024,29 @@ class Engine:
         def qkv_norm_rope(qkv_ptr, q_out_ptr, k_out_ptr, v_out_ptr, cs_ptr,
                           position_ptr, qw_ptr, kw_ptr, stride_qkv, stride_qo,
                           stride_ko, stride_vo, eps, QH: tl.constexpr,
-                          KH: tl.constexpr, HD: tl.constexpr,
+                          KH: tl.constexpr, QH_POW2: tl.constexpr,
+                          KH_POW2: tl.constexpr, HD: tl.constexpr,
                           HALF: tl.constexpr):
             qk_norm_rope(qkv_ptr, q_out_ptr, k_out_ptr, cs_ptr, position_ptr,
                          qw_ptr, kw_ptr, stride_qkv, stride_qo, stride_ko,
-                         eps, QH, KH, HD, HALF)
+                         eps, QH, KH, QH_POW2, KH_POW2, HD, HALF)
             t = tl.program_id(0)
             half_offs = tl.arange(0, HALF)
-            k_heads = tl.arange(0, KH)
+            k_heads = tl.arange(0, KH_POW2)
+            k_mask = k_heads[:, None] < KH
             ka_offs = k_heads[:, None] * HD + half_offs[None, :]
             kb_offs = ka_offs + HALF
             base = qkv_ptr + t * stride_qkv + (QH + KH) * HD
-            va = tl.load(base + ka_offs).to(tl.float32)
-            vb = tl.load(base + kb_offs).to(tl.float32)
+            va = tl.load(base + ka_offs, mask=k_mask, other=0.0).to(tl.float32)
+            vb = tl.load(base + kb_offs, mask=k_mask, other=0.0).to(tl.float32)
             ms = (tl.sum(va * va, axis=1) + tl.sum(vb * vb, axis=1)) / HD
             rstd = 1.0 / tl.sqrt(ms + eps)
             tl.store(v_out_ptr + t * stride_vo + ka_offs,
-                     (va * rstd[:, None]).to(v_out_ptr.dtype.element_ty))
+                     (va * rstd[:, None]).to(v_out_ptr.dtype.element_ty),
+                     mask=k_mask)
             tl.store(v_out_ptr + t * stride_vo + kb_offs,
-                     (vb * rstd[:, None]).to(v_out_ptr.dtype.element_ty))
+                     (vb * rstd[:, None]).to(v_out_ptr.dtype.element_ty),
+                     mask=k_mask)
 
         self._kernels = {"silu": silu_mul_quant,
                          "norm": add_rms_norm_quant,
@@ -1075,15 +1093,17 @@ class Engine:
         qw = self.num_q_heads * self.head_dim
         kw = self.num_kv_heads * self.head_dim
         q = self.torch.empty((n, qw), dtype=self.torch.bfloat16,
-                             device="cuda")
+                             device=qkv.device)
         k = self.torch.empty((n, kw), dtype=self.torch.bfloat16,
-                             device="cuda")
+                             device=qkv.device)
         self._triton_kernels()["qk"][(n,)](
             qkv, q, k, self.rotary.cos_sin_cache, positions,
             attn.q_norm.weight, attn.k_norm.weight,
             qkv.stride(0), q.stride(0), k.stride(0),
             attn.q_norm.variance_epsilon,
             QH=self.num_q_heads, KH=self.num_kv_heads,
+            QH_POW2=1 << (self.num_q_heads - 1).bit_length(),
+            KH_POW2=1 << (self.num_kv_heads - 1).bit_length(),
             HD=self.head_dim, HALF=self.head_dim // 2)
         return q, k
 
@@ -1298,7 +1318,7 @@ class Engine:
 
     def triton_paged(self, q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k,
                       block_table, *, softmax_scale=None, window=None,
-                      output=None):
+                      output=None, workspace=None):
         """Causal paged attention for short queries via Triton split-KV.
 
         Blackwell's head-256 FA4 kernel splits neither the KV nor the query
@@ -1306,16 +1326,18 @@ class Engine:
         splitting saturates all SMs across batch sizes without mid-query
         Triton compilations.
         """
-        workspace = getattr(self, "_triton_segments", None)
         if workspace is None:
-            workspace = self._triton_segments = {}
+            workspace = getattr(self, "_triton_segments", None)
+            if workspace is None:
+                workspace = self._triton_segments = {}
         return triton_splitkv_decode(
             q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k, block_table,
             softmax_scale=softmax_scale, window=window, output=output,
             workspace=workspace)
 
     def _paged(self, q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k, block_table, *,
-               causal, softmax_scale=None, window=None, metadata=None, output=None):
+               causal, softmax_scale=None, window=None, metadata=None, output=None,
+               workspace=None):
         """One paged attention call.
 
         FlashAttention 3, or FlashAttention 4 when the head is wider
@@ -1332,7 +1354,8 @@ class Engine:
                 dtype=getattr(q3, "dtype", None)):
             return self.triton_paged(
                 q3, kp, vp, cu_q, max_q, seqused_k, max_seqused_k, block_table,
-                softmax_scale=softmax_scale, window=window, output=output)
+                softmax_scale=softmax_scale, window=window, output=output,
+                workspace=workspace)
         wide = q3.shape[-1] > FA_MAX_HEAD_DIM
         out, _ = self._fa(
             q3, kp, vp, cu_q, None, max_q, max_seqused_k, causal=causal,
@@ -1422,7 +1445,7 @@ class Engine:
         return tables.get("sliding") or tables
 
     def attention_unified(self, q3, k3, v3, meta, *, softmax_scale=None,
-                          window=None, output=None):
+                          window=None, output=None, workspace=None):
         """Write current KV to its cache slots, then one paged attention call.
 
         The call reads retained and current KV together. It is causal
@@ -1450,6 +1473,7 @@ class Engine:
                 attention. Causal rows see `window` keys behind them;
                 canvas rows see `window` keys on either side.
             output: Optional persistent BF16 attention output, (rows, heads, dim).
+            workspace: Optional split-KV workspace dict for fixed-address graphs.
         """
         n = q3.shape[0]
         layer = meta["layer"]
@@ -1501,13 +1525,13 @@ class Engine:
                 pool["max_used"],
                 pool.get("decode_table", pool["table"][prefill_seqs:]),
                 causal=True, softmax_scale=softmax_scale, window=behind,
-                output=out[r0:])
+                output=out[r0:], workspace=workspace)
         else:
             out = self._paged(
                 q3, kp, vp, unified["cu_q"], unified["max_q"], pool["used"],
                 pool["max_used"], pool["table"], causal=unified["causal"],
                 softmax_scale=softmax_scale, window=behind, metadata=pool,
-                output=output)
+                output=output, workspace=workspace)
         if canvas is not None:
             q_c = q3.index_select(0, canvas["rows"])
             out_c = self._paged(

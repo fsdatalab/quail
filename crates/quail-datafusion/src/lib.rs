@@ -39,7 +39,6 @@ pub use region::exec::{
     InputBatches, InputRows, InputStream, ModelRegionExec, ModelRegionPlanner, RegionBatches,
     RegionRunner, collect_inputs,
 };
-pub use region::filter_guard::GuardRegionFilters;
 pub use region::identified::IdentifiedTable;
 pub use region::region_hint::{RegionColumn, RegionColumns, RegionHint};
 pub use rules::derive::{Derive, DeriveOption};
@@ -170,11 +169,15 @@ pub fn quail_schema(plan: &LogicalPlan, query: &str, dialect: Dialect) -> Schema
         .zip(quail_column_names(plan))
         .enumerate()
         .map(|(index, (field, name))| {
-            let named = aliases
+            let written = aliases
                 .get(index)
                 .and_then(Option::as_deref)
-                .is_some_and(|alias| alias.eq_ignore_ascii_case(field.name()));
-            let name = if named { field.name().clone() } else { name };
+                .filter(|alias| alias.eq_ignore_ascii_case(field.name()));
+            let name = match written {
+                Some(alias) if matches!(dialect, Dialect::BigQuery) => alias.to_string(),
+                Some(_) => field.name().clone(),
+                None => name,
+            };
             field.as_ref().clone().with_name(name)
         })
         .collect();

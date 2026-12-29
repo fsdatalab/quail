@@ -27,6 +27,7 @@ from quail.backends.quail.executor.readout import (
     AsyncAnswers,
     AsyncDecisions,
     AsyncDecisionScores,
+    DeciderReadout,
     DecisionHead,
     LetterReadout,
 )
@@ -42,7 +43,8 @@ from quail.progress import (
     set_gpu_index,
     set_progress_sink,
 )
-from quail.specs.files import resolve_model_path
+from quail.specs.files import resolve_model_path, scope_cute_dsl_cache
+from quail.specs.loading import read_specs
 
 _WORKERS = None
 
@@ -56,6 +58,7 @@ class LoadedGpu:
         import torch.nn.functional as F
 
         spec, device = context.model, context.device
+        scope_cute_dsl_cache(device.name)
         gpu_index = context.gpu_index
         self.torch = torch
         self.F = F
@@ -80,7 +83,7 @@ class LoadedGpu:
                                         and not spec.checkpoint_layers),
                                 num_layers=(spec.layers if spec.checkpoint_layers
                                             else None),
-                                quantize_fp8=(spec.arch == "lfm3"
+                                quantize_fp8=(spec.arch in ("lfm3", "gemma4")
                                               and spec.weight_precision == "fp8"))
         self.load_model_s = time.perf_counter() - t0
         self.weights_bytes = int(torch.cuda.memory_allocated())
@@ -104,6 +107,9 @@ class LoadedGpu:
                              sliding_layers=spec.sliding_layer_set,
                              sliding_window=spec.sliding_window,
                              num_sliding_pages=sliding_pages,
+                             gdn_state_dtype=(torch.bfloat16
+                                              if spec.arch == "qwen4"
+                                              else None),
                              **checkpoint_arena_args(spec, device, budget,
                                                      full_pages))
         self.arena_s = time.perf_counter() - t0
@@ -114,7 +120,12 @@ class LoadedGpu:
         if spec.role == "decision":
             path = resolve_model_path(model_path or spec.hf_name,
                                       None if model_path else spec.revision)
-            if spec.readout == "slot_lm":
+            if spec.is_decider:
+                self.decision_head = DeciderReadout(F, path)
+                self.decision_offsets = (0, 0, 0)
+                self.model.locate.pipeline = build_pipeline(
+                    spec, self.model, self.arena, locate=True)
+            elif spec.readout == "slot_lm":
                 self.decision_head = LetterReadout.load(
                     torch, F, path, turn_suffix=spec.turn_suffix)
                 self.decision_offsets = (0, 0, 0)
@@ -122,12 +133,20 @@ class LoadedGpu:
                 self.decision_head = DecisionHead.load(torch, F, path)
                 self.decision_offsets = decision_offsets(spec, path)
         self.pipeline = build_pipeline(spec, self.model, self.arena)
-        self.pipeline.piecewise_graphs = PiecewiseGraphs.for_specs(
-            self.pipeline, spec, device)
+        self.pipeline.piecewise_graphs = (
+            None if spec.is_decider
+            else PiecewiseGraphs.for_specs(self.pipeline, spec, device))
         self.pipeline_s = time.perf_counter() - t0
+        if spec.readout == "clairic":
+            from types import SimpleNamespace
+
+            from quail.backends.quail.executor.clairic import Clairic
+
+            self.model.clairic = Clairic(
+                SimpleNamespace(model=self.model, model_spec=spec))
 
         tokenizer = None
-        if spec.role not in ("reranker", "decision"):
+        if spec.role not in ("reranker", "decision", "extractor"):
             say(f"loading the tokenizer of {spec.name} for AI.MAP and AI.EXTRACT")
             tokenizer = model_tokenizer(spec, model_path)
         self.execution = backend.start(context)
@@ -162,11 +181,23 @@ class LoadedGpu:
             slots = checkpoint_arena_args(
                 self.spec, self.device, chunk_tokens, arena_pages[0],
                 writes_answers)
+            num_state_slots = slots.get("num_state_slots", 0)
+            arena_changed = (
+                tuple(arena_pages) != (
+                    getattr(self.arena, "num_pages", None),
+                    getattr(self.arena, "num_sliding_pages", None))
+                or num_state_slots != getattr(self.arena, "num_state_slots", 0)
+            )
             graphs = self.pipeline.piecewise_graphs
-            if graphs is not None and (not use_graphs or tuple(arena_pages)
-                    != (self.arena.num_pages, self.arena.num_sliding_pages)):
+            if graphs is not None and (not use_graphs or arena_changed):
                 self.torch.cuda.synchronize()
                 graphs.invalidate()
+            elif arena_changed:
+                clear_decode = getattr(
+                    self.pipeline, "invalidate_decode_graphs", None)
+                if clear_decode is not None:
+                    self.torch.cuda.synchronize()
+                    clear_decode()
             self.arena.resize(*arena_pages, free_resident=True,
                               **{k: v for k, v in slots.items()
                                  if k == "num_state_slots"})
@@ -361,7 +392,7 @@ def _execution_state(gpu, payload, registry) -> dict:
         "texts": payload.get("texts", {}),
         "columns": payload.get("columns", {}),
         "runtimes": registry.runtimes,
-        "device": registry.device(payload["physical_plan"]["device"]),
+        "device": gpu.device,
         "chunk_tokens": payload["chunk_tokens"],
         "gpu_timing": payload.get("gpu_timing", False),
     }
@@ -372,24 +403,22 @@ class WorkerState:
     """The GPU resources of one worker process."""
 
     gpu_index: int
-    registry_of: Any = None
+    registry: Any
     gpu: LoadedGpu | None = None
-    registry: Any = None
 
 
-def main(path: str, gpu_index: int, registry_of, describe) -> None:
+def main(path: str, gpu_index: int, registry, describe) -> None:
     """Run a GPU worker: answer Quail's messages until it is done with us.
 
     Args:
         path: The socket Quail listens at for this worker.
         gpu_index: Which of the session's GPUs this worker runs.
-        registry_of: Callable(extension module names) that returns the
-            registry of the session's models, devices, and backends.
+        registry: The worker's backends and runtimes.
         describe: Callable(configuration) that returns what Quail plans
             the configuration's regions with.
     """
     set_gpu_index(gpu_index)
-    state = WorkerState(gpu_index, registry_of=registry_of)
+    state = WorkerState(gpu_index, registry)
     end = _quail_native.WorkerEnd(path)
     while (message := end.next()) is not None:
         try:
@@ -404,16 +433,15 @@ def main(path: str, gpu_index: int, registry_of, describe) -> None:
 
 
 def _boot_worker(state, setup) -> dict:
-    """Prepare this worker's GPU for a plan; returns the boot record."""
-    if state.registry is None:
-        state.registry = state.registry_of(setup["extensions"])
-    registry = state.registry
-    spec = registry.model(setup["model"])
+    """Prepare the worker's GPU for a plan and return the boot record."""
+    spec, device = read_specs(setup)
+    context = GpuContext(gpu_index=state.gpu_index, gpus=setup["gpus"],
+                         model=spec, device=device, query_settings={})
+    if state.gpu is not None and state.gpu.execution.context != context:
+        raise ValueError("cannot change the configuration of a loaded GPU")
     gpu, state.gpu = state.gpu, None
     state.gpu, boot = _boot_gpu(
-        gpu, registry.backend(setup["backend"]), GpuContext(
-            gpu_index=state.gpu_index, gpus=setup["gpus"], model=spec,
-            device=registry.device(setup["device"]), query_settings={}),
+        gpu, state.registry.backend(setup["backend"]), context,
         setup["chunk_tokens"], setup["true_ids"], setup["false_ids"],
         setup.get("arena_pages"), writes_answers=setup["writes_answers"],
         model_path=(setup["model_path"]
@@ -448,16 +476,11 @@ def _close_workers():
 atexit.register(_close_workers)
 
 
-def _ensure_workers(gpus, configuration):
-    """Return live workers for the configuration, replacing any others.
-
-    Args:
-        gpus: How many GPUs, one worker process each.
-        configuration: The model, device, backend, and GPU count the
-            workers load.
-    """
+def quail_workers(model, device, backend: str, gpus: int):
+    """Reuse live workers for the same model and device specs, backend and GPU count."""
     global _WORKERS
-    if (_WORKERS is None or _WORKERS[0] != configuration
+    engine_key = (model, device, backend, gpus)
+    if (_WORKERS is None or _WORKERS[0] != engine_key
             or not _WORKERS[1].alive()):
         _close_workers()
         workers = _quail_native.Workers(gpus)
@@ -467,13 +490,8 @@ def _ensure_workers(gpus, configuration):
         except BaseException:
             workers.close()
             raise
-        _WORKERS = (configuration, workers)
+        _WORKERS = (engine_key, workers)
     return _WORKERS[1]
-
-
-def quail_workers(model: str, device: str, backend: str, gpus: int):
-    """Return the GPUs' workers for a configuration, starting them if needed."""
-    return _ensure_workers(gpus, (model, device, backend, gpus))
 
 
 def boot_record(boots: list) -> dict:

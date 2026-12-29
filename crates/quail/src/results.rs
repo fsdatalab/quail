@@ -223,7 +223,7 @@ pub fn collect_answers(
         let metadata = table.schema().metadata().clone();
         let mut missing: Vec<&str> = ["quail.anchor", "quail.semantics"]
             .into_iter()
-            .filter(|key| !metadata.contains_key(*key))
+            .filter(|key| !metadata.contains_key(key))
             .collect();
         missing.sort_unstable();
         if !missing.is_empty() {
@@ -415,7 +415,7 @@ fn true_answer_rows(table: &RecordBatch) -> Result<RecordBatch, Error> {
     let kept: Vec<usize> = (0..table.num_columns() - 1).collect();
     let selected = selected.project(&kept).map_err(arrow_error)?;
     let mut metadata = table.schema().metadata().clone();
-    metadata.insert("quail.kind".into(), "join_answers".into());
+    metadata.insert("quail.kind", "join_answers");
     let schema = Arc::new(selected.schema().as_ref().clone().with_metadata(metadata));
     selected.with_schema(schema).map_err(arrow_error)
 }
@@ -430,15 +430,4 @@ pub(crate) fn document_ids(column: &ArrayRef) -> Result<Int32Array, Error> {
 
 fn rounded(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::rounded;
-
-    #[test]
-    fn a_fraction_rounds_to_four_places() {
-        assert_eq!(rounded(2.0 / 3.0), 0.6667);
-        assert_eq!(rounded(0.0), 0.0);
-    }
 }

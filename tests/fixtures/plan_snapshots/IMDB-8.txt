@@ -1,3 +1,11 @@
+logical_plan:
+ModelRegion: calls=[ai_filter, ai_filter], tables=[reviews, aspects, aspects]
+
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_filter, ai_filter], tables=[reviews, aspects, aspects]
+
+model_region_1:
 logical:
   Projection: r.id, a.id, a2.id
     AiNode: __quail_answer_2 = ai_filter(prompt(Utf8("Does the review in DOCUMENT {0} express positive sentiment about the movie aspect in DOCUMENT {1}?"), r.body, a2.aspect), named_struct(Utf8("selectivity"), Float64(0.16058333333333333))), inline_predicate: __quail_answer_2, returns: []
@@ -13,15 +21,15 @@ logical:
           TableScan: aspects projection=[id, aspect]
 
 physical: backend=quail, model=qwen3-4b-fp8, gpus=1
-  KV=bf16, chunk budget=110,376 tokens, admission budget=353,136 tokens
+  KV=bf16, chunk budget=110,376 tokens, admission budget=362,240 tokens
   architecture=qwen3 (36 layers), weights=fp8
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                          est. rows   est. pass   est. time
-  AiJoin: anchor=r                                                                                 47.9 ms
+  AiJoin: anchor=r                                                                                 39.7 ms
     KV: anchor=from an earlier join, retain after join=no
     join 1 full (r, a)  PROMPT('Does the review in DOCUMENT {0} …')          126.4       29.5%
-    AiJoin: anchor=r                                                                               60.6 ms
+    AiJoin: anchor=r                                                                               50.2 ms
       KV: anchor=not resident, retain after join=yes
       join 2 full (r, a2)  PROMPT('Does the review in DOCUMENT {0} …')         144       16.1%
       Scan reviews as r                                                         12

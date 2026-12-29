@@ -105,7 +105,8 @@ def register_provider(datafusion, name: str, provider: TableProvider) -> None:
     DataFusion holds an in-memory table's batches without a copy, and
     reads the local files of ``DocumentProvider.from_parquet`` and
     ``from_ipc`` itself. It streams any other provider's batches,
-    asking only for the columns a query reads.
+    asking only for the columns a query reads, and takes the row count
+    from the provider's statistics.
     """
     id_column = getattr(provider, "id_col", None) or None
     identity = provider.content_identity()
@@ -122,7 +123,9 @@ def register_provider(datafusion, name: str, provider: TableProvider) -> None:
     def scan(columns: list[str]) -> pa.RecordBatchReader:
         return provider.scan(ScanRequest(columns=tuple(columns)))
 
-    datafusion.register(name, schema, scan, id_column, identity)
+    statistics = getattr(provider, "statistics", None)
+    num_rows = statistics().num_rows if statistics else None
+    datafusion.register(name, schema, scan, id_column, identity, num_rows)
 
 
 class SessionContext:
@@ -205,9 +208,19 @@ class SessionContext:
             regions.append(json.loads(found))
         return regions
 
-    def explain(self, text: str, dialect: str = "snowflake") -> str:
-        """Return DataFusion's optimized logical plan for a query."""
+    def explain(self, text: str, dialect: str = "snowflake", *,
+                verbose: bool = False, regions: bool = True) -> list[tuple[str, str]]:
+        """Return the rows of SQL EXPLAIN for a query, as (plan type, plan).
+
+        Args:
+            text: The SQL statement, with or without EXPLAIN before it.
+            dialect: The SQL dialect.
+            verbose: Add what EXPLAIN VERBOSE adds.
+            regions: Plan each model region and add its plan as a row,
+                which reads the region's input rows.
+        """
         try:
-            return self._native.explain(text, DATAFUSION_DIALECTS[dialect])
+            return self._native.explain(
+                text, DATAFUSION_DIALECTS[dialect], verbose, regions)
         except RuntimeError as error:
             raise RuntimeError(compile_message(error, text)) from None

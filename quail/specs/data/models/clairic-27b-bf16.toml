@@ -1,0 +1,10 @@
+base = "qwen3.5-27b-bf16"
+name = "clairic-27b-bf16"
+hf_name = "Cloudflare/clairic"
+revision = "2c161be5cc71bacd6605b99a8c07547e58cfa434"
+role = "extractor"
+vision_tower = false
+vision_mem_bytes = 0
+readout = "clairic"
+turn_prefix = "<|im_start|>user\n"
+turn_suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"

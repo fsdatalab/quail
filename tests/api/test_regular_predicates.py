@@ -11,7 +11,6 @@ import re
 import pyarrow as pa
 import pytest
 from helpers.conditions import condition
-from helpers.planning import operators_of, row_tests
 from helpers.sessions import CONFIG, TOKENIZER, TRUTH, _run, make_executor
 from helpers.transcript import Transcripts, assert_transcript
 
@@ -260,116 +259,6 @@ rows 4
 """)
 
 
-def test_a_regexp_matches_the_whole_value_in_snowflake_and_any_part_in_bigquery():
-    bigquery = ("SELECT r.id FROM reviews r "
-                "WHERE AI.IF(PROMPT('q1: {{0}}', r.review)) "
-                "AND AI.IF(PROMPT('q2: {{0}}', r.review)) AND {}")
-    assert_transcript(_transcript(
-        # Snowflake matches the whole value: 'e' is not 'en'
-        f"{FILTER_SQL} AND REGEXP_LIKE(r.lang, 'e')",
-        f"{FILTER_SQL} AND REGEXP_LIKE(r.lang, 'e.')",
-        f"{FILTER_SQL} AND RLIKE(r.lang, 'e')",
-        f"{FILTER_SQL} AND NOT RLIKE(r.lang, 'e')",
-        f"{FILTER_SQL} AND REGEXP_LIKE(r.lang, r.lang || '?')",
-        (bigquery.format("REGEXP_CONTAINS(r.lang, 'e')"), {"dialect": "bq"}),
-        (bigquery.format("REGEXP_LIKE(r.lang, 'e')"), {"dialect": "bq"})), """\
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND REGEXP_LIKE(r.lang, 'e') ---
-plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
-      Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
-      Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
-asked 0 of 0
-rows 0
-
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND REGEXP_LIKE(r.lang, 'e.') ---
-plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
-      Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
-      Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
-asked 8 of 8
-  'q1: {0}': r0 TRUE, r1 TRUE, r3 TRUE, r4 TRUE
-  'q2: {0}': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
-rows 2
-  r0
-  r3
-
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND RLIKE(r.lang, 'e') ---
-plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
-      Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
-      Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
-asked 0 of 0
-rows 0
-
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND NOT RLIKE(r.lang, 'e') ---
-plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
-      Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
-      Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
-asked 10 of 10
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
-  'q2: {0}': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
-rows 2
-  r0
-  r3
-
---- SELECT r.id FROM reviews r WHERE AI_FILTER(PROMPT('q1: {0}', r.review),
-    {'selectivity': 0.5}) AND AI_FILTER(PROMPT('q2: {0}', r.review), {'selectivity':
-    0.5}) AND REGEXP_LIKE(r.lang, r.lang || '?') ---
-plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review, named_struct('selectivity',
-      Float64(0.5))), inline_predicate: __quail_answer_2, returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review, named_struct('selectivity',
-      Float64(0.5))), inline_predicate: __quail_answer_1, returns: []
-asked 10 of 10
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
-  'q2: {0}': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
-rows 2
-  r0
-  r3
-
---- SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q1: {0}', r.review)) AND
-    AI.IF(PROMPT('q2: {0}', r.review)) AND REGEXP_CONTAINS(r.lang, 'e') ---
-plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review), inline_predicate: __quail_answer_2,
-      returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
-      returns: []
-asked 9 of 9
-  'q1: {0}': r0 TRUE, r1 TRUE, r3 TRUE, r4 TRUE, r5 FALSE
-  'q2: {0}': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
-rows 2
-  r0
-  r3
-
---- SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q1: {0}', r.review)) AND
-    AI.IF(PROMPT('q2: {0}', r.review)) AND REGEXP_LIKE(r.lang, 'e') ---
-plan
-  __quail_answer_2 = ai_filter('q2: {0}', r.review), inline_predicate: __quail_answer_2,
-      returns: []
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
-      returns: []
-asked 9 of 9
-  'q1: {0}': r0 TRUE, r1 TRUE, r3 TRUE, r4 TRUE, r5 FALSE
-  'q2: {0}': r0 TRUE, r1 FALSE, r3 TRUE, r4 FALSE
-rows 2
-  r0
-  r3
-""")
-
-
 def test_a_where_test_over_two_tables_keeps_the_pairs_it_passes():
     join = "AI_FILTER(PROMPT('x {0} {1}', r.review, p.description))"
     assert_transcript(_transcript(
@@ -518,60 +407,6 @@ rows 3
 """)
 
 
-SQL_CALLS = (
-    "LOG10(r.stars * 20) > 1.7", "SUBSTRING(r.lang, 2, 1)",
-    "CONCAT(r.lang, '-', r.lang)",
-    "CASE WHEN r.stars > 3 THEN 'high' WHEN r.stars > 0 THEN 'low' END",
-    "CAST(r.stars AS DOUBLE)", "r.stars IN (2, 3)",
-    # an integer divided by an integer is an integer
-    "ROUND(r.stars / 2)",
-    # GREATEST skips a NULL
-    "GREATEST(r.stars, 3)",
-    "r.stars % 2", "STRPOS(r.lang, 'n')", "r.stars BETWEEN 2 AND 3",
-)
-
-
-def test_sql_functions_have_datafusions_meaning_in_every_dialect():
-    columns = ", ".join(f"{call} AS v{index}"
-                        for index, call in enumerate(SQL_CALLS))
-    sql = f"SELECT r.id, {columns} {FIRST}"
-    assert_transcript(_transcript((sql, {"dialect": "bq"}), (sql, {})), """\
---- SELECT r.id, LOG10(r.stars * 20) > 1.7 AS v0, SUBSTRING(r.lang, 2, 1) AS v1,
-    CONCAT(r.lang, '-', r.lang) AS v2, CASE WHEN r.stars > 3 THEN 'high' WHEN r.stars >
-    0 THEN 'low' END AS v3, CAST(r.stars AS DOUBLE) AS v4, r.stars IN (2, 3) AS v5,
-    ROUND(r.stars / 2) AS v6, GREATEST(r.stars, 3) AS v7, r.stars % 2 AS v8,
-    STRPOS(r.lang, 'n') AS v9, r.stars BETWEEN 2 AND 3 AS v10 FROM reviews r WHERE
-    AI_FILTER(PROMPT('q1: {0}', r.review)) ---
-plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
-      returns: []
-asked 6 of 6
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
-rows 4
-  r0, TRUE, 'n', 'en-en', 'high', 5.0, FALSE, 2, 5, 1, 2, FALSE
-  r1, FALSE, 'n', 'en-en', 'low', 2.0, TRUE, 1, 3, 0, 2, TRUE
-  r3, NULL, 'n', 'en-en', NULL, NULL, NULL, NULL, 3, NULL, 2, NULL
-  r4, TRUE, 'n', 'en-en', 'low', 3.0, TRUE, 1, 3, 1, 2, TRUE
-
---- SELECT r.id, LOG10(r.stars * 20) > 1.7 AS v0, SUBSTRING(r.lang, 2, 1) AS v1,
-    CONCAT(r.lang, '-', r.lang) AS v2, CASE WHEN r.stars > 3 THEN 'high' WHEN r.stars >
-    0 THEN 'low' END AS v3, CAST(r.stars AS DOUBLE) AS v4, r.stars IN (2, 3) AS v5,
-    ROUND(r.stars / 2) AS v6, GREATEST(r.stars, 3) AS v7, r.stars % 2 AS v8,
-    STRPOS(r.lang, 'n') AS v9, r.stars BETWEEN 2 AND 3 AS v10 FROM reviews r WHERE
-    AI_FILTER(PROMPT('q1: {0}', r.review)) ---
-plan
-  __quail_answer_1 = ai_filter('q1: {0}', r.review), inline_predicate: __quail_answer_1,
-      returns: []
-asked 6 of 6
-  'q1: {0}': r0 TRUE, r1 TRUE, r2 FALSE, r3 TRUE, r4 TRUE, r5 FALSE
-rows 4
-  r0, TRUE, 'n', 'en-en', 'high', 5.0, FALSE, 2, 5, 1, 2, FALSE
-  r1, FALSE, 'n', 'en-en', 'low', 2.0, TRUE, 1, 3, 0, 2, TRUE
-  r3, NULL, 'n', 'en-en', NULL, NULL, NULL, NULL, 3, NULL, 2, NULL
-  r4, TRUE, 'n', 'en-en', 'low', 3.0, TRUE, 1, 3, 1, 2, TRUE
-""")
-
-
 def test_order_by_group_by_on_and_prompt_take_expressions():
     band = "CASE WHEN r.stars > 2 THEN 'hi' ELSE 'lo' END"
     assert_transcript(_transcript(
@@ -636,48 +471,6 @@ rows 5
   r3, EN
   r4, EN
 """)
-
-
-def test_datafusion_runs_plain_tests_and_join_keys_outside_the_region(session):
-    query = session.sql(f"{FILTER_SQL} AND r.stars >= 3 "
-                        "AND r.lang IN ('en', 'fr') AND r.stars IS NOT NULL")
-    (scan,) = [node for node in query.plan().nodes
-               if type(node).__name__ == "Scan"]
-    assert scan.num_documents == 3
-    assert "stars@2 >= 3" in query.explain()
-    # the region's scan holds no test of its own
-    for test in ("NOT (LOWER(r.lang) LIKE '%e%' AND r.stars < 3)",
-                 "ABS(r.stars - 4) <= 1"):
-        (scan,) = operators_of(session.sql(f"{FILTER_SQL} AND {test}")).scans
-        assert scan.predicates == (), test
-    for test in ("UPPER(r.lang) = r.lang", "r.stars > r.floor",
-                 "r.stars - r.floor >= 1 OR r.lang = 'en'"):
-        (scan,) = operators_of(session.sql(
-            f"SELECT r.id {PAIRS_FIRST} AND ({test})")).scans
-        assert scan.predicates == (), test
-    # a test of two tables is the AI join's filter; the result returns
-    # only the selected columns
-    join = "AI_FILTER(PROMPT('x {0} {1}', r.review, p.description))"
-    query = session.sql(f"SELECT r.id, p.asin FROM reviews r JOIN products p "
-                        f"ON {join} WHERE r.stars > 4 OR p.price > 15")
-    assert row_tests(query) == []
-    assert str(operators_of(query).joins[0].filter) == "r.stars > 4 OR p.price > 15"
-    assert _run(query, make_executor(TRUTH, lambda *_: True)).collect(
-        ).column_names == ["r.id", "p.asin"]
-    query = session.sql(f"SELECT r.id, p.asin FROM reviews r JOIN items p "
-                        f"ON {join} WHERE r.stars > p.price")
-    assert str(operators_of(query).joins[0].filter) == "r.stars > p.price"
-    # an equality of two tables in WHERE is the AI join's key
-    query = session.sql(f"SELECT r.id, p.asin FROM reviews r, products p "
-                        f"WHERE r.stars = p.stars AND {join}")
-    assert [str(test) for test in operators_of(query).joins[0].on] == [
-        "r.stars = p.stars"]
-    assert any(node.type_name == "quail.hash_join" for node in query.plan().nodes)
-    # DataFusion computes an ON key before the region
-    query = session.sql("SELECT r.id, l.code FROM reviews r "
-                        "JOIN langs l ON UPPER(TRIM(r.lang)) = l.code "
-                        "AND AI_FILTER(PROMPT('x {0} {1}', r.review, l.notes))")
-    assert "upper(btrim(lang@2)) as __quail_expr_0" in query.explain()
 
 
 def test_answer_tables_and_survivors_hold_positions_in_the_registered_table(

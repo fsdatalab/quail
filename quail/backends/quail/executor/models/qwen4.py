@@ -1,4 +1,4 @@
-"""Qwen4 MoE forward pass over the vendored vLLM model weights.
+"""Qwen4 MoE forward pass over vLLM's loaded model weights.
 
 Layers alternate three Gated DeltaNet layers and one Qwen Sparse
 Attention (QSA) layer across four HyperConnection (HC) residual streams,
@@ -16,8 +16,10 @@ from contextlib import ExitStack
 
 from quail.backends.quail.executor.attention import Engine
 from quail.backends.quail.executor.gdn import (
+    _move_states,
     _pool_delta_rule,
     gdn_core,
+    gdn_decode_step,
     gdn_prefill_backend,
 )
 from quail.backends.quail.executor.models.base import ModelPipeline, overlaid_rows
@@ -31,6 +33,9 @@ from quail.backends.quail.executor.models.qwen3_5_kernels import (
 )
 from quail.backends.quail.executor.models.qwen4_kernels import (
     GatedSharedMoEOutput,
+    ensure_gvr2_initialized,
+    gdn_decode_conv_silu,
+    gdn_decode_fused,
     gdn_fused_gather_conv_prep,
     gdn_scatter_gated_norm,
     gdn_suffix1_readonly,
@@ -55,8 +60,31 @@ from quail.backends.quail.executor.moe import init_moe_workspace
 from quail.common.budgets import kernel_index_cap
 
 _HC_TRITON_UP_MIN_ROWS = 512
+_HC_VLLM_SMALL_M_MAX = 48
 _B200_SHARED_OVERLAP_MIN_ROWS = 8192
-_H100_GROUPED_QSA_MAX_SEQ_LEN = 65536
+_H100_GROUPED_QSA_MAX_SEQ_LEN = 131072
+_DECODE_GRAPH_BUCKETS = (64, 128, 256, 384, 512)
+_DECODE_GRAPH_TABLE_WIDTHS = (64, 128, 256, 512, 1024, 2048, 4096, 8192)
+
+
+def _hc_streams(hc) -> int:
+    streams = getattr(hc, "hc_count", None)
+    return int(hc.num_streams if streams is None else streams)
+
+
+def _hc_eps(hc) -> float:
+    eps = getattr(hc, "rms_norm_eps", None)
+    return float(hc.config.rms_norm_eps if eps is None else eps)
+
+
+def _norm_eps(norm) -> float:
+    eps = getattr(norm, "variance_epsilon", None)
+    return float(norm.eps if eps is None else eps)
+
+
+def _indexer_heads(indexer) -> int:
+    heads = getattr(indexer, "index_n_heads", None)
+    return int(indexer.index_num_heads if heads is None else heads)
 
 
 def _gemma_norm_cpu(x, weight, eps: float):
@@ -188,6 +216,11 @@ def _ple_conv_phase_cpu(
     kernel_size = conv_weight.shape[1]
     state_len = (kernel_size - 1) * dilation
     dtype = gated_output.dtype
+    read_state = (
+        conv_state.clone()
+        if phase.read_slots is not None and phase.write_slots is not None
+        else conv_state
+    )
     for req in range(num_reqs):
         start = int(phase.cu_seqlens[req].item())
         end = int(phase.cu_seqlens[req + 1].item())
@@ -201,7 +234,7 @@ def _ple_conv_phase_cpu(
         )
         seq_x = conv_input.index_select(0, rows)
         if phase.read_slots is not None:
-            prior = conv_state[int(phase.read_slots[req].item())].transpose(0, 1)
+            prior = read_state[int(phase.read_slots[req].item())].transpose(0, 1)
         else:
             prior = conv_input.new_zeros((state_len, conv_input.shape[1]))
         window = torch.cat((prior, seq_x), dim=0)
@@ -292,7 +325,7 @@ class Qwen4Pipeline(ModelPipeline):
         self.layers = text.model.layers
         self.embed = text.model.embed_tokens
         self.final_mixer = text.model.hyper_connection_mixer
-        self.num_streams = self.final_mixer.num_streams
+        self.num_streams = _hc_streams(self.final_mixer)
         self.attention_layer = next(
             layer for layer in self.layers if hasattr(layer, "self_attn")
         )
@@ -329,13 +362,14 @@ class Qwen4Pipeline(ModelPipeline):
         self.shared_fused_weights = {}
         self._is_blackwell = False
         self._graph_ple_prefetched = {}
+        self._decode_buffers = None
         self._detect_device_arch()
         self._fuse_qkv_index_weights()
         self._fuse_shared_expert_weights()
         if self._is_blackwell:
             self._fuse_gdn_in_weights()
         if spec.experts:
-            init_moe_workspace()
+            self._reserve_expert_workspace()
             self.warm_tokens += (4096, 8192, 16384)
             self.warm_row_classes = True
         self.max_chunk_tokens = kernel_index_cap(spec)
@@ -352,13 +386,26 @@ class Qwen4Pipeline(ModelPipeline):
         self._qsa_primts_workspace = {}
         self._qsa_select_workspace = {}
 
+    def _reserve_expert_workspace(self):
+        """Size the shared expert workspace before CUDA graphs capture its address."""
+        import torch
+        from vllm.v1.worker.workspace import current_workspace_manager
+
+        init_moe_workspace()
+        tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+        with torch.inference_mode(), self.forward_context(tokens):
+            x = torch.zeros((tokens, self.spec.hidden),
+                            dtype=torch.bfloat16, device="cuda")
+            self.layers[0].mlp.experts(hidden_states=x, router_logits=x)
+        current_workspace_manager().lock()
+
     def _detect_device_arch(self) -> None:
         import torch
 
         weight = getattr(self.embed, "weight", None)
         if weight is not None and weight.is_cuda:
             cap = torch.cuda.get_device_capability(weight.device)
-            self._is_blackwell = cap[0] >= 10
+            self._is_blackwell = cap[0] == 10
 
     def _fuse_shared_expert_weights(self) -> None:
         import torch
@@ -425,10 +472,13 @@ class Qwen4Pipeline(ModelPipeline):
 
         for index in self.qsa_slots:
             attn = self.layers[index].self_attn
+            if getattr(attn, "fuse_indexer_projection", False):
+                continue
             qkv = attn.qkv_proj
-            index_proj = attn.indexer.index_qk_proj
+            index_proj = getattr(attn.indexer, "index_qk_proj", None)
             if (
-                getattr(qkv, "weight", None) is not None
+                index_proj is not None
+                and getattr(qkv, "weight", None) is not None
                 and getattr(index_proj, "weight", None) is not None
                 and qkv.weight.dtype == torch.bfloat16
                 and index_proj.weight.dtype == torch.bfloat16
@@ -465,7 +515,7 @@ class Qwen4Pipeline(ModelPipeline):
             )
             context_len = ple.ple_embedding.ngram_size - 1
             self.ple_ngram_context[index] = torch.full(
-                (num_slots, context_len),
+                (num_slots + 1, context_len),
                 ple.ple_embedding.eos_token_id,
                 dtype=torch.int64,
                 device=device,
@@ -529,65 +579,84 @@ class Qwen4Pipeline(ModelPipeline):
         return F.linear(x, module.weight, bias)
 
     def _hc_down_and_inject(self, hc, xn):
+        if (
+            xn.is_cuda
+            and xn.shape[0] > 0
+            and hasattr(hc, "_down_and_inject")
+            and (self._is_blackwell or xn.shape[0] <= _HC_VLLM_SMALL_M_MAX)
+        ):
+            return hc._down_and_inject(xn)
+        streams = _hc_streams(hc)
         if not hc.use_combine:
             lowrank = self._linear(xn, hc.input_mix_weight_down)
             if xn.is_cuda:
-                return hc_silu(lowrank, hc.num_streams), None
+                return hc_silu(lowrank, streams), None
             import torch.nn.functional as F
 
-            return F.silu(lowrank.float() / hc.num_streams).to(xn.dtype), None
+            return F.silu(lowrank.float() / streams).to(xn.dtype), None
         down_inj = self._linear(xn, hc.input_mix_weight_down_block_inject)
         lowrank, injection = down_inj.split(
-            [hc.hc_lowrank, hc.num_streams], dim=-1
+            [hc.hc_lowrank, streams], dim=-1
         )[:2] if hc.pad_size == 0 else down_inj.split(
-            [hc.hc_lowrank, hc.num_streams, hc.pad_size], dim=-1
+            [hc.hc_lowrank, streams, hc.pad_size], dim=-1
         )[:2]
         if xn.is_cuda:
-            return hc_silu(lowrank, hc.num_streams), injection
+            return hc_silu(lowrank, streams), injection
         import torch.nn.functional as F
 
-        return F.silu(lowrank.float() / hc.num_streams).to(xn.dtype), injection
+        return F.silu(lowrank.float() / streams).to(xn.dtype), injection
 
     def _hc_up_gate_mix(self, hc, lowrank, xn):
+        if (
+            xn.is_cuda
+            and xn.shape[0] > 0
+            and hasattr(hc, "_up_gate_mix")
+            and (self._is_blackwell or xn.shape[0] <= _HC_VLLM_SMALL_M_MAX)
+        ):
+            return hc._up_gate_mix(lowrank, xn)
+        streams = _hc_streams(hc)
         if xn.is_cuda:
             w_up = hc.input_mix_weight_up.weight
             if (
                 not self._is_blackwell
                 and xn.shape[0] >= _HC_TRITON_UP_MIN_ROWS
-                and hc.num_streams == 4
+                and streams == 4
                 and w_up.dtype == xn.dtype
                 and w_up.shape[1] % 32 == 0
                 and w_up.shape[0] % 128 == 0
             ):
-                return hc_up_gate_mix_triton(lowrank, xn, w_up, hc.num_streams)
+                return hc_up_gate_mix_triton(lowrank, xn, w_up, streams)
             gate = self._linear(lowrank, hc.input_mix_weight_up)
-            return hc_gate_mix(xn, gate, hc.num_streams)
+            return hc_gate_mix(xn, gate, streams)
         import torch
 
         gate = torch.sigmoid(self._linear(lowrank, hc.input_mix_weight_up).float())
         mixed = (
-            gate.unflatten(-1, (hc.num_streams, hc.hidden_size))
-            * xn.float().unflatten(-1, (hc.num_streams, hc.hidden_size))
+            gate.unflatten(-1, (streams, hc.hidden_size))
+            * xn.float().unflatten(-1, (streams, hc.hidden_size))
         ).mean(dim=-2)
         return mixed.to(xn.dtype)
 
     def _hc_mix(self, hc, hidden):
+        streams = _hc_streams(hc)
+        eps = _hc_eps(hc)
         if hidden.is_cuda:
             xn = grouped_gemma_rmsnorm(
-                hidden, hc.hc_norm.weight, hc.rms_norm_eps, hc.num_streams
+                hidden, hc.hc_norm.weight, eps, streams
             )
         else:
             xn = _gemma_norm_cpu(
-                hidden.unflatten(-1, (hc.num_streams, hc.hidden_size)),
-                hc.hc_norm.weight.view(hc.num_streams, hc.hidden_size),
-                hc.rms_norm_eps,
+                hidden.unflatten(-1, (streams, hc.hidden_size)),
+                hc.hc_norm.weight.view(streams, hc.hidden_size),
+                eps,
             ).flatten(-2)
         lowrank, injection = self._hc_down_and_inject(hc, xn)
         return hidden, self._hc_up_gate_mix(hc, lowrank, xn), injection
 
     def _hc_combine(self, hc, hidden, block_output, injection):
+        streams = _hc_streams(hc)
         if hidden.is_cuda:
-            return hc_combine(hidden, block_output, injection, hc.num_streams)
+            return hc_combine(hidden, block_output, injection, streams)
         import torch
 
         if isinstance(block_output, GatedSharedMoEOutput):
@@ -595,9 +664,9 @@ class Qwen4Pipeline(ModelPipeline):
             block = block_output.routed.float() + gate * block_output.shared.float()
         else:
             block = block_output.float()
-        res = hidden.float().unflatten(-1, (hc.num_streams, hc.hidden_size))
+        res = hidden.float().unflatten(-1, (streams, hc.hidden_size))
         if injection is not None:
-            inj = 2.0 * torch.sigmoid(injection.float() / hc.num_streams)
+            inj = 2.0 * torch.sigmoid(injection.float() / streams)
             block = block.unsqueeze(-2) * inj.unsqueeze(-1)
         else:
             block = block.unsqueeze(-2)
@@ -606,23 +675,25 @@ class Qwen4Pipeline(ModelPipeline):
     def _hc_combine_and_mix(
         self, hc, hidden, block_output, injection, *, inplace: bool = False
     ):
+        streams = _hc_streams(hc)
+        eps = _hc_eps(hc)
         if hidden.is_cuda:
             hidden, xn = hc_combine_norm(
                 hidden,
                 block_output,
                 injection,
                 hc.hc_norm.weight,
-                hc.rms_norm_eps,
-                hc.num_streams,
+                eps,
+                streams,
                 inplace=inplace,
                 num_warps=4 if self._is_blackwell else 8,
             )
         else:
             hidden = self._hc_combine(hc, hidden, block_output, injection)
             xn = _gemma_norm_cpu(
-                hidden.unflatten(-1, (hc.num_streams, hc.hidden_size)),
-                hc.hc_norm.weight.view(hc.num_streams, hc.hidden_size),
-                hc.rms_norm_eps,
+                hidden.unflatten(-1, (streams, hc.hidden_size)),
+                hc.hc_norm.weight.view(streams, hc.hidden_size),
+                eps,
             ).flatten(-2)
         lowrank, next_injection = self._hc_down_and_inject(hc, xn)
         return hidden, self._hc_up_gate_mix(hc, lowrank, xn), next_injection
@@ -688,7 +759,11 @@ class Qwen4Pipeline(ModelPipeline):
         for index, ple in self.ple_layers.items():
             ngram_ids = self._compute_ple_ngram_ids(index, input_ids, phases)
             table = ple.ple_embedding.ngram_embedding
-            if input_ids.is_cuda and getattr(table, "uva_weight", None) is not None:
+            uva_weight = getattr(table, "_uva_weight", None)
+            if uva_weight is None:
+                uva_weight = getattr(table, "uva_weight", None)
+            weight_scale = getattr(table, "weight_scale", None)
+            if input_ids.is_cuda and uva_weight is not None:
                 if self._ple_stream is None:
                     self._ple_stream = torch.cuda.Stream(device=input_ids.device)
                 stream = self._ple_stream
@@ -696,20 +771,23 @@ class Qwen4Pipeline(ModelPipeline):
                 ngram_ids.record_stream(stream)
                 with torch.cuda.stream(stream):
                     embeddings = ple_lookup_uva(
-                        table.uva_weight,
+                        uva_weight,
                         ngram_ids,
-                        table.weight_scale,
+                        weight_scale,
                         ple.ple_embedding.head_dim,
                     )
                     done = torch.cuda.Event()
                     done.record(stream)
                 prefetched[index] = (embeddings, done)
             else:
-                rows = table.host_weight[ngram_ids.cpu()].to(
+                host_weight = getattr(table, "host_weight", None)
+                if host_weight is None:
+                    host_weight = table.weight
+                rows = host_weight[ngram_ids.cpu()].to(
                     device=input_ids.device, dtype=torch.bfloat16
                 )
-                if table.weight_scale is not None:
-                    rows = rows * table.weight_scale.to(
+                if weight_scale is not None:
+                    rows = rows * weight_scale.to(
                         device=input_ids.device, dtype=torch.bfloat16
                     )
                 prefetched[index] = (rows.flatten(-2), None)
@@ -719,11 +797,14 @@ class Qwen4Pipeline(ModelPipeline):
         import torch
 
         ple = self.ple_layers[index]
-        embeddings, done = prefetched[index]
+        embeddings, done = prefetched.pop(index)
         if done is not None:
-            torch.cuda.current_stream().wait_event(done)
+            current = torch.cuda.current_stream()
+            current.wait_event(done)
+            embeddings.record_stream(current)
         kv = self._linear(embeddings, ple.kv_proj)
         key, value = kv.split([ple.hc_hidden_size, ple.hidden_size], dim=-1)
+        ple_eps = _norm_eps(ple.norm_key)
         if hidden.is_cuda:
             gated, conv_input = ple_gate(
                 key,
@@ -732,7 +813,7 @@ class Qwen4Pipeline(ModelPipeline):
                 ple.norm_key.weight,
                 ple.norm_query.weight,
                 ple.norm_conv.weight,
-                ple.norm_key.variance_epsilon,
+                ple_eps,
             )
             conv_weight = self._ple_conv_weights.get(index)
             if conv_weight is None:
@@ -757,7 +838,7 @@ class Qwen4Pipeline(ModelPipeline):
             ple.norm_key.weight,
             ple.norm_query.weight,
             ple.norm_conv.weight,
-            ple.norm_key.variance_epsilon,
+            ple_eps,
         )
         conv_weight = ple.conv1d.weight.squeeze(1).contiguous()
         conv_state = self.ple_conv_state[index]
@@ -790,18 +871,23 @@ class Qwen4Pipeline(ModelPipeline):
         b, a = beta_alpha.chunk(2, dim=-1)
         return qkv, z, b, a
 
+    def _supports_fused_gdn(self, mixer) -> bool:
+        return (
+            mixer.conv1d.bias is None
+            and mixer.A_log is not None
+            and mixer.dt_bias is not None
+            and self.spec.gdn_key_dim == 128
+            and hasattr(mixer.norm, "weight")
+            and getattr(mixer.norm, "activation", "sigmoid") == "sigmoid"
+        )
+
     def _gdn_mix(self, index: int, mixer, qkv, z, b, a, phases, *, output=None):
         conv_weight = mixer.conv1d.weight
         conv_w2d = conv_weight.view(conv_weight.shape[0], conv_weight.shape[2])
         slot = self.gdn_slots[index]
         if (
             qkv.is_cuda
-            and mixer.conv1d.bias is None
-            and mixer.A_log is not None
-            and mixer.dt_bias is not None
-            and self.spec.gdn_key_dim == 128
-            and hasattr(mixer.norm, "weight")
-            and getattr(mixer.norm, "activation", "sigmoid") == "sigmoid"
+            and self._supports_fused_gdn(mixer)
             and gdn_prefill_backend() == "flashinfer"
         ):
             active = [phase for phase in phases if phase is not None]
@@ -813,6 +899,17 @@ class Qwen4Pipeline(ModelPipeline):
                 or (
                     phase.read_slots is not None
                     and phase.write_slots is None
+                )
+                or (
+                    phase.state_rows is not None
+                    and phase.write_slots_i32 is not None
+                )
+                or (
+                    phase.read_slots is not None
+                    and phase.write_slots is not None
+                    and (phase.same_unique_slots or phase.moves_in_place)
+                    and phase.read_slots_i32 is not None
+                    and phase.write_slots_i32 is not None
                 )
                 for phase in active
             ):
@@ -839,6 +936,78 @@ class Qwen4Pipeline(ModelPipeline):
                 )
                 for phase in active:
                     if (
+                        phase.state_rows is not None
+                        and phase.write_slots_i32 is not None
+                    ):
+                        _move_states(self.arena, phase, slot)
+                        if len(phase.lengths) <= 128:
+                            gdn_decode_fused(
+                                qkv,
+                                a,
+                                b,
+                                phase,
+                                conv_w2d,
+                                conv_pool,
+                                mixer.A_log,
+                                mixer.dt_bias,
+                                gdn_pool,
+                                z,
+                                mixer.norm.weight,
+                                gated,
+                                num_k_heads=self.spec.gdn_key_heads,
+                                num_v_heads=self.spec.gdn_value_heads,
+                                head_k_dim=self.spec.gdn_key_dim,
+                                head_v_dim=self.spec.gdn_value_dim,
+                                eps=mixer.norm.eps,
+                            )
+                        else:
+                            mixed = gdn_decode_conv_silu(
+                                qkv, phase, conv_w2d, conv_pool
+                            )
+                            span = phase.contiguous_span
+                            if phase.contiguous_from_zero and span is not None:
+                                a_in = a[: span[1]]
+                                b_in = b[: span[1]]
+                            elif span is not None:
+                                a_in = a[span[0] : span[1]]
+                                b_in = b[span[0] : span[1]]
+                            else:
+                                a_in = a.index_select(0, phase.rows)
+                                b_in = b.index_select(0, phase.rows)
+                            core = torch.empty(
+                                (
+                                    len(phase.lengths),
+                                    self.spec.gdn_value_heads,
+                                    self.spec.gdn_value_dim,
+                                ),
+                                dtype=qkv.dtype,
+                                device=qkv.device,
+                            )
+                            gdn_decode_step(
+                                mixed,
+                                a_in,
+                                b_in,
+                                mixer.A_log,
+                                mixer.dt_bias,
+                                self.arena.gdn_state_rows[:, slot],
+                                phase.state_rows,
+                                core,
+                                num_key_heads=self.spec.gdn_key_heads,
+                                scale=self.spec.gdn_key_dim**-0.5,
+                            )
+                            if phase.output:
+                                row_arg = (
+                                    None if phase.contiguous_from_zero else phase.rows
+                                )
+                                gdn_scatter_gated_norm(
+                                    core,
+                                    row_arg,
+                                    z,
+                                    mixer.norm.weight,
+                                    mixer.norm.eps,
+                                    gated,
+                                )
+                    elif (
                         phase.read_slots is not None
                         and phase.write_slots is None
                         and phase.output
@@ -864,6 +1033,15 @@ class Qwen4Pipeline(ModelPipeline):
                             eps=mixer.norm.eps,
                         )
                     else:
+                        conv_read = None
+                        if (
+                            conv_pool is not None
+                            and phase.read_slots is not None
+                            and phase.write_slots is not None
+                            and not phase.disjoint_rw
+                            and max(phase.lengths, default=0) > 32
+                        ):
+                            conv_read = conv_pool[phase.read_slots].contiguous()
                         q, k, v, g_val, beta_val = gdn_fused_gather_conv_prep(
                             qkv,
                             a,
@@ -877,6 +1055,7 @@ class Qwen4Pipeline(ModelPipeline):
                             head_k_dim=self.spec.gdn_key_dim,
                             head_v_dim=self.spec.gdn_value_dim,
                             conv_state_pool=conv_pool,
+                            conv_read_pool=conv_read,
                         )
                         core = _pool_delta_rule(
                             self.spec,
@@ -1204,6 +1383,7 @@ class Qwen4Pipeline(ModelPipeline):
             gate=gate,
             compress_ratio=compress_ratio,
             softmax_scale=softmax_scale,
+            workspace_cache=self._qsa_select_workspace,
         )
 
     def _qsa_sparse_cuda(
@@ -1368,15 +1548,19 @@ class Qwen4Pipeline(ModelPipeline):
     def _qsa_project(self, index: int, attn, x, positions, *, targets=None):
         rows = x.shape[0]
         indexer = attn.indexer
+        index_heads = _indexer_heads(indexer)
         qkv_width = attn.q_size * 2 + attn.kv_size * 2
         index_width = (
-            indexer.index_num_heads + indexer.index_kv_heads
+            index_heads + indexer.index_kv_heads
         ) * indexer.index_head_dim
         fused_w = self.qkv_index_weights.get(index)
         if fused_w is not None:
             import torch.nn.functional as F
 
             combined = F.linear(x, fused_w)
+            qkv, index_qk = combined.split([qkv_width, index_width], dim=-1)
+        elif getattr(attn, "fuse_indexer_projection", False):
+            combined = self._linear(x, attn.qkv_proj)
             qkv, index_qk = combined.split([qkv_width, index_width], dim=-1)
         else:
             qkv = self._linear(x, attn.qkv_proj)
@@ -1438,7 +1622,9 @@ class Qwen4Pipeline(ModelPipeline):
         meta = chunk.meta
         unified = meta.get("unified")
         if unified is None or not self.qsa_raw_k:
-            out = self.engine.attention_unified(q3, k3, v3, meta)
+            out = self.engine.attention_unified(
+                q3, k3, v3, meta, softmax_scale=attn.scaling
+            )
             gated = (
                 sigmoid_gate(out.contiguous(), gate)
                 if out.is_cuda
@@ -1449,15 +1635,16 @@ class Qwen4Pipeline(ModelPipeline):
                 return output
             return gated
 
+        index_heads = _indexer_heads(indexer)
         index_q_raw, index_k_raw = index_qk.split(
             [
-                indexer.index_num_heads * indexer.index_head_dim,
+                index_heads * indexer.index_head_dim,
                 indexer.index_kv_heads * indexer.index_head_dim,
             ],
             dim=-1,
         )
         index_q_raw = index_q_raw.view(
-            rows, indexer.index_num_heads, indexer.index_head_dim
+            rows, index_heads, indexer.index_head_dim
         )
         slot = self.qsa_slots[index]
         if q3.is_cuda:
@@ -1479,7 +1666,9 @@ class Qwen4Pipeline(ModelPipeline):
             )
             max_used = int(unified["max_used"])
             if max_used <= indexer.token_topk + indexer.compress_ratio - 1:
-                out = self.engine.attention_unified(q3, k3, v3, meta)
+                out = self.engine.attention_unified(
+                    q3, k3, v3, meta, softmax_scale=attn.scaling
+                )
                 gated = sigmoid_gate(out.contiguous(), gate)
             else:
                 gated = self._qsa_sparse_cuda(
@@ -1505,7 +1694,9 @@ class Qwen4Pipeline(ModelPipeline):
             index, attn, index_q_raw, index_k_raw, positions, unified
         )
         if block_indices is None:
-            out = self.engine.attention_unified(q3, k3, v3, meta)
+            out = self.engine.attention_unified(
+                q3, k3, v3, meta, softmax_scale=attn.scaling
+            )
             gated = (out * torch.sigmoid(gate)).to(out.dtype)
         else:
             self.engine.write_kv(k3, v3, meta)
@@ -1680,7 +1871,7 @@ class Qwen4Pipeline(ModelPipeline):
         q_width = attn.q_size
         kv_width = attn.kv_size
         index_width = (
-            indexer.index_num_heads + indexer.index_kv_heads
+            _indexer_heads(indexer) + indexer.index_kv_heads
         ) * indexer.index_head_dim
         value_width = gdn.value_dim
         hidden = torch.zeros(
@@ -1866,3 +2057,669 @@ class Qwen4Pipeline(ModelPipeline):
                 chunk,
                 output=buffers.qsa_gated[:n],
             )
+
+    def invalidate_decode_graphs(self) -> None:
+        """Release decode buffers, QSA/PLE caches, and workspaces on arena resize."""
+        if self._ple_stream is not None:
+            self._ple_stream.synchronize()
+        if self._shared_stream is not None:
+            self._shared_stream.synchronize()
+        self._decode_buffers = None
+        self.qsa_raw_k = []
+        self.qsa_compressed_k = []
+        self._qsa_pages = -1
+        self.ple_conv_state = {}
+        self.ple_ngram_context = {}
+        self._ple_state_slots = -1
+        self._graph_ple_prefetched = {}
+        self._qsa_select_workspace.clear()
+        self._qsa_primts_workspace.clear()
+
+    def _can_use_decode_graph(self, chunk):
+        graphs = self.piecewise_graphs
+        if (
+            self.forward_hook is not None
+            or graphs is None
+            or not graphs.enabled
+            or not graphs.graphs
+            or graphs.pool is None
+            or self.arena is None
+            or self.arena.k is None
+            or self.arena.gdn_state is None
+            or self.arena.conv_state is None
+            or graphs.storage is not self.arena.k
+            or not chunk.input_ids.is_cuda
+            or not 0 < chunk.tokens <= _DECODE_GRAPH_BUCKETS[-1]
+            or chunk.meta.get("canvas") is not None
+            or chunk.meta.get("shared") is not None
+            or chunk.positions.ndim != 1
+            or getattr(chunk, "rotary", None) is not None
+        ):
+            return None
+        unified = chunk.meta.get("unified")
+        if (
+            unified is None
+            or int(unified["max_q"]) != 1
+            or not unified.get("causal", True)
+        ):
+            return None
+        tail_src = unified.get("tail_src")
+        if tail_src is not None and tail_src.numel() > 0:
+            return None
+        if unified["src"].numel() != chunk.tokens:
+            return None
+        phases = chunk.meta.get("gdn")
+        if not phases:
+            return None
+        active = [phase for phase in phases if phase is not None]
+        if len(active) != 1:
+            return None
+        phase = active[0]
+        if (
+            phase.state_rows is None
+            or phase.write_slots_i32 is None
+            or not phase.contiguous_from_zero
+            or not phase.output
+            or phase.copy_reads is not None
+            or not phase.same_unique_slots
+            or len(phase.lengths) != chunk.tokens
+        ):
+            return None
+        table = unified["table"]
+        if table.shape[0] != chunk.tokens:
+            return None
+        if table.shape[1] > _DECODE_GRAPH_TABLE_WIDTHS[-1]:
+            return None
+        if not all(
+            self._supports_fused_gdn(self.layers[index].linear_attn)
+            for index in self.gdn_slots
+        ):
+            return None
+        for ple in self.ple_layers.values():
+            tbl = ple.ple_embedding.ngram_embedding
+            if (
+                getattr(tbl, "_uva_weight", None) is None
+                and getattr(tbl, "uva_weight", None) is None
+            ):
+                return None
+        return unified, phase
+
+    def _decode_buffer_spec(self, device) -> dict:
+        import torch
+
+        from quail.backends.quail.executor.attention import (
+            _SPLITKV_MAX_SPLITS,
+            supports_splitkv_decode,
+        )
+        from quail.backends.quail.executor.models.qwen4_kernels import (
+            _MAX_INDEXER_LOGITS_BYTES,
+            _TOPK_WORKSPACE_BYTES,
+            _qsa_split_config,
+        )
+
+        max_bucket = _DECODE_GRAPH_BUCKETS[-1]
+        max_table_width = _DECODE_GRAPH_TABLE_WIDTHS[-1]
+        attn = self.attention_layer.self_attn
+        indexer = attn.indexer
+        page_blocks = self.arena.page_tokens // indexer.compress_ratio
+        max_columns = max_table_width * page_blocks
+        logits_elems = max(
+            max_columns,
+            min(max_bucket * max_columns, _MAX_INDEXER_LOGITS_BYTES // 4),
+        )
+        max_row_splits = max(
+            bucket
+            * _qsa_split_config(
+                bucket * attn.num_kv_heads, (indexer.block_topk + 7) // 8
+            )[1]
+            for bucket in _DECODE_GRAPH_BUCKETS
+        )
+        splitk_po_elems = max_row_splits * attn.num_heads * attn.head_dim
+        splitk_pl_elems = max_row_splits * attn.num_heads
+        splitkv_q = 0
+        if supports_splitkv_decode(
+            self.engine.fa_version,
+            attn.head_dim,
+            self.arena.page_tokens,
+            attn.num_heads,
+            attn.num_kv_heads,
+            causal=True,
+            max_q=1,
+            dtype=torch.bfloat16,
+        ):
+            dev_index = (
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
+            )
+            num_sms = int(
+                torch.cuda.get_device_properties(dev_index).multi_processor_count
+            )
+            splitkv_q = max(
+                (
+                    bucket
+                    for bucket in _DECODE_GRAPH_BUCKETS
+                    if 4 * num_sms > bucket * attn.num_kv_heads
+                ),
+                default=0,
+            )
+        group = attn.num_heads // attn.num_kv_heads
+        splitkv_bytes = (
+            splitkv_q
+            * attn.num_kv_heads
+            * _SPLITKV_MAX_SPLITS
+            * group
+            * (attn.head_dim + 1)
+            * 4
+        )
+        total_bytes = (
+            max_bucket * (7 * 8 + 4 * 4 + self.spec.hidden * 2)
+            + (max_bucket + 1) * 4
+            + max_bucket * max_table_width * 4
+            + (logits_elems + splitk_po_elems + splitk_pl_elems) * 4
+            + _TOPK_WORKSPACE_BYTES
+            + splitkv_bytes
+        )
+        return dict(
+            max_bucket=max_bucket,
+            max_table_width=max_table_width,
+            logits_elems=logits_elems,
+            topk_bytes=_TOPK_WORKSPACE_BYTES,
+            splitk_po_elems=splitk_po_elems,
+            splitk_pl_elems=splitk_pl_elems,
+            splitkv_q=splitkv_q,
+            splitkv_max_splits=_SPLITKV_MAX_SPLITS,
+            total_bytes=total_bytes,
+        )
+
+    def _ensure_decode_buffers(self, device, buffer_spec: dict) -> dict:
+        import torch
+
+        ensure_gvr2_initialized(device)
+        if self._decode_buffers is not None:
+            return self._decode_buffers
+        max_bucket = buffer_spec["max_bucket"]
+        max_table_width = buffer_spec["max_table_width"]
+        num_slots = self._ple_state_slots
+        attn = self.attention_layer.self_attn
+        ws = {
+            "logits_buf": torch.empty(
+                (buffer_spec["logits_elems"],), dtype=torch.float32, device=device
+            ),
+            "topk_ws": torch.empty(
+                (buffer_spec["topk_bytes"],), dtype=torch.uint8, device=device
+            ),
+            "splitk_po": torch.empty(
+                (buffer_spec["splitk_po_elems"],), dtype=torch.float32, device=device
+            ),
+            "splitk_pl": torch.empty(
+                (buffer_spec["splitk_pl_elems"],), dtype=torch.float32, device=device
+            ),
+        }
+        splitkv_ws = {}
+        splitkv_q = buffer_spec["splitkv_q"]
+        if splitkv_q > 0:
+            group = attn.num_heads // attn.num_kv_heads
+            max_splits = buffer_spec["splitkv_max_splits"]
+            buf_key = (device, attn.num_kv_heads, group, attn.head_dim)
+            splitkv_ws[buf_key] = (
+                torch.empty(
+                    (splitkv_q, attn.num_kv_heads, max_splits, group, attn.head_dim),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                torch.empty(
+                    (splitkv_q, attn.num_kv_heads, max_splits, group),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+            )
+        self._decode_buffers = dict(
+            ids=torch.zeros(max_bucket, dtype=torch.int64, device=device),
+            positions=torch.zeros(max_bucket, dtype=torch.int64, device=device),
+            write_slots=torch.full(
+                (max_bucket,), -1, dtype=torch.int64, device=device
+            ),
+            write_slots_i32=torch.full(
+                (max_bucket,), -1, dtype=torch.int32, device=device
+            ),
+            write_slots_safe=torch.full(
+                (max_bucket,), num_slots, dtype=torch.int64, device=device
+            ),
+            state_rows=torch.zeros(max_bucket, dtype=torch.int64, device=device),
+            cu_q=torch.arange(max_bucket + 1, dtype=torch.int32, device=device),
+            token_to_req=torch.full(
+                (max_bucket,), -1, dtype=torch.int32, device=device
+            ),
+            visible=torch.zeros(max_bucket, dtype=torch.int32, device=device),
+            kv_src=torch.zeros(max_bucket, dtype=torch.int64, device=device),
+            kv_dst=torch.full((max_bucket,), -1, dtype=torch.int64, device=device),
+            used=torch.zeros(max_bucket, dtype=torch.int32, device=device),
+            table_flat=torch.zeros(
+                max_bucket * max_table_width, dtype=torch.int32, device=device
+            ),
+            output=torch.empty(
+                (max_bucket, self.spec.hidden), dtype=torch.bfloat16, device=device
+            ),
+            ws=ws,
+            splitkv_ws=splitkv_ws,
+        )
+        return self._decode_buffers
+
+    def _decode_graph_state(self, buf: dict, key: tuple) -> dict:
+        bucket, sparse, table_width = key
+        page_tokens = self.arena.page_tokens
+        indexer = self.attention_layer.self_attn.indexer
+        max_used_dense = min(
+            table_width * page_tokens,
+            indexer.token_topk + indexer.compress_ratio - 1,
+        )
+        table = buf["table_flat"][: bucket * table_width].view(bucket, table_width)
+        cu_q = buf["cu_q"][: bucket + 1]
+        kv_meta = dict(
+            layer=0,
+            kv_written=True,
+            unified=dict(
+                src=buf["kv_src"][:bucket],
+                dst=buf["kv_dst"][:bucket],
+                tail_src=None,
+                tail_dst=None,
+                cu_q=cu_q,
+                max_q=1,
+                used=buf["used"][:bucket],
+                max_used=max_used_dense,
+                table=table,
+                causal=True,
+            ),
+        )
+        return dict(
+            bucket=bucket,
+            sparse=sparse,
+            table_width=table_width,
+            ids=buf["ids"][:bucket],
+            positions=buf["positions"][:bucket],
+            write_slots=buf["write_slots"][:bucket],
+            write_slots_i32=buf["write_slots_i32"][:bucket],
+            write_slots_safe=buf["write_slots_safe"][:bucket],
+            state_rows=buf["state_rows"][:bucket],
+            cu_q=cu_q,
+            token_to_req=buf["token_to_req"][:bucket],
+            visible=buf["visible"][:bucket],
+            kv_meta=kv_meta,
+            ws=buf["ws"],
+            splitkv_ws=buf["splitkv_ws"],
+            output=buf["output"][:bucket],
+        )
+
+    def _mask_decode_state(self, state: dict) -> None:
+        state["ids"].zero_()
+        state["positions"].zero_()
+        state["write_slots"].fill_(-1)
+        state["write_slots_i32"].fill_(-1)
+        state["write_slots_safe"].fill_(self._ple_state_slots)
+        state["state_rows"].zero_()
+        state["token_to_req"].fill_(-1)
+        state["visible"].zero_()
+        u_meta = state["kv_meta"]["unified"]
+        u_meta["src"].zero_()
+        u_meta["dst"].fill_(-1)
+        u_meta["used"].zero_()
+        u_meta["table"].zero_()
+
+    def _run_decode_graph_body(self, state) -> None:
+        import torch
+
+        from quail.backends.quail.executor.gdn import GdnPhase
+
+        bucket = state["bucket"]
+        sparse = state["sparse"]
+        table_width = state["table_width"]
+        ids = state["ids"]
+        positions = state["positions"]
+        write_slots = state["write_slots"]
+        write_slots_safe = state["write_slots_safe"]
+        state_rows = state["state_rows"]
+        cu_q = state["cu_q"]
+        token_to_req = state["token_to_req"]
+        visible = state["visible"]
+        kv_meta = state["kv_meta"]
+        ws = state["ws"]
+        splitkv_ws = state["splitkv_ws"]
+        decode_phase = GdnPhase(
+            rows=None,
+            cu_seqlens=cu_q,
+            lengths=(1,) * bucket,
+            read_slots=write_slots,
+            write_slots=write_slots,
+            output=True,
+            contiguous_from_zero=True,
+            contiguous_span=(0, bucket),
+            state_rows=state_rows,
+            write_slots_i32=state["write_slots_i32"],
+            same_unique_slots=True,
+        )
+        embed = self.embed(ids)
+        hidden = torch.cat([embed] * self.num_streams, dim=-1)
+        pending_output = None
+        pending_injection = None
+        page_tokens = self.arena.page_tokens
+        max_seq_len = table_width * page_tokens
+        for index, layer in enumerate(self.layers):
+            if index in self.ple_layers:
+                if pending_output is not None:
+                    hidden = self._hc_combine(
+                        layer.attn_hyper_connection,
+                        hidden,
+                        pending_output,
+                        pending_injection,
+                    )
+                ple = self.ple_layers[index]
+                emb = ple.ple_embedding
+                ctx_pool = self.ple_ngram_context[index]
+                prior = ctx_pool.index_select(0, write_slots_safe)
+                new_ctx = torch.cat([prior[:, 1:], ids.unsqueeze(1)], dim=1)
+                ctx_pool.index_copy_(0, write_slots_safe, new_ctx)
+                ngram_ids = ple_ngram_ids(
+                    ids,
+                    cu_q,
+                    prior,
+                    emb.layer_multipliers,
+                    emb.ngram_heads_vocab_sizes,
+                    emb.ngram_heads_offsets,
+                    emb.eos_token_id,
+                    emb.heads_per_ngram,
+                )
+                tbl = emb.ngram_embedding
+                uva_weight = getattr(tbl, "_uva_weight", None)
+                if uva_weight is None:
+                    uva_weight = getattr(tbl, "uva_weight", None)
+                embeddings = ple_lookup_uva(
+                    uva_weight,
+                    ngram_ids,
+                    getattr(tbl, "weight_scale", None),
+                    emb.head_dim,
+                )
+                kv = self._linear(embeddings, ple.kv_proj)
+                key, value = kv.split([ple.hc_hidden_size, ple.hidden_size], dim=-1)
+                gated_ple, conv_in = ple_gate(
+                    key,
+                    value,
+                    hidden,
+                    ple.norm_key.weight,
+                    ple.norm_query.weight,
+                    ple.norm_conv.weight,
+                    _norm_eps(ple.norm_key),
+                )
+                conv_w = self._ple_conv_weights.get(index)
+                if conv_w is None:
+                    conv_w = ple.conv1d.weight.squeeze(1).contiguous()
+                    self._ple_conv_weights[index] = conv_w
+                ple_conv_phase(
+                    conv_in,
+                    gated_ple,
+                    hidden,
+                    self.ple_conv_state[index],
+                    conv_w,
+                    decode_phase,
+                    dilation=ple.short_conv_dilation,
+                )
+                hidden = gated_ple
+                hidden, x, inj = self._hc_mix(layer.attn_hyper_connection, hidden)
+            elif pending_output is None:
+                hidden, x, inj = self._hc_mix(layer.attn_hyper_connection, hidden)
+            else:
+                hidden, x, inj = self._hc_combine_and_mix(
+                    layer.attn_hyper_connection,
+                    hidden,
+                    pending_output,
+                    pending_injection,
+                    inplace=True,
+                )
+            if hasattr(layer, "linear_attn"):
+                mixer = layer.linear_attn
+                qkv, z, b, a = self._gdn_project(index, mixer, x)
+                slot = self.gdn_slots[index]
+                conv_w2d = mixer.conv1d.weight.view(
+                    mixer.conv1d.weight.shape[0], mixer.conv1d.weight.shape[2]
+                )
+                conv_pool = self.arena.conv_state[:, slot]
+                gdn_pool = self.arena.gdn_state[:, slot]
+                gated_gdn = torch.empty(
+                    (bucket, self.spec.gdn_value_heads * self.spec.gdn_value_dim),
+                    dtype=qkv.dtype,
+                    device=qkv.device,
+                )
+                if bucket <= 128:
+                    gdn_decode_fused(
+                        qkv,
+                        a,
+                        b,
+                        decode_phase,
+                        conv_w2d,
+                        conv_pool,
+                        mixer.A_log,
+                        mixer.dt_bias,
+                        gdn_pool,
+                        z,
+                        mixer.norm.weight,
+                        gated_gdn,
+                        num_k_heads=self.spec.gdn_key_heads,
+                        num_v_heads=self.spec.gdn_value_heads,
+                        head_k_dim=self.spec.gdn_key_dim,
+                        head_v_dim=self.spec.gdn_value_dim,
+                        eps=mixer.norm.eps,
+                    )
+                else:
+                    mixed = gdn_decode_conv_silu(qkv, decode_phase, conv_w2d, conv_pool)
+                    core = torch.empty(
+                        (bucket, self.spec.gdn_value_heads, self.spec.gdn_value_dim),
+                        dtype=qkv.dtype,
+                        device=qkv.device,
+                    )
+                    gdn_decode_step(
+                        mixed,
+                        a,
+                        b,
+                        mixer.A_log,
+                        mixer.dt_bias,
+                        self.arena.gdn_state_rows[:, slot],
+                        state_rows,
+                        core,
+                        num_key_heads=self.spec.gdn_key_heads,
+                        scale=self.spec.gdn_key_dim**-0.5,
+                    )
+                    gdn_scatter_gated_norm(
+                        core,
+                        None,
+                        z,
+                        mixer.norm.weight,
+                        mixer.norm.eps,
+                        gated_gdn,
+                    )
+                attn_out = self._linear(gated_gdn, mixer.out_proj)
+            else:
+                attn = layer.self_attn
+                indexer = attn.indexer
+                q, k, v, gate, index_qk = self._qsa_project(index, attn, x, positions)
+                q3 = q.view(bucket, attn.num_heads, attn.head_dim)
+                k3 = k.view(bucket, attn.num_kv_heads, attn.head_dim)
+                v3 = v.view(bucket, attn.num_kv_heads, attn.head_dim)
+                kv_meta["layer"] = index
+                kv_meta["kv_written"] = False
+                self.engine.write_kv(k3, v3, kv_meta, copy_tail=False)
+                kv_meta["kv_written"] = True
+                index_heads = _indexer_heads(indexer)
+                index_q_raw, index_k_raw = index_qk.split(
+                    [
+                        index_heads * indexer.index_head_dim,
+                        indexer.index_kv_heads * indexer.index_head_dim,
+                    ],
+                    dim=-1,
+                )
+                index_q_raw = index_q_raw.view(
+                    bucket, index_heads, indexer.index_head_dim
+                )
+                qsa_slot = self.qsa_slots[index]
+                raw_cache = self.qsa_raw_k[qsa_slot]
+                comp_cache = self.qsa_compressed_k[qsa_slot]
+                qsa_update_indexer_cache(
+                    index_k_raw,
+                    positions,
+                    raw_cache,
+                    comp_cache.view(-1, indexer.index_head_dim),
+                    kv_meta["unified"]["src"],
+                    kv_meta["unified"]["dst"],
+                    None,
+                    None,
+                    indexer.k_layernorm.weight,
+                    attn.rotary_emb,
+                    indexer.k_layernorm.variance_epsilon,
+                    compress_ratio=indexer.compress_ratio,
+                )
+                if not sparse:
+                    out = self.engine.attention_unified(
+                        q3,
+                        k3,
+                        v3,
+                        kv_meta,
+                        softmax_scale=attn.scaling,
+                        workspace=splitkv_ws,
+                    )
+                    gated_qsa = sigmoid_gate(out.contiguous(), gate)
+                else:
+                    q_index = qsa_index_q_norm_rope(
+                        index_q_raw,
+                        positions,
+                        indexer.q_layernorm.weight,
+                        attn.rotary_emb,
+                        indexer.q_layernorm.variance_epsilon,
+                        out_dtype=comp_cache.dtype,
+                    )
+                    block_indices = qsa_select_blocks(
+                        q_index,
+                        comp_cache,
+                        kv_meta["unified"]["table"],
+                        cu_q,
+                        visible,
+                        max_query_len=1,
+                        max_seq_len=max_seq_len,
+                        block_topk=indexer.block_topk,
+                        compress_ratio=indexer.compress_ratio,
+                        workspace_cache=ws,
+                    )
+                    kp, vp = self.arena.paged_kv(index)
+                    gated_qsa = qsa_sparse_paged_attention(
+                        q3,
+                        kp,
+                        vp,
+                        block_indices,
+                        positions,
+                        kv_meta["unified"]["table"],
+                        token_to_req,
+                        gate=gate,
+                        compress_ratio=indexer.compress_ratio,
+                        softmax_scale=attn.scaling,
+                        workspace_cache=ws,
+                    ).reshape(bucket, -1)
+                attn_out = self._linear(gated_qsa, attn.o_proj)
+            hidden, x, inj = self._hc_combine_and_mix(
+                layer.mlp_hyper_connection, hidden, attn_out, inj, inplace=True
+            )
+            pending_output = self._moe(index, layer.mlp, x)
+            pending_injection = inj
+        _, sample_hidden, _ = self._hc_combine_and_mix(
+            self.final_mixer, hidden, pending_output, pending_injection
+        )
+        state["output"].copy_(sample_hidden)
+
+    def forward_decode_graph(self, chunk, graphs=None):
+        """Replay a single full-model CUDA graph for a pure decode-only chunk."""
+        import torch
+
+        checked = self._can_use_decode_graph(chunk)
+        if checked is None:
+            return None
+        graphs = self.piecewise_graphs if graphs is None else graphs
+        unified, phase = checked
+        device = chunk.input_ids.device
+        self._ensure_ple_state(device)
+        self._ensure_qsa_cache(device)
+        n = chunk.tokens
+        bucket = next(b for b in _DECODE_GRAPH_BUCKETS if b >= n)
+        indexer = self.attention_layer.self_attn.indexer
+        max_used = int(unified["max_used"])
+        sparse = max_used > indexer.token_topk + indexer.compress_ratio - 1
+        table = unified["table"]
+        tw = table.shape[1]
+        table_width = next(w for w in _DECODE_GRAPH_TABLE_WIDTHS if w >= tw)
+        key = (bucket, sparse, table_width)
+        graph = graphs.full_graph(key)
+        if graph is None:
+            buffer_spec = (
+                None
+                if self._decode_buffers is not None
+                else self._decode_buffer_spec(device)
+            )
+            extra_bytes = 0 if buffer_spec is None else buffer_spec["total_bytes"]
+
+            def prepare_body():
+                buf = self._ensure_decode_buffers(device, buffer_spec)
+                state = self._decode_graph_state(buf, key)
+                self._mask_decode_state(state)
+                return lambda: self._run_decode_graph_body(state)
+
+            graph = graphs.capture_full_graph(
+                key,
+                bucket,
+                prepare_body,
+                extra_bytes=extra_bytes,
+                label=f"decode {'sparse' if sparse else 'dense'} tw={table_width}",
+            )
+            if graph is None:
+                found = graphs.find_full_graph(
+                    lambda k: k[1] == sparse and k[0] >= n and k[2] >= tw
+                )
+                if found is None:
+                    return None
+                key, graph = found
+                bucket, sparse, table_width = key
+        buf = self._decode_buffers
+        state = self._decode_graph_state(buf, key)
+        state["ids"][:n].copy_(chunk.input_ids)
+        if n < bucket:
+            state["ids"][n:].zero_()
+        state["positions"][:n].copy_(chunk.positions)
+        if n < bucket:
+            state["positions"][n:].zero_()
+        state["write_slots"][:n].copy_(phase.write_slots)
+        state["write_slots_i32"][:n].copy_(phase.write_slots_i32)
+        state["write_slots_safe"][:n].copy_(phase.write_slots)
+        state["state_rows"][:n].copy_(phase.state_rows)
+        if n < bucket:
+            state["write_slots"][n:].fill_(-1)
+            state["write_slots_i32"][n:].fill_(-1)
+            state["write_slots_safe"][n:].fill_(self._ple_state_slots)
+            state["state_rows"][n:].zero_()
+        u_meta = state["kv_meta"]["unified"]
+        u_meta["src"][:n].copy_(unified["src"])
+        u_meta["dst"][:n].copy_(unified["dst"])
+        u_meta["used"][:n].copy_(unified["used"])
+        u_meta["table"][:n, :tw].copy_(table)
+        if n < bucket:
+            u_meta["src"][n:].zero_()
+            u_meta["dst"][n:].fill_(-1)
+            u_meta["used"][n:].zero_()
+            u_meta["table"][n:, :].zero_()
+        if tw < table_width:
+            u_meta["table"][:n, tw:].zero_()
+        if sparse:
+            state["token_to_req"][:n].copy_(buf["cu_q"][:n])
+            state["visible"][:n].copy_(
+                (chunk.positions.to(torch.int32) + 1) // indexer.compress_ratio
+            )
+            if n < bucket:
+                state["token_to_req"][n:].fill_(-1)
+                state["visible"][n:].zero_()
+        with self.forward_context(bucket):
+            graph.replay()
+        return state["output"].index_select(0, chunk.final_indices)

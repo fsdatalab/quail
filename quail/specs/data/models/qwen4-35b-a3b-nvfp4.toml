@@ -1,0 +1,9 @@
+base = "qwen4-35b-a3b-fp8"
+name = "qwen4-35b-a3b-nvfp4"
+hf_name = "RadixArk/Qwen4-35B-A3B-NVFP4"
+revision = "b5e5f103d0413640b83981af5b9cb932fd0e6d53"
+weight_precision = "bf16"
+w_bytes = 2.0
+mlp_weight_precision = "fp4"
+moe_backend = "auto"
+w_mem_bytes = 25_216_818_688

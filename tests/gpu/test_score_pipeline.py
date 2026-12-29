@@ -1,9 +1,10 @@
-"""Three AI.SCORE calls over one table in one query, on qwen3-4b-fp8.
+"""AI.SCORE queries on qwen3-4b-fp8.
 
-The scores share one pipeline: the first prefills each review, and each
+Three scores share one pipeline. The first prefills each review and each
 later score computes its question alone after the review's KV.
 
-Run on Modal with ``experiments/run_gpu_tests.py --keyword score_pipeline``.
+Run on Modal with ``experiments/run_gpu_tests.py --keyword score_pipeline``
+on H100 or ``--device l40s --keyword fp8_on_ada`` on L40S.
 """
 
 import pyarrow as pa
@@ -80,3 +81,22 @@ def test_three_scores_of_one_table_prefill_each_review_once():
         print(f"{name}: largest difference from the score alone {worst:.4f}")
         assert worst <= TOLERANCE
     assert seconds < sum(wall for _, _, wall in alone.values())
+
+
+def test_qwen3_scores_reviews_with_block_fp8_on_ada():
+    import quail
+    from quail.specs import L40S, RTX_4090
+
+    gpu = torch.cuda.get_device_name()
+    device = next((spec.name for spec in (L40S, RTX_4090)
+                   if spec.cuda_name in gpu), None)
+    if device is None:
+        pytest.skip("needs an L40S or RTX 4090")
+    config = quail.EngineConfig(model="qwen3-4b-fp8", device=device)
+    reviews = pa.table({"id": ["good", "bad"],
+                        "body": ["I loved the movie.", "I hated the movie."]})
+    with quail.Session(config) as session:
+        session.register("reviews", quail.DocumentProvider.from_table(
+            reviews, id_col="id"))
+        rows, _, _ = _run(session, ["praise"])
+    assert rows["good"]["praise"] > rows["bad"]["praise"]

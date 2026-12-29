@@ -1,6 +1,6 @@
 use crate::budgets::{
-    POOL_FRACTION, arena_bytes, chunk_budget, chunk_memory_bytes, minimum_weight_gpus,
-    sliding_kv_fits, transient_sliding_pages,
+    POOL_FRACTION, arena_bytes, chunk_budget, chunk_memory_bytes, graph_memory_bytes,
+    minimum_weight_gpus, sliding_kv_fits, transient_sliding_pages,
 };
 use crate::physical::{Asked, Prompt, ValueExpression};
 use crate::specs::{DeviceSpec, ModelSpec};
@@ -199,33 +199,48 @@ fn score_refusal(found: &Operators, model: &ModelSpec) -> Option<Refusal> {
     None
 }
 
+pub(crate) fn extraction_refusal_reason(
+    model: &ModelSpec,
+    function: &str,
+) -> Result<Option<String>, CompileError> {
+    if model.is_decider() && function == "AI.EXTRACT" {
+        return Ok(None);
+    }
+    let named = repr_str(&model.name);
+    Ok(Some(
+        if model.role == "reranker" || model.role == "decision" || model.canvas_tokens != 0 {
+            format!("{function} decodes the model's next tokens, which {named} does not give")
+        } else if prompt_layout(&model.prompt_layout)?.read_end.is_some() {
+            if function == "AI.EXTRACT" {
+                return Ok(None);
+            }
+            format!("{function} writes text, and {named} answers only by scoring options")
+        } else if model.arch == "gemma4" && function != "AI.MAP" {
+            format!(
+                "{function} copies the document's text by token, and the tokens of {named} do \
+                 not keep the document's bytes"
+            )
+        } else {
+            return Ok(None);
+        },
+    ))
+}
+
 fn extraction_refusal(model: &ModelSpec, function: &str) -> Result<Option<Refusal>, CompileError> {
     let constraint = format!(
         "unsupported_{}_query",
         function.trim_start_matches("AI.").to_lowercase()
     );
-    let reason = if model.role == "reranker" || model.role == "decision" || model.canvas_tokens != 0
-    {
-        format!(
-            "{function} decodes the model's next tokens, which {} does not give",
-            repr_str(&model.name)
-        )
-    } else if prompt_layout(&model.prompt_layout)?.read_end.is_some() {
-        if function == "AI.EXTRACT" {
-            return Ok(None);
-        }
-        format!(
-            "{function} writes text, and {} answers only by scoring options",
-            repr_str(&model.name)
-        )
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(refusal(reason, &constraint)))
+    Ok(extraction_refusal_reason(model, function)?.map(|reason| refusal(reason, &constraint)))
 }
 
 fn attention_device_refusal(model: &ModelSpec, device: &DeviceSpec) -> Option<Refusal> {
-    if device.name != "l40s" || !["diffusion_gemma", "qwen3_5"].contains(&model.arch.as_str()) {
+    let unsupported = match device.name.as_str() {
+        "l40s" => ["diffusion_gemma", "gemma4", "qwen3_5"].contains(&model.arch.as_str()),
+        "rtx-4090" => ["diffusion_gemma", "gemma4"].contains(&model.arch.as_str()),
+        _ => false,
+    };
+    if !unsupported {
         return None;
     }
     Some(Refusal::new(
@@ -308,6 +323,23 @@ fn bidirectional_refusal(
         };
         longest_pass = longest_pass.max(document + close_tokens + fixed);
     }
+    if model.is_decider() && !found.extracts.is_empty() {
+        let prefix_tokens = (context.tokenizer)(&model.turn_prefix)?.len() as i64;
+        for column in &found.extracts {
+            let Some(alias) = call_aliases(&column.call).into_iter().next() else {
+                continue;
+            };
+            let document = context
+                .document_tokens
+                .get(&alias)
+                .and_then(|lengths| lengths.iter().copied().max())
+                .unwrap_or(0);
+            let question = crate::prompts::locate_question_prompt(&column.call.question);
+            let question_tokens = (context.tokenizer)(&question)?.len() as i64 + 1;
+            longest_pass =
+                longest_pass.max(prefix_tokens + document + close_tokens + question_tokens);
+        }
+    }
     let chunk = chunk_budget(model, device);
     if longest_pass > chunk {
         return Ok(Some(Refusal::new(
@@ -325,12 +357,70 @@ fn bidirectional_refusal(
     Ok(None)
 }
 
+const CLAIRIC_EXTRACT_PROMPT: &str = "Extract the requested value from the supplied input, \
+    following the field instructions and scope.";
+const CLAIRIC_FIELD_TEMPLATE: &str = " Return exactly one JSON scalar matching the field schema: \
+    quote and escape strings, write numbers without digit-group separators, and use null only \
+    when the value is unavailable and null is allowed. Zero is a present number. Preserve \
+    repeated source words and list entries. End immediately after the value.\nField: ";
+const CLAIRIC_SCHEMA_TEMPLATE: &str = "\nSchema: {\"type\":[\"string\",\"null\"]}\nInstructions: ";
+
+fn clairic_prompt_refusal(
+    found: &Operators,
+    context: &PlanningContext,
+) -> Result<Option<Refusal>, CompileError> {
+    let (model, device) = (&context.model, &context.device);
+    if model.readout != "clairic" || found.extracts.is_empty() {
+        return Ok(None);
+    }
+    let suffix_tokens = (context.tokenizer)(&model.turn_suffix)?.len() as i64;
+    let limit = chunk_budget(model, device).min(65_273);
+    let mut longest = 0_i64;
+    for column in &found.extracts {
+        let Some(alias) = call_aliases(&column.call).into_iter().next() else {
+            continue;
+        };
+        let document = context
+            .document_tokens
+            .get(&alias)
+            .and_then(|lengths| lengths.iter().copied().max())
+            .unwrap_or(0);
+        let field_name = column
+            .name
+            .split_once('.')
+            .map_or(column.name.as_str(), |(_, field)| field);
+        let header = format!(
+            "{}{CLAIRIC_EXTRACT_PROMPT}{CLAIRIC_FIELD_TEMPLATE}{field_name}\
+             {CLAIRIC_SCHEMA_TEMPLATE}{}\n\nDocument:\n",
+            model.turn_prefix, column.call.question
+        );
+        let header_tokens = (context.tokenizer)(&header)?.len() as i64;
+        longest = longest.max(header_tokens + document + suffix_tokens);
+    }
+    if longest > limit {
+        return Ok(Some(Refusal::new(
+            format!(
+                "{} needs {longest} prompt tokens, more than its {limit}-token batch budget",
+                model.name
+            ),
+            "clairic_document_exceeds_chunk",
+            longest as f64,
+            limit as f64,
+            "tokens",
+        )));
+    }
+    Ok(None)
+}
+
 pub fn validate_query(
     found: &Operators,
     context: &PlanningContext,
 ) -> Result<Option<Refusal>, CompileError> {
     let (model, device) = (&context.model, &context.device);
     if let Some(refused) = bidirectional_refusal(found, context)? {
+        return Ok(Some(refused));
+    }
+    if let Some(refused) = clairic_prompt_refusal(found, context)? {
         return Ok(Some(refused));
     }
     let scored = has_score(found);
@@ -353,6 +443,22 @@ pub fn validate_query(
         return Ok(Some(refused));
     }
     let labels = label_calls(found);
+    if model.role == "extractor"
+        && (scored
+            || !labels.is_empty()
+            || !found.classifies.is_empty()
+            || !found.maps.is_empty()
+            || !found.filters.is_empty()
+            || !found.joins.is_empty())
+    {
+        return Ok(Some(refusal(
+            format!(
+                "{} supports only AI.EXTRACT and AI.EXTRACT_SPAN",
+                model.name
+            ),
+            "unsupported_extractor_query",
+        )));
+    }
     if !labels.is_empty() {
         let constraint = "unsupported_classify_query";
         if labels
@@ -398,7 +504,8 @@ pub fn validate_query(
             "cards",
         )));
     }
-    let needed = chunk_memory_bytes(model, 1, device.page_tokens);
+    let needed =
+        chunk_memory_bytes(model, 1, device.page_tokens) + graph_memory_bytes(model) as f64;
     let available = device.mem_bytes * POOL_FRACTION;
     if needed > available {
         return Ok(Some(Refusal::new(

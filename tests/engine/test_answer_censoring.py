@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from test_kv_reads import named
+from helpers.fakes import named
 
 from quail.common.answers import remaining_tokens, survival_rows
 from quail.common.decode import DecodeCost

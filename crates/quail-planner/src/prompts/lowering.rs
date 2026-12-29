@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CompileError, compile_error};
 use crate::expressions::{argument_alias, repr_str};
 use crate::prompts::{
-    Turn, bind_classify_prompt, bind_join_prompt, bind_prompt, code_candidates, prompt_layout,
+    ClassifyPrompt, Turn, bind_classify_prompt, bind_join_prompt, bind_prompt, code_candidates,
+    prompt_layout,
 };
 
 pub type Tokenizer<'a> = dyn Fn(&str) -> Result<Vec<i64>, CompileError> + 'a;
@@ -292,10 +293,12 @@ pub fn lower_prompt(prompt: &Prompt, tokenizer: &Tokenizer) -> Result<LoweredPro
         bind_classify_prompt(
             &prompt.source,
             &prompt.args,
-            &prompt.categories,
-            &prompt.descriptions,
+            &ClassifyPrompt {
+                labels: &prompt.categories,
+                descriptions: &prompt.descriptions,
+                task_description: &prompt.task_description,
+            },
             &prompt.turn,
-            &prompt.task_description,
             &layout,
             letters,
         )
@@ -307,7 +310,14 @@ pub fn lower_prompt(prompt: &Prompt, tokenizer: &Tokenizer) -> Result<LoweredPro
         }
     }
     if prompt.kind == "label" && prompt.letters.is_empty() && layout.options_label.is_some() {
-        let codes = code_letters(prompt.categories.len(), tokenizer, &prompt.turn.1)?;
+        let codes = if layout.name == "decider" {
+            code_candidates()
+                .into_iter()
+                .take(prompt.categories.len())
+                .collect()
+        } else {
+            code_letters(prompt.categories.len(), tokenizer, &prompt.turn.1)?
+        };
         return lower_prompt(&rebind(&codes)?, tokenizer);
     }
     let mut lettered = None;

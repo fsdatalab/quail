@@ -6,8 +6,11 @@ transcript shows the questions the model answered and, between them,
 each batch of rows the reader received (helpers/transcript.py).
 """
 
+from contextlib import closing
+
 import pyarrow as pa
 import pytest
+from helpers.oracle import Oracle, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER
 from helpers.transcript import Transcripts, assert_transcript
 
@@ -134,3 +137,17 @@ def test_a_stream_without_a_model_region_cuts_batches_and_stops_at_its_limit():
         reader = session.sql("SELECT r.id FROM reviews r WHERE r.long "
                              "ORDER BY r.id").execute_stream(batch_rows=2, limit=3)
         assert [batch.num_rows for batch in reader] == [2, 1]
+
+
+@pytest.mark.parametrize("read_first", [False, True], ids=["unread", "one batch read"])
+def test_closing_a_stream_early_releases_the_workers(read_first):
+    workers = oracle_executor(Oracle(filters={"r": {"q1:": [1, 0, 1, 1, 0, 1]}}))
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("reviews", REVIEWS, id_col="id")
+        stream = session.sql(
+            "SELECT r.id FROM reviews r WHERE AI.IF(PROMPT('q1: {0}', r.body))"
+        ).execute_stream(batch_rows=1, physical_executor=workers)
+        with closing(stream) as reader:
+            if read_first:
+                assert next(reader).column(0).to_pylist() == ["r0"]
+    assert workers._workers is None

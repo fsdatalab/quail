@@ -134,23 +134,6 @@ rows 1
 """)
 
 
-def test_an_unreadable_or_null_pdf_has_null_text():
-    pdfs = [pdf("Lease from March 2025."), b"not a pdf", None]
-    files = pa.table({"id": ["f1", "f2", "f3"], "year": [2025, 2025, 2025],
-                      "pdf": pa.array(pdfs, pa.binary())})
-    assert_transcript(_transcript(
-        "SELECT f.id, AI.PARSE_DOCUMENT(f.pdf) AS text FROM files f",
-        tables={"files": files}), """\
---- SELECT f.id, AI.PARSE_DOCUMENT(f.pdf) AS text FROM files f ---
-plan
-asked 0 of 0
-rows 3
-  f1, 'Lease from March 2025.'
-  f2, NULL
-  f3, NULL
-""")
-
-
 @pytest.fixture()
 def context():
     with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:

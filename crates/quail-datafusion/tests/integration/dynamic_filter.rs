@@ -2,16 +2,8 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::common::config::ConfigOptions;
-use datafusion::common::{Constraint, Constraints, JoinType, NullEquality, Result};
+use datafusion::common::{Constraint, Constraints, Result};
 use datafusion::datasource::MemTable;
-use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
-use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
-use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::SessionContext;
 use quail_datafusion::{
@@ -33,58 +25,6 @@ fn text_batch(columns: &[&str], values: &[&[&str]]) -> Result<RecordBatch> {
         .map(|column| Arc::new(StringArray::from(column.to_vec())) as Arc<dyn Array>)
         .collect();
     Ok(RecordBatch::try_new(text_schema(columns), arrays)?)
-}
-
-fn inner_join(
-    build: Arc<dyn ExecutionPlan>,
-    probe: Arc<dyn ExecutionPlan>,
-    keys: (Column, Column),
-) -> Result<Arc<dyn ExecutionPlan>> {
-    Ok(Arc::new(HashJoinExec::try_new(
-        build,
-        probe,
-        vec![(Arc::new(keys.0), Arc::new(keys.1))],
-        None,
-        &JoinType::Inner,
-        None,
-        PartitionMode::CollectLeft,
-        NullEquality::NullEqualsNothing,
-        false,
-    )?))
-}
-
-#[tokio::test]
-async fn datafusion_filters_the_first_of_two_columns_of_one_name() -> Result<()> {
-    let pairs = text_batch(&["id", "id"], &[&["r0", "r2"], &["p0", "p1"]])?;
-    let pairs = MemorySourceConfig::try_new_exec(&[vec![pairs.clone()]], pairs.schema(), None)?;
-    let ordering = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
-        "id", 0,
-    )))])
-    .expect("one sort key");
-    let sorted = Arc::new(SortExec::new(ordering, pairs));
-    let reviews = text_batch(&["k"], &[&["r0", "r2"]])?;
-    let reviews =
-        MemorySourceConfig::try_new_exec(&[vec![reviews.clone()]], reviews.schema(), None)?;
-    let products = text_batch(&["k"], &[&["p0", "p1"]])?;
-    let products =
-        MemorySourceConfig::try_new_exec(&[vec![products.clone()]], products.schema(), None)?;
-    let by_review = inner_join(reviews, sorted, (Column::new("k", 0), Column::new("id", 0)))?;
-    let by_product = inner_join(
-        products,
-        by_review,
-        (Column::new("k", 0), Column::new("id", 2)),
-    )?;
-    let plan =
-        FilterPushdown::new_post_optimization().optimize(by_product, &ConfigOptions::default())?;
-    let batches = collect(Arc::clone(&plan), SessionContext::new().task_ctx()).await?;
-    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    assert_eq!(
-        rows,
-        0,
-        "DataFusion now keeps the pairs; let ModelRegionExec take the filter:\n{}",
-        displayable(plan.as_ref()).indent(true)
-    );
-    Ok(())
 }
 
 fn int_array(values: &[i64]) -> Arc<dyn Array> {
@@ -218,8 +158,10 @@ async fn a_join_with_a_plain_table_filters_the_regions_rows_by_the_tables_keys()
     .await?;
     let text = displayable(plan.as_ref()).indent(true).to_string();
     assert!(text.contains("FilterExec: DynamicFilter"), "{text}");
-    assert!(!text.contains("hint=["), "{text}");
-    eprintln!("{text}");
+    assert!(
+        text.contains("ModelRegionExec: hint=[DynamicFilter"),
+        "{text}"
+    );
     let expected = [
         "+----+----+",
         "| id | id |",

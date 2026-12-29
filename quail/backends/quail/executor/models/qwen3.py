@@ -23,11 +23,15 @@ class Qwen3Pipeline(ModelPipeline):
         self.embed = model.model.embed_tokens
         self.final_norm = model.model.norm
         attn = self.layers[0].self_attn
-        fp8 = attn.qkv_proj.weight.dtype == torch.float8_e4m3fn
+        dtype = attn.qkv_proj.weight.dtype
+        if dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+            raise ValueError(
+                f"vLLM loaded Qwen3 QKV weights as {dtype}. Quail requires "
+                "bfloat16 or block FP8 weights. Marlin packs FP8 into int32.")
         self.engine = engine_class(
             arena, num_q_heads=attn.num_heads, num_kv_heads=attn.num_kv_heads,
             head_dim=attn.head_dim, rotary=attn.rotary_emb,
-            fp8=fp8, kernels=kernels)
+            fp8=dtype == torch.float8_e4m3fn, kernels=kernels)
         widest = max(max(layer.self_attn.qkv_proj.weight.shape[0],
                          layer.mlp.gate_up_proj.weight.shape[0])
                      for layer in self.layers)

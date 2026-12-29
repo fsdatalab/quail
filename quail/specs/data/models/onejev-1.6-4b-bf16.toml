@@ -1,0 +1,19 @@
+# OmniJev's OneJev 1.6 4B: a full fine-tune of Qwen3.5 4B with the same
+# shapes, bf16 weights under a float32 config, and an output head tied
+# to the embedding. It shares mammoth-1's prompt and readout.
+base = "qwen3.5-4b-bf16"
+name = "onejev-1.6-4b-bf16"
+hf_name = "OmniJev/OneJev1.6-4B"
+revision = "ff7ed7ecce2bfa065b8c88332fe6b634539349a9"
+# OneJev's qev/engine.py runs the causal mask, so documents share
+# prefix KV and each question reads its document's saved KV
+prompt_layout = "mammoth"
+# the system turn of qev/prompt.py in OneJev at 2fdf115
+turn_prefix = "<|im_start|>system\nApply the question to the state. Choose exactly one of the listed options. Respond with only its uppercase letter, with no explanation or reasoning.<|im_end|>\n<|im_start|>user\n"
+prompt_format = "qev-labels-v2"  # OneJev's PROMPT_VERSION
+role = "decision"
+# the output head's logits of the option letters at the prompt's last
+# row
+readout = "slot_lm"
+# reads text only: the worker loads no vision tower
+vision_mem_bytes = 0

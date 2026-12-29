@@ -3,7 +3,7 @@
 import sys
 from types import ModuleType, SimpleNamespace
 
-from test_kv_reads import named
+from helpers.fakes import named
 
 from quail.backends.quail.executor.attention import (
     Engine,

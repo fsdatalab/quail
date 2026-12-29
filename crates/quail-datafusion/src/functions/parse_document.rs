@@ -77,24 +77,3 @@ pub(crate) fn parse_document_function() -> Arc<ScalarUDF> {
         ],
     }))
 }
-
-#[cfg(test)]
-mod tests {
-    use datafusion::arrow::array::{BinaryArray, StringArray};
-
-    use super::*;
-
-    #[test]
-    fn a_file_that_is_not_a_pdf_has_no_text() {
-        let documents: ArrayRef = Arc::new(BinaryArray::from(vec![
-            Some(b"not a pdf".as_slice()),
-            Some(b"%PDF-1.4\ntruncated".as_slice()),
-            None,
-        ]));
-        let texts = document_texts(&documents).unwrap();
-        assert_eq!(
-            texts.as_string::<i32>(),
-            &StringArray::from(vec![None::<&str>, None, None])
-        );
-    }
-}

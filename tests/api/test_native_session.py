@@ -53,12 +53,18 @@ def test_rust_runs_each_region_on_workers_and_returns_the_engines_rows():
         assert found.num_rows > 0, text
 
 
-def test_rust_explains_a_region_as_the_python_query_does():
+def test_sql_explain_returns_the_rows_query_explain_prints_and_starts_no_worker():
     for text in QUERIES:
         with _session() as session:
-            expected = session.sql(text).explain()
-            (found,) = SessionContext(session)._native.explain_regions(text)
-        assert found == expected, text
+            rows = session.sql(f"EXPLAIN {text}").collect()
+            printed = session.sql(text).explain()
+        assert rows.column_names == ["plan_type", "plan"]
+        kinds, plans = (column.to_pylist() for column in rows.columns)
+        assert kinds == ["logical_plan", "physical_plan", "model_region_1"], text
+        assert plans[0].startswith("ModelRegion:"), text
+        assert "ModelRegionExec" in plans[1] and "est. rows" in plans[2], text
+        assert printed == "\n\n".join(
+            f"{kind}:\n{plan}" for kind, plan in zip(kinds, plans, strict=True)), text
 
 
 def test_rust_explain_analyze_shows_measured_rows_beside_the_estimates():
@@ -71,8 +77,11 @@ def test_rust_explain_analyze_shows_measured_rows_beside_the_estimates():
                   engine_description(Engine(session)))).start()
         workers.connect()
         context = SessionContext(session, workers=workers)
-        table, (explained,) = context._native.explain_analyze(text)
-    assert table.num_rows == 2
+        table = context.sql(f"EXPLAIN ANALYZE {text}")
+    assert table.column("plan_type").to_pylist() == ["Plan with Metrics",
+                                                     "model_region_1"]
+    metrics, explained = table.column("plan").to_pylist()
+    assert "ModelRegionExec" in metrics and "output_rows=2" in metrics
     lines = explained.splitlines()
     header = next(line for line in lines if "est. rows" in line)
     assert header.split()[:3] == ["est.", "rows", "rows"]
@@ -81,4 +90,6 @@ def test_rust_explain_analyze_shows_measured_rows_beside_the_estimates():
     assert filtered.split()[3] == "2"
     scanned = next(line for line in lines if "Scan reviews as r" in line)
     assert scanned.split()[4:6] == ["4", "4"]
+    predicate = next(line for line in lines if "predicate 1" in line)
+    assert predicate.split()[-4:] == ["4", "4", "20%*", "50%"]
     assert any("startup" in line and "warm" in line for line in lines)

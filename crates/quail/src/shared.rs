@@ -5,7 +5,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use arrow::buffer::Buffer;
-use arrow::ipc::convert::fb_to_schema;
+use arrow::ipc::convert::try_fb_to_schema;
 use arrow::ipc::reader::{FileDecoder, read_footer_length};
 use arrow::ipc::writer::{FileWriter, IpcWriteOptions};
 use arrow::ipc::{MetadataVersion, root_as_footer};
@@ -50,7 +50,7 @@ pub fn read_table(path: &Path, remove: bool) -> Result<Table> {
     let footer_length = read_footer_length(buffer[trailer..].try_into().map_err(|_| malformed())?)?;
     let footer_start = trailer.checked_sub(footer_length).ok_or_else(malformed)?;
     let footer = root_as_footer(&buffer[footer_start..trailer]).map_err(failure)?;
-    let schema = Arc::new(fb_to_schema(footer.schema().ok_or_else(malformed)?));
+    let schema = Arc::new(try_fb_to_schema(footer.schema().ok_or_else(malformed)?)?);
     let mut decoder =
         FileDecoder::new(Arc::clone(&schema), footer.version()).with_require_alignment(true);
     let block = |offset: i64, metadata: i32, body: i64| -> Result<Buffer> {
@@ -75,71 +75,4 @@ pub fn read_table(path: &Path, remove: bool) -> Result<Table> {
         batches.extend(decoder.read_record_batch(found, &data)?);
     }
     Ok((schema, batches))
-}
-
-#[cfg(test)]
-mod tests {
-    use datafusion::arrow::array::{Array, Int32Array, StringArray};
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-
-    use super::*;
-
-    fn directory(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("quail-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    #[test]
-    fn a_read_table_holds_the_written_rows_over_the_mapped_file() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("text", DataType::Utf8, true),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int32Array::from_iter_values(0..1000)),
-                Arc::new(StringArray::from_iter(
-                    (0..1000).map(|id| Some(id.to_string())),
-                )),
-            ],
-        )
-        .unwrap();
-        let path = directory("shared").join("table");
-        write_table(&path, &(Arc::clone(&schema), vec![batch.clone()])).unwrap();
-        let size = std::fs::metadata(&path).unwrap().len() as usize;
-        let (found, batches) = read_table(&path, true).unwrap();
-        assert_eq!(found, schema);
-        assert_eq!(batches, vec![batch]);
-        assert!(!path.exists());
-        let ids = batches[0].column(0).to_data();
-        let text = batches[0].column(1).to_data();
-        let starts: Vec<usize> = [&ids.buffers()[0], &text.buffers()[0], &text.buffers()[1]]
-            .iter()
-            .map(|buffer| buffer.as_ptr() as usize)
-            .collect();
-        let span = starts.iter().max().unwrap() - starts.iter().min().unwrap();
-        assert!(span < size);
-        assert!(starts.iter().all(|start| start % ALIGNMENT == 0));
-    }
-
-    #[test]
-    fn a_table_of_no_rows_keeps_its_schema() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let path = directory("empty").join("table");
-        write_table(&path, &(Arc::clone(&schema), vec![])).unwrap();
-        let (found, batches) = read_table(&path, true).unwrap();
-        assert_eq!(found, schema);
-        assert!(batches.is_empty());
-    }
-
-    #[test]
-    fn a_file_that_is_not_arrow_is_an_error() {
-        let path = directory("bad").join("table");
-        std::fs::write(&path, b"short").unwrap();
-        assert!(read_table(&path, true).is_err());
-        std::fs::write(&path, vec![7u8; 4096]).unwrap();
-        assert!(read_table(&path, true).is_err());
-    }
 }

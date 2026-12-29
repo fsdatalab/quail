@@ -1,3 +1,11 @@
+logical_plan:
+ModelRegion: calls=[ai_extract], tables=[contracts]
+
+physical_plan:
+CooperativeExec
+  ModelRegionExec: calls=[ai_extract], tables=[contracts]
+
+model_region_1:
 logical:
   Projection: c.id, contract
     AiNode: contract = ai_extract(c.text, named_struct(Utf8("parties"), Utf8("The two or more parties who signed the contract"))), returns: [contract]
@@ -10,7 +18,7 @@ physical: backend=quail, model=qwen3-4b-fp8, gpus=1
   kernels: linear layers: fp8 GEMM (DeepGEMM)
 
                                                                                          est. rows   est. time
-  AiExtract: contract.parties over c                                                                   10.4 ms
+  AiExtract: contract.parties over c                                                                   8.64 ms
     question='The two or more parties who signed the contract', up to 64 answer tokens
     Scan contracts as c                                                                          6
       tokens=78, mean_document_tokens=13

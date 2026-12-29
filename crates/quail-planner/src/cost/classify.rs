@@ -105,7 +105,6 @@ fn stream_work(context: &Quantity, suffixes: &[i64], window: i64, canvas_rows: i
     canvas_work(stream(context, &fed, window).total(), canvas_rows)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rounds_work(
     prefix: &Quantity,
     shared: &Quantity,
