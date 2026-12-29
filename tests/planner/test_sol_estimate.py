@@ -333,13 +333,15 @@ def _stand_in_answer(prompt, assignment):
 
 
 def test_every_quail_b_query_gets_an_estimate_or_names_what_it_cannot_price():
+    import warnings
+
     from helpers.check_queries import check_query_entries
     from helpers.sessions import check_table
 
     from quail_b.queries import queries
 
     config = EngineConfig(model="qwen3-4b-fp8", device="h100-sxm")
-    estimated, refused = 0, set()
+    estimated, refused, warned = 0, set(), set()
     for entry in check_query_entries(list(queries(include_draft=True))):
         with quail.Session(config, tokenizer=TOKENIZER) as session:
             for name, columns in entry["tables"].items():
@@ -347,11 +349,17 @@ def test_every_quail_b_query_gets_an_estimate_or_names_what_it_cannot_price():
                     check_table(columns), id_col="id"))
             query = session.sql(entry["sql"])
             try:
-                estimate = quail.speed_of_light_estimate(
-                    query, _stand_in_answer, label=_stand_in_answer)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    estimate = quail.speed_of_light_estimate(
+                        query, _stand_in_answer, label=_stand_in_answer)
             except NotImplementedError as error:
                 refused.add(str(error).split(";")[0])
                 continue
+            if any("leaves out model_region_" in str(item.message)
+                   for item in caught):
+                warned.add(entry["id"])
+                assert estimate.skipped_regions
             # a table whose plain filters keep none of the stand-in rows
             # leaves the model nothing to read
             empty = any(
@@ -362,6 +370,7 @@ def test_every_quail_b_query_gets_an_estimate_or_names_what_it_cannot_price():
             assert estimate.seconds > 0 or empty
             estimated += 1
     assert estimated >= 40, (estimated, sorted(refused))
+    assert {"BIO-4", "FEV-9"} <= warned
 
 
 def test_independent_model_regions_sum_to_their_separate_estimates(tmp_path):
@@ -404,7 +413,7 @@ def test_independent_model_regions_sum_to_their_separate_estimates(tmp_path):
     assert record["sol_s"] == both.seconds
 
 
-def test_chained_model_regions_raise_not_implemented(tmp_path):
+def test_chained_model_regions_warn_and_price_independent_regions_alone(tmp_path):
     reviews = pa.table({
         "id": ["r0", "r1", "r2"],
         "title": ["drama review", "short note", "acting review"],
@@ -425,20 +434,46 @@ def test_chained_model_regions_raise_not_implemented(tmp_path):
             "SELECT r.id FROM reviews r "
             "WHERE AI.IF(PROMPT('Title: {0}', r.title)) "
             "AND AI.IF(PROMPT('Body: {0}', r.body))")
+        title_only = sess.sql(
+            "SELECT r.id FROM reviews r "
+            "WHERE AI.IF(PROMPT('Title: {0}', r.title))")
+        def answer(_prompt, assignment):
+            return assignment["r"] != 1
+        independent = quail.speed_of_light_estimate(title_only, answer)
+        with pytest.warns(
+            UserWarning,
+            match=r"leaves out model_region_1.*lower bound",
+        ):
+            chained = quail.speed_of_light_estimate(chained_columns, answer)
+
         shared_self_join = sess.sql(
             "WITH items AS (SELECT * FROM products) "
             "SELECT a.id, b.id FROM items a, items b "
             "WHERE AI.IF(PROMPT('shoe: {0}', a.body)) "
             "AND AI.IF(PROMPT('shirt: {0}', b.body)) "
             "AND AI.IF(PROMPT('match: {0} {1}', a.body, b.body))")
+        with pytest.warns(
+            UserWarning,
+            match=r"leaves out model_region_1.*lower bound",
+        ):
+            self_join = quail.speed_of_light_estimate(
+                shared_self_join, lambda *_: True)
+        scan_only = quail.speed_of_light_estimate(
+            shared_self_join.regions()[1], lambda *_: True)
 
-        for query in (chained_columns, shared_self_join):
-            assert query.num_regions == 2
-            with pytest.raises(
-                NotImplementedError,
-                match="reads another model region's output",
-            ):
-                quail.speed_of_light_estimate(query, lambda *_: True)
+    assert chained_columns.num_regions == 2
+    assert chained.skipped_regions == (1,)
+    assert chained.as_dict()["skipped_regions"] == [1]
+    assert "skipped_regions" not in independent.as_dict()
+    assert chained.work == independent.work
+    assert chained.seconds == independent.seconds
+    assert chained.latency.passes == independent.latency.passes
+
+    assert shared_self_join.num_regions == 2
+    assert self_join.skipped_regions == (1,)
+    assert self_join.work == scan_only.work
+    assert self_join.seconds == scan_only.seconds
+    assert self_join.latency.passes == scan_only.latency.passes
 
 
 def test_multi_region_estimate_checks_unpriced_operators_and_zero_regions(tmp_path):

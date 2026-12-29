@@ -3,10 +3,11 @@
 The estimate prices the ideal execution of a query on one device: every
 distinct document prefix computed once and kept in KV without limit,
 forward passes packed across each model region, and no host, scheduling,
-or kernel overhead. A query with several independent model regions prices
-each region over its input rows and sums the per-region estimates; a
-region reading another region's output raises NotImplementedError. On
-each alias the AI.IF filters run first in the
+or kernel overhead. A query with several model regions prices each
+region reading no other region over its input rows and sums the
+per-region estimates; regions reading another region's output are left
+out with a warning, making the total a lower bound. On each alias the
+AI.IF filters run first in the
 planner's order, then its classifications, each followed by the label
 filters that test it. A filter under a DISTINCT over its table's
 columns, which the executor stops at each key's first survivor, reads
@@ -35,6 +36,7 @@ the production planner.
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import asdict, dataclass, field, replace
 from typing import Callable, Mapping
 
@@ -136,6 +138,7 @@ class SpeedOfLightEstimate:
     cached_prefixes: tuple[str, ...]
     search: dict = field(default_factory=dict)
     regions: tuple["SpeedOfLightEstimate", ...] = ()
+    skipped_regions: tuple[int, ...] = ()
 
     @property
     def fresh_tokens(self) -> float:
@@ -263,6 +266,8 @@ class SpeedOfLightEstimate:
         }
         if self.regions:
             record["regions"] = [region.as_dict() for region in self.regions]
+        if self.skipped_regions:
+            record["skipped_regions"] = list(self.skipped_regions)
         return record
 
 
@@ -426,9 +431,12 @@ def _combine_estimates(
     device: DeviceSpec,
     chunk: int,
     credit: bool,
+    skipped_regions: tuple[int, ...] = (),
 ) -> SpeedOfLightEstimate:
     """Combine per-region estimates into one aggregate estimate."""
     if len(estimates) == 1:
+        if skipped_regions:
+            return replace(estimates[0], skipped_regions=skipped_regions)
         return estimates[0]
     if not estimates:
         empty = Work()
@@ -439,7 +447,8 @@ def _combine_estimates(
             seconds=0.0, usd_per_hour=device.usd_per_hour,
             alias_columns={}, documents_by_alias={}, post_filter_counts={},
             filter_stages=(), join_stages=(), relation_order=(),
-            cached_prefixes=(), search={}, regions=())
+            cached_prefixes=(), search={}, regions=(),
+            skipped_regions=skipped_regions)
     work = sum((item.work for item in estimates), Work())
     passes = sum(item.latency.passes for item in estimates)
     components = _combine_components(estimates)
@@ -478,6 +487,7 @@ def _combine_estimates(
             alias for item in estimates for alias in item.cached_prefixes)),
         search=search,
         regions=tuple(estimates),
+        skipped_regions=skipped_regions,
     )
 
 
@@ -527,9 +537,12 @@ def speed_of_light_estimate(
 ) -> SpeedOfLightEstimate:
     """Return the ideal time of one query on one device.
 
-    A query with several independent model regions prices each region
-    over its input rows and returns the summed estimate, with each
-    region's breakdown in ``regions``.
+    A query with several model regions prices each region reading no
+    other region over its input rows and returns the summed estimate,
+    with each priced region's breakdown in ``regions``. Any region
+    reading another region's output is left out of the total with a
+    ``UserWarning`` and recorded in ``skipped_regions``, so the total is
+    a lower bound.
 
     Args:
         query: A query built through a session. Its session tokenizes
@@ -555,9 +568,8 @@ def speed_of_light_estimate(
             otherwise.
 
     Raises:
-        NotImplementedError: A model region reads another model region's
-            output, or the plan holds an operator the estimate cannot
-            price.
+        NotImplementedError: A priced model region holds an operator the
+            estimate cannot price.
         ValueError: The query classifies and no label oracle was
             given, or credit_shared_prefixes is True for a
             bidirectional model.
@@ -580,17 +592,28 @@ def speed_of_light_estimate(
         if query.num_regions == 0:
             return _combine_estimates(
                 [], model, device, chunk, credit_shared_prefixes)
-        if query.has_chained_regions:
-            raise NotImplementedError(
-                "The speed of light estimate cannot price a model region "
-                "that reads another model region's output.")
+        skipped_regions = query.chained_regions
+        if skipped_regions:
+            names = ", ".join(
+                f"model_region_{number}" for number in skipped_regions)
+            verb = "reads" if len(skipped_regions) == 1 else "read"
+            warnings.warn(
+                f"The speed of light estimate leaves out {names}, which "
+                f"{verb} another model region's output; the total is a "
+                "lower bound.",
+                UserWarning,
+                stacklevel=2,
+            )
+        skipped_set = set(skipped_regions)
         estimates = [
             _estimate_region(
                 region, answer, label, model, device, chunk,
                 credit_shared_prefixes)
-            for region in query.regions()
+            for index, region in enumerate(query.regions(), start=1)
+            if index not in skipped_set
         ]
         return _combine_estimates(
-            estimates, model, device, chunk, credit_shared_prefixes)
+            estimates, model, device, chunk, credit_shared_prefixes,
+            skipped_regions=skipped_regions)
     return _estimate_region(
         query, answer, label, model, device, chunk, credit_shared_prefixes)

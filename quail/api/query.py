@@ -180,12 +180,13 @@ class Query:
         return len(self._bound)
 
     @property
-    def has_chained_regions(self) -> bool:
-        """Whether any model region reads another model region's output."""
+    def chained_regions(self) -> tuple[int, ...]:
+        """1-based numbers of model regions reading another region's output."""
         self.bound_whole()
-        return any(
-            region is not None and json.loads(region).get("reads_region", False)
-            for region, _, _ in self._bound
+        return tuple(
+            index + 1
+            for index, (region, _, _) in enumerate(self._bound)
+            if region is not None and json.loads(region).get("reads_region", False)
         )
 
     def _bound_region(self) -> dict:
