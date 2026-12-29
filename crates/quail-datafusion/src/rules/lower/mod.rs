@@ -652,8 +652,32 @@ fn lower_join(join: &Join, columns: &mut Columns) -> Result<Transformed<LogicalP
     )?))
 }
 
+fn prompt_document(document: Expr, schema: &datafusion::common::DFSchema) -> Result<(Expr, bool)> {
+    use datafusion::functions::core::expr_fn::get_field;
+    use datafusion::functions_nested::array_transform::array_transform;
+    use datafusion::logical_expr::{lambda, lambda_var};
+
+    let part = match document.get_type(schema)? {
+        DataType::List(part) | DataType::LargeList(part) => part,
+        other => return Ok((document, other.is_binary())),
+    };
+    if let DataType::Struct(fields) = part.data_type()
+        && fields
+            .find("image")
+            .is_some_and(|(_, field)| field.data_type().is_binary())
+    {
+        let image = lambda(["page"], get_field(lambda_var("page"), "image"));
+        let images = array_transform(document, image)
+            .resolve_lambda_variables(schema)?
+            .data;
+        return Ok((images, true));
+    }
+    Ok((document, part.data_type().is_binary()))
+}
+
 fn combine_prompt_documents(
     prompt: &mut datafusion::logical_expr::expr::ScalarFunction,
+    schema: &datafusion::common::DFSchema,
 ) -> Result<()> {
     use datafusion::logical_expr::lit;
     if prompt.args.len() <= 2 {
@@ -669,10 +693,13 @@ fn combine_prompt_documents(
         .map_err(|error| datafusion::common::DataFusionError::Plan(error.to_string()))?;
     let mut question = template.to_string();
     let mut documents = Vec::new();
+    let mut multipart = false;
     for (index, document) in prompt.args.iter().skip(1).enumerate() {
         question = question.replace(&format!("{{{index}}}"), &format!("DOCUMENT {index}"));
         documents.push(lit(format!("\n\nDOCUMENT {index}:\n")));
-        documents.push(document.clone());
+        let (document, binary) = prompt_document(document.clone(), schema)?;
+        multipart |= binary;
+        documents.push(document);
     }
     let absent = prompt
         .args
@@ -682,9 +709,18 @@ fn combine_prompt_documents(
         .map(Expr::is_null)
         .reduce(Expr::or)
         .unwrap_or(datafusion::logical_expr::lit(false));
-    let combined = datafusion::functions::string::expr_fn::concat(documents);
+    let combined = if multipart {
+        let parts = DataType::new_large_list(DataType::LargeBinary, true);
+        let lists = documents
+            .into_iter()
+            .map(|document| datafusion::logical_expr::cast(document, parts.clone()))
+            .collect();
+        datafusion::functions_nested::concat::array_concat(lists)
+    } else {
+        datafusion::functions::string::expr_fn::concat(documents)
+    };
     let document =
-        datafusion::logical_expr::when(absent, lit(datafusion::common::ScalarValue::Utf8(None)))
+        datafusion::logical_expr::when(absent, lit(datafusion::common::ScalarValue::Null))
             .otherwise(combined)?;
     prompt.args = vec![lit(format!("{{0}}\n\n{question}")), document];
     Ok(())
@@ -743,7 +779,7 @@ pub(crate) fn precompute_prompt_arguments(projection: Projection) -> Result<Proj
                         if let Expr::ScalarFunction(prompt) = argument
                             && prompt.name() == "prompt"
                         {
-                            combine_prompt_documents(prompt)?;
+                            combine_prompt_documents(prompt, projection.input.schema())?;
                             for document in prompt.args.iter_mut().skip(1) {
                                 compute(document);
                             }

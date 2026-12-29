@@ -242,3 +242,48 @@ asked 1 of 1
 rows 1
   p1
 """)
+
+
+@pytest.mark.parametrize("parts", [
+    [b"caption", png(96, 64, 200)],
+    [{"page": 1, "image": png(96, 64, 200)}],
+])
+def test_a_prompt_combines_an_image_and_a_multipart_document_without_text_casts(parts):
+    pages = pa.table({
+        "id": ["p"],
+        "image": [png(64, 96, 10)],
+        "parts": [parts],
+    })
+    assert_transcript(_transcript(
+        "SELECT id FROM pages WHERE AI.IF(PROMPT('Compare {0} and {1}', image, parts))",
+        tables={"pages": pages}), """\
+--- SELECT id FROM pages WHERE AI.IF(PROMPT('Compare {0} and {1}', image, parts)) ---
+plan
+  __quail_answer_1 = ai_filter('{0}\\n\\nCompare DOCUMENT 0 and DOCUMENT 1',
+      pages.column_3)
+asked 1 of 1
+  'Compare {0} and {1}': p+p TRUE
+rows 1
+  p
+""")
+
+
+@pytest.mark.parametrize("document", ["image", "parts"])
+def test_pairwise_image_filters_run_as_joins_instead_of_a_cartesian_product(document):
+    pages = PAGES.append_column("parts", pa.array([
+        [b"caption", image] for image in PAGES["image"].to_pylist()]))
+    sql = f"""
+        SELECT a.id, b.id, c.id, d.id FROM pages a, pages b, pages c, pages d
+        WHERE AI.IF(PROMPT('First {{0}}', a.{document}))
+          AND AI.IF(PROMPT('Second {{0}}', b.{document}))
+          AND AI.IF(PROMPT('Third {{0}}', c.{document}))
+          AND AI.IF(PROMPT('Fourth {{0}}', d.{document}))
+          AND AI.IF(PROMPT('Same {{0}} {{1}}', a.parts, b.parts))
+          AND AI.IF(PROMPT('Same {{0}} {{1}}', b.parts, c.parts))
+          AND AI.IF(PROMPT('Same {{0}} {{1}}', c.parts, d.parts))
+    """
+    with quail.Session(VISION, tokenizer=TOKENIZER) as session:
+        session.register("pages", pages)
+        plan = str(session.sql(sql, dialect="bq").explain())
+        assert "CrossJoinExec" not in plan
+        assert plan.count("AiJoin:") == 3
