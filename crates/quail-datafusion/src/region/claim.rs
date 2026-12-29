@@ -13,7 +13,7 @@ use quail_planner::error::CompileError;
 use super::inputs::{numbered, split_inputs};
 use super::lift::lift_relational;
 use super::{ModelRegion, calls_ai};
-use crate::ai::AiNode;
+use crate::ai::{AiNode, RowLimit};
 use crate::functions::is_ai_call;
 use crate::plan::{as_node, extension_node};
 use crate::shared::SharedInput;
@@ -387,7 +387,15 @@ fn isolate_chain(plan: &LogicalPlan) -> Result<Option<(LogicalPlan, Vec<Expr>)>>
     let renamed: HashMap<&Column, &Column> = columns.iter().zip(&replacements).collect();
     let remap = |expr: Expr| replace_col(expr, &renamed);
     for node in nodes.iter().rev() {
-        input = extension_node(node.map_expressions(remap)?.with_input(input)?);
+        let mut mapped = node.map_expressions(remap)?;
+        if let Some(RowLimit::PerKey { key, .. }) = &mut mapped.row_limit {
+            for name in key {
+                if let Some(index) = bottom.schema().index_of_column_by_name(None, name) {
+                    name.clone_from(&replacements[index].name);
+                }
+            }
+        }
+        input = extension_node(mapped.with_input(input)?);
     }
     let restore = plan
         .schema()
