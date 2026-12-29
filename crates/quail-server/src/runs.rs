@@ -335,7 +335,21 @@ impl Runs {
         Ok((schema, rows.boxed()))
     }
 
-    async fn schema(&self, statement: &Statement) -> Result<Option<SchemaRef>, Status> {
+    pub(crate) async fn direct(&self, statement: Statement) -> Result<(SchemaRef, Rows), Status> {
+        if let Some(plan) = self.explained(statement.clone()).await? {
+            return Ok(plan);
+        }
+        let session = statement.session()?;
+        if statement.attaches(&session) {
+            self.execute(statement, true).await?;
+            return Ok(empty());
+        }
+        let turn = self.queue.turn().await;
+        let running = self.running(&mut locked(&self.state), None, turn);
+        self.streamed(statement, running).await
+    }
+
+    pub(crate) async fn schema(&self, statement: &Statement) -> Result<Option<SchemaRef>, Status> {
         let session = statement.session()?;
         let statement = statement.clone();
         crate::blocking(&session, move |session| statement.schema(session)).await

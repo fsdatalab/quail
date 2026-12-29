@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import _quail_native
 
-from quail.api.compile import SQLDialect, compile_message
+from quail.api.compile import SQLDialect
 from quail.api.config import EngineConfig, resolve_model
 from quail.api.context import as_provider, register_provider
 from quail.api.query import QueryLike
@@ -160,7 +160,10 @@ class Session:
             name: The database's name in SQL.
             database: A ``quail.ADBC`` or ``quail.ODBC``.
         """
-        self.sql(attach_statement(name, database)).collect()
+        try:
+            self.sql(attach_statement(name, database)).collect()
+        except CompileError as error:
+            raise RuntimeError(str(error)) from None
 
     def register_parquet(self, name: str, path: str, id_col: str = "") -> None:
         """Register the Parquet file or folder at ``path``.
@@ -198,15 +201,15 @@ class Session:
 
     def sql(self, text: str, order: str | None = None,
             dialect: SQLDialect | str = SQLDialect.SNOWFLAKE) -> QueryLike:
-        """Compile SQL locally or prepare it for remote submission.
+        """Compile SQL locally or prepare it for remote execution.
 
         Returns:
             A ``Query`` that this process plans and runs, or a
-            ``RemoteQuery`` the server compiles when the session has an
-            endpoint.
+            ``RemoteQuery`` the server plans when ``schema``,
+            ``collect()``, ``explain()``, or ``submit()`` runs.
 
         Raises:
-            CompileError: The SQL does not plan, here or on the server.
+            CompileError: The SQL does not plan locally.
             ValueError: ``order`` is given on a remote session; the
                 server chooses each query's order.
         """
@@ -215,12 +218,7 @@ class Session:
 
             if order is not None:
                 raise ValueError("a remote session does not take order")
-            query = RemoteQuery(self, text, dialect=SQLDialect(dialect).value)
-            try:
-                _ = query.schema
-            except CompileError as error:
-                raise CompileError(compile_message(error, text)) from None
-            return query
+            return RemoteQuery(self, text, dialect=SQLDialect(dialect).value)
         from quail.api.query import Query
 
         query = Query(self, text, SQLDialect(dialect).value, order=order)

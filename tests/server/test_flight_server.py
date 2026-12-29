@@ -204,7 +204,9 @@ def test_a_session_with_an_endpoint_uploads_its_tables_and_runs_its_queries(
         with closing(again.execute_stream(batch_rows=2)) as batches:
             assert [batch.num_rows for batch in batches] == [2, 1]
         with pytest.raises(CompileError, match="missing"):
-            session.sql("SELECT * FROM missing")
+            session.sql("SELECT * FROM missing").collect()
+        with pytest.raises(CompileError, match="missing"):
+            _ = session.sql("SELECT * FROM missing").schema
 
 
 def test_a_submission_returns_the_types_a_direct_query_declares(tmp_path):
@@ -303,7 +305,7 @@ def test_a_table_that_a_session_registers_is_its_alone(tmp_path):
         assert one.get_run(waiting.id).collect().to_pydict() == {
             "r.id": ["r3", "r5"]}
         with pytest.raises(CompileError, match="notes"):
-            one.sql("SELECT * FROM notes")
+            one.sql("SELECT * FROM notes").collect()
         assert _rows(client, counted) == {"n": [6]}
 
 
@@ -376,7 +378,7 @@ def test_an_adbc_client_runs_an_ai_query_and_reads_its_rows(tmp_path):
             _act(client, "list", "")
         with quail.Session(CONFIG, endpoint=client.endpoint) as session:
             with pytest.raises(RuntimeError, match="needs its token"):
-                session.sql("SELECT 1")
+                session.sql("SELECT 1").collect()
         lower = flight.FlightCallOptions(headers=[(b"authorization", b"bearer secret")])
         with pytest.raises(pa.ArrowInvalid, match="one statement"):
             _ticket(client, "SELECT 1; SELECT 2", lower)
@@ -903,3 +905,136 @@ def test_a_client_error_arrives_with_the_status_of_its_cause(tmp_path):
             "CommandStatementQuery", _field(1, b"DELETE FROM reviews WHERE id = ?"))
         with pytest.raises(pa.ArrowInvalid, match="none is bound"):
             client.get_flight_info(unbound)
+
+
+@contextlib.contextmanager
+def _counting_proxy(endpoint: str):
+    host, port = endpoint.removeprefix("grpc://").rsplit(":", 1)
+    target = (host, int(port))
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    listener.settimeout(0.1)
+    proxy_port = listener.getsockname()[1]
+    stop = threading.Event()
+    lock = threading.Lock()
+    seen: set[tuple[int, int]] = set()
+    preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+    def parse_client(source: socket.socket, destination: socket.socket,
+                     connection_id: int) -> None:
+        buffer = bytearray()
+        started = False
+        try:
+            while not stop.is_set():
+                chunk = source.recv(65_536)
+                if not chunk:
+                    break
+                buffer.extend(chunk)
+                if not started:
+                    if len(buffer) >= len(preface):
+                        if buffer[:len(preface)] == preface:
+                            del buffer[:len(preface)]
+                        started = True
+                if started:
+                    while len(buffer) >= 9:
+                        length = int.from_bytes(buffer[0:3], "big")
+                        if len(buffer) < 9 + length:
+                            break
+                        frame_type = buffer[3]
+                        stream_id = int.from_bytes(buffer[5:9], "big") & 0x7FFFFFFF
+                        del buffer[:9 + length]
+                        if frame_type == 1 and stream_id > 0:
+                            with lock:
+                                seen.add((connection_id, stream_id))
+                destination.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                destination.shutdown(socket.SHUT_WR)
+
+    def forward(source: socket.socket, destination: socket.socket) -> None:
+        try:
+            while not stop.is_set():
+                chunk = source.recv(65_536)
+                if not chunk:
+                    break
+                destination.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                destination.shutdown(socket.SHUT_WR)
+
+    def accept() -> None:
+        connection_id = 0
+        while not stop.is_set():
+            try:
+                client_socket, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            connection_id += 1
+            upstream = socket.create_connection(target)
+            threading.Thread(
+                target=parse_client,
+                args=(client_socket, upstream, connection_id),
+                daemon=True,
+            ).start()
+            threading.Thread(
+                target=forward, args=(upstream, client_socket), daemon=True,
+            ).start()
+
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+
+    def count() -> int:
+        with lock:
+            return len(seen)
+
+    try:
+        yield f"grpc://127.0.0.1:{proxy_port}", count
+    finally:
+        stop.set()
+        listener.close()
+        thread.join(timeout=2)
+
+
+def test_a_remote_query_runs_in_one_flight_round_trip(tmp_path):
+    with (serving(tmp_path) as client,
+          _counting_proxy(client.endpoint) as (endpoint, rpc_count),
+          quail.Session(CONFIG, endpoint=endpoint) as session):
+        before = rpc_count()
+        query = session.sql("SELECT 1 AS a")
+        assert rpc_count() - before == 0
+        assert query.collect().to_pydict() == {"a": [1]}
+        assert rpc_count() - before == 1
+        assert query.schema.names == ["a"]
+        assert rpc_count() - before == 1
+
+        before = rpc_count()
+        assert session.sql("SELECT 2 AS b").schema.names == ["b"]
+        assert rpc_count() - before == 1
+
+        before = rpc_count()
+        assert session.sql("SELECT 3 AS c").explain().startswith("logical_plan:")
+        assert rpc_count() - before == 1
+
+        before = rpc_count()
+        with closing(session.sql("SELECT 4 AS d").execute_stream()) as reader:
+            assert reader.read_all().to_pydict() == {"d": [4]}
+        assert rpc_count() - before == 1
+
+        before = rpc_count()
+        run = session.sql("SELECT 5 AS e").submit()
+        assert rpc_count() - before == 1
+        assert run.collect().to_pydict() == {"e": [5]}
+
+        before = rpc_count()
+        with pytest.raises(CompileError, match="missing"):
+            session.sql("SELECT * FROM missing").collect()
+        assert rpc_count() - before == 1
+

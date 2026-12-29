@@ -31,7 +31,7 @@ pub(crate) fn ticket(handle: Vec<u8>) -> Vec<u8> {
     ticket.as_any().encode_to_vec()
 }
 
-fn schema_message(schema: &SchemaRef) -> Result<Vec<u8>> {
+pub(crate) fn schema_message(schema: &SchemaRef) -> Result<Vec<u8>> {
     let IpcMessage(message) = SchemaAsIpc::new(schema, &IpcWriteOptions::default()).try_into()?;
     Ok(message.to_vec())
 }

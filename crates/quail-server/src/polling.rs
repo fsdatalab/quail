@@ -51,7 +51,7 @@ impl FlightService for Polling {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
-        self.0.get_schema(request).await
+        self.0.described_schema(request).await
     }
 
     async fn do_get(&self, request: Request<Ticket>) -> Sent<FlightData> {
