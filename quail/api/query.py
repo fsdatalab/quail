@@ -179,6 +179,16 @@ class Query:
         self.bound_whole()
         return len(self._bound)
 
+    @property
+    def chained_regions(self) -> tuple[int, ...]:
+        """1-based numbers of model regions reading another region's output."""
+        self.bound_whole()
+        return tuple(
+            index + 1
+            for index, (region, _, _) in enumerate(self._bound)
+            if region is not None and json.loads(region).get("reads_region", False)
+        )
+
     def _bound_region(self) -> dict:
         """The one model region as derived, before planning."""
         self.bound_whole()

@@ -143,3 +143,90 @@ def test_calls_a_spelling_apart_are_refused_and_calls_a_typo_apart_warn(sessions
     with pytest.warns(SimilarCallWarning, match="differ in a few letters"):
         query = sessions[0].sql(sql)
         query.explain()
+
+
+def test_a_self_join_reads_each_document_once_for_all_aliases():
+    products = pa.table({
+        "id": ["r0", "r1", "r2", "r3"],
+        "body": ["shoe", "shirt", "bag", "watch"],
+        "price": [None, 600, 500, 501],
+    })
+    sql = (
+        "WITH items AS (SELECT * FROM products) "
+        "SELECT a.id, b.id, c.id, d.id FROM items a, items b, items c, items d "
+        "WHERE d.price <= 500 AND AI.IF(PROMPT('shoe: {0}', a.body)) "
+        "AND AI.IF(PROMPT('shirt: {0}', b.body)) "
+        "AND AI.IF(PROMPT('watch: {0}', c.body)) "
+        "AND AI.IF(PROMPT('accessory: {0}', d.body)) "
+        "AND AI.IF(PROMPT('match: {0} {1}', a.body, b.body)) "
+        "AND AI.IF(PROMPT('match: {0} {1}', b.body, c.body)) "
+        "AND AI.IF(PROMPT('match: {0} {1}', c.body, d.body))"
+    )
+
+    def answer(kind, prompt, rows):
+        if len(rows) == 2:
+            return True
+        accepted = {"shoe": {"r0"}, "shirt": {"r1"},
+                    "watch": {"r3"}, "accessory": {"r2", "r3"}}
+        return rows[0] in accepted[prompt.split(":")[0]]
+
+    with Transcripts({"products": products}, answer) as runs:
+        assert_transcript(runs.query(sql), """\
+--- WITH items AS (SELECT * FROM products) SELECT a.id, b.id, c.id, d.id FROM items a,
+    items b, items c, items d WHERE d.price <= 500 AND AI.IF(PROMPT('shoe: {0}',
+    a.body)) AND AI.IF(PROMPT('shirt: {0}', b.body)) AND AI.IF(PROMPT('watch: {0}',
+    c.body)) AND AI.IF(PROMPT('accessory: {0}', d.body)) AND AI.IF(PROMPT('match: {0}
+    {1}', a.body, b.body)) AND AI.IF(PROMPT('match: {0} {1}', b.body, c.body)) AND
+    AI.IF(PROMPT('match: {0} {1}', c.body, d.body)) ---
+plan
+  __quail_answer_7 = ai_filter('match: {0} {1}', c.body, d.body), inline_predicate:
+      __quail_answer_7, returns: []
+  __quail_answer_6 = ai_filter('match: {0} {1}', b.body, c.body), inline_predicate:
+      __quail_answer_6, returns: []
+  __quail_answer_5 = ai_filter('match: {0} {1}', a.body, b.body), inline_predicate:
+      __quail_answer_5, returns: []
+  __quail_answer_4 = ai_filter('accessory: {0}', a.body), precondition: a.price <=
+      Int64(500)
+  __quail_answer_3 = ai_filter('watch: {0}', a.body)
+  __quail_answer_2 = ai_filter('shirt: {0}', a.body)
+  __quail_answer_1 = ai_filter('shoe: {0}', a.body)
+asked 16 of 88
+  'shoe: {0}': r0 TRUE, r1 FALSE, r2 FALSE, r3 FALSE
+  'shirt: {0}': r0 FALSE, r1 TRUE, r2 FALSE, r3 FALSE
+  'watch: {0}': r0 FALSE, r1 FALSE, r2 FALSE, r3 TRUE
+  'accessory: {0}': r2 TRUE
+  'match: {0} {1}': r1+r0 TRUE, r1+r3 TRUE, r3+r2 TRUE
+rows 1
+  r0, r1, r3, r2
+""")
+        text = runs.session.sql(sql).explain()
+        assert text.count("Scan products as ") == 1
+        assert text.count("KV rewind=on") == 4
+        assert text.count("AiJoin:") == 3
+
+
+def test_longer_documents_cost_one_prefill_per_row_of_a_filtered_self_join():
+    sql = (
+        "WITH items AS (SELECT * FROM products WHERE price <= 500) "
+        "SELECT a.id, b.id FROM items a, items b "
+        "WHERE AI.IF(PROMPT('shoe: {0}', a.body)) "
+        "AND AI.IF(PROMPT('shirt: {0}', b.body))"
+    )
+
+    def fresh_tokens(extra):
+        products = pa.table({
+            "id": ["r0", "r1", "r2"],
+            "body": [name + "0" * extra for name in ("shoe", "shirt", "bag")],
+            "price": [100, 500, 501],
+        })
+        with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+            session.register("products", quail.DocumentProvider.from_table(
+                products, id_col="id"))
+            result = finish(session.sql(sql), Oracle(
+                truth=lambda *_: True, check_kv=True))
+            assert result.collect().num_rows == 4
+            return sum(node.get("fresh_tokens", 0)
+                       for region in result.region_results.values()
+                       for node in region.report["node_metrics"].values())
+
+    assert fresh_tokens(100) - fresh_tokens(0) == 2 * 100

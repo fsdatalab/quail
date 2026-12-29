@@ -44,6 +44,7 @@ pub fn claim_model_regions(plan: LogicalPlan, session: &dyn Session) -> Result<L
     }
     NEXT_ROWS.with(|next| next.set(0));
     let plan = super::unread::drop_unread_nodes(plan)?;
+    let plan = super::self_join::share_scans(plan)?;
     let claimed = number_regions(drop_unread_probabilities(claim_regions(plan)?)?)?;
     let rules = state
         .optimizers()

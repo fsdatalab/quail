@@ -2,8 +2,12 @@
 
 The estimate prices the ideal execution of a query on one device: every
 distinct document prefix computed once and kept in KV without limit,
-forward passes packed across the whole query, and no host, scheduling,
-or kernel overhead. On each alias the AI.IF filters run first in the
+forward passes packed across each model region, and no host, scheduling,
+or kernel overhead. A query with several model regions prices each
+region reading no other region over its input rows and sums the
+per-region estimates; regions reading another region's output are left
+out with a warning, making the total a lower bound. On each alias the
+AI.IF filters run first in the
 planner's order, then its classifications, each followed by the label
 filters that test it. A filter under a DISTINCT over its table's
 columns, which the executor stops at each key's first survivor, reads
@@ -32,12 +36,14 @@ the production planner.
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import asdict, dataclass, field, replace
 from typing import Callable, Mapping
 
 import _quail_native
 import numpy as np
 
+from quail.api.query import Query
 from quail.common import budgets
 from quail.common.pairs import pair_table, partner_map
 from quail.common.tokens import prefix_tree
@@ -131,6 +137,8 @@ class SpeedOfLightEstimate:
     relation_order: tuple[str, ...]
     cached_prefixes: tuple[str, ...]
     search: dict = field(default_factory=dict)
+    regions: tuple["SpeedOfLightEstimate", ...] = ()
+    skipped_regions: tuple[int, ...] = ()
 
     @property
     def fresh_tokens(self) -> float:
@@ -209,7 +217,7 @@ class SpeedOfLightEstimate:
     def as_dict(self) -> dict:
         """Return a JSON friendly record of the estimate."""
         latency = self.latency
-        return {
+        record = {
             "model": self.model,
             "device": self.device,
             "chunk_tokens": self.chunk_tokens,
@@ -256,6 +264,11 @@ class SpeedOfLightEstimate:
             "search": dict(self.search),
             "assumptions": self.assumptions(),
         }
+        if self.regions:
+            record["regions"] = [region.as_dict() for region in self.regions]
+        if self.skipped_regions:
+            record["skipped_regions"] = list(self.skipped_regions)
+        return record
 
 
 def _plain(value):
@@ -354,84 +367,14 @@ def _estimate_inputs(query, stores, chunk: int, credit: bool) -> dict:
             "credit_shared": credit, "chunk_tokens": chunk}
 
 
-def speed_of_light_estimate(
-    query,
-    answer: AnswerOracle,
-    *,
-    label: LabelOracle | None = None,
-    model: ModelSpec | None = None,
-    device: DeviceSpec | None = None,
-    chunk_tokens: int | None = None,
-    credit_shared_prefixes: bool | None = None,
-) -> SpeedOfLightEstimate:
-    """Return the ideal time of one query on one device.
+def _raise_estimate_error(message: str) -> None:
+    """Raise the Python exception named by a native estimator error."""
+    name, _, text = message.partition(": ")
+    raise _ERRORS.get(name, ValueError)(text if name in _ERRORS else message)
 
-    Args:
-        query: A query built through a session. Its session tokenizes
-            the scanned columns; the query is not planned or run.
-        answer: Callable (prompt, assignment) -> bool giving the exact
-            answer of a filter or join prompt for one row assignment,
-            where assignment maps each alias in the prompt to a row
-            index. Survivors at every stage come from it.
-        label: Callable (prompt, assignment) -> str giving the reference
-            label of an AI.CLASSIFY prompt for one row assignment. A
-            label filter keeps the rows whose label it accepts. Required
-            when the query classifies.
-        model: Model to price; the session's model by default.
-        device: Device to price; the session's device by default.
-        chunk_tokens: Forward pass size; the planner's chunk budget for
-            the model and device by default.
-        credit_shared_prefixes: True computes each distinct token
-            prefix once across documents and aliases of one column.
-            False computes each alias's document once and reuses it
-            only across that document's own questions. None, the
-            default, is False for a bidirectional model, which reads
-            each document as one block of all-pairs attention, and True
-            otherwise.
 
-    Raises:
-        NotImplementedError: The plan holds an operator the estimate
-            does not price, named in the message.
-        ValueError: The query classifies and no label oracle was
-            given, or credit_shared_prefixes is True for a
-            bidirectional model.
-    """
-    model = model or query.session.model
-    device = replace(device or query.session.device,
-                     mamf_bf16_flops=0, mamf_fp8_flops=0)
-    if credit_shared_prefixes is None:
-        credit_shared_prefixes = not model.bidirectional
-    elif credit_shared_prefixes and model.bidirectional:
-        raise ValueError(
-            f"{model.name} reads each document as one bidirectional block, "
-            f"so no prefix is shared across documents")
-    chunk = (budgets.chunk_budget(model, device) if chunk_tokens is None
-             else chunk_tokens)
-    if chunk < 1:
-        raise ValueError(
-            f"{model.name} does not fit {device.name}: chunk budget is {chunk}")
-    stores = query.token_inputs()
-    try:
-        inputs = _estimate_inputs(query, stores, chunk, credit_shared_prefixes)
-    except (NotImplementedError, ValueError):
-        inputs = {"aliases": [], "stop_groups": {}, "allowed_pairs": {},
-                  "order": query.order, "credit_shared": credit_shared_prefixes,
-                  "chunk_tokens": chunk}
-    vocabulary = Vocabulary(query.session.tokenizer)
-    fields = {"model": asdict(model), "device": asdict(device),
-              "gpus": 1, "canvas_draws": 4,
-              "document_tokens": {data["alias"]: data["tokens"]
-                                  for data in inputs["aliases"]},
-              "operators": None, "attention": None}
-    found, message = _quail_native.plan_operator(
-        "speed_of_light", json.dumps(fields),
-        json.dumps({"operators": json.loads(query.operators), "inputs": inputs}),
-        vocabulary.tokens, vocabulary.decoder(),
-        _Oracles(answer, label, stores))
-    if message is not None:
-        name, _, text = message.partition(": ")
-        raise _ERRORS.get(name, ValueError)(text if name in _ERRORS else message)
-    found = json.loads(found)
+def _estimate_from_json(found: dict) -> SpeedOfLightEstimate:
+    """Build a SpeedOfLightEstimate from one region's native JSON payload."""
     work = Work(**found["work"])
     return SpeedOfLightEstimate(
         model=found["model"], device=found["device"],
@@ -455,3 +398,222 @@ def speed_of_light_estimate(
         relation_order=tuple(found["relation_order"]),
         cached_prefixes=tuple(found["cached_prefixes"]),
         search=found["search"])
+
+
+def _combine_components(
+    estimates: list[SpeedOfLightEstimate],
+) -> tuple[ComponentLatency, ...]:
+    """Sum per-component latency records across model regions."""
+    grouped: dict[str, list[ComponentLatency]] = {}
+    for estimate in estimates:
+        for component in estimate.latency.components:
+            grouped.setdefault(component.name, []).append(component)
+    combined = []
+    for name, items in grouped.items():
+        limits = {item.bound_by for item in items}
+        bound_by = limits.pop() if len(limits) == 1 else "mixed"
+        combined.append(ComponentLatency(
+            name=name,
+            precision=items[0].precision,
+            flops=sum(item.flops for item in items),
+            bytes_moved=sum(item.bytes_moved for item in items),
+            compute_seconds=sum(item.compute_seconds for item in items),
+            memory_seconds=sum(item.memory_seconds for item in items),
+            seconds=sum(item.seconds for item in items),
+            bound_by=bound_by,
+        ))
+    return tuple(combined)
+
+
+def _combine_estimates(
+    estimates: list[SpeedOfLightEstimate],
+    model: ModelSpec,
+    device: DeviceSpec,
+    chunk: int,
+    credit: bool,
+    skipped_regions: tuple[int, ...] = (),
+) -> SpeedOfLightEstimate:
+    """Combine per-region estimates into one aggregate estimate."""
+    if len(estimates) == 1:
+        if skipped_regions:
+            return replace(estimates[0], skipped_regions=skipped_regions)
+        return estimates[0]
+    if not estimates:
+        empty = Work()
+        return SpeedOfLightEstimate(
+            model=model.name, device=device.name,
+            chunk_tokens=chunk, credit_shared_prefixes=credit,
+            work=empty, latency=SpeedOfLight(empty, 0, ()),
+            seconds=0.0, usd_per_hour=device.usd_per_hour,
+            alias_columns={}, documents_by_alias={}, post_filter_counts={},
+            filter_stages=(), join_stages=(), relation_order=(),
+            cached_prefixes=(), search={}, regions=(),
+            skipped_regions=skipped_regions)
+    work = sum((item.work for item in estimates), Work())
+    passes = sum(item.latency.passes for item in estimates)
+    components = _combine_components(estimates)
+    alias_columns: dict[str, str] = {}
+    documents_by_alias: dict[str, int] = {}
+    post_filter_counts: dict[str, int] = {}
+    search: dict[str, int] = {}
+    for item in estimates:
+        for alias, column in item.alias_columns.items():
+            alias_columns.setdefault(alias, column)
+        for alias, count in item.documents_by_alias.items():
+            documents_by_alias[alias] = documents_by_alias.get(alias, 0) + count
+        for alias, count in item.post_filter_counts.items():
+            post_filter_counts[alias] = post_filter_counts.get(alias, 0) + count
+        for key, value in item.search.items():
+            search[key] = search.get(key, 0) + value
+    return SpeedOfLightEstimate(
+        model=estimates[0].model,
+        device=estimates[0].device,
+        chunk_tokens=estimates[0].chunk_tokens,
+        credit_shared_prefixes=estimates[0].credit_shared_prefixes,
+        work=work,
+        latency=SpeedOfLight(work, passes, components),
+        seconds=sum(item.seconds for item in estimates),
+        usd_per_hour=estimates[0].usd_per_hour,
+        alias_columns=alias_columns,
+        documents_by_alias=documents_by_alias,
+        post_filter_counts=post_filter_counts,
+        filter_stages=tuple(
+            stage for item in estimates for stage in item.filter_stages),
+        join_stages=tuple(
+            stage for item in estimates for stage in item.join_stages),
+        relation_order=tuple(
+            alias for item in estimates for alias in item.relation_order),
+        cached_prefixes=tuple(dict.fromkeys(
+            alias for item in estimates for alias in item.cached_prefixes)),
+        search=search,
+        regions=tuple(estimates),
+        skipped_regions=skipped_regions,
+    )
+
+
+def _estimate_region(
+    query,
+    answer: AnswerOracle,
+    label: LabelOracle | None,
+    model: ModelSpec,
+    device: DeviceSpec,
+    chunk: int,
+    credit_shared_prefixes: bool,
+) -> SpeedOfLightEstimate:
+    """Return the speed of light estimate of one model region."""
+    stores = query.token_inputs()
+    try:
+        inputs = _estimate_inputs(query, stores, chunk, credit_shared_prefixes)
+    except (NotImplementedError, ValueError):
+        inputs = {"aliases": [], "stop_groups": {}, "allowed_pairs": {},
+                  "order": query.order, "credit_shared": credit_shared_prefixes,
+                  "chunk_tokens": chunk}
+    vocabulary = Vocabulary(query.session.tokenizer)
+    fields = {"model": asdict(model), "device": asdict(device),
+              "gpus": 1, "canvas_draws": 4,
+              "document_tokens": {data["alias"]: data["tokens"]
+                                  for data in inputs["aliases"]},
+              "operators": None, "attention": None}
+    operators = query.operators if isinstance(query, Query) else query._operators_input
+    found, message = _quail_native.plan_operator(
+        "speed_of_light", json.dumps(fields),
+        json.dumps({"operators": json.loads(operators), "inputs": inputs}),
+        vocabulary.tokens, vocabulary.decoder(),
+        _Oracles(answer, label, stores))
+    if message is not None:
+        _raise_estimate_error(message)
+    return _estimate_from_json(json.loads(found))
+
+
+def speed_of_light_estimate(
+    query,
+    answer: AnswerOracle,
+    *,
+    label: LabelOracle | None = None,
+    model: ModelSpec | None = None,
+    device: DeviceSpec | None = None,
+    chunk_tokens: int | None = None,
+    credit_shared_prefixes: bool | None = None,
+) -> SpeedOfLightEstimate:
+    """Return the ideal time of one query on one device.
+
+    A query with several model regions prices each region reading no
+    other region over its input rows and returns the summed estimate,
+    with each priced region's breakdown in ``regions``. Any region
+    reading another region's output is left out of the total with a
+    ``UserWarning`` and recorded in ``skipped_regions``, so the total is
+    a lower bound.
+
+    Args:
+        query: A query built through a session. Its session tokenizes
+            the scanned columns; no GPU model runs.
+        answer: Callable (prompt, assignment) -> bool giving the exact
+            answer of a filter or join prompt for one row assignment,
+            where assignment maps each alias in the prompt to a row
+            index. Survivors at every stage come from it.
+        label: Callable (prompt, assignment) -> str giving the reference
+            label of an AI.CLASSIFY prompt for one row assignment. A
+            label filter keeps the rows whose label it accepts. Required
+            when the query classifies.
+        model: Model to price; the session's model by default.
+        device: Device to price; the session's device by default.
+        chunk_tokens: Forward pass size; the planner's chunk budget for
+            the model and device by default.
+        credit_shared_prefixes: True computes each distinct token
+            prefix once across documents and aliases of one column.
+            False computes each alias's document once and reuses it
+            only across the document's questions. None, the
+            default, is False for a bidirectional model, which reads
+            each document as one block of all-pairs attention, and True
+            otherwise.
+
+    Raises:
+        NotImplementedError: A priced model region holds an operator the
+            estimate cannot price.
+        ValueError: The query classifies and no label oracle was
+            given, or credit_shared_prefixes is True for a
+            bidirectional model.
+    """
+    model = model or query.session.model
+    device = replace(device or query.session.device,
+                     mamf_bf16_flops=0, mamf_fp8_flops=0)
+    if credit_shared_prefixes is None:
+        credit_shared_prefixes = not model.bidirectional
+    elif credit_shared_prefixes and model.bidirectional:
+        raise ValueError(
+            f"{model.name} reads each document as one bidirectional block, "
+            f"so no prefix is shared across documents")
+    chunk = (budgets.chunk_budget(model, device) if chunk_tokens is None
+             else chunk_tokens)
+    if chunk < 1:
+        raise ValueError(
+            f"{model.name} does not fit {device.name}: chunk budget is {chunk}")
+    if isinstance(query, Query) and query.num_regions != 1:
+        if query.num_regions == 0:
+            return _combine_estimates(
+                [], model, device, chunk, credit_shared_prefixes)
+        skipped_regions = query.chained_regions
+        if skipped_regions:
+            names = ", ".join(
+                f"model_region_{number}" for number in skipped_regions)
+            verb = "reads" if len(skipped_regions) == 1 else "read"
+            warnings.warn(
+                f"The speed of light estimate leaves out {names}, which "
+                f"{verb} another model region's output; the total is a "
+                "lower bound.",
+                UserWarning,
+                stacklevel=2,
+            )
+        skipped_set = set(skipped_regions)
+        estimates = [
+            _estimate_region(
+                region, answer, label, model, device, chunk,
+                credit_shared_prefixes)
+            for index, region in enumerate(query.regions(), start=1)
+            if index not in skipped_set
+        ]
+        return _combine_estimates(
+            estimates, model, device, chunk, credit_shared_prefixes,
+            skipped_regions=skipped_regions)
+    return _estimate_region(
+        query, answer, label, model, device, chunk, credit_shared_prefixes)

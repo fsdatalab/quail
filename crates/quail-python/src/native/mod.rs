@@ -333,9 +333,14 @@ impl NativeSession {
                 return Ok((derived, whole));
             }
             for region in self.session.regions(query, dialect.as_deref(), &[])? {
+                let reads_region = region.reads_model_region()?;
                 derived.push(match derive::derive_region(&region, &turn, layout) {
                     Ok((operators, plan)) => {
-                        (Some(crate::region_json(&operators, &plan)?), None, false)
+                        let mut payload: serde_json::Value =
+                            serde_json::from_str(&crate::region_json(&operators, &plan)?)
+                                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                        payload["reads_region"] = reads_region.into();
+                        (Some(payload.to_string()), None, false)
                     }
                     Err(error) => {
                         let unsupported = error.is_unsupported();

@@ -306,10 +306,11 @@ fn push_down(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         LogicalPlan::Extension(_) if let Some(join) = ai_join(&input) => {
             let sides = join_sides(join.inputs()[0]);
             let fits = sides.is_some_and(|(left, right)| {
-                moving.tables.is_subset(&left) || moving.tables.is_subset(&right)
+                let fits =
+                    |tables: &BTreeSet<String>| tables.is_subset(&left) || tables.is_subset(&right);
+                fits(&moving.tables) && !fits(&expr_tables(&join.call(), &[]))
             });
-            let same_pair = moving.pairs && expr_tables(&join.call(), &[]) == moving.tables;
-            if fits && !same_pair {
+            if fits {
                 let below = with_input(&node, join.inputs()[0].clone())?;
                 Some(with_input(&input, below)?)
             } else {

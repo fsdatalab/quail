@@ -6,6 +6,7 @@ mod inputs;
 pub(crate) mod lift;
 pub(crate) mod probe_side;
 pub mod region_hint;
+mod self_join;
 pub(crate) mod stream_filters;
 mod unread;
 
@@ -46,6 +47,23 @@ impl ModelRegion {
                 .exists(|node| Ok(matches!(node, LogicalPlan::Sort(_))))
                 .unwrap_or(true)
         })
+    }
+
+    pub fn reads_model_region(&self) -> Result<bool> {
+        let mut found = false;
+        for input in &self.inputs {
+            input.apply_with_subqueries(|node| {
+                if as_node::<ModelRegion>(node).is_some() {
+                    found = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            if found {
+                break;
+            }
+        }
+        Ok(found)
     }
 
     pub fn summary(&self) -> String {
