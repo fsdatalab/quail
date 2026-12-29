@@ -5,6 +5,7 @@ at position s at (s, s + i, s + j), and the token after the image at
 s + max(rows, columns).
 """
 
+import io
 import struct
 import zlib
 from types import SimpleNamespace
@@ -167,3 +168,21 @@ def test_an_image_that_does_not_decode_reads_as_gray_at_its_counted_size(caplog)
         assert pixels.shape == (32 * 23, 32 * 31, 3)
         assert (pixels == 128).all()
         assert "does not decode" in caplog.text
+
+
+def test_a_transparent_png_composites_onto_white_instead_of_black():
+    from PIL import Image as PILImage
+
+    source = PILImage.new("RGBA", (256, 256), (0, 0, 0, 0))
+    for y in range(64, 192):
+        for x in range(64, 192):
+            source.putpixel((x, y), (10, 20, 30, 255))
+    buf = io.BytesIO()
+    source.save(buf, format="PNG")
+    document = [START, *range(FIRST, FIRST + 8 * 8), END]
+    column = pa.table({"image": pa.array([buf.getvalue()], pa.binary())})
+    found = RegionImages({"pages": [document]}, {"pages": column},
+                         SPEC).images[FIRST]
+    pixels = decode_image(found, 32)
+    assert pixels[0, 0].tolist() == [255, 255, 255]
+    assert pixels[128, 128].tolist() == [10, 20, 30]

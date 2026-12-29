@@ -123,7 +123,13 @@ def decode_image(image: Image, token_pixels: int) -> np.ndarray:
     width, height = image.columns * token_pixels, image.rows * token_pixels
     try:
         with PILImage.open(io.BytesIO(image.encoded)) as opened:
-            rgb = opened.convert("RGB")
+            if (opened.mode in ("RGBA", "LA", "PA")
+                    or "transparency" in opened.info):
+                rgba = opened.convert("RGBA")
+                canvas = PILImage.new("RGBA", rgba.size, (255, 255, 255, 255))
+                rgb = PILImage.alpha_composite(canvas, rgba).convert("RGB")
+            else:
+                rgb = opened.convert("RGB")
     except (OSError, SyntaxError, ValueError, struct.error,
             PILImage.DecompressionBombError) as error:
         logger.warning(
