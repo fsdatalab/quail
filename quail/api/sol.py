@@ -38,6 +38,7 @@ from typing import Callable, Mapping
 import _quail_native
 import numpy as np
 
+from quail.api.query import Query
 from quail.common import budgets
 from quail.common.pairs import pair_table, partner_map
 from quail.common.tokens import prefix_tree
@@ -390,8 +391,8 @@ def speed_of_light_estimate(
             otherwise.
 
     Raises:
-        NotImplementedError: The plan holds an operator the estimate
-            does not price, named in the message.
+        NotImplementedError: The query does not have exactly one model
+            region or the plan holds an operator the estimate cannot price.
         ValueError: The query classifies and no label oracle was
             given, or credit_shared_prefixes is True for a
             bidirectional model.
@@ -410,6 +411,10 @@ def speed_of_light_estimate(
     if chunk < 1:
         raise ValueError(
             f"{model.name} does not fit {device.name}: chunk budget is {chunk}")
+    if isinstance(query, Query) and query.num_regions != 1:
+        raise NotImplementedError(
+            "The speed of light estimate needs one model region; "
+            f"the query has {query.num_regions}.")
     stores = query.token_inputs()
     try:
         inputs = _estimate_inputs(query, stores, chunk, credit_shared_prefixes)
