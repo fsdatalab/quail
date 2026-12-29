@@ -19,6 +19,7 @@ pub const PROBABILITIES_SUFFIX: &str = "_probabilities";
 pub const NULL_DOCUMENT: &str = "__null_document";
 
 pub const IMAGE_TOKEN_BASE: i32 = 1 << 30;
+pub const AUDIO_TOKEN_BASE: i32 = 3 << 29;
 
 pub const LABEL_PREFIX: &str = " ";
 name!(LETTERS_SCORING, LETTERS_SCORING_JSON = "letters");

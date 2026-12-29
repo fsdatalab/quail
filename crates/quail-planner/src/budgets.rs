@@ -486,6 +486,7 @@ pub fn tree_attention_allowed(model: &ModelSpec) -> bool {
     model.canvas_tokens == 0
         && model.sliding_window == 0
         && model.state_layers().is_empty()
+        && model.arch != "qwen3_omni"
         && model.params >= TREE_ATTENTION_MIN_PARAMS
 }
 

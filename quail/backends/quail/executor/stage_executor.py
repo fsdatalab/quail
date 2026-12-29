@@ -301,6 +301,10 @@ class StageExecutor:
 
         self.asking = any(stage.requests is not None or stage.own_suffixes
                           for stage in self.stages)
+        images = getattr(pipeline, "images", None)
+        prefill_end = None
+        if images and images.unified:
+            prefill_end = partial(images.prefill_end, self.prefixes)
         try:
             self.sched = JoinAdmission(
                 self.prefix_lengths,
@@ -331,6 +335,7 @@ class StageExecutor:
                 reserve=self._reserve if self.paged else None,
                 dependencies=dependencies,
                 chunked_prefill=self.paged and self.mask == "causal",
+                prefill_end=prefill_end,
                 start_stages=start_stages,
                 one_stage=self.whole_sequences,
                 together=[j for j, stage in enumerate(self.stages) if stage.together],

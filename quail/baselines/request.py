@@ -48,7 +48,11 @@ def execute_request_graph(context, backend, engine_state, boot):
         },
     ))
     client = engine_state["client"]
-    images = RegionImages(documents, context.request.column_tables(),
+    column_tables = context.request.column_tables()
+    if any("__quail_audio" in table.column_names
+           for table in column_tables.values()):
+        raise ValueError(f"{backend.name} reads no audio documents")
+    images = RegionImages(documents, column_tables,
                           context.registry.model(envelope["model"]))
     if images:
         if not hasattr(client, "image_pad_id"):
@@ -204,6 +208,9 @@ class RequestBackend:
             return SupportResult.reject(
                 f"{label} does not support model {model.name!r}: it has no "
                 f"model for architecture {model.arch!r}")
+        if model.audio_tower:
+            return SupportResult.reject(
+                f"{label} does not support audio model {model.name!r}")
         if model.mlp_weight_precision == "fp4" and not device.fp4_flops:
             return SupportResult.reject(
                 f"{label} does not support model {model.name!r} on "

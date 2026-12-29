@@ -2,9 +2,11 @@
 use quail_dylib as _;
 
 pub mod ai;
+pub mod audio;
 mod extension;
 pub mod functions;
 mod plan;
+mod quiet;
 pub mod region;
 pub mod rules;
 mod shared;

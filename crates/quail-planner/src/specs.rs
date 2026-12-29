@@ -181,6 +181,24 @@ pub struct ModelSpec {
     #[serde(default)]
     pub image_cap_pixels: i64,
     #[serde(default)]
+    pub image_encoder: String,
+    #[serde(default)]
+    pub audio_tower: bool,
+    #[serde(default)]
+    pub audio_mem_bytes: f64,
+    #[serde(default)]
+    pub audio_sample_rate: i64,
+    #[serde(default)]
+    pub audio_samples_per_token: i64,
+    #[serde(default)]
+    pub audio_max_seconds: i64,
+    #[serde(default)]
+    pub audio_encoder: String,
+    #[serde(default)]
+    pub audio_start_token: String,
+    #[serde(default)]
+    pub audio_end_token: String,
+    #[serde(default)]
     pub max_num_seqs: i64,
     #[serde(default)]
     pub attn_output_gate: bool,
@@ -431,7 +449,7 @@ impl ModelSpec {
 
     #[allow(non_snake_case)]
     pub fn W_resident(&self) -> f64 {
-        self.W_mem() + self.vision_mem_bytes
+        self.W_mem() + self.vision_mem_bytes + self.audio_mem_bytes
     }
 
     pub fn act_per_token(&self) -> f64 {

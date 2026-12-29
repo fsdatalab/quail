@@ -11,7 +11,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat};
 
-use super::quiet::quietly;
+use crate::quiet::quietly;
 
 const MAX_LONGEST_EDGE: u32 = 8192;
 

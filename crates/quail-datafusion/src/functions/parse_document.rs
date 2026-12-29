@@ -7,7 +7,7 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
-use super::quiet::quietly;
+use crate::quiet::quietly;
 
 const PAGE_BREAK: &str = "\u{c}";
 

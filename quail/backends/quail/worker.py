@@ -77,14 +77,18 @@ class LoadedGpu:
                                 answer_token_ids=answer_token_ids,
                                 max_batched_tokens=budget,
                                 moe_backend=spec.moe_backend,
-                                text_only=spec.vision_tower,
+                                text_only=(spec.vision_tower or spec.audio_tower),
                                 images=(spec.vision_tower
                                         and spec.role != "decision"
                                         and not spec.checkpoint_layers),
+                                audio=(spec.audio_tower
+                                       and spec.role != "decision"
+                                       and not spec.checkpoint_layers),
                                 num_layers=(spec.layers if spec.checkpoint_layers
                                             else None),
-                                quantize_fp8=(spec.arch in ("lfm3", "gemma4")
-                                              and spec.weight_precision == "fp8"))
+                                quantize_fp8=(
+                                    spec.arch in ("lfm3", "gemma4", "qwen3_omni")
+                                    and spec.weight_precision == "fp8"))
         self.load_model_s = time.perf_counter() - t0
         self.weights_bytes = int(torch.cuda.memory_allocated())
         say(f"loaded {self.weights_bytes / 2**30:.2f} GiB of weights in "

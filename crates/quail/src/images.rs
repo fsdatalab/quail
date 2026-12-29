@@ -1,15 +1,13 @@
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
-
-use arrow::array::{Array, ArrayRef, AsArray, Int32Builder, LargeListArray, LargeListBuilder};
+use arrow::array::{ArrayRef, LargeListArray};
 use arrow::datatypes::DataType;
-use quail_planner::constants::IMAGE_TOKEN_BASE;
 use quail_planner::error::CompileError;
 use quail_planner::inputs::HfTokenizer;
 
-const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-const JPEG_SIGNATURE: &[u8] = b"\xff\xd8\xff";
+use crate::media::{
+    JPEG_SIGNATURE, MediaIds, MediaTokenConfig, PAGE_IMAGE, PNG_SIGNATURE, holds_media_structs,
+    is_image_bytes, media_token_lists,
+};
+
 const MAX_ASPECT: u32 = 200;
 const DEFAULT_IMAGE_MAX_TOKENS: u64 = 512;
 
@@ -18,6 +16,7 @@ pub struct ImageSizing {
     pub token_pixels: u32,
     pub min_pixels: u64,
     pub max_pixels: u64,
+    pub unified: bool,
 }
 
 impl ImageSizing {
@@ -36,46 +35,20 @@ impl ImageSizing {
             token_pixels,
             min_pixels,
             max_pixels,
+            unified: model["image_encoder"] == "gemma4_unified",
         })
     }
 
     pub(crate) fn for_column(self, data_type: &DataType, cap_pixels: u64) -> Self {
         let max_pixels = if cap_pixels > 0 {
             cap_pixels.min(self.max_pixels)
-        } else if holds_pdf_pages(data_type) {
+        } else if holds_media_structs(data_type, PAGE_IMAGE) {
             self.max_pixels
         } else {
             let side = u64::from(self.token_pixels);
             (DEFAULT_IMAGE_MAX_TOKENS * side * side).min(self.max_pixels)
         };
         Self { max_pixels, ..self }
-    }
-}
-const PAGE_IMAGE: &str = "image";
-
-fn holds_pdf_pages(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::List(part) | DataType::LargeList(part) => match part.data_type() {
-            DataType::Struct(fields) => fields
-                .find(PAGE_IMAGE)
-                .is_some_and(|(_, field)| holds_images(field.data_type())),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-pub(crate) fn holds_images(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => true,
-        DataType::List(part) | DataType::LargeList(part) => match part.data_type() {
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView => true,
-            DataType::Struct(fields) => fields
-                .find(PAGE_IMAGE)
-                .is_some_and(|(_, field)| holds_images(field.data_type())),
-            _ => false,
-        },
-        _ => false,
     }
 }
 
@@ -124,7 +97,10 @@ pub fn image_size(bytes: &[u8], sizing: ImageSizing) -> Result<(u32, u32), Compi
             "an image document must be a PNG or a JPEG, such as a page AI.PDF_PAGES renders",
         ));
     };
-    if width == 0 || height == 0 || width.max(height) > MAX_ASPECT * width.min(height) {
+    if width == 0
+        || height == 0
+        || (!sizing.unified && width.max(height) > width.min(height).saturating_mul(MAX_ASPECT))
+    {
         return Err(CompileError::new(format!(
             "an image document must have a side at most {MAX_ASPECT} times its other \
              side; one is {width} by {height}"
@@ -133,6 +109,19 @@ pub fn image_size(bytes: &[u8], sizing: ImageSizing) -> Result<(u32, u32), Compi
     let factor = f64::from(sizing.token_pixels);
     let (min_pixels, max_pixels) = (sizing.min_pixels as f64, sizing.max_pixels as f64);
     let (width, height) = (f64::from(width), f64::from(height));
+    if sizing.unified {
+        let scale = (max_pixels / (width * height)).sqrt();
+        let [mut columns, mut rows] = [width, height].map(|side| (scale * side / factor).floor());
+        let limit = (max_pixels / (factor * factor)).floor();
+        if rows == 0.0 {
+            rows = 1.0;
+            columns = (width / height).floor().min(limit);
+        } else if columns == 0.0 {
+            columns = 1.0;
+            rows = (height / width).floor().min(limit);
+        }
+        return Ok(((columns * factor) as u32, (rows * factor) as u32));
+    }
     let mut sides =
         [height, width].map(|side| factor.max((side / factor).round_ties_even() * factor));
     if sides[0] * sides[1] > max_pixels {
@@ -145,136 +134,30 @@ pub fn image_size(bytes: &[u8], sizing: ImageSizing) -> Result<(u32, u32), Compi
     Ok((sides[1] as u32, sides[0] as u32))
 }
 
-fn is_image(bytes: &[u8]) -> bool {
-    bytes.starts_with(PNG_SIGNATURE) || bytes.starts_with(JPEG_SIGNATURE)
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct ImageIds {
-    by_content: HashMap<(u64, usize, i64), i32>,
-    used: i64,
-}
-
-impl ImageIds {
-    fn first_id(&mut self, bytes: &[u8], count: i64) -> Result<i32, CompileError> {
-        let mut hasher = DefaultHasher::new();
-        bytes.hash(&mut hasher);
-        let key = (hasher.finish(), bytes.len(), count);
-        if let Some(first) = self.by_content.get(&key) {
-            return Ok(*first);
-        }
-        let first = i64::from(IMAGE_TOKEN_BASE) + self.used;
-        if first + count > i64::from(i32::MAX) {
-            return Err(CompileError::new(
-                "the session has read more image tokens than it can number; \
-                 open a new session",
-            ));
-        }
-        self.used += count;
-        let first = first as i32;
-        self.by_content.insert(key, first);
-        Ok(first)
-    }
-}
-
 pub(crate) fn image_token_lists(
     values: &ArrayRef,
     tokenizer: &HfTokenizer,
-    ids: &mut ImageIds,
+    ids: &mut MediaIds,
     sizing: ImageSizing,
 ) -> Result<LargeListArray, CompileError> {
-    let special = |token: &str| {
-        tokenizer.added_token_id(token).ok_or_else(|| {
-            CompileError::new(format!(
-                "the model's tokenizer has no {token}, so the model reads no images"
-            ))
-        })
+    let (start_token, end_token) = if sizing.unified {
+        ("<|image>", "<image|>")
+    } else {
+        ("<|vision_start|>", "<|vision_end|>")
     };
-    let start = special("<|vision_start|>")? as i32;
-    let end = special("<|vision_end|>")? as i32;
-    let mut lists = LargeListBuilder::new(Int32Builder::new());
-    let mut part = |bytes: &[u8], tokens: &mut Int32Builder, text: bool| {
-        if text && !is_image(bytes) {
-            let text = std::str::from_utf8(bytes).map_err(|_| {
-                CompileError::new("a document part is neither an image nor UTF-8 text")
-            })?;
-            let found = tokenizer.encode(text).map_err(|error| {
-                CompileError::new(format!("a document part does not tokenize: {error}"))
-            })?;
-            tokens.append_values(
-                &found.iter().map(|id| *id as i32).collect::<Vec<_>>(),
-                &vec![true; found.len()],
-            );
-            return Ok(());
-        }
-        let count = image_tokens(bytes, sizing)?;
-        let first = ids.first_id(bytes, count)?;
-        tokens.append_value(start);
-        tokens.append_values(
-            &(first..first + count as i32).collect::<Vec<_>>(),
-            &vec![true; count as usize],
-        );
-        tokens.append_value(end);
-        Ok::<(), CompileError>(())
+    let config = MediaTokenConfig {
+        start_token,
+        end_token,
+        struct_field: PAGE_IMAGE,
+        struct_missing: "a page has no image field",
+        column_label: "an image column",
+        plural_label: "images",
+        part_label: "an image",
+        cap_key: sizing.max_pixels,
     };
-    let parts = |list: &ArrayRef| -> Result<Vec<Option<Vec<u8>>>, CompileError> {
-        let list = match list.data_type() {
-            DataType::Struct(_) => list
-                .as_struct()
-                .column_by_name(PAGE_IMAGE)
-                .cloned()
-                .ok_or_else(|| CompileError::new("a page has no image field"))?,
-            _ => Arc::clone(list),
-        };
-        let list = &list;
-        Ok(match list.data_type() {
-            DataType::Binary => list
-                .as_binary::<i32>()
-                .iter()
-                .map(|v| v.map(<[u8]>::to_vec))
-                .collect(),
-            DataType::LargeBinary => list
-                .as_binary::<i64>()
-                .iter()
-                .map(|v| v.map(<[u8]>::to_vec))
-                .collect(),
-            DataType::BinaryView => list
-                .as_binary_view()
-                .iter()
-                .map(|v| v.map(<[u8]>::to_vec))
-                .collect(),
-            other => {
-                return Err(CompileError::new(format!(
-                    "an image column is binary, not {other}"
-                )));
-            }
-        })
-    };
-    match values.data_type() {
-        DataType::List(_) | DataType::LargeList(_) => {
-            let lengths: Vec<Option<ArrayRef>> = match values.data_type() {
-                DataType::List(_) => values.as_list::<i32>().iter().collect(),
-                _ => values.as_list::<i64>().iter().collect(),
-            };
-            for document in lengths {
-                if let Some(found) = document {
-                    for bytes in parts(&found)?.into_iter().flatten() {
-                        part(&bytes, lists.values(), true)?;
-                    }
-                }
-                lists.append(true);
-            }
-        }
-        _ => {
-            for image in parts(values)? {
-                if let Some(bytes) = image {
-                    part(&bytes, lists.values(), false)?;
-                }
-                lists.append(true);
-            }
-        }
-    }
-    Ok(lists.finish())
+    media_token_lists(values, tokenizer, ids, &config, is_image_bytes, |bytes| {
+        image_tokens(bytes, sizing)
+    })
 }
 
 fn image_tokens(bytes: &[u8], sizing: ImageSizing) -> Result<i64, CompileError> {
@@ -286,6 +169,7 @@ fn image_tokens(bytes: &[u8], sizing: ImageSizing) -> Result<i64, CompileError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quail_planner::constants::IMAGE_TOKEN_BASE;
 
     fn png(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = PNG_SIGNATURE.to_vec();
@@ -308,6 +192,7 @@ mod tests {
         token_pixels: 32,
         min_pixels: 65_536,
         max_pixels: 16_777_216,
+        unified: false,
     };
 
     #[test]
@@ -324,6 +209,7 @@ mod tests {
             token_pixels: 28,
             min_pixels: 3_136,
             max_pixels: 1_000_000,
+            unified: false,
         };
         assert_eq!(image_size(&png(1000, 750), other).unwrap(), (1008, 756));
         assert_eq!(image_tokens(&png(1000, 750), other).unwrap(), 36 * 27);
@@ -365,7 +251,7 @@ mod tests {
 
     #[test]
     fn the_same_image_takes_the_same_ids_and_another_takes_new_ones() {
-        let mut ids = ImageIds::default();
+        let mut ids = MediaIds::images();
         let first = ids.first_id(&png(64, 64), 4).unwrap();
         assert_eq!(first, IMAGE_TOKEN_BASE);
         assert_eq!(ids.first_id(&png(64, 64), 4).unwrap(), first);

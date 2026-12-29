@@ -40,9 +40,10 @@ def question_text(token_ids) -> str:
 
 
 def _joined(parts) -> bytes:
-    """A document of parts' bytes: each part, or each page's image, joined."""
-    return b"".join(part["image"] if isinstance(part, dict) else part
-                    for part in parts)
+    """A document of parts' bytes: each part, page image, or audio clip, joined."""
+    return b"".join(
+        (part.get("image") or part.get("audio")) if isinstance(part, dict) else part
+        for part in parts)
 
 
 def _images(columns):

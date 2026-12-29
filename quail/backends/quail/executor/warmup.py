@@ -415,6 +415,49 @@ def _warm_run(*args, **kwargs):
     return StageExecutor(*args, label="kernel warmup", summary=False, **kwargs).run()
 
 
+def _warm_media(torch, pipeline):
+    """Run the loaded media projectors and audio tower once before queries."""
+    from quail.backends.quail.executor.images import (
+        module_device,
+        module_dtype,
+        unified_embeddings,
+    )
+
+    spec = getattr(pipeline, "spec", None)
+    if getattr(spec, "image_encoder", None) == "gemma4_unified":
+        device = module_device(pipeline.visual)
+        side = spec.image_patch_pixels * spec.image_merge
+        pixels = torch.zeros((16, side * side * 3), dtype=torch.uint8, device=device)
+        positions = torch.zeros((16, 2), dtype=torch.long, device=device)
+        unified_embeddings(pipeline.visual, pixels, positions)
+    if spec is None or not getattr(spec, "audio_tower", False):
+        return
+    if spec.audio_encoder == "gemma4_unified":
+        encoder = getattr(pipeline, "audio_embed", None)
+        if encoder is None:
+            return
+        sample = torch.zeros(
+            (16, spec.audio_samples_per_token),
+            dtype=module_dtype(encoder),
+            device=module_device(encoder),
+        )
+        encoder(sample)
+    elif spec.audio_encoder == "qwen3_omni":
+        encoder = getattr(pipeline, "audio_tower", None)
+        if encoder is None:
+            return
+        sample = torch.zeros(
+            (128, 200),
+            dtype=module_dtype(encoder),
+            device=module_device(encoder),
+        )
+        encoder(
+            sample,
+            feature_lens=torch.tensor([200], dtype=torch.long),
+            aftercnn_lens=torch.tensor([26], dtype=torch.long),
+        )
+
+
 def _forward_warm(torch, arena, pipeline, async_ans, budget, *,
                   join_chunk):
     """Run real forward passes over every attention path.
@@ -423,6 +466,7 @@ def _forward_warm(torch, arena, pipeline, async_ans, budget, *,
     unpaged causal fast path. join_chunk adds a join chunk and a
     classification chunk.
     """
+    _warm_media(torch, pipeline)
     _warm_convolutions(torch, pipeline, budget)
     spec = getattr(pipeline, "spec", None)
     if spec is not None and not getattr(spec, "uses_kv_arena", True):

@@ -6,8 +6,10 @@ import json
 
 import _quail_native
 
+from quail.backends.quail.executor.audio import RegionAudio
 from quail.backends.quail.executor.images import RegionImages
 from quail.backends.quail.executor.memory import memory_report
+from quail.backends.quail.executor.model_operator import input_staging
 from quail.backends.quail.retention import apply_retention
 from quail.common.pairs import columns_key
 from quail.common.tokens import documents_from_table
@@ -142,6 +144,20 @@ def payload_tables(tables: dict) -> dict:
     return payload
 
 
+def _close_media(pipeline, attribute: str, label: str, unit: str,
+                 source: str, *, synced: bool) -> None:
+    """Log encoder timing when synced, close the media holder, and clear it."""
+    media = getattr(pipeline, attribute, None)
+    if media is None:
+        return
+    if synced and media.encoded:
+        say(f"{label}: {media.encoded} {unit} in "
+            f"{media.encoder_s():.2f} GPU s; waited "
+            f"{media.decode_wait_s:.2f} s for decoded {source}")
+    media.close()
+    setattr(pipeline, attribute, None)
+
+
 def serve_region(state, payload, graph: PhysicalGraph, end, wanted,
                  hinted: dict | None = None) -> None:
     """Serve a begun region's stages on one GPU, then say what the GPU ran.
@@ -158,25 +174,29 @@ def serve_region(state, payload, graph: PhysicalGraph, end, wanted,
     context = execution_context(state, payload, graph)
     torch, arena = state["gpu"].torch, state["gpu"].arena
     pipeline = state["gpu"].pipeline
-    if hasattr(pipeline, "images"):
-        pipeline.images = RegionImages(payload["documents"], payload["columns"],
-                                       pipeline.spec)
+    staging = (input_staging(state["gpu"].execution.query)
+               if getattr(state["gpu"].execution, "_query", None) is not None
+               else None)
+    synced = False
     try:
+        if hasattr(pipeline, "images"):
+            pipeline.images = RegionImages(payload["documents"], payload["columns"],
+                                           pipeline.spec, staging=staging)
+        if hasattr(pipeline, "audio"):
+            pipeline.audio = RegionAudio(payload["documents"], payload["columns"],
+                                         pipeline.spec, staging=staging)
         with torch.inference_mode():
             results = serve_stages(
                 end, context, compute_subgraph(graph), payload["stages"],
                 wanted, hinted, payload_first_rows(payload) if hinted else None)
         torch.cuda.synchronize()
+        synced = True
         arena.write_trace_files()
     finally:
-        images = getattr(pipeline, "images", None)
-        if images is not None:
-            if images.encoded:
-                say(f"vision encoder: {images.encoded} images in "
-                    f"{images.encoder_s():.2f} GPU s; waited "
-                    f"{images.decode_wait_s:.2f} s for decoded pixels")
-            images.close()
-            pipeline.images = None
+        _close_media(pipeline, "images", "vision encoder", "images",
+                     "pixels", synced=synced)
+        _close_media(pipeline, "audio", "audio encoder", "clips",
+                     "waveforms", synced=synced)
         arena.free_all()
     end.ran(*ran_message(results, execution_measurements(context)))
 

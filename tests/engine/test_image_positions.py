@@ -144,6 +144,59 @@ def test_an_image_decodes_at_the_size_the_planner_counts():
         assert decode_image(found, 32).shape == (32 * rows, 32 * columns, 3)
 
 
+def test_gemma4_composites_transparency_before_resizing_and_merging_patches():
+    import io
+    from contextlib import closing
+
+    from PIL import Image
+    from transformers.models.gemma4_unified.image_processing_gemma4_unified import (
+        Gemma4UnifiedImageProcessor,
+    )
+
+    from quail.backends.quail.executor.images import unified_patches
+
+    source = Image.new("RGBA", (173, 129), (1, 2, 3, 0))
+    source.paste((243, 11, 97, 128), (37, 0, 100, 113))
+    with io.BytesIO() as buffer:
+        source.save(buffer, format="PNG")
+        columns = {"pages": pa.table({"__quail_images": [buffer.getvalue()]})}
+    white = Image.new("RGBA", source.size, "white")
+    expected = Gemma4UnifiedImageProcessor()(
+        Image.alpha_composite(white, source).convert("RGB"), return_tensors="pt")
+    spec = MODELS["gemma-4-12b-fp8"]
+    count = int(expected["num_soft_tokens_per_image"][0])
+    ids = [START, *range(FIRST, FIRST + count), END]
+    with closing(RegionImages({"pages": [ids]}, columns, spec)) as images:
+        assert images.rotary_positions(_chunk(ids, range(len(ids)), []), ()) is None
+        patches, coordinates = unified_patches(
+            images.image_of(FIRST), images.token_pixels)
+    torch.testing.assert_close(torch.from_numpy(patches).float() / 255,
+                               expected["pixel_values"][0, :count])
+    np.testing.assert_array_equal(
+        coordinates, expected["image_position_ids"][0, :count])
+
+
+def test_gemma4_image_attention_stops_before_later_images_and_audio():
+    from contextlib import closing
+
+    from _quail_native import AUDIO_TOKEN_BASE
+
+    spec = MODELS["gemma-4-12b-fp8"]
+    columns = {"pages": pa.table({"__quail_images": [png(64, 64)]})}
+    image = [START, *range(FIRST, FIRST + 256), END]
+    ids = [*image, *image, AUDIO_TOKEN_BASE, *image]
+    rows = np.flatnonzero((np.array(ids) >= FIRST) & (np.array(ids) < AUDIO_TOKEN_BASE))
+    pool = {"used_host": [32 + 517, 258], "table": torch.tensor([[9], [4]])}
+    unified = {"cu_q_host": [0, 517, len(ids)], "sliding": pool}
+    with closing(RegionImages({"pages": [image]}, columns, spec)) as images:
+        assert images.prefill_end([ids], 0, 300) == 259
+        canvas = images._image_canvas(torch, unified, rows, np.full_like(rows, FIRST),
+                                      torch.device("cpu"))
+    assert canvas["cu_q"].tolist() == [0, 256, 512, 768]
+    assert canvas["table"].tolist() == [[9], [9], [4]]
+    assert canvas["used"].tolist() == [32 + 257, 32 + 515, 257]
+
+
 def test_a_pdf_page_keeps_the_model_ceiling_and_image_cap_overrides_it():
     from dataclasses import replace
 

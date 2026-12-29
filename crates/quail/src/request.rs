@@ -24,6 +24,10 @@ const TOKEN_IDS: &str = "__quail_token_ids";
 
 const IMAGES: &str = "__quail_images";
 
+const AUDIO: &str = "__quail_audio";
+
+const MEDIA: &str = "__quail_media";
+
 pub type Scanned = (String, Table, Table);
 
 fn arrow_error(error: arrow::error::ArrowError) -> CompileError {
@@ -170,7 +174,7 @@ fn document_values(document: &ScanColumn, columns: &Table) -> Result<Option<Chun
 
 fn texts(document: &ScanColumn, columns: &Table) -> Result<Option<Chunks>, CompileError> {
     Ok(document_values(document, columns)?
-        .filter(|chunks| !crate::images::holds_images(chunks[0].data_type())))
+        .filter(|chunks| !crate::media::holds_media(chunks[0].data_type())))
 }
 
 pub fn request_tables(
@@ -213,7 +217,7 @@ pub fn request_tables(
             ));
         }
     }
-    for (alias, _, columns) in scans {
+    for (alias, tokens, columns) in scans {
         let names = read.get(alias);
         let rows = deduplicated.get(alias);
         let mut values = Vec::new();
@@ -223,7 +227,6 @@ pub fn request_tables(
             values.push((name.clone(), found));
         }
         if let Some(rows) = rows {
-            let (_, tokens, _) = scanned(alias)?;
             let lengths: Vec<usize> = match columns.1.is_empty() {
                 true => vec![0],
                 false => columns.1.iter().map(RecordBatch::num_rows).collect(),
@@ -232,14 +235,34 @@ pub fn request_tables(
             values.push((FIRST_DOCUMENT.into(), split(&first, &lengths)));
         }
         let document = (operators.scans.iter()).find(|found| &found.alias == alias);
-        if let Some(images) = document
+        if let Some(media) = document
             .map(|found| document_values(&found.column, columns))
             .transpose()?
             .flatten()
-            .filter(|found| crate::images::holds_images(found[0].data_type()))
+            .filter(|found| crate::media::holds_media(found[0].data_type()))
         {
-            values.retain(|(name, _)| name != IMAGES);
-            values.insert(0, (IMAGES.into(), images));
+            let kind = crate::media::token_table_media_kind(tokens)
+                .or_else(|| {
+                    crate::media::holds_media_structs(
+                        media[0].data_type(),
+                        crate::media::CHUNK_AUDIO,
+                    )
+                    .then_some(crate::media::MediaKind::Audio)
+                })
+                .or_else(|| {
+                    crate::media::holds_media_structs(
+                        media[0].data_type(),
+                        crate::media::PAGE_IMAGE,
+                    )
+                    .then_some(crate::media::MediaKind::Image)
+                });
+            let target = match kind {
+                Some(crate::media::MediaKind::Audio) => AUDIO,
+                Some(crate::media::MediaKind::Image) => IMAGES,
+                None => MEDIA,
+            };
+            values.retain(|(name, _)| name != target);
+            values.insert(0, (target.into(), media));
         }
         if let Some(absent) = column_chunks(columns, NULL_DOCUMENT) {
             values.push((NULL_DOCUMENT.into(), absent));

@@ -4,8 +4,9 @@ import json
 
 import pyarrow as pa
 import pytest
+from helpers.audio import wav
 from helpers.images import jpeg, png
-from helpers.oracle import Oracle, finish
+from helpers.oracle import Oracle, finish, oracle_executor
 from helpers.sessions import TOKENIZER
 
 import quail
@@ -238,6 +239,98 @@ def test_a_vision_model_filters_and_maps_images():
         {"p.id": "p0", "caption": "page 0"},
         {"p.id": "p2", "caption": "page 2"},
     ]
+
+
+def test_gemma4_image_tokens_match_the_hugging_face_processor():
+    from _quail_native import AUDIO_TOKEN_BASE, IMAGE_TOKEN_BASE
+    from transformers.models.gemma4_unified.image_processing_gemma4_unified import (
+        Gemma4UnifiedImageProcessor,
+        get_aspect_ratio_preserving_size,
+    )
+
+    sizes = [(1, 1), (320, 256), (1001, 751), (1920, 1080),
+             (279, 1), (280, 1), (1, 1000), (1000, 1)]
+    images = [jpeg(width, height) if index == 1 else png(width, height)
+              for index, (width, height) in enumerate(sizes)]
+    pages = pa.table({"id": [str(i) for i in range(len(images))], "image": images})
+    oracle = Oracle(filters=lambda *_: True, check_kv=True)
+    with _session("gemma-4-12b-fp8", {"pages": pages}) as session:
+        query = session.sql("SELECT p.id FROM pages p "
+                            "WHERE AI.IF(PROMPT('Has chart: {0}', p.image))")
+        assert finish(query, oracle).count() == len(images)
+    processor = Gemma4UnifiedImageProcessor()
+    patch = processor.patch_size
+    vocab = json.loads((TOKENIZER / "tokenizer.json").read_text())["model"]["vocab"]
+    pool = processor.pooling_kernel_size
+    for tokens, (width, height) in zip(oracle.documents["p"], sizes, strict=True):
+        rows, columns = get_aspect_ratio_preserving_size(
+            height, width, patch, processor.max_soft_tokens * pool**2, pool)
+        assert len(tokens) == rows * columns // (patch * pool)**2 + 2
+        assert (tokens[0], tokens[-1]) == (vocab["<|image>"], vocab["<image|>"])
+        assert all(IMAGE_TOKEN_BASE <= token < AUDIO_TOKEN_BASE
+                   for token in tokens[1:-1])
+
+
+@pytest.fixture
+def gemma_media():
+    tables = {
+        "pages": pa.table({"id": ["a", "b", "c"],
+                           "image": [png(96, 64), jpeg(64, 96), png(64, 64)]}),
+        "clips": pa.table({"id": ["a", "b", "c"],
+                           "audio": [wav(0.5), wav(1.0), wav(1.5)]}),
+    }
+    with _session("gemma-4-12b-fp8", tables) as session:
+        yield session
+
+
+@pytest.mark.parametrize("operation, expected", [
+    ("UNION", [("a",), ("b",), ("c",)]), ("INTERSECT", [("b",)]),
+])
+def test_gemma4_combines_image_and_audio_results(gemma_media, operation, expected):
+    query = gemma_media.sql(f"""
+        SELECT p.id FROM pages p WHERE AI.IF(PROMPT('Shows a bird? {{0}}', p.image))
+        {operation}
+        SELECT c.id FROM clips c WHERE AI.IF(PROMPT('Birdsong? {{0}}', c.audio))
+        ORDER BY 1
+    """)
+    oracle = Oracle(filters={"p": {"Shows": [True, True, False]},
+                             "c": {"Birdsong": [False, True, True]}})
+    assert finish(query, oracle).to_rows() == expected
+
+
+def test_gemma4_joins_filtered_images_and_audio_on_id(gemma_media):
+    query = gemma_media.sql("""
+        SELECT p.id FROM pages p JOIN clips c ON p.id = c.id
+        WHERE AI.IF(PROMPT('Shows a bird? {0}', p.image))
+          AND AI.IF(PROMPT('Birdsong? {0}', c.audio))
+    """)
+    oracle = Oracle(filters={"p": {"Shows": [True, True, False]},
+                             "c": {"Birdsong": [False, True, True]}})
+    assert finish(query, oracle).to_rows() == [("b",)]
+
+
+def test_gemma4_compares_an_image_and_audio_in_one_question(gemma_media):
+    from _quail_native import AUDIO_TOKEN_BASE, IMAGE_TOKEN_BASE
+
+    query = gemma_media.sql("""
+        SELECT p.id, c.id AS clip_id FROM pages p JOIN clips c
+          ON AI.IF(PROMPT('Does {0} show the bird heard in {1}?', p.image, c.audio))
+        ORDER BY p.id
+    """)
+    oracle = Oracle(joins=lambda node, ids: ids["c"] == (ids["p"] + 1) % 3,
+                    check_kv=True)
+    delegate = oracle_executor(oracle)
+
+    def execute(request):
+        tables = request.column_tables()
+        assert "__quail_images" in tables["p"].column_names
+        assert "__quail_audio" in tables["c"].column_names
+        return delegate(request)
+
+    result = query.run(physical_executor=execute)
+    assert result.to_rows() == [("a", "b"), ("b", "c"), ("c", "a")]
+    for image, audio in zip(oracle.documents["p"], oracle.documents["c"], strict=True):
+        assert IMAGE_TOKEN_BASE <= image[1] < AUDIO_TOKEN_BASE <= audio[1]
 
 
 def test_long_document_exceeding_chunk_budget_prefills_over_passes():

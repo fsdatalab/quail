@@ -25,6 +25,7 @@ hayro = "0.9"
 png = "0.18"
 # draws the pages of one PDF on every core
 rayon = "1.12"
+symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 quail-planner.workspace = true
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sqlparser = { version = "0.63.0", features = ["visitor"] }
