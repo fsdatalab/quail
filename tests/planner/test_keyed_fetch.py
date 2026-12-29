@@ -215,3 +215,23 @@ rows 2
   p1
   p2
 """)
+
+
+def test_a_distinct_filter_after_a_semi_join_stops_on_the_projected_key():
+    assert_transcript(_transcript(
+        REVIEWS, ("r1", "r2"),
+        "WITH eligible AS (SELECT number AS n FROM products WHERE number < 3) "
+        "SELECT DISTINCT r.product FROM reviews r "
+        f"WHERE r.product IN (SELECT n FROM eligible) AND {AI_IF}"), """\
+--- WITH eligible AS (SELECT number AS n FROM products WHERE number < 3) SELECT DISTINCT
+    r.product FROM reviews r WHERE r.product IN (SELECT n FROM eligible) AND
+    AI_FILTER(PROMPT('kind: {0}', r.body)) ---
+plan
+  __quail_answer_1 = ai_filter('kind: {0}', r.column_0), inline_predicate:
+      __quail_answer_1, row_limit: 1 per [column_1], returns: []
+asked 3 of 4
+  'kind: {0}': r0 FALSE, r1 TRUE, r2 TRUE
+rows 2
+  1
+  2
+""")
