@@ -19,9 +19,12 @@ use datafusion::config::Dialect;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::{SessionConfig, SessionContext, SessionState};
 use datafusion::logical_expr::{Expr, LogicalPlan};
-use datafusion::sql::sqlparser::ast::{Select, SelectItem, SetExpr, Statement as SqlStatement};
+use datafusion::sql::sqlparser::ast::{
+    Select, SelectItem, SetExpr, Statement as SqlStatement, TableFactor, Visit, Visitor,
+};
 use datafusion::sql::sqlparser::dialect::{GenericDialect, dialect_from_str};
 use datafusion::sql::sqlparser::parser::Parser;
+use std::ops::ControlFlow;
 
 pub use extension::QuailExtension;
 pub use functions::field_access::StructFieldAccess;
@@ -69,6 +72,37 @@ pub fn base_state() -> Result<SessionState> {
         .with_config(config)
         .with_default_features()
         .build())
+}
+
+pub fn check_statement(statement: &datafusion::sql::parser::Statement) -> Result<()> {
+    struct VersionFinder;
+
+    impl Visitor for VersionFinder {
+        type Break = String;
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+            match factor {
+                TableFactor::Table {
+                    version: Some(version),
+                    ..
+                } => ControlFlow::Break(version.to_string()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    match statement {
+        datafusion::sql::parser::Statement::Statement(sql) => {
+            if let ControlFlow::Break(version) = sql.visit(&mut VersionFinder) {
+                return datafusion::common::plan_err!(
+                    "Time-travel clauses ({version}) are not supported yet"
+                );
+            }
+            Ok(())
+        }
+        datafusion::sql::parser::Statement::Explain(explain) => check_statement(&explain.statement),
+        _ => Ok(()),
+    }
 }
 
 pub fn session_context(runner: Arc<dyn RegionRunner>) -> Result<SessionContext> {
