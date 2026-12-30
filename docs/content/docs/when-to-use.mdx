@@ -21,29 +21,21 @@ using ADBC or ODBC drivers.
 
 ## Start with an Iceberg table
 
-The easiest way to start is to read a table that your warehouse stores
-in Apache Iceberg format. Snowflake, BigQuery, and Databricks can each
-store a table as Iceberg. Quail needs Python 3.12 and a
-[supported CUDA GPU](/docs/user-guide/models). Install Quail and
-PyIceberg:
+Quail attaches an Apache Iceberg catalog directly with `session.attach` and
+`quail.Iceberg`. Snowflake, BigQuery, and Databricks can each store tables in
+Iceberg format. Quail needs Python 3.12 and a
+[supported CUDA GPU](/docs/user-guide/models). Install Quail:
 
 ```bash
-uv pip install quail-engine "pyiceberg[pyarrow]"
+uv pip install quail-engine
 ```
 
-The following program reads the `shop.reviews` table from an Iceberg
-catalog and keeps the reviews that ask for a refund:
+Here's an example query that attaches an Iceberg REST catalog as `lake`,
+filters `lake.shop.reviews` by date before calling `AI.IF`, and keeps reviews
+asking for a refund:
 
 ```python
 import quail
-from pyiceberg.catalog import load_catalog
-
-catalog = load_catalog("warehouse", type="rest", uri="https://your-catalog/")
-reviews = (
-    catalog.load_table("shop.reviews")
-    .scan(selected_fields=("id", "body"))
-    .to_arrow()
-)
 
 config = quail.EngineConfig(
     model="qwen3.8-27b-fp8",
@@ -51,19 +43,29 @@ config = quail.EngineConfig(
 )
 
 with quail.Session(config=config) as session:
-    session.register("reviews", reviews, id_col="id")
+    session.attach(
+        "lake",
+        quail.Iceberg(
+            type="rest",
+            uri="https://your-catalog/",
+            warehouse="s3://your-bucket/warehouse",
+            properties={"token": "your-token", "s3.region": "us-east-1"},
+        ),
+    )
     refunds = session.sql("""
         SELECT r.id
-        FROM reviews r
-        WHERE AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
+        FROM lake.shop.reviews r
+        WHERE r.day >= DATE '2024-01-01'
+          AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
     """).collect()
 
 print(f"Reviews that ask for a refund: {refunds.num_rows}")
 ```
 
-`load_catalog` takes your catalog's settings, and
-[PyIceberg's configuration docs](https://py.iceberg.apache.org/configuration/)
-list the settings for each kind of catalog.
+Quail pushes projections, non-AI filters, and limits into Iceberg scan
+planning, so Iceberg skips unmatched manifests, files, and row groups. See
+[Attach an Iceberg catalog](/docs/user-guide/databases#attach-an-iceberg-catalog)
+for catalog types, storage properties, and current limits.
 
 ## Start with Parquet, CSV, or JSON files
 

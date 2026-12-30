@@ -162,6 +162,60 @@ All sessions on the server share attached databases. Once you've attached
 `shop`, you can [run queries in the background](/docs/user-guide/server#run-a-query-in-the-background)
 and retrieve the results from another session.
 
+## Attach an Iceberg catalog
+
+Attach an Apache Iceberg catalog with `session.attach(name, quail.Iceberg(...))`,
+then name tables as `name.namespace.table`. Quail opens tables through
+`iceberg-rust` and `iceberg-datafusion`, without copying whole tables into
+memory.
+
+Here's an example query that attaches an Iceberg REST catalog as `lake` and
+filters `lake.shop.reviews` before calling `AI.IF`:
+
+```python
+import quail
+
+lake = quail.Iceberg(
+    type="rest",
+    uri="https://catalog.example.com",
+    warehouse="s3://bucket/warehouse",
+    properties={
+        "token": "...",
+        "s3.region": "us-east-1",
+    },
+)
+config = quail.EngineConfig(
+    model="qwen3.8-27b-fp8",
+    device="h100-sxm",
+)
+
+with quail.Session(config=config) as session:
+    session.attach("lake", lake)
+    refunds = session.sql("""
+        SELECT r.id
+        FROM lake.shop.reviews r
+        WHERE r.rating <= 2
+          AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
+    """).collect()
+```
+
+- `type` selects the catalog loader: `rest`, `glue`, `s3tables`, `hms`, or
+  `sql`.
+- `properties` forwards catalog, authentication, and object-storage settings to
+  `iceberg-rust` (`token`, `credential`, `s3.*`, `gcs.*`, `adls.*`). Standard
+  cloud environment variables apply when storage credentials are absent.
+- Quail pushes projections, limits, and non-AI filters into Iceberg scan
+  planning for manifest, file, row-group, and page pruning.
+- Quail caches loaded table metadata and parsed manifests for 30 seconds by
+  default. Set `properties={"metadata-cache-ttl-ms": "0"}` to disable the cache
+  or pass another duration in milliseconds.
+- Metadata tables use the `$` suffix, such as `lake.shop.reviews$snapshots` and
+  `lake.shop.reviews$history`.
+- Current limits: Quail resolves one-level namespaces lazily (including
+  namespaces created after `session.attach`), rejects `VERSION AS OF` and
+  `TIMESTAMP AS OF` time-travel clauses, and treats attached Iceberg catalogs
+  as read-only.
+
 ## Known issues/caveats with specific drivers
 
 - **SQLite (ADBC):** Omit the schema prefix (`shop.reviews`, not `shop.main.reviews`).
