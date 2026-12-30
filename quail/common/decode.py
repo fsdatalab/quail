@@ -59,23 +59,31 @@ class DecodeCost:
             sliding_reads[firsts] += capped
         state = np.ones(len(contexts)) if self.state_seconds else 0.0
         return Work(tokens=np.ones(len(contexts)), pairs=contexts,
-                    kv_read=reads, sliding_pairs=sliding,
-                    sliding_kv_read=sliding_reads,
+                    kv_written=np.ones(len(contexts)), kv_read=reads,
+                    sliding_pairs=sliding, sliding_kv_read=sliding_reads,
                     state_read=state, state_written=state)
 
-    def seconds(self, work):
-        """Return the larger of pass memory time and pass compute time."""
+    def _attention_memory(self, work):
+        return (self.kv_seconds * (work.kv_written + work.kv_read)
+                + self.sliding_kv_seconds * (work.kv_written + work.sliding_kv_read))
+
+    def _attention_compute(self, work):
         policy = self.recompute_cost
-        memory = (self.weight_seconds + self.kv_seconds * work.kv_read
-                  + self.sliding_kv_seconds * work.sliding_kv_read
-                  + self.state_seconds * (work.state_read + work.state_written))
-        compute = (policy.linear_seconds * work.tokens
-                   + policy.pair_seconds * work.pairs
-                   + policy.sliding_pair_seconds * work.sliding_pairs)
-        return max(memory, compute) if work.tokens else 0.0
+        return (policy.pair_seconds * work.pairs
+                + policy.sliding_pair_seconds * work.sliding_pairs)
+
+    def seconds(self, work):
+        """Return pass time as summed projection, attention, and state rooflines."""
+        if not work.tokens:
+            return 0.0
+        policy = self.recompute_cost
+        projection = max(self.weight_seconds, policy.linear_seconds * work.tokens)
+        attention = max(self._attention_memory(work), self._attention_compute(work))
+        state = self.state_seconds * (work.state_read + work.state_written)
+        return projection + attention + state
 
     def replay_seconds(self, work, tokens, chunk_tokens=0):
-        """Return the seconds rebuilding prefixes of these lengths adds to a pass.
+        """Return the seconds rebuilding prefixes of given lengths adds to a pass.
 
         Each prefix is rebuilt beside the pass's work: its tokens, causal
         attention pairs, and KV writes are added to the pass, and the
@@ -93,21 +101,31 @@ class DecodeCost:
         """
         policy = self.recompute_cost
         tokens = np.asarray(tokens, dtype=float)
-        memory = (self.weight_seconds + self.kv_seconds * work.kv_read
-                  + self.sliding_kv_seconds * work.sliding_kv_read
-                  + self.state_seconds * (work.state_read + work.state_written))
-        compute = (policy.linear_seconds * work.tokens
-                   + policy.pair_seconds * work.pairs
-                   + policy.sliding_pair_seconds * work.sliding_pairs)
-        added = (policy.linear_seconds * tokens
-                 + policy.pair_seconds * triangle(tokens)
-                 + policy.sliding_pair_seconds
-                 * triangle(tokens, policy.sliding_window))
-        before = max(memory, compute) if work.tokens else 0.0
+        attention_memory = self._attention_memory(work)
+        attention_compute = self._attention_compute(work)
+        if work.tokens:
+            projection_before = max(self.weight_seconds,
+                                    policy.linear_seconds * work.tokens)
+            attention_before = max(attention_memory, attention_compute)
+        else:
+            projection_before = attention_before = 0.0
+        projection_after = np.maximum(
+            self.weight_seconds,
+            policy.linear_seconds * (work.tokens + tokens),
+        )
+        attention_after = np.maximum(
+            attention_memory + (self.kv_seconds + self.sliding_kv_seconds) * tokens,
+            attention_compute
+            + policy.pair_seconds * triangle(tokens)
+            + policy.sliding_pair_seconds
+            * triangle(tokens, policy.sliding_window),
+        )
         extra = (np.maximum(0.0, np.ceil(tokens / chunk_tokens) - 1)
                  if chunk_tokens else 0.0)
-        return (np.maximum(memory, compute + added) - before
-                + extra * self.weight_seconds)
+        added = ((projection_after - projection_before)
+                 + (attention_after - attention_before)
+                 + extra * self.weight_seconds)
+        return np.where(tokens > 0, added, 0.0)
 
     def gain(self, work, added, expected_tokens):
         """Return saved seconds from admitting a group of answer rows now."""

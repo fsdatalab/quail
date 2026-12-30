@@ -31,6 +31,7 @@ from quail.backends.quail.executor.operators.filter import ConditionGate, Filter
 from quail.backends.quail.executor.operators.map import MapOperator
 from quail.backends.quail.executor.stage_executor import StageExecutor
 from quail.backends.quail.executor.stages import Stage
+from quail.common.budgets import chunk_budget
 from quail.common.decode import DecodeCost
 from quail.common.tokens import prefix_tree
 from quail.execution.answer_stops import answer_stop
@@ -740,6 +741,99 @@ def test_headroom_admission_admits_a_document_whose_prompt_and_headroom_fit():
     assert np.array_equal(admission.curves.map_counts, recount.curves.map_counts)
     assert np.allclose(admission.curves.whole, recount.curves.whole)
     assert np.allclose(admission.curves.buckets, recount.curves.buckets)
+
+
+def test_headroom_admission_reserves_pages_under_high_kv_read_decode_load():
+    device = DEVICES["h100-sxm"]
+    cost = DecodeCost.from_specs(QWEN3_4B_FP8, device)
+    page_tokens = device.page_tokens
+    num_documents = 260
+    num_maps = 3
+    num_slots = num_documents * num_maps
+    limits = [1024] * num_maps
+    decoder = MapDecoder(
+        events_torch(0), torch.eye(4), num_slots, limits, [3], page_tokens,
+        expected_tokens=[200] * num_maps,
+    )
+    decoder.answer_slots = {
+        m: np.arange(m * num_documents, (m + 1) * num_documents)
+        for m in range(num_maps)
+    }
+    for m in range(num_maps):
+        for d in range(251, num_documents):
+            slot = m * num_documents + d
+            length = 200 + 75 * (d - 251)
+            decoder.lengths[m][slot] = length
+            decoder.written[m][slot] = length
+
+    prefixes = [295] * num_slots
+    dependencies = {}
+    shared = [0] * num_slots
+    for d in range(num_documents):
+        for m in range(1, num_maps):
+            slot = m * num_documents + d
+            dependencies[slot] = (d, 0)
+            shared[slot] = 288
+    admission = HeadroomAdmission(
+        decoder, prefixes, 16, dependencies, shared,
+        lambda tokens: pages_for(tokens, page_tokens),
+        decode_cost=cost, chunk_tokens=chunk_budget(QWEN3_4B_FP8, device),
+    )
+    stages = np.full(num_slots, -1)
+    page = 1
+    for d in range(251):
+        for m in range(num_maps):
+            slot = m * num_documents + d
+            origin = 295 + 16
+            written = 150
+            num_pages = pages_for(origin + written, page_tokens)
+            decoder.start(slot, m, origin, list(range(page, page + num_pages)))
+            page += num_pages
+            decoder.written[m][slot] = written
+            decoder.fed[slot] = written
+            stages[slot] = 0
+    for d in range(251, num_documents):
+        for m in range(num_maps):
+            stages[m * num_documents + d] = -2
+
+    admission.refresh(stages, free_pages=4000)
+    assert admission.work.tokens == 753
+    assert admission.work.kv_read > 300_000
+    assert admission.held_risk[:, 0].min() > 0
+    assert admission.headroom_pages > 0
+    assert (admission.held_pages > 0).any()
+    assert admission.price is not None and admission.price > 0
+
+    # CUAD-22 / long-prompt regime keeps reserving headroom and pricing risk
+    num_cuad_documents = 25
+    cuad_decoder = MapDecoder(
+        events_torch(0), torch.eye(4), num_cuad_documents, [256], [3], page_tokens,
+        expected_tokens=[128],
+    )
+    cuad_decoder.answer_slots = {0: np.arange(num_cuad_documents)}
+    for d in range(20, num_cuad_documents):
+        cuad_decoder.lengths[0][d] = cuad_decoder.written[0][d] = 200
+    cuad_admission = HeadroomAdmission(
+        cuad_decoder, [8000] * num_cuad_documents, 16, {}, [0] * num_cuad_documents,
+        lambda tokens: pages_for(tokens, page_tokens),
+        decode_cost=cost, chunk_tokens=chunk_budget(QWEN3_4B_FP8, device),
+    )
+    cuad_stages = np.full(num_cuad_documents, -2)
+    page = 1
+    for d in range(20):
+        origin = 8016
+        num_pages = pages_for(origin + 32, page_tokens)
+        cuad_decoder.start(d, 0, origin, list(range(page, page + num_pages)))
+        page += num_pages
+        cuad_decoder.written[0][d] = 32
+        cuad_decoder.fed[d] = 32
+        cuad_stages[d] = 0
+    cuad_stages[19] = -1
+    cuad_decoder.map[19] = -1
+    cuad_admission.refresh(cuad_stages, free_pages=1000)
+    assert cuad_admission.held_risk[:, 0].min() > 0
+    assert cuad_admission.headroom_pages > 0
+    assert not cuad_admission.allows(19, 100, pages_for(8016, page_tokens))
 
 
 def test_headroom_goes_to_the_answers_whose_rebuild_risk_it_lowers_most():
