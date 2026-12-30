@@ -92,7 +92,15 @@ overlap, so their sum is not the query time.
 
 ## Queries with several AI regions
 
-An AI region is a group of AI functions Quail runs together. A query with
-one region stores the fields directly in `result.report`. A query with
-several regions stores one report per region in `result.report["regions"]`.
-A query without an AI function has no AI region report.
+An AI region is a group of AI functions Quail runs together. A local query
+with one region stores its measurements directly in `result.report`.
+A query without an AI region returns an empty report.
+
+For a local query with several regions, `result.report` sums token counts,
+GPU cost, and time spent on each step across the regions. `peak_gib` is the
+highest memory use reported by any region. `model_wall_s` sums AI execution
+time, while `wall_s` measures elapsed query time, including SQL work.
+Regions can overlap, so `model_wall_s` can exceed `wall_s`.
+
+Use `result.report["regions"]` to read each region's measurements in query
+order, including throughput and operation metrics.

@@ -133,7 +133,8 @@ def _execute_in_datafusion(query, physical_executor, on_backend_ready,
     is the whole query, the region's own rows, which keep Quail's added
     columns such as a label's probabilities. A query of several model
     regions retains each executed result in ``region_results``, keyed by its
-    query-local logical ID, and reports each report under ``regions``.
+    query-local logical ID. The report includes query totals and each
+    region's report under ``regions``.
     """
     from quail.api.context import SessionContext
 
@@ -331,6 +332,31 @@ def stream_query(query, physical_executor=None, batch_rows: int = 65_536,
         raise
 
 
+def _multi_region_report(regions, elapsed_s, region_s):
+    """Sum work across regions, measuring elapsed time once even if regions overlap."""
+    report = {
+        "regions": regions,
+        "wall_s": round(elapsed_s, 4),
+        "datafusion_s": round(max(0.0, elapsed_s - sum(region_s)), 4),
+    }
+    for key in ("backend", "order_rule", "boot_kind"):
+        value = regions[0].get(key)
+        if value is not None and all(region.get(key) == value for region in regions):
+            report[key] = value
+    for key in (
+        "fresh_tokens", "cached_tokens", "evaluated_documents",
+        "evaluated_document_pairs", "chunks", "usd_per_query", "estimated_seconds",
+        "planning_s", "input_ready_s", "physical_prepare_s", "finish_s",
+        "model_wall_s", "worker_total_s", "coordinator_wall_s", "gpu_s", "boot_s",
+        "peak_gib",
+    ):
+        values = [region[key] for region in regions
+                  if type(region.get(key)) in (int, float)]
+        if values:
+            report[key] = max(values) if key == "peak_gib" else sum(values)
+    return report
+
+
 def _query_result(query, context, table, whole, started, results, region_tables,
                   region_s, region_results):
     """Return a query's result from its rows and its regions' results."""
@@ -341,9 +367,10 @@ def _query_result(query, context, table, whole, started, results, region_tables,
                    for column in range(2)]
         table = pa.concat_tables([table, pa.table(columns, schema=table.schema)])
     if len(results) != 1:
-        result = QueryResult.from_table(table, report={
-            "regions": [region_results[key].report for key in sorted(region_results)]
-        } if results else None)
+        regions = [region_results[key].report for key in sorted(region_results)]
+        report = _multi_region_report(
+            regions, time.perf_counter() - started, region_s) if regions else None
+        result = QueryResult.from_table(table, report=report)
         result.region_results = region_results
         return result
     (region,) = results
