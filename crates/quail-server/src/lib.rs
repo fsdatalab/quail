@@ -790,7 +790,7 @@ pub fn run(
         .ok()
         .filter(|token| !token.is_empty());
     let session = Arc::new(Session::new(&config)?);
-    session.open_databases_with(quail_database::open);
+    quail_database::configure(session.context());
     let queue = queue::Queue::open(std::path::Path::new(&data), Arc::clone(&session))?;
     let runs = Runs::new(Arc::clone(&session), Arc::clone(&queue), idle);
     let runs = Arc::new(runs);
@@ -798,6 +798,7 @@ pub fn run(
     let mut server = tonic::transport::Server::builder().http2_keepalive_interval(Some(KEEPALIVE));
     let encrypted = identity.is_some();
     if let Some(identity) = identity {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tls = tonic::transport::ServerTlsConfig::new().identity(identity);
         server = (server.tls_config(tls))
             .map_err(|error| format!("cannot serve with the certificate and key: {error}"))?;

@@ -3,11 +3,12 @@ name = "quail-database"
 version.workspace = true
 edition = "2024"
 license = "MIT"
-description = "Attaches a database to a DataFusion session through an ADBC or ODBC driver"
+description = "Attaches a database or Iceberg catalog to a DataFusion session"
 publish = false
 
 [dependencies]
 async-trait = "0.1"
+bytes = "1"
 futures = "0.3"
 datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions"] }
 # the SQL and the connections of a table DataFusion reads from another
@@ -23,6 +24,15 @@ arrow-odbc = "26.0"
 # builds the unixODBC driver manager into the library, so loading
 # Quail needs no libodbc
 odbc-sys = { version = "0.31", features = ["vendored-unix-odbc"] }
+# reads Apache Iceberg catalogs and tables through DataFusion
+iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52" }
+iceberg-catalog-loader = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52" }
+iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", default-features = false, features = ["opendal-memory", "opendal-fs", "opendal-s3", "opendal-gcs", "opendal-azdls"] }
+iceberg-datafusion = { git = "https://github.com/apache/datafusion-iceberg", rev = "f6753eae5a3afdb7934eb9971afe659bcbc67410" }
+serde = { version = "1", features = ["derive"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+sqlx = { version = "0.8.1", default-features = false, features = ["any", "sqlite", "postgres", "runtime-tokio", "tls-rustls"] }
+typetag = "0.2"
 # the same features as quail-python, so both build Arrow once
 arrow = { version = "60.2.0", default-features = false, features = ["ffi", "ipc"] }
 quail = { package = "quail-engine", path = "../quail" }

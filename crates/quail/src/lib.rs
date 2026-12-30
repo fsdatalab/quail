@@ -50,7 +50,7 @@ pub fn runtime() -> std::io::Result<Runtime> {
 pub use quail_datafusion as extension;
 pub use quail_planner as planner;
 
-pub use crate::attach::{OpenDatabase, Options, open_databases_with};
+pub use crate::attach::{Attached, OpenDatabase, Options, open_databases_with};
 pub use crate::images::{ImageSizing, image_size};
 pub use crate::media::{AudioSizing, audio_tokens};
 
@@ -1065,6 +1065,7 @@ fn parsed(
         }
         error => error,
     })?;
+    quail_datafusion::check_statement(&statement)?;
     Ok((state, statement))
 }
 

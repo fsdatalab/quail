@@ -11,3 +11,4 @@ crate-type = ["dylib"]
 
 [dependencies]
 quail = { package = "quail-engine", path = "../quail" }
+iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52" }

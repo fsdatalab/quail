@@ -17,6 +17,7 @@ from quail.catalog import (
     ODBC,
     ArrowDatasetProvider,
     Catalog,
+    Iceberg,
     attach_statement,
 )
 from quail.common.expressions import CompileError
@@ -137,9 +138,10 @@ class Session:
         A remote session uploads the table's rows to the server, where
         only the session's queries read them.
         """
-        if isinstance(table, ADBC | ODBC):
+        if isinstance(table, ADBC | ODBC | Iceberg):
             raise TypeError(
-                "register takes a table; attach a database with Session.attach")
+                "register takes a table; attach a database or catalog with "
+                "Session.attach")
         if hasattr(table, "__datafusion_table_provider__"):
             if self._remote is None:
                 self.datafusion.register_foreign(name, table)
@@ -158,17 +160,18 @@ class Session:
             del self.catalog.providers[name]
             raise
 
-    def attach(self, name: str, database: ADBC | ODBC) -> None:
-        """Attach a database, whose tables SQL then names under ``name``.
+    def attach(self, name: str, database: ADBC | ODBC | Iceberg) -> None:
+        """Attach a database or Iceberg catalog under ``name``.
 
-        Use ``shop.reviews`` for the default schema or ``shop.sales.reviews``
-        for the ``sales`` schema. Quail opens each table when a query names
-        it. In a remote session the server opens the database, with the
-        server's drivers, files, and network.
+        Use ``shop.reviews`` or ``shop.sales.reviews`` for a database, or
+        ``lake.namespace.table`` for an Iceberg catalog. Quail opens each
+        table when a query names it. In a remote session the server opens
+        the database or catalog, with the server's drivers, files, and
+        network.
 
         Args:
-            name: The database's name in SQL.
-            database: A ``quail.ADBC`` or ``quail.ODBC``.
+            name: The database or catalog name in SQL.
+            database: A ``quail.ADBC``, ``quail.ODBC``, or ``quail.Iceberg``.
         """
         try:
             self.sql(attach_statement(name, database)).collect()

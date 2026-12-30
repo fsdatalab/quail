@@ -52,13 +52,57 @@ class ODBC:
     connection_string: str = field(repr=False)
 
 
-def attach_statement(name: str, database: ADBC | ODBC) -> str:
+ICEBERG_CATALOG_TYPES = ("rest", "glue", "s3tables", "hms", "sql")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Iceberg:
+    """An Apache Iceberg catalog that ``Session.attach`` reads.
+
+    Args:
+        type: The catalog type: ``rest``, ``glue``, ``s3tables``, ``hms``,
+            or ``sql``.
+        uri: The catalog address, such as a REST endpoint or SQLite URI.
+        warehouse: The warehouse location or identifier.
+        properties: Catalog and object-storage properties passed to
+            iceberg-rust, such as ``token`` or ``s3.region``.
+
+    Raises:
+        ValueError: ``type`` is not a supported Iceberg catalog type, or a
+            required ``uri`` is missing.
+    """
+
+    type: str = "rest"
+    uri: str | None = field(default=None, repr=False)
+    warehouse: str | None = None
+    properties: dict[str, str] | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        kind = self.type.strip().lower()
+        if kind not in ICEBERG_CATALOG_TYPES:
+            supported = ", ".join(ICEBERG_CATALOG_TYPES)
+            raise ValueError(
+                f"Unsupported Iceberg catalog type {self.type!r}; "
+                f"expected one of: {supported}")
+        props = self.properties or {}
+        if kind in ("rest", "hms", "sql") and not (self.uri or props.get("uri")):
+            raise ValueError(f"Iceberg {kind} catalog requires a uri")
+
+
+def attach_statement(name: str, database: ADBC | ODBC | Iceberg) -> str:
     """Return the ``ATTACH`` statement that attaches ``database`` as ``name``."""
     def quoted(text: str, mark: str = "'") -> str:
         return mark + text.replace(mark, mark * 2) + mark
 
     if isinstance(database, ODBC):
         uri, options = database.connection_string, {"type": "odbc"}
+    elif isinstance(database, Iceberg):
+        uri = database.uri or ""
+        options = {str(key): str(value)
+                   for key, value in (database.properties or {}).items()}
+        if database.warehouse is not None:
+            options["warehouse"] = database.warehouse
+        options["type"] = f"iceberg_{database.type.strip().lower()}"
     else:
         uri, options = database.uri or "", dict(database.db_kwargs or {})
         if database.driver is not None:

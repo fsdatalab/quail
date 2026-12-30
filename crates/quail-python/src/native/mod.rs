@@ -39,7 +39,7 @@ impl DataFusionContext {
     fn new() -> PyResult<Self> {
         let state = quail_datafusion::base_state().map_err(python_error)?;
         let context = datafusion::prelude::SessionContext::new_with_state(state);
-        quail::open_databases_with(&context, quail_database::open);
+        quail_database::configure(&context);
         Ok(Self {
             tasks: std::sync::Arc::new(context.clone()),
             context,
