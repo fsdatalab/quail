@@ -41,6 +41,62 @@ def install_fake_torch(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch.nn.functional", functional)
 
 
+@pytest.mark.parametrize("device", ["cuda:0", "cpu"])
+def test_arena_resize_releases_pools_before_rebuild_and_retry(monkeypatch, device):
+    install_fake_torch(monkeypatch)
+    torch = sys.modules["torch"]
+    torch.float32 = "float32"
+    events = []
+    live = weakref.WeakSet()
+
+    class Tensor:
+        def __init__(self):
+            live.add(self)
+
+        def split(self, sizes):
+            return [Tensor() for _ in sizes]
+
+        def view(self, shape):
+            return self
+
+        def __getitem__(self, key):
+            return Tensor()
+
+    def empty_cache():
+        assert not live
+        events.append("flush")
+
+    def empty(*args, **kwargs):
+        events.append("kv")
+        return Tensor()
+
+    torch.cuda.empty_cache = empty_cache
+    torch.empty = empty
+    torch.zeros = lambda *args, **kwargs: Tensor()
+    arena = worker.KVArena(1, 8, 16, 1, 2, device=device, num_state_slots=2,
+                           gdn_state_shape=(2,), conv_state_shape=(1,))
+    events.clear()
+    arena.resize(8, num_state_slots=2)
+    assert events == []
+
+    def fail(*args, **kwargs):
+        raise MemoryError("state allocation failed")
+
+    torch.zeros = fail
+    with pytest.raises(MemoryError, match="state allocation failed") as error:
+        arena.resize(4, num_state_slots=3)
+    expected = ["flush", "kv"] if device == "cuda:0" else ["kv"]
+    assert events == expected
+    assert not live, error.traceback
+    assert arena.num_pages == arena.num_state_slots == 0
+
+    torch.zeros = lambda *args, **kwargs: Tensor()
+    arena.resize(4, num_state_slots=3)
+    assert events == expected * 2
+    assert arena.num_pages == 4 and arena.num_state_slots == 3
+    assert arena.gdn_state is not None and arena.conv_state is not None
+
+
 @pytest.fixture
 def booted(monkeypatch):
     install_fake_torch(monkeypatch)

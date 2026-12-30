@@ -114,6 +114,7 @@ class KVArena:
         parts = storage.split([size for size in sizes for _ in range(2)])
         self.k = [part.view(shape) for part, shape in zip(parts[::2], shapes)]
         self.v = [part.view(shape) for part, shape in zip(parts[1::2], shapes)]
+        del storage, parts
         self.gdn_state = self.gdn_state_rows = self.conv_state = None
         if num_state_slots:
             self.gdn_state_rows = torch.zeros(
@@ -147,10 +148,20 @@ class KVArena:
                 self.num_pages, self.num_sliding_pages, self.num_state_slots):
             return
         page_tokens = self.page_tokens
+        self._drop_pools()
+        try:
+            if self.pinned:
+                self.torch.cuda.empty_cache()
+            self._build(num_pages, page_tokens, num_sliding_pages, num_state_slots)
+        except Exception:
+            self._drop_pools()
+            self.accounting = PageArena(0, page_tokens)
+            self.sliding = None
+            raise
+
+    def _drop_pools(self):
         self.k = self.v = None
         self.gdn_state = self.gdn_state_rows = self.conv_state = None
-        self._build(num_pages, page_tokens, num_sliding_pages, num_state_slots)
-
 
     @property
     def num_state_slots(self) -> int:
