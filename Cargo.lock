@@ -6626,6 +6626,7 @@ dependencies = [
  "arrow",
  "arrow-odbc",
  "async-trait",
+ "bigdecimal",
  "datafusion",
  "datafusion-table-providers-adbc",
  "datafusion-table-providers-common",
@@ -6644,6 +6645,7 @@ dependencies = [
  "rustls",
  "sqlx",
  "tokio",
+ "url",
 ]
 
 [[package]]

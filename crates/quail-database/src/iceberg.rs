@@ -3,28 +3,32 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
+use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
+use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
+use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableProvider};
 use datafusion::common::{
-    DFSchema, Result, ScalarValue, exec_datafusion_err, plan_datafusion_err, plan_err,
+    DFSchema, Result, ScalarValue, TableReference, exec_datafusion_err, plan_datafusion_err,
+    plan_err,
 };
 use datafusion::datasource::{provider_as_source, source_as_provider};
 use datafusion::execution::context::ExecutionProps;
 use datafusion::logical_expr::planner::{
     PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning,
 };
-use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableType};
+use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType};
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, TableFactor, TableVersion};
+use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, TableFactor, TableVersion, Value};
 use iceberg::inspect::MetadataTableType;
-use iceberg::io::StorageFactory;
+use iceberg::io::{ADLS_SAS_TOKEN, GCS_TOKEN, S3_SESSION_TOKEN, StorageFactory};
+use iceberg::spec::TableMetadataRef;
 use iceberg::table::Table;
 use iceberg::util::snapshot::snapshot_id_as_of_time;
 use iceberg::{Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableIdent};
 use iceberg_datafusion::metadata::IcebergMetadataTableProvider;
 use iceberg_datafusion::{
-    DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergTableProvider, IcebergTableSource,
+    DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergTableProvider, to_datafusion_error,
 };
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 
@@ -59,16 +63,16 @@ pub(crate) fn open(
 ) -> Result<quail::Attached> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cache_ttl = parse_cache_ttl(options.remove(CACHE_TTL_PROPERTY))?;
-    let secrets = collect_secrets(&uri, &options);
     if !uri.is_empty() && !options.contains_key("uri") {
         options.insert("uri".to_string(), uri);
     }
+    let secrets = collect_secrets(&options);
     if let Some(warehouse) = options.get_mut("warehouse")
         && warehouse.starts_with('/')
     {
         *warehouse = format!("file://{warehouse}");
     }
-    let runtime = Arc::new(quail::runtime()?);
+    let runtime = quail::runtime()?;
     let handle = runtime.handle().clone();
     let iceberg_runtime = iceberg::Runtime::new(&runtime);
     let catalog_name = name.to_string();
@@ -80,15 +84,15 @@ pub(crate) fn open(
         let message = crate::without(&error.to_string(), &secrets);
         exec_datafusion_err!("Cannot open Iceberg {kind} catalog: {message}")
     })?;
-    let schemas = Arc::new(IcebergCatalog {
+    let state = Arc::new(CatalogState {
         catalog,
         runtime: Some(runtime),
-        cache: Arc::new(TableCache::new(cache_ttl)),
-        secrets: Arc::new(secrets),
+        cache: TableCache::new(cache_ttl),
+        secrets,
     });
     Ok(quail::Attached {
         tables: None,
-        schemas,
+        schemas: Arc::new(IcebergCatalog(state)),
     })
 }
 
@@ -113,6 +117,13 @@ async fn load_catalog(
         }
         #[cfg(feature = "iceberg-sql")]
         "sql" => {
+            let mut options = options;
+            if options.remove("sql.allow-catalog-init").as_deref() != Some("true") {
+                return plan_err!(
+                    "The SQL driver can create or migrate catalog tables on attachment. \
+                     Set sql.allow-catalog-init=true to allow it."
+                );
+            }
             sqlx::any::install_default_drivers();
             let catalog = iceberg_catalog_sql::SqlCatalogBuilder::default()
                 .with_storage_factory(storage)
@@ -172,15 +183,8 @@ fn parse_cache_ttl(value: Option<String>) -> Result<Duration> {
     Ok(Duration::from_millis(ms))
 }
 
-fn collect_secrets(uri: &str, options: &HashMap<String, String>) -> Vec<String> {
+fn collect_secrets(options: &HashMap<String, String>) -> Vec<String> {
     let mut secrets = Vec::new();
-    if let Some((_, rest)) = uri.split_once("://")
-        && let Some((userinfo, _)) = rest.rsplit_once('@')
-        && let Some((_, password)) = userinfo.split_once(':')
-        && !password.is_empty()
-    {
-        secrets.push(password.to_string());
-    }
     for (key, value) in options {
         if value.is_empty() {
             continue;
@@ -197,7 +201,21 @@ fn collect_secrets(uri: &str, options: &HashMap<String, String>) -> Vec<String> 
         if sensitive {
             secrets.push(value.clone());
         }
+        if value.contains("://")
+            && let Ok(uri) = url::Url::parse(value)
+        {
+            secrets.extend(uri.password().map(str::to_string));
+            secrets.extend(uri.query().map(str::to_string));
+            secrets.extend(uri.fragment().map(str::to_string));
+        }
     }
+    let encoded: Vec<String> = secrets
+        .iter()
+        .map(|value| url::form_urlencoded::byte_serialize(value.as_bytes()).collect())
+        .collect();
+    secrets.extend(encoded);
+    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    secrets.dedup();
     secrets
 }
 
@@ -244,7 +262,14 @@ impl TableCache {
     }
 
     fn insert(&self, ident: TableIdent, table: Table) {
-        if self.ttl.is_zero() {
+        let storage = table.file_io().config();
+        if self.ttl.is_zero()
+            || !storage.storage_credentials().is_empty()
+            || storage.props().keys().any(|key| {
+                let key = key.to_ascii_lowercase();
+                key == S3_SESSION_TOKEN || key == GCS_TOKEN || key.starts_with(ADLS_SAS_TOKEN)
+            })
+        {
             return;
         }
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
@@ -264,16 +289,24 @@ impl TableCache {
 }
 
 #[derive(Debug)]
-struct IcebergCatalog {
+struct IcebergCatalog(Arc<CatalogState>);
+
+struct CatalogState {
     catalog: Arc<dyn Catalog>,
-    runtime: Option<Arc<tokio::runtime::Runtime>>,
-    cache: Arc<TableCache>,
-    secrets: Arc<Vec<String>>,
+    runtime: Option<tokio::runtime::Runtime>,
+    cache: TableCache,
+    secrets: Vec<String>,
 }
 
-impl Drop for IcebergCatalog {
+impl std::fmt::Debug for CatalogState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogState").finish_non_exhaustive()
+    }
+}
+
+impl Drop for CatalogState {
     fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take().and_then(Arc::into_inner) {
+        if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
     }
@@ -281,10 +314,10 @@ impl Drop for IcebergCatalog {
 
 impl CatalogProvider for IcebergCatalog {
     fn schema_names(&self) -> Vec<String> {
-        let Some(runtime) = self.runtime.as_ref() else {
+        let Some(runtime) = self.0.runtime.as_ref() else {
             return Vec::new();
         };
-        let catalog = Arc::clone(&self.catalog);
+        let catalog = Arc::clone(&self.0.catalog);
         let found = block_on_handle(runtime.handle(), async move {
             catalog.list_namespaces(None).await
         });
@@ -296,12 +329,8 @@ impl CatalogProvider for IcebergCatalog {
     }
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
-        let runtime = Arc::clone(self.runtime.as_ref()?);
         Some(Arc::new(IcebergNamespace {
-            catalog: Arc::clone(&self.catalog),
-            runtime,
-            cache: Arc::clone(&self.cache),
-            secrets: Arc::clone(&self.secrets),
+            state: Arc::clone(&self.0),
             namespace: NamespaceIdent::new(name.to_string()),
         }))
     }
@@ -309,20 +338,16 @@ impl CatalogProvider for IcebergCatalog {
 
 #[derive(Debug)]
 struct IcebergNamespace {
-    catalog: Arc<dyn Catalog>,
-    runtime: Arc<tokio::runtime::Runtime>,
-    cache: Arc<TableCache>,
-    secrets: Arc<Vec<String>>,
+    state: Arc<CatalogState>,
     namespace: NamespaceIdent,
 }
 
-impl IcebergNamespace {
-    async fn load_table(&self, table_name: &str) -> Result<Option<Table>> {
-        let ident = TableIdent::new(self.namespace.clone(), table_name.to_string());
-        if let Some(cached) = self.cache.get(&ident) {
+impl CatalogState {
+    async fn load_table(&self, ident: &TableIdent) -> Result<Option<Table>> {
+        if let Some(cached) = self.cache.get(ident) {
             return Ok(Some(cached));
         }
-        let table = match self.catalog.load_table(&ident).await {
+        let table = match self.catalog.load_table(ident).await {
             Ok(table) => table,
             Err(error)
                 if matches!(
@@ -339,8 +364,7 @@ impl IcebergNamespace {
                 ));
             }
         };
-        let table = table.with_runtime(iceberg::Runtime::new(&self.runtime));
-        self.cache.insert(ident, table.clone());
+        self.cache.insert(ident.clone(), table.clone());
         Ok(Some(table))
     }
 }
@@ -348,9 +372,12 @@ impl IcebergNamespace {
 #[async_trait]
 impl SchemaProvider for IcebergNamespace {
     fn table_names(&self) -> Vec<String> {
-        let catalog = Arc::clone(&self.catalog);
+        let Some(runtime) = self.state.runtime.as_ref() else {
+            return Vec::new();
+        };
+        let catalog = Arc::clone(&self.state.catalog);
         let namespace = self.namespace.clone();
-        let found = block_on_handle(self.runtime.handle(), async move {
+        let found = block_on_handle(runtime.handle(), async move {
             catalog.list_tables(&namespace).await
         });
         found
@@ -365,22 +392,32 @@ impl SchemaProvider for IcebergNamespace {
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        let (table_name, metadata_kind) = match name.split_once('$') {
-            Some((table_name, metadata_name)) => {
-                let kind = MetadataTableType::try_from(metadata_name)
+        let ident = TableIdent::new(self.namespace.clone(), name.to_string());
+        let (ident, table, metadata_kind) = match self.state.load_table(&ident).await? {
+            Some(table) => (ident, table, None),
+            None => {
+                let Some((base, suffix)) = name.rsplit_once('$') else {
+                    return Ok(None);
+                };
+                let kind = MetadataTableType::try_from(suffix)
                     .map_err(|error| plan_datafusion_err!("{error}"))?;
-                (table_name, Some(kind))
+                let ident = TableIdent::new(self.namespace.clone(), base.to_string());
+                let Some(table) = self.state.load_table(&ident).await? else {
+                    return Ok(None);
+                };
+                (ident, table, Some(kind))
             }
-            None => (name, None),
         };
-        let Some(table) = self.load_table(table_name).await? else {
-            return Ok(None);
-        };
-        let provider: Arc<dyn TableProvider> = match metadata_kind {
-            Some(kind) => Arc::new(IcebergMetadataTableProvider::try_new(table, kind)?),
-            None => Arc::new(IcebergTableProvider::from_table(table, None)?),
-        };
-        Ok(Some(provider))
+        let schema = read_table(table.clone(), metadata_kind.clone(), None)?.schema();
+        Ok(Some(Arc::new(IcebergScan {
+            state: Arc::clone(&self.state),
+            ident,
+            metadata: table.metadata_ref(),
+            bound: quail::planning_query().then_some(table),
+            schema,
+            metadata_kind,
+            snapshot_id: None,
+        })))
     }
 
     fn table_exist(&self, _name: &str) -> bool {
@@ -397,6 +434,77 @@ impl SchemaProvider for IcebergNamespace {
 
     fn deregister_table(&self, _name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
         plan_err!("Attached Iceberg catalogs are read-only")
+    }
+}
+
+fn read_table(
+    table: Table,
+    kind: Option<MetadataTableType>,
+    snapshot_id: Option<i64>,
+) -> Result<Arc<dyn TableProvider>> {
+    Ok(match kind {
+        Some(kind) => Arc::new(IcebergMetadataTableProvider::try_new(table, kind)?),
+        None => Arc::new(IcebergTableProvider::from_table(table, snapshot_id)?),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct IcebergScan {
+    state: Arc<CatalogState>,
+    ident: TableIdent,
+    metadata: TableMetadataRef,
+    bound: Option<Table>,
+    schema: SchemaRef,
+    metadata_kind: Option<MetadataTableType>,
+    snapshot_id: Option<i64>,
+}
+
+#[async_trait]
+impl TableProvider for IcebergScan {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        let support = if self.metadata_kind.is_some() {
+            TableProviderFilterPushDown::Unsupported
+        } else {
+            TableProviderFilterPushDown::Inexact
+        };
+        Ok(vec![support; filters.len()])
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let table = match &self.bound {
+            Some(table) => table.clone(),
+            None => self.state.load_table(&self.ident).await?.ok_or_else(|| {
+                plan_datafusion_err!("Iceberg table {} no longer exists", self.ident)
+            })?,
+        };
+        if table.metadata().uuid() != self.metadata.uuid() {
+            return plan_err!("Iceberg table {} was replaced", self.ident);
+        }
+        let provider = read_table(table, self.metadata_kind.clone(), self.snapshot_id)?;
+        if provider.schema() != self.schema {
+            return plan_err!(
+                "Iceberg table {} changed schema; replan the query or recreate the view",
+                self.ident
+            );
+        }
+        provider.scan(state, projection, filters, limit).await
     }
 }
 
@@ -429,19 +537,43 @@ impl RelationPlanner for IcebergTimeTravelPlanner {
             .context_provider()
             .get_table_source(table_ref.clone())?;
         let provider = source_as_provider(&source)?;
-        let Some(iceberg) = provider.downcast_ref::<IcebergTableProvider>() else {
+        let Some(iceberg) = provider
+            .downcast_ref::<IcebergScan>()
+            .filter(|scan| scan.metadata_kind.is_none())
+        else {
             return plan_err!(
                 "Time-travel clauses ({version}) are only supported for attached Iceberg tables; \
                  {table_ref} is not an Iceberg table"
             );
         };
-        let IcebergTableSource::Static { table, .. } = iceberg.source() else {
-            return plan_err!("Time-travel clauses ({version}) require a loaded Iceberg table");
+        let snapshot_id = resolve_table_version(iceberg, version, context)?;
+        let snapshot = iceberg
+            .metadata
+            .snapshot_by_id(snapshot_id)
+            .ok_or_else(|| {
+                plan_datafusion_err!(
+                    "Snapshot id {snapshot_id} not found in Iceberg table {}",
+                    iceberg.ident
+                )
+            })?;
+        let schema = snapshot
+            .schema(&iceberg.metadata)
+            .map_err(to_datafusion_error)?;
+        let pinned = IcebergScan {
+            snapshot_id: Some(snapshot_id),
+            schema: Arc::new(
+                iceberg::arrow::schema_to_arrow_schema(&schema).map_err(to_datafusion_error)?,
+            ),
+            ..iceberg.clone()
         };
-        let snapshot_id = resolve_table_version(table, version, context)?;
-        let pinned = IcebergTableProvider::from_table(table.clone(), Some(snapshot_id))?;
-        let scan = LogicalPlanBuilder::scan(table_ref, provider_as_source(Arc::new(pinned)), None)?
-            .build()?;
+        let versioned = TableReference::bare(format!("{table_ref} VERSION AS OF {snapshot_id}"));
+        let scan = LogicalPlanBuilder::scan(versioned, provider_as_source(Arc::new(pinned)), None)?;
+        let scan = if alias.is_none() {
+            scan.alias(table_ref)?
+        } else {
+            scan
+        }
+        .build()?;
         Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(
             scan, alias,
         ))))
@@ -469,11 +601,11 @@ fn evaluate_constant(
 }
 
 fn resolve_table_version(
-    table: &Table,
+    table: &IcebergScan,
     version: TableVersion,
     context: &mut dyn RelationPlannerContext,
 ) -> Result<i64> {
-    let metadata = table.metadata();
+    let metadata = &table.metadata;
     match version {
         TableVersion::VersionAsOf(expr) => {
             let scalar = evaluate_constant(expr, context)?;
@@ -492,28 +624,21 @@ fn resolve_table_version(
                     return plan_err!("VERSION AS OF expects an integer snapshot id, got {other}");
                 }
             };
-            if metadata.snapshot_by_id(id).is_none() {
-                return plan_err!(
-                    "Snapshot id {id} not found in Iceberg table {}",
-                    table.identifier()
-                );
-            }
             Ok(id)
         }
         TableVersion::TimestampAsOf(expr) | TableVersion::ForSystemTimeAsOf(expr) => {
-            let scalar = evaluate_constant(expr, context)?;
-            let timestamp_ms = scalar_to_timestamp_ms(scalar)?;
-            let id = snapshot_id_as_of_time(&table.metadata_ref(), timestamp_ms).map_err(|_| {
+            let timestamp_ms = timestamp_ms(expr, context)?;
+            let id = snapshot_id_as_of_time(metadata, timestamp_ms).map_err(|_| {
                 plan_datafusion_err!(
                     "No snapshot found in Iceberg table {} at or before timestamp {timestamp_ms} ms",
-                    table.identifier()
+                    table.ident
                 )
             })?;
             if metadata.snapshot_by_id(id).is_none() {
                 return plan_err!(
                     "Snapshot id {id} resolved from timestamp {timestamp_ms} ms has expired in \
                      Iceberg table {}",
-                    table.identifier()
+                    table.ident
                 );
             }
             Ok(id)
@@ -524,30 +649,36 @@ fn resolve_table_version(
     }
 }
 
-fn scalar_to_timestamp_ms(scalar: ScalarValue) -> Result<i64> {
+fn epoch_millis(value: &str) -> Result<i64> {
+    let seconds = value
+        .parse::<BigDecimal>()
+        .map_err(|_| plan_datafusion_err!("TIMESTAMP AS OF numeric value must be finite"))?;
+    if seconds.fractional_digit_count() >= -16 {
+        let (millis, _) = seconds
+            .with_scale_round(3, RoundingMode::Floor)
+            .into_bigint_and_scale();
+        if let Some(ms) = millis.to_i64() {
+            return Ok(ms);
+        }
+    }
+    plan_err!("TIMESTAMP AS OF epoch seconds out of range: {value}")
+}
+
+fn timestamp_ms(mut expr: SqlExpr, context: &mut dyn RelationPlannerContext) -> Result<i64> {
+    while let SqlExpr::Nested(inner) = expr {
+        expr = *inner;
+    }
+    if let SqlExpr::Value(literal) = &expr
+        && let Value::Number(value, _) = &literal.value
+    {
+        return epoch_millis(value);
+    }
+    let scalar = evaluate_constant(expr, context)?;
     if scalar.is_null() {
         return plan_err!("TIMESTAMP AS OF expression evaluated to NULL");
     }
-    if scalar.data_type().is_integer() {
-        let ScalarValue::Int64(Some(seconds)) = scalar.cast_to(&DataType::Int64)? else {
-            return plan_err!("TIMESTAMP AS OF epoch seconds out of range");
-        };
-        return seconds.checked_mul(1_000).ok_or_else(|| {
-            plan_datafusion_err!("TIMESTAMP AS OF epoch seconds out of range: {seconds}")
-        });
-    }
     if scalar.data_type().is_numeric() {
-        let ScalarValue::Float64(Some(seconds)) = scalar.cast_to(&DataType::Float64)? else {
-            return plan_err!("TIMESTAMP AS OF numeric value is invalid");
-        };
-        if !seconds.is_finite() {
-            return plan_err!("TIMESTAMP AS OF numeric value must be finite");
-        }
-        let ms = (seconds * 1_000.0).round();
-        if ms < i64::MIN as f64 || ms > i64::MAX as f64 {
-            return plan_err!("TIMESTAMP AS OF epoch seconds out of range: {seconds}");
-        }
-        return Ok(ms as i64);
+        return epoch_millis(&scalar.to_string());
     }
     let target = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
     match scalar.cast_to(&target)? {

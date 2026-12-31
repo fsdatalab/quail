@@ -204,6 +204,12 @@ with quail.Session(config=config) as session:
   Cargo features `iceberg-sql`, `iceberg-glue`, `iceberg-s3tables`,
   `iceberg-hms`, `iceberg-gcs`, `iceberg-azure`, or `iceberg-all` to enable
   other catalogs and object stores.
+- The SQL catalog driver can create catalog tables and migrate an existing
+  schema during attachment. Quail requires
+  `properties={"sql.allow-catalog-init": "true"}` for `type="sql"` before
+  it opens the database. Use the catalog name stored in the SQL database
+  as the first argument to `session.attach`. A different name selects a
+  different catalog in the same database.
 - `properties` forwards catalog, authentication, and object-storage settings to
   `iceberg-rust` (`token`, `credential`, `s3.*`, `gcs.*`, `adls.*`). Standard
   cloud environment variables apply when storage credentials are absent.
@@ -211,12 +217,17 @@ with quail.Session(config=config) as session:
   planning for manifest, file, row-group, and page pruning.
 - Quail caches loaded table metadata and parsed manifests for 30 seconds by
   default. Set `properties={"metadata-cache-ttl-ms": "0"}` to disable the cache
-  or pass another duration in milliseconds.
+  or pass another duration in milliseconds. Quail skips the cache when the
+  catalog supplies temporary storage credentials.
+- Views follow the same cache settings. A view with a time-travel clause
+  keeps the snapshot selected when you create the view. Recreate a view
+  if the table schema it reads changes.
 - Metadata tables use the `$` suffix, such as `lake.shop.reviews$snapshots` and
-  `lake.shop.reviews$history`.
-- Current limits: Quail resolves one-level namespaces lazily (including
-  namespaces created after `session.attach`) and treats attached Iceberg
-  catalogs as read-only.
+  `lake.shop.reviews$history`. A catalog table with the same name takes
+  precedence. Use `SHOW TABLES` to list catalog tables and
+  `DESCRIBE lake.shop.reviews` to inspect the columns.
+- Quail resolves one-level namespaces lazily, including namespaces created
+  after `session.attach`. All attached Iceberg tables are read-only.
 
 ### Time travel
 

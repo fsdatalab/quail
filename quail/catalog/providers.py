@@ -65,7 +65,9 @@ class Iceberg:
         uri: The catalog address, such as a REST endpoint or SQLite URI.
         warehouse: The warehouse location or identifier.
         properties: Catalog and object-storage properties passed to
-            iceberg-rust, such as ``token`` or ``s3.region``.
+            iceberg-rust, such as ``token`` or ``s3.region``. SQL catalogs
+            require ``{"sql.allow-catalog-init": "true"}`` because the driver
+            can create or migrate catalog tables during attachment.
 
     Raises:
         ValueError: ``type`` is not a supported Iceberg catalog type, or a
@@ -74,7 +76,7 @@ class Iceberg:
 
     type: str = "rest"
     uri: str | None = field(default=None, repr=False)
-    warehouse: str | None = None
+    warehouse: str | None = field(default=None, repr=False)
     properties: dict[str, str] | None = field(default=None, repr=False)
 
     def __post_init__(self):

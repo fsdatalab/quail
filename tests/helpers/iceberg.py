@@ -35,6 +35,7 @@ class LocalIcebergRestCatalog:
             },
         )
         self.load_table_calls = 0
+        self.table_credentials: dict = {}
         self._server = self._start_server()
 
     @property
@@ -155,6 +156,7 @@ class LocalIcebergRestCatalog:
                     self._send_json(
                         200,
                         {
+                            **fixture.table_credentials,
                             "metadata-location": table.metadata_location,
                             "metadata": table.metadata.model_dump(
                                 mode="json", by_alias=True

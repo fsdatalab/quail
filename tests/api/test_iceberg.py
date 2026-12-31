@@ -143,6 +143,19 @@ def test_iceberg_attach_reads_tables_metadata_and_late_namespaces(
         session.sql("SELECT * FROM lake.shop.eu.reviews")
 
 
+def test_a_literal_table_name_takes_precedence_over_a_metadata_suffix(session, catalog):
+    for name in ("reviews$snapshots", "cash$usd"):
+        catalog.create_simple_table("shop", name, pa.table({"id": [42]}))
+    _attach_rest(session, catalog)
+    for name in ("reviews$snapshots", "cash$usd"):
+        rows = session.sql(f'SELECT * FROM lake.shop."{name}"').collect()
+        assert rows.column(0).to_pylist() == [42]
+        history = session.sql(
+            f'SELECT snapshot_id FROM lake.shop."{name}$history"'
+        ).collect()
+        assert history.num_rows == 1
+
+
 def test_iceberg_pushes_down_filters_projections_and_limits(session, catalog):
     _attach_rest(session, catalog)
 
@@ -285,6 +298,33 @@ def test_iceberg_time_travel_by_snapshot_id_and_timestamp(session, history_catal
     limited_scan = _scan_line(limited_plan)
     assert "projection=[id]" in limited_scan
     assert "fetch=1" in limited_scan
+
+
+def test_scalar_subqueries_count_each_snapshot_independently(session, history_catalog):
+    local, (first, second, _) = history_catalog
+    literal = f"reviews${first.snapshot_id}"
+    local.create_reviews_table("shop", literal, [_reviews_batches()[0].slice(0, 1)])
+    _attach_rest(session, local)
+    table = "lake.shop.reviews"
+    rows = session.sql(f"""
+        SELECT
+          (SELECT count(*) FROM {table} VERSION AS OF {first.snapshot_id}) AS a,
+          (SELECT count(*) FROM {table} VERSION AS OF {second.snapshot_id}) AS b,
+          (SELECT count(*) FROM lake.shop."{literal}") AS c
+    """).collect()
+    assert rows.to_pydict() == {"a": [2], "b": [4], "c": [1]}
+
+
+def test_a_fractional_second_never_reads_a_later_snapshot(session, history_catalog):
+    local, (_, second, _) = history_catalog
+    _attach_rest(session, local)
+    seconds, ms = divmod(second.timestamp_ms - 1, 1000)
+    before = f"{seconds}.{ms:03}999999"
+    for cutoff in (f"{seconds}.{ms:03}8", before, f"CAST('{before}' AS DECIMAL(20,9))"):
+        rows = session.sql(
+            f"SELECT count(*) FROM lake.shop.reviews TIMESTAMP AS OF {cutoff}"
+        ).collect()
+        assert rows.column(0).to_pylist() == [2]
 
 
 def test_iceberg_time_travel_preserves_historical_schema_and_errors_cleanly(
@@ -439,13 +479,94 @@ def test_iceberg_metadata_cache_reuses_loaded_metadata_and_respects_zero_ttl(
 
     # Setting metadata-cache-ttl-ms=0 reloads metadata on every planning pass.
     _attach_rest(session, catalog, name="lake_fresh", **{"metadata-cache-ttl-ms": "0"})
-    fresh1 = session.sql("SELECT COUNT(*) FROM lake_fresh.shop.reviews").collect()
+    query = session.sql("SELECT COUNT(*) FROM lake_fresh.shop.reviews")
+    loads = catalog.load_table_calls
+    fresh1 = query.collect()
     assert fresh1.column(0).to_pylist() == [4]
     after_fresh1 = catalog.load_table_calls
-    assert after_fresh1 > 1
+    assert after_fresh1 == loads + 1
     fresh2 = session.sql("SELECT COUNT(*) FROM lake_fresh.shop.reviews").collect()
     assert fresh2.column(0).to_pylist() == [4]
     assert catalog.load_table_calls > after_fresh1
+
+
+def test_an_iceberg_view_refreshes_current_rows_but_keeps_a_pinned_snapshot(
+    session, catalog,
+):
+    _attach_rest(session, catalog, **{"metadata-cache-ttl-ms": "0"})
+    table = catalog.catalog.load_table("shop.reviews")
+    snapshot = table.current_snapshot().snapshot_id
+    session.sql("CREATE VIEW live AS SELECT id FROM lake.shop.reviews").collect()
+    session.sql(
+        "CREATE VIEW history AS SELECT snapshot_id FROM lake.shop.reviews$snapshots"
+    ).collect()
+    session.sql(
+        "CREATE VIEW pinned AS SELECT id FROM lake.shop.reviews "
+        f"VERSION AS OF {snapshot}"
+    ).collect()
+    table.append(_reviews_batches()[0])
+    assert session.sql("SELECT * FROM live").collect().num_rows == 6
+    assert session.sql("SELECT * FROM pinned").collect().num_rows == 4
+    assert session.sql("SELECT * FROM history").collect().num_rows == 3
+
+
+@pytest.mark.parametrize("credentials", [
+    {"config": {"s3.session-token": "temporary"}},
+    {"config": {"gcs.oauth2.token": "temporary"}},
+    {"config": {"adls.sas-token.account": "temporary"}},
+    {"storage-credentials": [
+        {"prefix": "s3://bucket/", "config": {"s3.session-token": "temporary"}},
+    ]},
+])
+def test_queries_refresh_temporary_storage_credentials(session, catalog, credentials):
+    catalog.table_credentials = credentials
+    _attach_rest(session, catalog)
+    query = "SELECT count(*) FROM lake.shop.reviews"
+    assert session.sql(query).collect().column(0).to_pylist() == [4]
+    loads = catalog.load_table_calls
+    assert session.sql(query).collect().column(0).to_pylist() == [4]
+    assert catalog.load_table_calls > loads
+
+
+def test_sql_catalog_initialization_requires_consent(session, tmp_path):
+    path = tmp_path / "catalog.db"
+    path.touch()
+    uri = f"sqlite://{path}"
+    with pytest.raises(RuntimeError) as error:
+        session.attach("lake", quail.Iceberg(type="sql", uri=uri))
+    if "iceberg-sql" in str(error.value):
+        pytest.skip("requires the iceberg-sql feature")
+    assert "sql.allow-catalog-init" in str(error.value)
+    with pytest.raises(RuntimeError, match="sql.allow-catalog-init"):
+        session.attach("lake", quail.Iceberg(
+            type="sql", uri=uri, properties={"sql.allow-catalog-init": "false"},
+        ))
+    assert path.read_bytes() == b""
+
+    session.attach("lake", quail.Iceberg(
+        type="sql", uri=uri, properties={"sql.allow-catalog-init": "true"},
+    ))
+    with closing(sqlite3.connect(path)) as connection:
+        tables = connection.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+        assert {name for (name,) in tables} == {
+            "iceberg_tables", "iceberg_namespace_properties",
+        }
+
+
+@pytest.mark.parametrize("option", ["uri", "warehouse"])
+def test_catalog_errors_hide_query_parameters(session, option):
+    uri = "http://127.0.0.1:1/catalog?token=private_token_value"
+    if option == "uri":
+        source = quail.Iceberg(properties={"uri": uri})
+    else:
+        source = quail.Iceberg(
+            uri="http://127.0.0.1:1",
+            warehouse="s3://bucket/path?signature=private_token_value",
+        )
+    assert "private_token_value" not in repr(source)
+    with pytest.raises(RuntimeError, match="Cannot open Iceberg") as error:
+        session.attach("bad", source)
+    assert "private_token_value" not in str(error.value)
 
 
 def test_iceberg_validation_errors_and_secret_redaction(session, catalog):

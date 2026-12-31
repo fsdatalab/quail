@@ -1112,6 +1112,14 @@ fn num_parameters<'a>(names: impl Iterator<Item = &'a String>) -> Result<usize> 
     Ok(count)
 }
 
+tokio::task_local! {
+    static PLANNING_QUERY: ();
+}
+
+pub fn planning_query() -> bool {
+    PLANNING_QUERY.try_with(|_| ()).is_ok()
+}
+
 async fn frame(
     context: &SessionContext,
     replacing: &tokio::sync::RwLock<()>,
@@ -1122,7 +1130,14 @@ async fn frame(
     let (state, statement) = parsed(context.state(), query, dialect)?;
     let mut plan = {
         let _replacing = replacing.read().await;
-        state.statement_to_plan(statement).await?
+        let query = matches!(&statement, datafusion::sql::parser::Statement::Statement(sql)
+            if matches!(sql.as_ref(), datafusion::sql::sqlparser::ast::Statement::Query(_)));
+        let plan = state.statement_to_plan(statement);
+        if query {
+            PLANNING_QUERY.scope((), plan).await?
+        } else {
+            plan.await?
+        }
     };
     if !parameters.is_empty() {
         let wanted = num_parameters(plan.get_parameter_names()?.iter())?;

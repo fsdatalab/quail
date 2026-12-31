@@ -19,6 +19,7 @@ import pytest
 from adbc_driver_flightsql import DatabaseOptions, dbapi
 from adbc_driver_manager import AdbcStatusCode, StatementOptions
 from helpers.databases import SQLITE_ADBC, sqlite_adbc, sqlite_odbc
+from helpers.iceberg import LocalIcebergRestCatalog
 from helpers.sessions import CONFIG
 
 import quail
@@ -239,6 +240,23 @@ def test_a_session_with_an_endpoint_attaches_a_database_the_server_reads(
         assert query.collect().to_pydict() == {"r.id": ["r0", "r2"]}
         database.executemany("INSERT INTO feedback VALUES (:id, :body)", rows[4:])
         assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+
+
+def test_the_server_keeps_historical_and_current_iceberg_counts_separate(tmp_path):
+    with (closing(LocalIcebergRestCatalog(tmp_path / "lake")) as lake,
+          serving(tmp_path / "server") as client,
+          quail.Session(CONFIG, endpoint=client.endpoint) as session):
+        table = lake.create_simple_table("shop", "reviews", REVIEWS.slice(0, 2))
+        snapshot = table.current_snapshot().snapshot_id
+        table.append(REVIEWS.slice(2))
+        session.attach("lake", quail.Iceberg(uri=lake.uri))
+        query = session.sql(f"""
+            SELECT
+              (SELECT count(*) FROM lake.shop.reviews r) AS current_count,
+              (SELECT count(*) FROM lake.shop.reviews VERSION AS OF {snapshot} r)
+                AS old_count
+        """)
+        assert query.collect().to_pydict() == {"current_count": [6], "old_count": [2]}
 
 
 def test_two_clients_cannot_attach_the_same_name_at_once(tmp_path):

@@ -27,6 +27,7 @@ iceberg-all = [
 
 [dependencies]
 async-trait = "0.1"
+bigdecimal = "0.4"
 futures = "0.3"
 datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions"] }
 # the SQL and the connections of a table DataFusion reads from another
@@ -57,3 +58,4 @@ sqlx = { version = "0.8.1", default-features = false, features = ["any", "sqlite
 arrow = { version = "60.2.0", default-features = false, features = ["ffi", "ipc"] }
 quail = { package = "quail-engine", path = "../quail" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+url = "2"
