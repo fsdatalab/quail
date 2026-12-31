@@ -1,5 +1,6 @@
 use quail_planner::constants::{NULL_DOCUMENT, SAMPLE_ROWS};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +45,94 @@ pub struct TableRows {
     pub(crate) stores: Option<TokenStores>,
     pub schema: arrow::datatypes::SchemaRef,
     pub batches: Vec<RecordBatch>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanMode {
+    Explain,
+    Execute,
+}
+
+impl TableRows {
+    fn sample(&self, mode: PlanMode) -> arrow::error::Result<Option<(Self, Vec<usize>)>> {
+        if mode == PlanMode::Execute {
+            return Ok(None);
+        }
+        let num_rows = self
+            .batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>();
+        if num_rows <= SAMPLE_ROWS {
+            return Ok(None);
+        }
+        let hash = BuildHasherDefault::<DefaultHasher>::default();
+        let (positions, weights): (Vec<_>, Vec<_>) = (0..SAMPLE_ROWS)
+            .map(|index| {
+                let start = index * num_rows / SAMPLE_ROWS;
+                let end = (index + 1) * num_rows / SAMPLE_ROWS;
+                let position = match index {
+                    0 => 0,
+                    _ if end == num_rows => num_rows - 1,
+                    _ => start + hash.hash_one(index) as usize % (end - start),
+                };
+                (position, end - start)
+            })
+            .unzip();
+        let mut positions = positions.into_iter().peekable();
+        let mut start = 0;
+        let mut batches = Vec::new();
+        for batch in &self.batches {
+            let end = start + batch.num_rows();
+            let indices = arrow::array::UInt64Array::from_iter_values(
+                std::iter::from_fn(|| positions.next_if(|position| *position < end))
+                    .map(|position| (position - start) as u64),
+            );
+            if !indices.is_empty() {
+                batches.push(arrow::compute::take_record_batch(batch, &indices)?);
+            }
+            start = end;
+        }
+        Ok(Some((
+            Self {
+                batches,
+                stores: None,
+                schema: Arc::clone(&self.schema),
+            },
+            weights,
+        )))
+    }
+}
+
+fn distinct_documents(first: &[usize], weights: Option<&[usize]>) -> Option<Vec<bool>> {
+    if first.iter().copied().eq(0..first.len()) {
+        return None;
+    }
+    let keys: Vec<bool> = first
+        .iter()
+        .enumerate()
+        .map(|(index, found)| index == *found)
+        .collect();
+    let Some(weights) = weights else {
+        return Some(keys);
+    };
+    let mut unique = keys.clone();
+    for (index, found) in first.iter().enumerate() {
+        if index != *found {
+            unique[*found] = false;
+        }
+    }
+    Some(expand(&keys, &unique, weights))
+}
+
+fn expand<T: Copy>(sample: &[T], additional: &[T], weights: &[usize]) -> Vec<T> {
+    let mut values = Vec::with_capacity(weights.iter().sum());
+    for (index, value) in sample.iter().enumerate() {
+        let end = values.len() + weights[index];
+        values.push(*value);
+        values.resize(end, additional[index]);
+    }
+    values
 }
 
 pub const DOCUMENT_EXPRESSION: &str = "a document must be a column or a struct field";
@@ -128,6 +217,16 @@ impl Planner {
         tables: &HashMap<String, TableRows>,
         settings: &Settings,
     ) -> Result<Prepared, CompileError> {
+        self.prepare_for(found, tables, settings, PlanMode::Execute)
+    }
+
+    fn prepare_for(
+        &self,
+        found: &Operators,
+        tables: &HashMap<String, TableRows>,
+        settings: &Settings,
+        mode: PlanMode,
+    ) -> Result<Prepared, CompileError> {
         let alternatives = placements(found);
         let scans = scans_of(
             alternatives
@@ -156,6 +255,8 @@ impl Planner {
             let rows = tables
                 .get(&scan.provider)
                 .ok_or_else(|| CompileError::new(format!("no rows for table {}", scan.provider)))?;
+            let sample = rows.sample(mode).map_err(arrow_error)?;
+            let rows = sample.as_ref().map_or(rows, |(sample, _)| sample);
             let sizing = MediaSizing {
                 image: crate::images::ImageSizing::of_model(&settings.model),
                 audio: crate::media::AudioSizing::of_model(&settings.model),
@@ -169,36 +270,23 @@ impl Planner {
                 cap_pixels,
                 settings.model["prompt_layout"] == "decider",
             )?;
-            let mut names = scan.columns.clone();
-            if let Some(source) = source_column(&scan.column)
-                && !names.contains(&source)
-            {
-                names.push(source);
+            if mode == PlanMode::Execute {
+                let mut names = scan.columns.clone();
+                if let Some(source) = source_column(&scan.column)
+                    && !names.contains(&source)
+                {
+                    names.push(source);
+                }
+                let columns = value_columns(&names, rows)?;
+                files.push(ScanInputs {
+                    alias: scan.alias.clone(),
+                    tokens: Arc::clone(&store),
+                    columns: with_null_documents(columns, &scan.column, rows)?,
+                });
             }
-            let columns = value_columns(&names, rows)?;
-            files.push(ScanInputs {
-                alias: scan.alias.clone(),
-                tokens: Arc::clone(&store),
-                columns: with_null_documents(columns, &scan.column, rows)?,
-            });
             let documents = store.documents();
-            document_tokens.insert(scan.alias.clone(), store.lengths().to_vec());
             let first =
                 quail_planner::inputs::first_documents(&documents, &[]).map_err(arrow_error)?;
-            if first
-                .iter()
-                .enumerate()
-                .any(|(index, found)| index != *found)
-            {
-                first_documents.insert(
-                    scan.alias.clone(),
-                    first
-                        .iter()
-                        .enumerate()
-                        .map(|(index, found)| index == *found)
-                        .collect(),
-                );
-            }
             let tree = if settings.model["attention_mask"] == "document_isolated" {
                 let count = store.lengths().len();
                 PrefixTree {
@@ -209,40 +297,61 @@ impl Planner {
             } else {
                 PrefixIndex::new(&documents).tree(page_tokens)
             };
+            let weights = sample.as_ref().map(|(_, weights)| weights.as_slice());
+            if let Some(keys) = distinct_documents(&first, weights) {
+                first_documents.insert(scan.alias.clone(), keys);
+            }
+            let lengths = store.lengths();
+            let (lengths, shared, groups) = if let Some(weights) = weights {
+                let (reusable, groups) = tree.estimate_readers(lengths, page_tokens, weights);
+                (
+                    expand(lengths, lengths, weights),
+                    expand(&tree.shared, &reusable, weights),
+                    groups,
+                )
+            } else {
+                let groups = tree.reader_groups(lengths);
+                (lengths.to_vec(), tree.shared, groups)
+            };
             reader_groups.insert(
                 scan.alias.clone(),
-                tree.reader_groups(store.lengths())
+                groups
                     .iter()
                     .map(|group| (group.shared, group.count, group.rows))
                     .collect(),
             );
-            page_shared.insert(scan.alias.clone(), tree.shared);
+            document_tokens.insert(scan.alias.clone(), lengths);
+            page_shared.insert(scan.alias.clone(), shared);
             ends.insert(
                 scan.alias.clone(),
                 last_tokens(&documents).into_iter().map(i64::from).collect(),
             );
         }
         let pair_fractions = pair_fractions(found, &scans, tables)?;
-        let fields = serde_json::json!({
-            "model": settings.model,
-            "device": settings.device,
-            "gpus": settings.gpus,
-            "canvas_draws": settings.canvas_draws,
-            "document_tokens": document_tokens,
-            "operators": serde_json::Value::Null,
-            "attention": settings.attention,
-            "order": settings.order,
-            "pair_fractions": pair_fractions
-                .iter()
-                .map(|(position, fraction)| (position.to_string(), *fraction))
-                .collect::<BTreeMap<String, f64>>(),
-            "scan_fractions": {},
-            "backend": settings.backend,
-            "first_documents": first_documents,
-            "page_shared": page_shared,
-            "reader_groups": reader_groups,
-            "last_tokens": ends,
-        });
+        let fields = if mode == PlanMode::Explain {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!({
+                "model": settings.model,
+                "device": settings.device,
+                "gpus": settings.gpus,
+                "canvas_draws": settings.canvas_draws,
+                "document_tokens": document_tokens,
+                "operators": serde_json::Value::Null,
+                "attention": settings.attention,
+                "order": settings.order,
+                "pair_fractions": pair_fractions
+                    .iter()
+                    .map(|(position, fraction)| (position.to_string(), *fraction))
+                    .collect::<BTreeMap<String, f64>>(),
+                "scan_fractions": {},
+                "backend": settings.backend,
+                "first_documents": first_documents,
+                "page_shared": page_shared,
+                "reader_groups": reader_groups,
+                "last_tokens": ends,
+            })
+        };
         Ok(Prepared {
             alternatives,
             fields,
@@ -264,12 +373,22 @@ impl Planner {
         tables: &HashMap<String, TableRows>,
         settings: &Settings,
     ) -> Result<(PlanOutcome, Vec<ScanInputs>), CompileError> {
+        self.plan_for(found, tables, settings, PlanMode::Execute)
+    }
+
+    pub(crate) fn plan_for(
+        &self,
+        found: &Operators,
+        tables: &HashMap<String, TableRows>,
+        settings: &Settings,
+        mode: PlanMode,
+    ) -> Result<(PlanOutcome, Vec<ScanInputs>), CompileError> {
         let Prepared {
             alternatives,
             fields,
             scans: files,
             measured,
-        } = self.prepare(found, tables, settings)?;
+        } = self.prepare_for(found, tables, settings, mode)?;
         let Measured {
             document_tokens,
             first_documents,
@@ -628,9 +747,17 @@ fn pair_fractions(
 }
 
 fn first_rows(rows: &TableRows) -> Result<RecordBatch, CompileError> {
-    let joined =
-        arrow::compute::concat_batches(&rows.schema, &rows.batches).map_err(arrow_error)?;
-    Ok(joined.slice(0, joined.num_rows().min(SAMPLE_ROWS)))
+    let mut remaining = SAMPLE_ROWS;
+    let mut batches = Vec::new();
+    for batch in &rows.batches {
+        let count = remaining.min(batch.num_rows());
+        batches.push(batch.slice(0, count));
+        remaining -= count;
+        if remaining == 0 {
+            break;
+        }
+    }
+    arrow::compute::concat_batches(&rows.schema, &batches).map_err(arrow_error)
 }
 
 fn estimate_pair_fraction(left: &[ArrayRef], right: &[ArrayRef]) -> Result<f64, CompileError> {

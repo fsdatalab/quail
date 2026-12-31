@@ -1,8 +1,11 @@
 """Rust runs a query's model regions on workers itself, with no Python engine."""
 
+import re
 import threading
 
 import _quail_native
+import pyarrow as pa
+import pytest
 from helpers.oracle import Oracle, _serve, finish
 from helpers.sessions import CONFIG, TOKENIZER
 from test_session_context import ASPECTS, REVIEWS, _same_rows
@@ -35,19 +38,23 @@ def _session():
     return session
 
 
+def _context(session):
+    workers = _quail_native.Workers(CONFIG.gpus)
+    threading.Thread(
+        target=_serve, daemon=True,
+        args=(_oracle(), str(workers.paths[0]),
+              engine_description(Engine(session)))).start()
+    workers.connect()
+    return SessionContext(session, workers=workers)
+
+
 def test_rust_runs_each_region_on_workers_and_returns_the_engines_rows():
     for text in QUERIES:
         with _session() as session:
             expected = finish(session.sql(text), _oracle()).collect()
 
         with _session() as session:
-            workers = _quail_native.Workers(CONFIG.gpus)
-            threading.Thread(
-                target=_serve, daemon=True,
-                args=(_oracle(), str(workers.paths[0]),
-                      engine_description(Engine(session)))).start()
-            workers.connect()
-            context = SessionContext(session, workers=workers)
+            context = _context(session)
             found = context.sql(text)
         assert _same_rows(found, expected, ordered=False), text
         assert found.num_rows > 0, text
@@ -67,16 +74,73 @@ def test_sql_explain_returns_the_rows_query_explain_prints_and_starts_no_worker(
             f"{kind}:\n{plan}" for kind, plan in zip(kinds, plans, strict=True)), text
 
 
+@pytest.mark.parametrize(("num_rows", "last_weight"), [(1024, 1), (1025, 2), (2049, 3)])
+def test_explain_samples_documents_but_the_executable_plan_keeps_every_row(
+        num_rows, last_weight):
+    bodies = ["pad " * 50 + f"{index:04}" for index in range(num_rows)]
+    bodies[-2] = "short"
+    bodies[-1] = "pad " * 80
+    table = pa.table({"id": range(num_rows),
+                      "body": pa.chunked_array([bodies[:501], bodies[501:]])})
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("reviews", quail.DocumentProvider.from_table(
+            table, id_col="id"))
+        query = session.sql(QUERIES[0])
+        printed = query.explain(verbose=True)
+        rows = session.sql(f"EXPLAIN VERBOSE {QUERIES[0]}").collect()
+        lengths = query.token_inputs()["r"].lengths
+        assert len(lengths) == num_rows
+        full = query.regions()[0].explain(verbose=True)
+        assert f"num_documents={num_rows}" in full
+        assert f"total_tokens={sum(lengths)}" in full
+        assert lengths[num_rows - 2] < lengths[0] < lengths[num_rows - 1]
+        total = ((num_rows - last_weight) * lengths[0]
+                 + last_weight * lengths[num_rows - 1])
+        if last_weight == 1:
+            total = sum(lengths)
+        for plan in (printed, rows.column("plan")[-1].as_py()):
+            assert f"num_documents={num_rows}" in plan
+            assert f"total_tokens={total}" in plan
+            assert "share_prefixes=True" in plan
+
+
+def test_explain_samples_both_lengths_when_long_and_short_documents_alternate():
+    bodies = ["pad " * (50 if index % 2 else 5) + f"{index:04}"
+              for index in range(2047)]
+    table = pa.table({"id": range(len(bodies)), "body": bodies})
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("reviews", quail.DocumentProvider.from_table(
+            table, id_col="id"))
+        query = session.sql(QUERIES[0])
+        estimate = query.explain(verbose=True)
+        total = sum(query.token_inputs()["r"].lengths)
+        tokens = re.search(r"total_tokens=(\d+)", estimate)
+        assert tokens and int(tokens[1]) == pytest.approx(total, rel=0.1)
+
+
+def test_explain_charges_a_repeated_document_once_alongside_distinct_documents():
+    bodies = ["pad " * 50] * 2048
+    bodies.extend("other " * 50 + f"{index:04}" for index in range(2048))
+    table = pa.table({"id": range(4096), "body": bodies})
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("reviews", quail.DocumentProvider.from_table(
+            table, id_col="id"))
+        query = session.sql(QUERIES[0])
+        estimate = query.explain(verbose=True)
+        full = query.regions()[0].explain(verbose=True)
+        assert "deduplicate: r (by text)" in estimate
+        assert "num_documents=4096" in estimate
+        filtered = next(line for line in full.splitlines() if "AiFilter: r" in line)
+        assert filtered in estimate
+        result = _context(session).sql(QUERIES[0])
+        assert sorted(result.column(0).to_pylist()) == [
+            *range(2048), *range(2048, 4096, 2)]
+
+
 def test_rust_explain_analyze_shows_measured_rows_beside_the_estimates():
     text = QUERIES[0]
     with _session() as session:
-        workers = _quail_native.Workers(CONFIG.gpus)
-        threading.Thread(
-            target=_serve, daemon=True,
-            args=(_oracle(), str(workers.paths[0]),
-                  engine_description(Engine(session)))).start()
-        workers.connect()
-        context = SessionContext(session, workers=workers)
+        context = _context(session)
         table = context.sql(f"EXPLAIN ANALYZE {text}")
     assert table.column("plan_type").to_pylist() == ["Plan with Metrics",
                                                      "model_region_1"]

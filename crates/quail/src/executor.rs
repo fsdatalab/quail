@@ -24,7 +24,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::EngineConfig;
 use crate::planning::{
-    PlannedRegion, Planner, ScanInputs, Settings, TableRows, TokenStores, outcome_json,
+    PlanMode, PlannedRegion, Planner, ScanInputs, Settings, TableRows, TokenStores, outcome_json,
 };
 use crate::workers::Workers;
 
@@ -571,6 +571,7 @@ impl Executor {
         tables: &HashMap<String, TableRows>,
         derived: &(Operators, LogicalPlan),
         fetch: Option<usize>,
+        mode: PlanMode,
     ) -> Result<Option<PlannedRegion>> {
         let Some((planner, settings)) = &self.planning else {
             return Ok(None);
@@ -594,7 +595,7 @@ impl Executor {
         let started = std::time::Instant::now();
         let compile = |error: quail_planner::error::CompileError| quail_datafusion::external(error);
         let (outcome, scans) = planner
-            .plan(&operators, tables, settings)
+            .plan_for(&operators, tables, settings, mode)
             .map_err(compile)?;
         let mut planned = outcome_json(&outcome).map_err(compile)?;
         if planned.get("envelope").is_some() && settings.gpu_timing {
@@ -609,6 +610,7 @@ impl Executor {
         &self,
         region: &ModelRegion,
         inputs: &[InputRows],
+        mode: PlanMode,
     ) -> Result<(String, Option<PlannedRegion>)> {
         let derived = self.request(region)?;
         let sorted = inputs
@@ -618,7 +620,7 @@ impl Executor {
             .collect::<Result<Vec<InputRows>>>()?;
         let planned = if self.planning.is_some() {
             let tables = planning_tables(region, &sorted, &derived.0)?;
-            self.plan_here(&tables, &derived, None)?
+            self.plan_here(&tables, &derived, None, mode)?
         } else {
             None
         };
@@ -669,7 +671,10 @@ impl Executor {
                 .collect::<Result<Vec<InputRows>>>()?;
             let mut tables = planning_tables(region, &sorted, &derived.0)?;
             held = input_hint(region, &derived.0, fetch, hint, &mut sorted, &mut tables)?;
-            (self.plan_here(&tables, &derived, fetch)?, sorted.as_slice())
+            (
+                self.plan_here(&tables, &derived, fetch, PlanMode::Execute)?,
+                sorted.as_slice(),
+            )
         } else {
             (None, inputs.as_slice())
         };

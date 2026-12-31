@@ -94,8 +94,12 @@ print(plans.column("plan_type").to_pylist())
 ['logical_plan', 'physical_plan', 'model_region_1']
 ```
 
-Neither call starts the model. Both read the input rows of each model
-region to count tokens.
+Neither call starts the model. Both read each input and tokenize up to
+1,024 documents per scan to estimate token counts and prefix sharing.
+The sample includes the first and last rows and one row from each
+intervening range. Each row represents its range. The sample can miss
+rare document lengths, shared prefixes, duplicates, or final tokens.
+The plan chosen for execution can differ because it uses all input documents.
 
 ## Run the query
 

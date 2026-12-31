@@ -78,12 +78,55 @@ pub struct ReaderGroup {
 
 impl PrefixTree {
     pub fn reader_groups(&self, lengths: &[i64]) -> Vec<ReaderGroup> {
+        self.groups(lengths, std::iter::empty())
+    }
+
+    pub fn estimate_readers(
+        &self,
+        lengths: &[i64],
+        page_tokens: i64,
+        weights: &[usize],
+    ) -> (Vec<i64>, Vec<ReaderGroup>) {
+        let mut reusable = self.shared.clone();
+        let mut owners = self.parent.clone();
+        for (index, parent) in self.parent.iter().enumerate() {
+            let Some(parent) = *parent else { continue };
+            let limit = (lengths[parent] - 1).max(0) / page_tokens * page_tokens;
+            let shared = self.shared[index].min(limit);
+            if shared > reusable[parent] {
+                reusable[parent] = shared;
+                owners[parent] = Some(parent);
+            }
+        }
+        let extra = owners.iter().enumerate().filter_map(|(index, owner)| {
+            let count = weights[index];
+            let shared = reusable[index];
+            Some(((*owner)?, shared, lengths[index] - shared, count as i64 - 1))
+        });
+        let groups = self.groups(lengths, extra);
+        (reusable, groups)
+    }
+
+    fn groups(
+        &self,
+        lengths: &[i64],
+        extra: impl Iterator<Item = (usize, i64, i64, i64)>,
+    ) -> Vec<ReaderGroup> {
         let mut positions: HashMap<(usize, i64), usize> = HashMap::new();
         let mut groups: Vec<ReaderGroup> = Vec::new();
-        for (index, parent) in self.parent.iter().enumerate() {
-            let Some(parent) = parent else { continue };
-            let shared = self.shared[index];
-            let position = *positions.entry((*parent, shared)).or_insert_with(|| {
+        let readers = self
+            .parent
+            .iter()
+            .enumerate()
+            .filter_map(|(index, parent)| {
+                let shared = self.shared[index];
+                Some(((*parent)?, shared, lengths[index] - shared, 1))
+            });
+        for (parent, shared, suffix, count) in readers.chain(extra) {
+            if count == 0 {
+                continue;
+            }
+            let position = *positions.entry((parent, shared)).or_insert_with(|| {
                 groups.push(ReaderGroup {
                     shared,
                     count: 0,
@@ -91,8 +134,8 @@ impl PrefixTree {
                 });
                 groups.len() - 1
             });
-            groups[position].count += 1;
-            groups[position].rows += lengths[index] - shared;
+            groups[position].count += count;
+            groups[position].rows += count * suffix;
         }
         groups
     }

@@ -753,7 +753,7 @@ impl Session {
         verbose: bool,
     ) -> Result<Vec<String>> {
         let read = |error: serde_json::Error| DataFusionError::External(Box::new(error));
-        self.plans(query, dialect, parameters)?
+        self.plan_regions(query, dialect, parameters, planning::PlanMode::Explain)?
             .into_iter()
             .map(|(region, planned)| {
                 let Some((planned, _)) = planned else {
@@ -781,6 +781,16 @@ impl Session {
         dialect: Option<&str>,
         parameters: &[ScalarValue],
     ) -> Result<Vec<PlannedEntry>> {
+        self.plan_regions(query, dialect, parameters, planning::PlanMode::Execute)
+    }
+
+    fn plan_regions(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        parameters: &[ScalarValue],
+        mode: planning::PlanMode,
+    ) -> Result<Vec<PlannedEntry>> {
         let regions = self.regions(query, dialect, parameters)?;
         let computed = self.region_inputs(query, dialect, parameters)?;
         regions
@@ -804,7 +814,7 @@ impl Session {
                         (name.clone(), batches)
                     })
                     .collect();
-                self.runner.plan_only(region, &inputs)
+                self.runner.plan_only(region, &inputs, mode)
             })
             .collect()
     }
