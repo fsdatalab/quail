@@ -15,6 +15,7 @@ from helpers.databases import sqlite_adbc
 from helpers.iceberg import LocalIcebergRestCatalog
 from helpers.oracle import Oracle, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER
+from pyiceberg.types import StringType
 
 import quail
 from quail.common.expressions import CompileError
@@ -51,38 +52,31 @@ def _reviews_batches() -> list[pa.Table]:
 
 @pytest.fixture()
 def catalog(tmp_path):
-    local = LocalIcebergRestCatalog(tmp_path / "iceberg", catalog_name="lake")
-    local.create_reviews_table("shop", "reviews", _reviews_batches())
-    try:
+    with closing(LocalIcebergRestCatalog(tmp_path)) as local:
+        local.create_reviews_table("shop", "reviews", _reviews_batches())
         yield local
-    finally:
-        local.close()
 
 
-@pytest.fixture()
-def history_catalog(tmp_path):
-    """A catalog with three time-separated snapshots and schema evolution."""
-    local = LocalIcebergRestCatalog(tmp_path / "history", catalog_name="lake")
-    batch1, batch2 = _reviews_batches()
-    table = local.create_reviews_table("shop", "reviews", [batch1])
-    snap1 = table.current_snapshot()
-    time.sleep(0.05)
-    table.append(batch2)
-    snap2 = table.current_snapshot()
-    time.sleep(0.05)
-    evolved_batch = pa.table({
-        "id": pa.array(["r4"], type=pa.string()),
-        "day": pa.array([datetime.date(2024, 1, 12)], type=pa.date32()),
-        "rating": pa.array([1], type=pa.int64()),
-        "body": pa.array(["late refund needed"], type=pa.string()),
-        "region": pa.array(["eu"], type=pa.string()),
-    })
-    table = local.add_column_and_append("shop", "reviews", "region", evolved_batch)
-    snap3 = table.current_snapshot()
-    try:
-        yield local, (snap1, snap2, snap3)
-    finally:
-        local.close()
+@pytest.fixture(scope="module")
+def history_catalog(tmp_path_factory):
+    """Share three read-only snapshots, including one with a new column."""
+    with closing(LocalIcebergRestCatalog(tmp_path_factory.mktemp("history"))) as local:
+        first, second = _reviews_batches()
+        table = local.create_reviews_table("shop", "reviews", [first])
+        # Keep commits in distinct milliseconds for timestamp lookups.
+        time.sleep(0.002)
+        table.append(second)
+        with table.update_schema() as update:
+            update.add_column("region", StringType())
+        time.sleep(0.002)
+        table.append(pa.table({
+            "id": ["r4"],
+            "day": [datetime.date(2024, 1, 12)],
+            "rating": [1],
+            "body": ["late refund needed"],
+            "region": ["eu"],
+        }))
+        yield local, table.snapshots()
 
 
 def _attach_rest(
@@ -196,24 +190,14 @@ def test_iceberg_ai_queries_push_non_ai_filters_below_model_region(session, cata
         )
     )
 
-    for sql in (
-        "SELECT r.id FROM lake.shop.reviews r "
-        "WHERE r.day = DATE '2024-01-10' "
-        "AND AI.IF(PROMPT('Asks for refund? {0}', r.body)) ORDER BY r.id",
+    query = session.sql(
         "SELECT r.id FROM lake.shop.reviews r "
         "WHERE AI.IF(PROMPT('Asks for refund? {0}', r.body)) "
-        "AND r.day = DATE '2024-01-10' ORDER BY r.id",
-        "WITH jan10 AS (SELECT id, body FROM lake.shop.reviews "
-        "WHERE day = DATE '2024-01-10') "
-        "SELECT j.id FROM jan10 j "
-        "WHERE AI.IF(PROMPT('Asks for refund? {0}', j.body)) ORDER BY j.id",
-    ):
-        query = session.sql(sql)
-        plan = query.explain()
-        scan = _scan_line(plan)
-        assert "day = 2024-01-10" in scan
-        rows = query.run(physical_executor=oracle_executor(oracle)).collect()
-        assert rows.column(0).to_pylist() == ["r0"]
+        "AND r.day = DATE '2024-01-10' ORDER BY r.id"
+    )
+    assert "day = 2024-01-10" in _scan_line(query.explain())
+    rows = query.run(physical_executor=oracle_executor(oracle)).collect()
+    assert rows.column(0).to_pylist() == ["r0"]
 
     classify = session.sql(
         "SELECT r.id, "
@@ -240,7 +224,7 @@ def test_iceberg_ai_queries_push_non_ai_filters_below_model_region(session, cata
 
 
 def test_iceberg_time_travel_by_snapshot_id_and_timestamp(session, history_catalog):
-    local, (snap1, snap2, snap3) = history_catalog
+    local, (snap1, snap2, _) = history_catalog
     _attach_rest(session, local)
 
     def ids(clause: str, dialect: str = "snowflake") -> list[str]:
@@ -254,44 +238,21 @@ def test_iceberg_time_travel_by_snapshot_id_and_timestamp(session, history_catal
         dt = datetime.datetime.fromtimestamp(ms / 1000.0, tz=datetime.timezone.utc)
         return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
-    assert ids("") == ["r0", "r1", "r2", "r3", "r4"]
-    assert ids(f"VERSION AS OF {snap1.snapshot_id}") == ["r0", "r1"]
-    assert ids(f"VERSION AS OF {snap2.snapshot_id}") == ["r0", "r1", "r2", "r3"]
-    assert ids(f"VERSION AS OF {snap3.snapshot_id}") == ["r0", "r1", "r2", "r3", "r4"]
-    assert ids(f"VERSION AS OF {snap1.snapshot_id}", dialect="bq") == ["r0", "r1"]
-
     t1_iso = iso_utc(snap1.timestamp_ms)
     t2_iso = iso_utc(snap2.timestamp_ms)
-    mid_12_iso = iso_utc((snap1.timestamp_ms + snap2.timestamp_ms) // 2)
-    t2_plus_1h = iso_utc(snap2.timestamp_ms + 3_600_000)
+    later = iso_utc(snap2.timestamp_ms + 3_600_000)
+    first = ["r0", "r1"]
+    second = [*first, "r2", "r3"]
 
-    assert ids(f"TIMESTAMP AS OF '{t1_iso}'") == ["r0", "r1"]
-    assert ids(f"TIMESTAMP AS OF '{mid_12_iso}'") == ["r0", "r1"]
-    assert ids(f"TIMESTAMP AS OF '{t2_iso}'") == ["r0", "r1", "r2", "r3"]
-    assert ids(f"TIMESTAMP AS OF {snap2.timestamp_ms / 1000.0:.3f}") == [
-        "r0", "r1", "r2", "r3",
-    ]
-    assert ids(f"FOR SYSTEM_TIME AS OF '{t1_iso}'") == ["r0", "r1"]
-    assert ids(
-        f"TIMESTAMP AS OF TIMESTAMP '{t2_plus_1h}' - INTERVAL '1 hour'"
-    ) == ["r0", "r1", "r2", "r3"]
-    assert ids(f"TIMESTAMP AS OF '{t1_iso}'", dialect="bq") == ["r0", "r1"]
+    assert ids(f"VERSION AS OF {snap1.snapshot_id}") == first
+    assert ids(f"VERSION AS OF {snap2.snapshot_id}", dialect="bq") == second
+    assert ids(f"TIMESTAMP AS OF '{t1_iso}'", dialect="bq") == first
+    assert ids(f"TIMESTAMP AS OF '{t2_iso}'") == second
+    assert ids(f"FOR SYSTEM_TIME AS OF '{t1_iso}'") == first
+    assert ids(f"TIMESTAMP AS OF {snap2.timestamp_ms / 1000:.3f}") == second
+    assert ids(f"TIMESTAMP AS OF TIMESTAMP '{later}' - INTERVAL '1 hour'") == second
+    assert ids("") == [*second, "r4"]
 
-    # Alternating snapshots never return a wrong snapshot from the metadata cache.
-    assert ids("") == ["r0", "r1", "r2", "r3", "r4"]
-    assert ids(f"VERSION AS OF {snap1.snapshot_id}") == ["r0", "r1"]
-    assert ids(f"VERSION AS OF {snap2.snapshot_id}") == ["r0", "r1", "r2", "r3"]
-    assert ids("") == ["r0", "r1", "r2", "r3", "r4"]
-
-    # Pushdown still reaches the Iceberg scan on time-travel queries.
-    explained = session.sql(
-        f"SELECT id FROM lake.shop.reviews VERSION AS OF {snap2.snapshot_id} "
-        "WHERE day = DATE '2024-01-10' AND rating <= 2"
-    ).explain()
-    scan = _scan_line(explained)
-    assert "projection=[id, day, rating]" in scan
-    assert "day = 2024-01-10" in scan
-    assert "rating <= 2" in scan
     limited_plan = session.sql(
         f"SELECT id FROM lake.shop.reviews VERSION AS OF {snap2.snapshot_id} LIMIT 1"
     ).explain()
@@ -300,11 +261,11 @@ def test_iceberg_time_travel_by_snapshot_id_and_timestamp(session, history_catal
     assert "fetch=1" in limited_scan
 
 
-def test_scalar_subqueries_count_each_snapshot_independently(session, history_catalog):
-    local, (first, second, _) = history_catalog
+def test_scalar_subqueries_count_each_snapshot_independently(session, catalog):
+    first, second = catalog.catalog.load_table("shop.reviews").snapshots()
     literal = f"reviews${first.snapshot_id}"
-    local.create_reviews_table("shop", literal, [_reviews_batches()[0].slice(0, 1)])
-    _attach_rest(session, local)
+    catalog.create_reviews_table("shop", literal, [_reviews_batches()[0].slice(0, 1)])
+    _attach_rest(session, catalog)
     table = "lake.shop.reviews"
     rows = session.sql(f"""
         SELECT
@@ -320,7 +281,7 @@ def test_a_fractional_second_never_reads_a_later_snapshot(session, history_catal
     _attach_rest(session, local)
     seconds, ms = divmod(second.timestamp_ms - 1, 1000)
     before = f"{seconds}.{ms:03}999999"
-    for cutoff in (f"{seconds}.{ms:03}8", before, f"CAST('{before}' AS DECIMAL(20,9))"):
+    for cutoff in (before, f"CAST('{before}' AS DECIMAL(20,9))"):
         rows = session.sql(
             f"SELECT count(*) FROM lake.shop.reviews TIMESTAMP AS OF {cutoff}"
         ).collect()

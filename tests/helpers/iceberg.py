@@ -87,21 +87,6 @@ class LocalIcebergRestCatalog:
         table.append(data)
         return table
 
-    def add_column_and_append(
-        self,
-        namespace: str,
-        name: str,
-        column: str,
-        data: pa.Table,
-    ):
-        """Evolve the table schema by adding ``column`` and append ``data``."""
-        table = self.catalog.load_table(f"{namespace}.{name}")
-        with table.update_schema() as update:
-            update.add_column(column, StringType())
-        table = self.catalog.load_table(f"{namespace}.{name}")
-        table.append(data)
-        return table
-
     def _start_server(self) -> ThreadingHTTPServer:
         fixture = self
 
@@ -167,7 +152,9 @@ class LocalIcebergRestCatalog:
                 self._not_found("NotFoundException", f"Unknown path: {path}")
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         return server
 

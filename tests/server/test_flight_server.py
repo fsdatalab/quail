@@ -224,57 +224,65 @@ def test_a_submission_returns_the_types_a_direct_query_declares(tmp_path):
         assert saved.column(2).to_pylist() == [1, 9000000000]
 
 
-@pytest.mark.parametrize("source", [sqlite_adbc, sqlite_odbc], ids=["adbc", "odbc"])
-def test_a_session_with_an_endpoint_attaches_a_database_the_server_reads(
-        tmp_path, source):
-    path = tmp_path / "shop.db"
-    shop = source(path)
-    rows = REVIEWS.to_pylist()
-    with (closing(sqlite3.connect(path, autocommit=True)) as database,
-          serving(tmp_path) as client,
-          quail.Session(CONFIG, endpoint=client.endpoint) as session):
-        database.execute("CREATE TABLE feedback (id TEXT, body TEXT)")
-        database.executemany("INSERT INTO feedback VALUES (:id, :body)", rows[:4])
-        session.attach("shop", shop)
-        query = session.sql(QUERY.replace("reviews", "shop.feedback"))
-        assert query.collect().to_pydict() == {"r.id": ["r0", "r2"]}
-        database.executemany("INSERT INTO feedback VALUES (:id, :body)", rows[4:])
-        assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
+class TestServerAttachments:
+    @pytest.fixture(scope="class")
+    @classmethod
+    def endpoint(cls, tmp_path_factory):
+        with serving(tmp_path_factory.mktemp("attachments")) as client:
+            yield client.endpoint
 
+    @pytest.mark.parametrize("name,source", [
+        ("adbc", sqlite_adbc), ("odbc", sqlite_odbc),
+    ], ids=["adbc", "odbc"])
+    def test_a_session_with_an_endpoint_attaches_a_database_the_server_reads(
+            self, tmp_path, endpoint, name, source):
+        path = tmp_path / "shop.db"
+        shop = source(path)
+        rows = REVIEWS.to_pylist()
+        with (closing(sqlite3.connect(path, autocommit=True)) as database,
+              quail.Session(CONFIG, endpoint=endpoint) as session):
+            database.execute("CREATE TABLE feedback (id TEXT, body TEXT)")
+            database.executemany("INSERT INTO feedback VALUES (:id, :body)", rows[:4])
+            session.attach(name, shop)
+            query = session.sql(QUERY.replace("reviews", f"{name}.feedback"))
+            assert query.collect().to_pydict() == {"r.id": ["r0", "r2"]}
+            database.executemany("INSERT INTO feedback VALUES (:id, :body)", rows[4:])
+            assert query.collect().to_pydict() == {"r.id": ["r0", "r2", "r4"]}
 
-def test_the_server_keeps_historical_and_current_iceberg_counts_separate(tmp_path):
-    with (closing(LocalIcebergRestCatalog(tmp_path / "lake")) as lake,
-          serving(tmp_path / "server") as client,
-          quail.Session(CONFIG, endpoint=client.endpoint) as session):
-        table = lake.create_simple_table("shop", "reviews", REVIEWS.slice(0, 2))
-        snapshot = table.current_snapshot().snapshot_id
-        table.append(REVIEWS.slice(2))
-        session.attach("lake", quail.Iceberg(uri=lake.uri))
-        query = session.sql(f"""
-            SELECT
-              (SELECT count(*) FROM lake.shop.reviews r) AS current_count,
-              (SELECT count(*) FROM lake.shop.reviews VERSION AS OF {snapshot} r)
-                AS old_count
-        """)
-        assert query.collect().to_pydict() == {"current_count": [6], "old_count": [2]}
+    def test_the_server_keeps_historical_and_current_iceberg_counts_separate(
+            self, tmp_path, endpoint):
+        with (closing(LocalIcebergRestCatalog(tmp_path)) as lake,
+              quail.Session(CONFIG, endpoint=endpoint) as session):
+            table = lake.create_simple_table("shop", "reviews", REVIEWS.slice(0, 2))
+            snapshot = table.current_snapshot().snapshot_id
+            table.append(REVIEWS.slice(2))
+            session.attach("lake", quail.Iceberg(uri=lake.uri))
+            query = session.sql(f"""
+                SELECT
+                  (SELECT count(*) FROM lake.shop.reviews r) AS current_count,
+                  (SELECT count(*) FROM lake.shop.reviews VERSION AS OF {snapshot} r)
+                    AS old_count
+            """)
+            assert query.collect().to_pydict() == {
+                "current_count": [6], "old_count": [2],
+            }
 
+    def test_two_clients_cannot_attach_the_same_name_at_once(
+            self, tmp_path, endpoint):
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            barrier = threading.Barrier(2, timeout=10)
 
-def test_two_clients_cannot_attach_the_same_name_at_once(tmp_path):
-    with (serving(tmp_path) as client,
-          concurrent.futures.ThreadPoolExecutor(2) as pool):
-        barrier = threading.Barrier(2, timeout=10)
+            def attach(index):
+                with quail.Session(CONFIG, endpoint=endpoint) as session:
+                    barrier.wait()
+                    try:
+                        session.attach("shop", sqlite_adbc(tmp_path / f"{index}.db"))
+                    except RuntimeError as error:
+                        assert "already attached" in str(error)
+                        return False
+                    return True
 
-        def attach(index):
-            with quail.Session(CONFIG, endpoint=client.endpoint) as session:
-                barrier.wait()
-                try:
-                    session.attach("shop", sqlite_adbc(tmp_path / f"{index}.db"))
-                except RuntimeError as error:
-                    assert "already attached" in str(error)
-                    return False
-                return True
-
-        assert sorted(pool.map(attach, range(2))) == [False, True]
+            assert sorted(pool.map(attach, range(2))) == [False, True]
 
 
 def test_an_adbc_client_attaches_a_database_while_a_query_runs(tmp_path):
