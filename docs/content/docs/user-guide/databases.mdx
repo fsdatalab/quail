@@ -199,8 +199,11 @@ with quail.Session(config=config) as session:
     """).collect()
 ```
 
-- `type` selects the catalog loader: `rest`, `glue`, `s3tables`, `hms`, or
-  `sql`.
+- `type` selects the catalog implementation. Prebuilt wheels enable `rest`
+  with local filesystem, memory, and S3 storage. Build Quail from source with
+  Cargo features `iceberg-sql`, `iceberg-glue`, `iceberg-s3tables`,
+  `iceberg-hms`, `iceberg-gcs`, `iceberg-azure`, or `iceberg-all` to enable
+  other catalogs and object stores.
 - `properties` forwards catalog, authentication, and object-storage settings to
   `iceberg-rust` (`token`, `credential`, `s3.*`, `gcs.*`, `adls.*`). Standard
   cloud environment variables apply when storage credentials are absent.
@@ -221,21 +224,20 @@ Query a historical snapshot of an attached Iceberg table with Spark-style time
 travel. Quail resolves each table reference independently, so one query can
 join the current snapshot against an earlier snapshot.
 
-- `VERSION AS OF <snapshot_id>` reads a snapshot by integer ID.
-- `VERSION AS OF '<ref>'` reads a named tag or branch.
+- `VERSION AS OF <snapshot_id>` reads a snapshot by integer ID. Named tags and
+  branches are not supported yet while `sqlparser` parses only numeric literals
+  after `VERSION AS OF`.
 - `TIMESTAMP AS OF '<timestamp>'` (or `FOR SYSTEM_TIME AS OF '<timestamp>'`)
   reads the latest main-history snapshot committed at or before the timestamp.
-  Numeric values represent Unix epoch seconds.
-- Optional `FOR` prefixes (`FOR VERSION AS OF`, `FOR TIMESTAMP AS OF`) work
-  the same way.
+  Constant timestamp expressions and numeric Unix epoch seconds also work.
 
 Here's an example query that compares the current snapshot of
-`lake.shop.reviews` against the `v1` tag:
+`lake.shop.reviews` against snapshot `1001`:
 
 ```sql
 SELECT cur.id
 FROM lake.shop.reviews cur
-LEFT JOIN lake.shop.reviews VERSION AS OF 'v1' old
+LEFT JOIN lake.shop.reviews VERSION AS OF 1001 old
   ON cur.id = old.id
 WHERE old.id IS NULL
 ```
