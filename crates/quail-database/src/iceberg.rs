@@ -1,29 +1,32 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
-use datafusion::common::{Result, exec_datafusion_err, plan_datafusion_err, plan_err};
-use datafusion::logical_expr::TableType;
-use datafusion::prelude::SessionContext;
-use futures::StreamExt;
-use futures::stream::BoxStream;
-use iceberg::inspect::MetadataTableType;
-use iceberg::io::{
-    FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
-    StorageFactory,
+use datafusion::common::{
+    DFSchema, Result, ScalarValue, exec_datafusion_err, plan_datafusion_err, plan_err,
 };
+use datafusion::datasource::{provider_as_source, source_as_provider};
+use datafusion::execution::context::ExecutionProps;
+use datafusion::logical_expr::planner::{
+    PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning,
+};
+use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableType};
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
+use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, TableFactor, TableVersion};
+use iceberg::inspect::MetadataTableType;
+use iceberg::io::StorageFactory;
 use iceberg::table::Table;
 use iceberg::util::snapshot::snapshot_id_as_of_time;
-use iceberg::{Catalog, ErrorKind, NamespaceIdent, TableIdent};
-use iceberg_catalog_loader::CatalogLoader;
+use iceberg::{Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableIdent};
 use iceberg_datafusion::metadata::IcebergMetadataTableProvider;
-use iceberg_datafusion::{DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergTableProvider};
+use iceberg_datafusion::{
+    DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergTableProvider, IcebergTableSource,
+};
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
-use serde::{Deserialize, Serialize};
 
 const DEFAULT_CACHE_TTL_MS: u64 = 30_000;
 const DEFAULT_DATA_FILE_CONCURRENCY_LIMIT: usize = 2;
@@ -45,6 +48,7 @@ pub fn configure_session(context: &SessionContext) {
             DataFileConcurrencyLimit::Fixed(DEFAULT_DATA_FILE_CONCURRENCY_LIMIT);
         config.options_mut().extensions.insert(iceberg);
     }
+    let _ = state.register_relation_planner(Arc::new(IcebergTimeTravelPlanner));
 }
 
 pub(crate) fn open(
@@ -54,11 +58,15 @@ pub(crate) fn open(
     mut options: HashMap<String, String>,
 ) -> Result<quail::Attached> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    sqlx::any::install_default_drivers();
     let cache_ttl = parse_cache_ttl(options.remove(CACHE_TTL_PROPERTY))?;
     let secrets = collect_secrets(&uri, &options);
     if !uri.is_empty() && !options.contains_key("uri") {
         options.insert("uri".to_string(), uri);
+    }
+    if let Some(warehouse) = options.get_mut("warehouse")
+        && warehouse.starts_with('/')
+    {
+        *warehouse = format!("file://{warehouse}");
     }
     let runtime = Arc::new(quail::runtime()?);
     let handle = runtime.handle().clone();
@@ -66,11 +74,7 @@ pub(crate) fn open(
     let catalog_name = name.to_string();
     let kind_owned = kind.to_string();
     let catalog = block_on_handle(&handle, async move {
-        CatalogLoader::from(kind_owned.as_str())
-            .with_storage_factory(Arc::new(ResolvingStorageFactory))
-            .with_runtime(iceberg_runtime)
-            .load(catalog_name, options)
-            .await
+        load_catalog(&kind_owned, catalog_name, options, iceberg_runtime).await
     })
     .map_err(|error| {
         let message = crate::without(&error.to_string(), &secrets);
@@ -82,12 +86,78 @@ pub(crate) fn open(
         cache: Arc::new(TableCache::new(cache_ttl)),
         secrets: Arc::new(secrets),
     });
-    let versioned = Arc::clone(&schemas) as Arc<dyn quail::VersionedCatalog>;
     Ok(quail::Attached {
         tables: None,
         schemas,
-        versioned: Some(versioned),
     })
+}
+
+async fn load_catalog(
+    kind: &str,
+    name: String,
+    options: HashMap<String, String>,
+    runtime: iceberg::Runtime,
+) -> Result<Arc<dyn Catalog>> {
+    let storage: Arc<dyn StorageFactory> = Arc::new(OpenDalResolvingStorageFactory::new());
+    let build = |error: iceberg::Error| exec_datafusion_err!("{error}");
+    match kind {
+        #[cfg(feature = "iceberg-rest")]
+        "rest" => {
+            let catalog = iceberg_catalog_rest::RestCatalogBuilder::default()
+                .with_storage_factory(storage)
+                .with_runtime(runtime)
+                .load(name, options)
+                .await
+                .map_err(build)?;
+            Ok(Arc::new(catalog))
+        }
+        #[cfg(feature = "iceberg-sql")]
+        "sql" => {
+            sqlx::any::install_default_drivers();
+            let catalog = iceberg_catalog_sql::SqlCatalogBuilder::default()
+                .with_storage_factory(storage)
+                .with_runtime(runtime)
+                .load(name, options)
+                .await
+                .map_err(build)?;
+            Ok(Arc::new(catalog))
+        }
+        #[cfg(feature = "iceberg-glue")]
+        "glue" => {
+            let catalog = iceberg_catalog_glue::GlueCatalogBuilder::default()
+                .with_storage_factory(storage)
+                .with_runtime(runtime)
+                .load(name, options)
+                .await
+                .map_err(build)?;
+            Ok(Arc::new(catalog))
+        }
+        #[cfg(feature = "iceberg-s3tables")]
+        "s3tables" => {
+            let catalog = iceberg_catalog_s3tables::S3TablesCatalogBuilder::default()
+                .with_storage_factory(storage)
+                .with_runtime(runtime)
+                .load(name, options)
+                .await
+                .map_err(build)?;
+            Ok(Arc::new(catalog))
+        }
+        #[cfg(feature = "iceberg-hms")]
+        "hms" => {
+            let catalog = iceberg_catalog_hms::HmsCatalogBuilder::default()
+                .with_storage_factory(storage)
+                .with_runtime(runtime)
+                .load(name, options)
+                .await
+                .map_err(build)?;
+            Ok(Arc::new(catalog))
+        }
+        other if matches!(other, "rest" | "sql" | "glue" | "s3tables" | "hms") => plan_err!(
+            "Iceberg catalog type {other:?} is not enabled in this build; \
+             rebuild with Cargo feature `iceberg-{other}`"
+        ),
+        other => plan_err!("Unsupported Iceberg catalog type {other:?}"),
+    }
 }
 
 fn parse_cache_ttl(value: Option<String>) -> Result<Duration> {
@@ -191,11 +261,6 @@ impl TableCache {
         }
         entries.insert(ident, (Instant::now(), table));
     }
-
-    fn invalidate(&self, ident: &TableIdent) {
-        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-        entries.remove(ident);
-    }
 }
 
 #[derive(Debug)]
@@ -242,107 +307,6 @@ impl CatalogProvider for IcebergCatalog {
     }
 }
 
-#[async_trait]
-impl quail::VersionedCatalog for IcebergCatalog {
-    async fn table_at(
-        &self,
-        schema: &str,
-        table: &str,
-        version: &quail::SnapshotSpec,
-    ) -> Result<(i64, Arc<dyn TableProvider>)> {
-        if table.contains('$') {
-            return plan_err!(
-                "Time-travel clauses are not supported on Iceberg metadata tables ({table})"
-            );
-        }
-        let runtime = Arc::clone(
-            self.runtime
-                .as_ref()
-                .ok_or_else(|| exec_datafusion_err!("Iceberg catalog runtime is closed"))?,
-        );
-        let namespace = IcebergNamespace {
-            catalog: Arc::clone(&self.catalog),
-            runtime,
-            cache: Arc::clone(&self.cache),
-            secrets: Arc::clone(&self.secrets),
-            namespace: NamespaceIdent::new(schema.to_string()),
-        };
-        let ident = TableIdent::new(namespace.namespace.clone(), table.to_string());
-        let (loaded, from_cache) = match self.cache.get(&ident) {
-            Some(cached) => (cached, true),
-            None => match namespace.load_fresh_table(&ident).await? {
-                Some(fresh) => (fresh, false),
-                None => return plan_err!("table '{schema}.{table}' not found"),
-            },
-        };
-        let (resolved_table, snapshot_id) = match resolve_snapshot(&loaded, version) {
-            Ok(snapshot_id) => (loaded, snapshot_id),
-            Err(_) if from_cache => {
-                self.cache.invalidate(&ident);
-                let fresh = namespace
-                    .load_fresh_table(&ident)
-                    .await?
-                    .ok_or_else(|| plan_datafusion_err!("table '{schema}.{table}' not found"))?;
-                let snapshot_id = resolve_snapshot(&fresh, version)?;
-                (fresh, snapshot_id)
-            }
-            Err(error) => return Err(error),
-        };
-        let provider = Arc::new(IcebergTableProvider::from_table(
-            resolved_table,
-            Some(snapshot_id),
-        )?);
-        Ok((snapshot_id, provider))
-    }
-}
-
-fn resolve_snapshot(table: &Table, version: &quail::SnapshotSpec) -> Result<i64> {
-    let metadata = table.metadata();
-    match version {
-        quail::SnapshotSpec::Id(id) => {
-            if metadata.snapshot_by_id(*id).is_some() {
-                Ok(*id)
-            } else {
-                plan_err!(
-                    "Snapshot id {id} not found in Iceberg table {}",
-                    table.identifier()
-                )
-            }
-        }
-        quail::SnapshotSpec::Ref(name) => {
-            if let Some(snapshot) = metadata.snapshot_for_ref(name) {
-                return Ok(snapshot.snapshot_id());
-            }
-            if let Ok(id) = name.parse::<i64>()
-                && metadata.snapshot_by_id(id).is_some()
-            {
-                return Ok(id);
-            }
-            plan_err!(
-                "Snapshot ref {name:?} not found in Iceberg table {}",
-                table.identifier()
-            )
-        }
-        quail::SnapshotSpec::TimestampMs(timestamp_ms) => {
-            let id = snapshot_id_as_of_time(&table.metadata_ref(), *timestamp_ms).map_err(
-                |_| {
-                    plan_datafusion_err!(
-                        "No snapshot found in Iceberg table {} at or before timestamp {timestamp_ms} ms",
-                        table.identifier()
-                    )
-                },
-            )?;
-            if metadata.snapshot_by_id(id).is_none() {
-                return plan_err!(
-                    "Snapshot id {id} resolved from timestamp {timestamp_ms} ms has expired in Iceberg table {}",
-                    table.identifier()
-                );
-            }
-            Ok(id)
-        }
-    }
-}
-
 #[derive(Debug)]
 struct IcebergNamespace {
     catalog: Arc<dyn Catalog>,
@@ -358,11 +322,7 @@ impl IcebergNamespace {
         if let Some(cached) = self.cache.get(&ident) {
             return Ok(Some(cached));
         }
-        self.load_fresh_table(&ident).await
-    }
-
-    async fn load_fresh_table(&self, ident: &TableIdent) -> Result<Option<Table>> {
-        let table = match self.catalog.load_table(ident).await {
+        let table = match self.catalog.load_table(&ident).await {
             Ok(table) => table,
             Err(error)
                 if matches!(
@@ -380,7 +340,7 @@ impl IcebergNamespace {
             }
         };
         let table = table.with_runtime(iceberg::Runtime::new(&self.runtime));
-        self.cache.insert(ident.clone(), table.clone());
+        self.cache.insert(ident, table.clone());
         Ok(Some(table))
     }
 }
@@ -440,87 +400,158 @@ impl SchemaProvider for IcebergNamespace {
     }
 }
 
-fn normalize_path(path: &str) -> Cow<'_, str> {
-    if path.contains("://") || path.starts_with("file:") || path.starts_with("memory:") {
-        Cow::Borrowed(path)
-    } else if path.starts_with('/') {
-        Cow::Owned(format!("file://{path}"))
-    } else {
-        Cow::Borrowed(path)
+#[derive(Debug)]
+struct IcebergTimeTravelPlanner;
+
+impl RelationPlanner for IcebergTimeTravelPlanner {
+    fn plan_relation(
+        &self,
+        relation: TableFactor,
+        context: &mut dyn RelationPlannerContext,
+    ) -> Result<RelationPlanning> {
+        let TableFactor::Table {
+            name,
+            alias,
+            version: Some(version),
+            ..
+        } = relation
+        else {
+            return Ok(RelationPlanning::Original(Box::new(relation)));
+        };
+        let table_ref = context.object_name_to_table_reference(name)?;
+        if context.get_cte(&table_ref).is_some() {
+            return plan_err!(
+                "Time-travel clauses ({version}) are only supported for attached Iceberg tables; \
+                 {table_ref} is a CTE"
+            );
+        }
+        let source = context
+            .context_provider()
+            .get_table_source(table_ref.clone())?;
+        let provider = source_as_provider(&source)?;
+        let Some(iceberg) = provider.downcast_ref::<IcebergTableProvider>() else {
+            return plan_err!(
+                "Time-travel clauses ({version}) are only supported for attached Iceberg tables; \
+                 {table_ref} is not an Iceberg table"
+            );
+        };
+        let IcebergTableSource::Static { table, .. } = iceberg.source() else {
+            return plan_err!("Time-travel clauses ({version}) require a loaded Iceberg table");
+        };
+        let snapshot_id = resolve_table_version(table, version, context)?;
+        let pinned = IcebergTableProvider::from_table(table.clone(), Some(snapshot_id))?;
+        let scan = LogicalPlanBuilder::scan(table_ref, provider_as_source(Arc::new(pinned)), None)?
+            .build()?;
+        Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(
+            scan, alias,
+        ))))
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct ResolvingStorageFactory;
-
-#[typetag::serde]
-impl StorageFactory for ResolvingStorageFactory {
-    fn build(&self, config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
-        let inner = OpenDalResolvingStorageFactory::new().build(config)?;
-        Ok(Arc::new(ResolvingStorage { inner }))
+fn evaluate_constant(
+    expr: SqlExpr,
+    context: &mut dyn RelationPlannerContext,
+) -> Result<ScalarValue> {
+    let empty = Arc::new(DFSchema::empty());
+    let logical = context.sql_to_expr(expr, &empty)?;
+    let props = ExecutionProps::new();
+    let simplify = SimplifyContext::builder()
+        .with_schema(Arc::clone(&empty))
+        .with_config_options(Arc::new(context.context_provider().options().clone()))
+        .with_query_execution_start_time(props.query_execution_start_time)
+        .build();
+    let simplifier = ExprSimplifier::new(simplify);
+    let coerced = simplifier.coerce(logical, &empty)?;
+    match simplifier.simplify(coerced)? {
+        Expr::Literal(scalar, _) => Ok(scalar),
+        other => plan_err!("Time-travel expression must evaluate to a constant, got {other}"),
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct ResolvingStorage {
-    inner: Arc<dyn Storage>,
+fn resolve_table_version(
+    table: &Table,
+    version: TableVersion,
+    context: &mut dyn RelationPlannerContext,
+) -> Result<i64> {
+    let metadata = table.metadata();
+    match version {
+        TableVersion::VersionAsOf(expr) => {
+            let scalar = evaluate_constant(expr, context)?;
+            let id = match scalar {
+                ScalarValue::Int8(Some(value)) => i64::from(value),
+                ScalarValue::Int16(Some(value)) => i64::from(value),
+                ScalarValue::Int32(Some(value)) => i64::from(value),
+                ScalarValue::Int64(Some(value)) => value,
+                ScalarValue::UInt8(Some(value)) => i64::from(value),
+                ScalarValue::UInt16(Some(value)) => i64::from(value),
+                ScalarValue::UInt32(Some(value)) => i64::from(value),
+                ScalarValue::UInt64(Some(value)) => i64::try_from(value).map_err(|_| {
+                    plan_datafusion_err!("VERSION AS OF snapshot id out of range: {value}")
+                })?,
+                other => {
+                    return plan_err!("VERSION AS OF expects an integer snapshot id, got {other}");
+                }
+            };
+            if metadata.snapshot_by_id(id).is_none() {
+                return plan_err!(
+                    "Snapshot id {id} not found in Iceberg table {}",
+                    table.identifier()
+                );
+            }
+            Ok(id)
+        }
+        TableVersion::TimestampAsOf(expr) | TableVersion::ForSystemTimeAsOf(expr) => {
+            let scalar = evaluate_constant(expr, context)?;
+            let timestamp_ms = scalar_to_timestamp_ms(scalar)?;
+            let id = snapshot_id_as_of_time(&table.metadata_ref(), timestamp_ms).map_err(|_| {
+                plan_datafusion_err!(
+                    "No snapshot found in Iceberg table {} at or before timestamp {timestamp_ms} ms",
+                    table.identifier()
+                )
+            })?;
+            if metadata.snapshot_by_id(id).is_none() {
+                return plan_err!(
+                    "Snapshot id {id} resolved from timestamp {timestamp_ms} ms has expired in \
+                     Iceberg table {}",
+                    table.identifier()
+                );
+            }
+            Ok(id)
+        }
+        other => plan_err!(
+            "Unsupported time-travel clause ({other}); use VERSION AS OF or TIMESTAMP AS OF"
+        ),
+    }
 }
 
-#[async_trait]
-#[typetag::serde]
-impl Storage for ResolvingStorage {
-    async fn exists(&self, path: &str) -> iceberg::Result<bool> {
-        let path = normalize_path(path);
-        self.inner.exists(&path).await
+fn scalar_to_timestamp_ms(scalar: ScalarValue) -> Result<i64> {
+    if scalar.is_null() {
+        return plan_err!("TIMESTAMP AS OF expression evaluated to NULL");
     }
-
-    async fn metadata(&self, path: &str) -> iceberg::Result<FileMetadata> {
-        let path = normalize_path(path);
-        self.inner.metadata(&path).await
+    if scalar.data_type().is_integer() {
+        let ScalarValue::Int64(Some(seconds)) = scalar.cast_to(&DataType::Int64)? else {
+            return plan_err!("TIMESTAMP AS OF epoch seconds out of range");
+        };
+        return seconds.checked_mul(1_000).ok_or_else(|| {
+            plan_datafusion_err!("TIMESTAMP AS OF epoch seconds out of range: {seconds}")
+        });
     }
-
-    async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
-        let path = normalize_path(path);
-        self.inner.read(&path).await
+    if scalar.data_type().is_numeric() {
+        let ScalarValue::Float64(Some(seconds)) = scalar.cast_to(&DataType::Float64)? else {
+            return plan_err!("TIMESTAMP AS OF numeric value is invalid");
+        };
+        if !seconds.is_finite() {
+            return plan_err!("TIMESTAMP AS OF numeric value must be finite");
+        }
+        let ms = (seconds * 1_000.0).round();
+        if ms < i64::MIN as f64 || ms > i64::MAX as f64 {
+            return plan_err!("TIMESTAMP AS OF epoch seconds out of range: {seconds}");
+        }
+        return Ok(ms as i64);
     }
-
-    async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
-        let path = normalize_path(path);
-        self.inner.reader(&path).await
-    }
-
-    async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
-        let path = normalize_path(path);
-        self.inner.write(&path, bs).await
-    }
-
-    async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
-        let path = normalize_path(path);
-        self.inner.writer(&path).await
-    }
-
-    async fn delete(&self, path: &str) -> iceberg::Result<()> {
-        let path = normalize_path(path);
-        self.inner.delete(&path).await
-    }
-
-    async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
-        let path = normalize_path(path);
-        self.inner.delete_prefix(&path).await
-    }
-
-    async fn delete_stream(&self, paths: BoxStream<'static, String>) -> iceberg::Result<()> {
-        let normalized = paths.map(|path| normalize_path(&path).into_owned()).boxed();
-        self.inner.delete_stream(normalized).await
-    }
-
-    fn new_input(&self, path: &str) -> iceberg::Result<InputFile> {
-        let path = normalize_path(path);
-        self.inner.new_input(&path)
-    }
-
-    fn new_output(&self, path: &str) -> iceberg::Result<OutputFile> {
-        let path = normalize_path(path);
-        self.inner.new_output(&path)
+    let target = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+    match scalar.cast_to(&target)? {
+        ScalarValue::TimestampMillisecond(Some(ms), _) => Ok(ms),
+        other => plan_err!("Invalid TIMESTAMP AS OF value: {other}"),
     }
 }

@@ -4279,21 +4279,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "iceberg-catalog-loader"
-version = "0.10.1"
-source = "git+https://github.com/apache/iceberg-rust?rev=0c6e6b64a8963ca21d4646352a242771aa2dfa52#0c6e6b64a8963ca21d4646352a242771aa2dfa52"
-dependencies = [
- "async-trait",
- "iceberg",
- "iceberg-catalog-glue",
- "iceberg-catalog-hms",
- "iceberg-catalog-rest",
- "iceberg-catalog-s3tables",
- "iceberg-catalog-sql",
- "tokio",
-]
-
-[[package]]
 name = "iceberg-catalog-rest"
 version = "0.10.1"
 source = "git+https://github.com/apache/iceberg-rust?rev=0c6e6b64a8963ca21d4646352a242771aa2dfa52#0c6e6b64a8963ca21d4646352a242771aa2dfa52"
@@ -6641,23 +6626,24 @@ dependencies = [
  "arrow",
  "arrow-odbc",
  "async-trait",
- "bytes",
  "datafusion",
  "datafusion-table-providers-adbc",
  "datafusion-table-providers-common",
  "datafusion-table-providers-odbc",
  "futures",
  "iceberg",
- "iceberg-catalog-loader",
+ "iceberg-catalog-glue",
+ "iceberg-catalog-hms",
+ "iceberg-catalog-rest",
+ "iceberg-catalog-s3tables",
+ "iceberg-catalog-sql",
  "iceberg-datafusion",
  "iceberg-storage-opendal",
  "odbc-sys",
  "quail-engine",
  "rustls",
- "serde",
  "sqlx",
  "tokio",
- "typetag",
 ]
 
 [[package]]
@@ -6706,7 +6692,6 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "sqlparser",
  "tempfile",
  "tokio",
 ]

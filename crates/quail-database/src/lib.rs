@@ -81,7 +81,6 @@ pub fn open(name: &str, uri: String, options: quail::Options) -> Result<quail::A
     Ok(quail::Attached {
         tables: Some(Arc::new(tables)),
         schemas: Arc::new(DatabaseCatalog(database)),
-        versioned: None,
     })
 }
 

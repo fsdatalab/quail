@@ -22,7 +22,6 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::sql::sqlparser::ast::{Select, SelectItem, SetExpr, Statement as SqlStatement};
 use datafusion::sql::sqlparser::dialect::{GenericDialect, dialect_from_str};
 use datafusion::sql::sqlparser::parser::Parser;
-use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
 pub use extension::QuailExtension;
 pub use functions::field_access::StructFieldAccess;
@@ -70,117 +69,6 @@ pub fn base_state() -> Result<SessionState> {
         .with_config(config)
         .with_default_features()
         .build())
-}
-
-pub fn rewrite_version_refs(query: &str, dialect: Dialect) -> String {
-    let lower = query.to_ascii_lowercase();
-    if !lower.contains("as") || (!lower.contains("version") && !lower.contains("timestamp")) {
-        return query.to_string();
-    }
-    let Some(parser_dialect) = dialect_from_str(dialect.to_string().to_lowercase()) else {
-        return query.to_string();
-    };
-    let Ok(tokens) = Tokenizer::new(parser_dialect.as_ref(), query).tokenize_with_location() else {
-        return query.to_string();
-    };
-    let lines: Vec<&str> = query.split_inclusive('\n').collect();
-    let offset = |at: Location| {
-        let line = (at.line as usize).saturating_sub(1);
-        let before: usize = lines.iter().take(line).map(|line| line.len()).sum();
-        let column = (at.column as usize).saturating_sub(1);
-        let inside = lines.get(line).map_or(0, |line| {
-            (line.char_indices().nth(column)).map_or(line.len(), |(index, _)| index)
-        });
-        before + inside
-    };
-    let significant: Vec<&TokenWithSpan> = tokens
-        .iter()
-        .filter(|token| !matches!(token.token, Token::Whitespace(_)))
-        .collect();
-    let is_word = |token: &TokenWithSpan, expected: &str| {
-        matches!(
-            &token.token,
-            Token::Word(word)
-                if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected)
-        )
-    };
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    let mut index = 0;
-    while index < significant.len() {
-        let has_for = is_word(significant[index], "for");
-        let start_token = significant[index];
-        let keyword_index = if has_for { index + 1 } else { index };
-        if keyword_index + 3 < significant.len()
-            && is_word(significant[keyword_index], "version")
-            && is_word(significant[keyword_index + 1], "as")
-            && is_word(significant[keyword_index + 2], "of")
-        {
-            let value_token = significant[keyword_index + 3];
-            match &value_token.token {
-                Token::SingleQuotedString(name) => {
-                    let start = offset(start_token.span.start);
-                    let end = offset(value_token.span.end);
-                    let escaped = name.replace('\'', "''");
-                    replacements.push((
-                        start,
-                        end,
-                        format!("AT(__quail_version_ref('{escaped}'))"),
-                    ));
-                    index = keyword_index + 4;
-                    continue;
-                }
-                Token::Minus
-                    if keyword_index + 4 < significant.len()
-                        && matches!(significant[keyword_index + 4].token, Token::Number(..)) =>
-                {
-                    let number_token = significant[keyword_index + 4];
-                    if let Token::Number(digits, false) = &number_token.token {
-                        let start = offset(start_token.span.start);
-                        let end = offset(number_token.span.end);
-                        replacements.push((
-                            start,
-                            end,
-                            format!("AT(__quail_version_id(-{digits}))"),
-                        ));
-                        index = keyword_index + 5;
-                        continue;
-                    }
-                }
-                _ if has_for => {
-                    let start = offset(start_token.span.start);
-                    let end = offset(significant[keyword_index + 2].span.end);
-                    replacements.push((start, end, "VERSION AS OF".to_string()));
-                    index = keyword_index + 3;
-                    continue;
-                }
-                _ => {}
-            }
-        } else if has_for
-            && keyword_index + 2 < significant.len()
-            && is_word(significant[keyword_index], "timestamp")
-            && is_word(significant[keyword_index + 1], "as")
-            && is_word(significant[keyword_index + 2], "of")
-        {
-            let start = offset(start_token.span.start);
-            let end = offset(significant[keyword_index + 2].span.end);
-            replacements.push((start, end, "TIMESTAMP AS OF".to_string()));
-            index = keyword_index + 3;
-            continue;
-        }
-        index += 1;
-    }
-    if replacements.is_empty() {
-        return query.to_string();
-    }
-    let mut rewritten = String::with_capacity(query.len() + 32);
-    let mut copied = 0;
-    for (start, end, text) in replacements {
-        rewritten.push_str(&query[copied..start]);
-        rewritten.push_str(&text);
-        copied = end;
-    }
-    rewritten.push_str(&query[copied..]);
-    rewritten
 }
 
 pub fn session_context(runner: Arc<dyn RegionRunner>) -> Result<SessionContext> {
@@ -311,9 +199,8 @@ fn select_aliases(query: &str, dialect: Dialect) -> Vec<Option<String>> {
     let Some(parser_dialect) = dialect_from_str(dialect.to_string().to_lowercase()) else {
         return Vec::new();
     };
-    let query = rewrite_version_refs(query, dialect);
-    let Ok(statements) = Parser::parse_sql(parser_dialect.as_ref(), &query)
-        .or_else(|_| Parser::parse_sql(&GenericDialect {}, &query))
+    let Ok(statements) = Parser::parse_sql(parser_dialect.as_ref(), query)
+        .or_else(|_| Parser::parse_sql(&GenericDialect {}, query))
     else {
         return Vec::new();
     };

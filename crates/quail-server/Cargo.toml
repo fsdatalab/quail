@@ -6,6 +6,16 @@ license = "MIT"
 description = "Quail Server: Quail's session over Arrow Flight"
 publish = false
 
+[features]
+default = []
+iceberg-sql = ["quail-database/iceberg-sql"]
+iceberg-glue = ["quail-database/iceberg-glue"]
+iceberg-s3tables = ["quail-database/iceberg-s3tables"]
+iceberg-hms = ["quail-database/iceberg-hms"]
+iceberg-gcs = ["quail-database/iceberg-gcs"]
+iceberg-azure = ["quail-database/iceberg-azure"]
+iceberg-all = ["quail-database/iceberg-all"]
+
 [dependencies]
 arrow = { version = "60.2.0", default-features = false, features = ["ffi", "ipc"] }
 # flight-sql: the messages of a Flight SQL statement, which an ADBC client sends

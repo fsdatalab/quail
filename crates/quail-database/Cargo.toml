@@ -6,9 +6,27 @@ license = "MIT"
 description = "Attaches a database or Iceberg catalog to a DataFusion session"
 publish = false
 
+[features]
+default = ["iceberg-rest"]
+iceberg-rest = ["dep:iceberg-catalog-rest"]
+iceberg-sql = ["dep:iceberg-catalog-sql", "dep:sqlx"]
+iceberg-glue = ["dep:iceberg-catalog-glue"]
+iceberg-s3tables = ["dep:iceberg-catalog-s3tables"]
+iceberg-hms = ["dep:iceberg-catalog-hms"]
+iceberg-gcs = ["iceberg-storage-opendal/opendal-gcs"]
+iceberg-azure = ["iceberg-storage-opendal/opendal-azdls"]
+iceberg-all = [
+    "iceberg-rest",
+    "iceberg-sql",
+    "iceberg-glue",
+    "iceberg-s3tables",
+    "iceberg-hms",
+    "iceberg-gcs",
+    "iceberg-azure",
+]
+
 [dependencies]
 async-trait = "0.1"
-bytes = "1"
 futures = "0.3"
 datafusion = { version = "56.0.0", default-features = false, features = ["sql", "nested_expressions"] }
 # the SQL and the connections of a table DataFusion reads from another
@@ -26,13 +44,15 @@ arrow-odbc = "26.0"
 odbc-sys = { version = "0.31", features = ["vendored-unix-odbc"] }
 # reads Apache Iceberg catalogs and tables through DataFusion
 iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52" }
-iceberg-catalog-loader = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52" }
-iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", default-features = false, features = ["opendal-memory", "opendal-fs", "opendal-s3", "opendal-gcs", "opendal-azdls"] }
+iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", optional = true }
+iceberg-catalog-sql = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", optional = true }
+iceberg-catalog-glue = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", optional = true }
+iceberg-catalog-s3tables = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", optional = true }
+iceberg-catalog-hms = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", optional = true }
+iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", default-features = false, features = ["opendal-memory", "opendal-fs", "opendal-s3"] }
 iceberg-datafusion = { git = "https://github.com/apache/datafusion-iceberg", rev = "f6753eae5a3afdb7934eb9971afe659bcbc67410" }
-serde = { version = "1", features = ["derive"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
-sqlx = { version = "0.8.1", default-features = false, features = ["any", "sqlite", "postgres", "runtime-tokio", "tls-rustls"] }
-typetag = "0.2"
+sqlx = { version = "0.8.1", default-features = false, features = ["any", "sqlite", "postgres", "runtime-tokio", "tls-rustls"], optional = true }
 # the same features as quail-python, so both build Arrow once
 arrow = { version = "60.2.0", default-features = false, features = ["ffi", "ipc"] }
 quail = { package = "quail-engine", path = "../quail" }

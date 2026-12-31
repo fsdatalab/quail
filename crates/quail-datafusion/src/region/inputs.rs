@@ -461,7 +461,22 @@ fn table_input(
     if provider.downcast_ref::<IdentifiedTable>().is_some() {
         return Ok(Transformed::no(LogicalPlan::TableScan(scan.clone())));
     }
-    let name = scan.table_name.table().to_string();
+    let mut name = scan.table_name.table().to_string();
+    let existing = inputs.iter().find_map(|(found, body)| {
+        let LogicalPlan::TableScan(previous) = body else {
+            return None;
+        };
+        let previous = source_as_provider(&previous.source).ok()?;
+        Arc::ptr_eq(&provider, &previous).then(|| found.clone())
+    });
+    let mut renamed = false;
+    if let Some(found) = existing {
+        renamed = found != name;
+        name = found;
+    } else if inputs.iter().any(|(found, _)| *found == name) {
+        name = format!("{name}_{}", inputs.len());
+        renamed = true;
+    }
     let schema = provider.schema();
     let keyed = provider.constraints().is_some_and(|constraints| {
         constraints.iter().any(|constraint| {
@@ -475,15 +490,24 @@ fn table_input(
     } else if let Some(read) = &mut projection {
         read.push(schema.fields().len());
     }
+    let placeholder_name = if renamed {
+        TableReference::bare(name.as_str())
+    } else {
+        scan.table_name.clone()
+    };
     let read = LogicalPlan::TableScan(
-        TableScanBuilder::new(
-            scan.table_name.clone(),
-            provider_as_source(Arc::new(placeholder)),
-        )
-        .with_projection(projection)
-        .with_filters(scan.filters.clone())
-        .build()?,
+        TableScanBuilder::new(placeholder_name, provider_as_source(Arc::new(placeholder)))
+            .with_projection(projection)
+            .with_filters(scan.filters.clone())
+            .build()?,
     );
+    let read = if renamed {
+        LogicalPlanBuilder::from(read)
+            .alias(scan.table_name.clone())?
+            .build()?
+    } else {
+        read
+    };
     if !inputs.iter().any(|(found, _)| *found == name) {
         let body =
             LogicalPlanBuilder::scan(scan.table_name.clone(), Arc::clone(&scan.source), None)?
