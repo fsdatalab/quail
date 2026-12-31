@@ -212,9 +212,44 @@ with quail.Session(config=config) as session:
 - Metadata tables use the `$` suffix, such as `lake.shop.reviews$snapshots` and
   `lake.shop.reviews$history`.
 - Current limits: Quail resolves one-level namespaces lazily (including
-  namespaces created after `session.attach`), rejects `VERSION AS OF` and
-  `TIMESTAMP AS OF` time-travel clauses, and treats attached Iceberg catalogs
-  as read-only.
+  namespaces created after `session.attach`) and treats attached Iceberg
+  catalogs as read-only.
+
+### Time travel
+
+Query a historical snapshot of an attached Iceberg table with Spark-style time
+travel. Quail resolves each table reference independently, so one query can
+join the current snapshot against an earlier snapshot.
+
+- `VERSION AS OF <snapshot_id>` reads a snapshot by integer ID.
+- `VERSION AS OF '<ref>'` reads a named tag or branch.
+- `TIMESTAMP AS OF '<timestamp>'` (or `FOR SYSTEM_TIME AS OF '<timestamp>'`)
+  reads the latest main-history snapshot committed at or before the timestamp.
+  Numeric values represent Unix epoch seconds.
+- Optional `FOR` prefixes (`FOR VERSION AS OF`, `FOR TIMESTAMP AS OF`) work
+  the same way.
+
+Here's an example query that compares the current snapshot of
+`lake.shop.reviews` against the `v1` tag:
+
+```sql
+SELECT cur.id
+FROM lake.shop.reviews cur
+LEFT JOIN lake.shop.reviews VERSION AS OF 'v1' old
+  ON cur.id = old.id
+WHERE old.id IS NULL
+```
+
+Here's an example query that reads `lake.shop.reviews` as of a UTC timestamp:
+
+```sql
+SELECT id, body
+FROM lake.shop.reviews TIMESTAMP AS OF '2024-01-10T12:00:00Z'
+WHERE rating <= 2
+```
+
+Time-travel clauses apply only to attached Iceberg tables and fail with an
+error on other tables.
 
 ## Known issues/caveats with specific drivers
 
