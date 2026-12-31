@@ -17,6 +17,7 @@ use iceberg::io::{
     StorageFactory,
 };
 use iceberg::table::Table;
+use iceberg::util::snapshot::snapshot_id_as_of_time;
 use iceberg::{Catalog, ErrorKind, NamespaceIdent, TableIdent};
 use iceberg_catalog_loader::CatalogLoader;
 use iceberg_datafusion::metadata::IcebergMetadataTableProvider;
@@ -81,9 +82,11 @@ pub(crate) fn open(
         cache: Arc::new(TableCache::new(cache_ttl)),
         secrets: Arc::new(secrets),
     });
+    let versioned = Arc::clone(&schemas) as Arc<dyn quail::VersionedCatalog>;
     Ok(quail::Attached {
         tables: None,
         schemas,
+        versioned: Some(versioned),
     })
 }
 
@@ -188,6 +191,11 @@ impl TableCache {
         }
         entries.insert(ident, (Instant::now(), table));
     }
+
+    fn invalidate(&self, ident: &TableIdent) {
+        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        entries.remove(ident);
+    }
 }
 
 #[derive(Debug)]
@@ -234,6 +242,107 @@ impl CatalogProvider for IcebergCatalog {
     }
 }
 
+#[async_trait]
+impl quail::VersionedCatalog for IcebergCatalog {
+    async fn table_at(
+        &self,
+        schema: &str,
+        table: &str,
+        version: &quail::SnapshotSpec,
+    ) -> Result<(i64, Arc<dyn TableProvider>)> {
+        if table.contains('$') {
+            return plan_err!(
+                "Time-travel clauses are not supported on Iceberg metadata tables ({table})"
+            );
+        }
+        let runtime = Arc::clone(
+            self.runtime
+                .as_ref()
+                .ok_or_else(|| exec_datafusion_err!("Iceberg catalog runtime is closed"))?,
+        );
+        let namespace = IcebergNamespace {
+            catalog: Arc::clone(&self.catalog),
+            runtime,
+            cache: Arc::clone(&self.cache),
+            secrets: Arc::clone(&self.secrets),
+            namespace: NamespaceIdent::new(schema.to_string()),
+        };
+        let ident = TableIdent::new(namespace.namespace.clone(), table.to_string());
+        let (loaded, from_cache) = match self.cache.get(&ident) {
+            Some(cached) => (cached, true),
+            None => match namespace.load_fresh_table(&ident).await? {
+                Some(fresh) => (fresh, false),
+                None => return plan_err!("table '{schema}.{table}' not found"),
+            },
+        };
+        let (resolved_table, snapshot_id) = match resolve_snapshot(&loaded, version) {
+            Ok(snapshot_id) => (loaded, snapshot_id),
+            Err(_) if from_cache => {
+                self.cache.invalidate(&ident);
+                let fresh = namespace
+                    .load_fresh_table(&ident)
+                    .await?
+                    .ok_or_else(|| plan_datafusion_err!("table '{schema}.{table}' not found"))?;
+                let snapshot_id = resolve_snapshot(&fresh, version)?;
+                (fresh, snapshot_id)
+            }
+            Err(error) => return Err(error),
+        };
+        let provider = Arc::new(IcebergTableProvider::from_table(
+            resolved_table,
+            Some(snapshot_id),
+        )?);
+        Ok((snapshot_id, provider))
+    }
+}
+
+fn resolve_snapshot(table: &Table, version: &quail::SnapshotSpec) -> Result<i64> {
+    let metadata = table.metadata();
+    match version {
+        quail::SnapshotSpec::Id(id) => {
+            if metadata.snapshot_by_id(*id).is_some() {
+                Ok(*id)
+            } else {
+                plan_err!(
+                    "Snapshot id {id} not found in Iceberg table {}",
+                    table.identifier()
+                )
+            }
+        }
+        quail::SnapshotSpec::Ref(name) => {
+            if let Some(snapshot) = metadata.snapshot_for_ref(name) {
+                return Ok(snapshot.snapshot_id());
+            }
+            if let Ok(id) = name.parse::<i64>()
+                && metadata.snapshot_by_id(id).is_some()
+            {
+                return Ok(id);
+            }
+            plan_err!(
+                "Snapshot ref {name:?} not found in Iceberg table {}",
+                table.identifier()
+            )
+        }
+        quail::SnapshotSpec::TimestampMs(timestamp_ms) => {
+            let id = snapshot_id_as_of_time(&table.metadata_ref(), *timestamp_ms).map_err(
+                |_| {
+                    plan_datafusion_err!(
+                        "No snapshot found in Iceberg table {} at or before timestamp {timestamp_ms} ms",
+                        table.identifier()
+                    )
+                },
+            )?;
+            if metadata.snapshot_by_id(id).is_none() {
+                return plan_err!(
+                    "Snapshot id {id} resolved from timestamp {timestamp_ms} ms has expired in Iceberg table {}",
+                    table.identifier()
+                );
+            }
+            Ok(id)
+        }
+    }
+}
+
 #[derive(Debug)]
 struct IcebergNamespace {
     catalog: Arc<dyn Catalog>,
@@ -249,7 +358,11 @@ impl IcebergNamespace {
         if let Some(cached) = self.cache.get(&ident) {
             return Ok(Some(cached));
         }
-        let table = match self.catalog.load_table(&ident).await {
+        self.load_fresh_table(&ident).await
+    }
+
+    async fn load_fresh_table(&self, ident: &TableIdent) -> Result<Option<Table>> {
+        let table = match self.catalog.load_table(ident).await {
             Ok(table) => table,
             Err(error)
                 if matches!(
@@ -267,7 +380,7 @@ impl IcebergNamespace {
             }
         };
         let table = table.with_runtime(iceberg::Runtime::new(&self.runtime));
-        self.cache.insert(ident, table.clone());
+        self.cache.insert(ident.clone(), table.clone());
         Ok(Some(table))
     }
 }

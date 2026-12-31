@@ -50,7 +50,9 @@ pub fn runtime() -> std::io::Result<Runtime> {
 pub use quail_datafusion as extension;
 pub use quail_planner as planner;
 
-pub use crate::attach::{Attached, OpenDatabase, Options, open_databases_with};
+pub use crate::attach::{
+    Attached, OpenDatabase, Options, SnapshotSpec, VersionedCatalog, open_databases_with,
+};
 pub use crate::images::{ImageSizing, image_size};
 pub use crate::media::{AudioSizing, audio_tokens};
 
@@ -1053,9 +1055,10 @@ fn parsed(
         let statement = state.sql_to_statement(&attach.planned_as(), &dialect)?;
         return Ok((state, statement));
     }
-    let statement = match state.sql_to_statement(query, &dialect) {
+    let rewritten = quail_datafusion::rewrite_version_refs(query, dialect);
+    let statement = match state.sql_to_statement(&rewritten, &dialect) {
         Err(original) if matches!(dialect, datafusion::config::Dialect::Snowflake) => state
-            .sql_to_statement(query, &datafusion::config::Dialect::Generic)
+            .sql_to_statement(&rewritten, &datafusion::config::Dialect::Generic)
             .map_err(|_| original),
         parsed => parsed,
     };
@@ -1065,7 +1068,6 @@ fn parsed(
         }
         error => error,
     })?;
-    quail_datafusion::check_statement(&statement)?;
     Ok((state, statement))
 }
 
@@ -1105,6 +1107,7 @@ async fn frame(
     parameters: &[ScalarValue],
 ) -> Result<datafusion::dataframe::DataFrame> {
     let (state, statement) = parsed(context.state(), query, dialect)?;
+    let (state, statement) = crate::attach::resolve_time_travel(state, statement).await?;
     let mut plan = {
         let _replacing = replacing.read().await;
         state.statement_to_plan(statement).await?
