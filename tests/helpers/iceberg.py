@@ -130,10 +130,11 @@ def _encode_partition_value(value: Any, avro_type: str) -> bytes:
     raise TypeError(f"Unsupported partition Avro type: {avro_type}")
 
 
-def _with_field_ids(table: pa.Table) -> pa.Table:
+def _with_field_ids(table: pa.Table, field_ids: list[int] | None = None) -> pa.Table:
+    ids = field_ids if field_ids is not None else list(range(1, len(table.schema) + 1))
     fields = [
-        field.with_metadata({b"PARQUET:field_id": str(index + 1).encode("ascii")})
-        for index, field in enumerate(table.schema)
+        field.with_metadata({b"PARQUET:field_id": str(field_id).encode("ascii")})
+        for field, field_id in zip(table.schema, ids, strict=True)
     ]
     return table.cast(pa.schema(fields))
 
@@ -295,6 +296,7 @@ class LocalIcebergCatalog:
         self.db_path = self.root / "catalog.db"
         self.warehouse = self.root / "warehouse"
         self.warehouse.mkdir(exist_ok=True)
+        self._manifest_records: dict[tuple[str, str, int], list[bytes]] = {}
         self._init_db()
 
     @property
@@ -348,6 +350,8 @@ class LocalIcebergCatalog:
         partition_by: str | None = None,
         row_group_size: int | None = None,
         bare_paths: bool = False,
+        snapshot_id: int = 1001,
+        timestamp_ms: int = 1_700_000_000_000,
     ) -> dict[str, Any]:
         """Write Parquet files and commit a v2 Iceberg table into SQLite."""
         self.create_namespace(namespace)
@@ -377,143 +381,39 @@ class LocalIcebergCatalog:
             "fields": iceberg_fields,
         }
         partition_fields_spec: list[dict[str, Any]] = []
-        partition_avro_fields: list[dict[str, Any]] = []
-        partition_col_index: int | None = None
         if partition_by is not None:
             partition_col_index = schema.get_field_index(partition_by)
             source_id = partition_col_index + 1
-            ic_type, avro_type = type_map[source_id]
             partition_fields_spec.append({
                 "source-id": source_id,
                 "field-id": 1000,
                 "name": partition_by,
                 "transform": "identity",
             })
-            avro_field_type: Any = (
-                {"type": "int", "logicalType": "date"}
-                if ic_type == "date"
-                else avro_type
-            )
-            partition_avro_fields.append({
-                "name": partition_by,
-                "type": ["null", avro_field_type],
-                "field-id": 1000,
-            })
 
         partition_spec = {"spec-id": 0, "fields": partition_fields_spec}
-        snapshot_id = 1001
-        timestamp_ms = 1_700_000_000_000
 
         def fmt_path(path: Path) -> str:
             return str(path) if bare_paths else f"file://{path}"
 
-        manifest_entries: list[bytes] = []
-        total_rows = 0
-        part_values: list[Any] = []
-        data_files: list[Path] = []
-        for file_index, table in enumerate(batches):
-            tagged = _with_field_ids(table)
-            data_path = data_dir / f"part-{file_index:04d}.parquet"
-            pq.write_table(tagged, data_path, row_group_size=row_group_size)
-            data_files.append(data_path)
-            file_size = data_path.stat().st_size
-            num_rows = tagged.num_rows
-            total_rows += num_rows
-
-            value_counts: list[tuple[int, int]] = []
-            null_counts: list[tuple[int, int]] = []
-            lower_bounds: list[tuple[int, bytes]] = []
-            upper_bounds: list[tuple[int, bytes]] = []
-            for col_index in range(len(schema)):
-                field_id = col_index + 1
-                ic_type, _ = type_map[field_id]
-                column = table.column(col_index)
-                value_counts.append((field_id, num_rows))
-                null_counts.append((field_id, column.null_count))
-                non_null = [v for v in column.to_pylist() if v is not None]
-                if non_null:
-                    low = _encode_bound(min(non_null), ic_type)
-                    high = _encode_bound(max(non_null), ic_type)
-                    lower_bounds.append((field_id, low))
-                    upper_bounds.append((field_id, high))
-
-            part_payload = b""
-            if partition_col_index is not None:
-                part_val = table.column(partition_col_index)[0].as_py()
-                part_values.append(part_val)
-                _, avro_type = type_map[partition_col_index + 1]
-                part_payload = _encode_partition_value(part_val, avro_type)
-
-            entry = bytearray()
-            entry.extend(_zigzag(1))  # status = ADDED
-            entry.extend(_avro_union(1, _zigzag(snapshot_id)))
-            entry.extend(_avro_union(1, _zigzag(1)))
-            entry.extend(_avro_union(1, _zigzag(1)))
-            entry.extend(_zigzag(0))  # content = DATA
-            entry.extend(_avro_str(fmt_path(data_path)))
-            entry.extend(_avro_str("PARQUET"))
-            entry.extend(part_payload)
-            entry.extend(_zigzag(num_rows))
-            entry.extend(_zigzag(file_size))
-            entry.extend(_kv_array(value_counts, False))
-            entry.extend(_kv_array(null_counts, False))
-            entry.extend(_kv_array(lower_bounds, True))
-            entry.extend(_kv_array(upper_bounds, True))
-            manifest_entries.append(bytes(entry))
-
-        manifest_path = meta_dir / f"manifest-{snapshot_id}.avro"
-        manifest_raw = _write_avro_ocf(
-            manifest_path,
-            _manifest_schema(partition_avro_fields),
-            manifest_entries,
-            metadata={
-                "schema": json.dumps(iceberg_schema),
-                "schema-id": "0",
-                "partition-spec": json.dumps(partition_fields_spec),
-                "partition-spec-id": "0",
-                "format-version": "2",
-                "content": "data",
-            },
+        ml_record, total_rows, data_files = self._write_manifest_files(
+            data_dir=data_dir,
+            meta_dir=meta_dir,
+            batches=batches,
+            iceberg_schema=iceberg_schema,
+            partition_fields_spec=partition_fields_spec,
+            snapshot_id=snapshot_id,
+            sequence_number=1,
+            file_prefix="part",
+            row_group_size=row_group_size,
+            fmt_path=fmt_path,
         )
-
-        part_summaries_payload = _avro_union(0)
-        if partition_col_index is not None and part_values:
-            ic_type, _ = type_map[partition_col_index + 1]
-            non_null_parts = [v for v in part_values if v is not None]
-            summary = bytearray()
-            summary.extend(_avro_bool(any(v is None for v in part_values)))
-            summary.extend(_avro_union(1, _avro_bool(False)))
-            if non_null_parts:
-                low_part = _encode_bound(min(non_null_parts), ic_type)
-                high_part = _encode_bound(max(non_null_parts), ic_type)
-                summary.extend(_avro_union(1, _avro_bytes(low_part)))
-                summary.extend(_avro_union(1, _avro_bytes(high_part)))
-            else:
-                summary.extend(_avro_union(0))
-                summary.extend(_avro_union(0))
-            part_summaries_payload = _avro_union(1, _avro_array([bytes(summary)]))
-
-        ml_record = bytearray()
-        ml_record.extend(_avro_str(fmt_path(manifest_path)))
-        ml_record.extend(_zigzag(len(manifest_raw)))
-        ml_record.extend(_zigzag(0))  # partition_spec_id
-        ml_record.extend(_zigzag(0))  # content = DATA
-        ml_record.extend(_zigzag(1))  # sequence_number
-        ml_record.extend(_zigzag(1))  # min_sequence_number
-        ml_record.extend(_zigzag(snapshot_id))
-        ml_record.extend(_zigzag(len(batches)))  # added_files_count
-        ml_record.extend(_zigzag(0))  # existing_files_count
-        ml_record.extend(_zigzag(0))  # deleted_files_count
-        ml_record.extend(_zigzag(total_rows))  # added_rows_count
-        ml_record.extend(_zigzag(0))  # existing_rows_count
-        ml_record.extend(_zigzag(0))  # deleted_rows_count
-        ml_record.extend(part_summaries_payload)
 
         manifest_list_path = meta_dir / f"snap-{snapshot_id}.avro"
         _write_avro_ocf(
             manifest_list_path,
             _manifest_list_schema(),
-            [bytes(ml_record)],
+            [ml_record],
             metadata={
                 "snapshot-id": str(snapshot_id),
                 "sequence-number": "1",
@@ -564,6 +464,7 @@ class LocalIcebergCatalog:
 
         metadata_path = meta_dir / "v1.metadata.json"
         metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        self._manifest_records[(namespace, name, snapshot_id)] = [ml_record]
 
         with sqlite3.connect(self.db_path) as connection:
             connection.execute(
@@ -587,3 +488,348 @@ class LocalIcebergCatalog:
             "data_files": data_files,
             "snapshot_id": snapshot_id,
         }
+
+    def _write_manifest_files(
+        self,
+        *,
+        data_dir: Path,
+        meta_dir: Path,
+        batches: list[pa.Table],
+        iceberg_schema: dict[str, Any],
+        partition_fields_spec: list[dict[str, Any]],
+        snapshot_id: int,
+        sequence_number: int,
+        file_prefix: str,
+        row_group_size: int | None,
+        fmt_path,
+    ) -> tuple[bytes, int, list[Path]]:
+        schema = batches[0].schema
+        id_by_name = {f["name"]: f["id"] for f in iceberg_schema["fields"]}
+        type_map: dict[int, tuple[str, str]] = {}
+        field_ids = []
+        for field in schema:
+            field_id = id_by_name[field.name]
+            field_ids.append(field_id)
+            type_map[field_id] = _iceberg_type(field.type)
+
+        partition_avro_fields: list[dict[str, Any]] = []
+        partition_col_index: int | None = None
+        if partition_fields_spec:
+            pf = partition_fields_spec[0]
+            partition_col_index = schema.get_field_index(pf["name"])
+            ic_type, avro_type = type_map[pf["source-id"]]
+            avro_field_type: Any = (
+                {"type": "int", "logicalType": "date"}
+                if ic_type == "date"
+                else avro_type
+            )
+            partition_avro_fields.append({
+                "name": pf["name"],
+                "type": ["null", avro_field_type],
+                "field-id": pf["field-id"],
+            })
+
+        manifest_entries: list[bytes] = []
+        total_rows = 0
+        part_values: list[Any] = []
+        data_files: list[Path] = []
+        for file_index, table in enumerate(batches):
+            tagged = _with_field_ids(table, field_ids)
+            data_path = data_dir / f"{file_prefix}-{file_index:04d}.parquet"
+            pq.write_table(tagged, data_path, row_group_size=row_group_size)
+            data_files.append(data_path)
+            file_size = data_path.stat().st_size
+            num_rows = tagged.num_rows
+            total_rows += num_rows
+
+            value_counts: list[tuple[int, int]] = []
+            null_counts: list[tuple[int, int]] = []
+            lower_bounds: list[tuple[int, bytes]] = []
+            upper_bounds: list[tuple[int, bytes]] = []
+            for col_index, field_id in enumerate(field_ids):
+                ic_type, _ = type_map[field_id]
+                column = table.column(col_index)
+                value_counts.append((field_id, num_rows))
+                null_counts.append((field_id, column.null_count))
+                non_null = [v for v in column.to_pylist() if v is not None]
+                if non_null:
+                    low = _encode_bound(min(non_null), ic_type)
+                    high = _encode_bound(max(non_null), ic_type)
+                    lower_bounds.append((field_id, low))
+                    upper_bounds.append((field_id, high))
+
+            part_payload = b""
+            if partition_col_index is not None:
+                part_val = table.column(partition_col_index)[0].as_py()
+                part_values.append(part_val)
+                _, avro_type = type_map[field_ids[partition_col_index]]
+                part_payload = _encode_partition_value(part_val, avro_type)
+
+            entry = bytearray()
+            entry.extend(_zigzag(1))  # status = ADDED
+            entry.extend(_avro_union(1, _zigzag(snapshot_id)))
+            entry.extend(_avro_union(1, _zigzag(sequence_number)))
+            entry.extend(_avro_union(1, _zigzag(sequence_number)))
+            entry.extend(_zigzag(0))  # content = DATA
+            entry.extend(_avro_str(fmt_path(data_path)))
+            entry.extend(_avro_str("PARQUET"))
+            entry.extend(part_payload)
+            entry.extend(_zigzag(num_rows))
+            entry.extend(_zigzag(file_size))
+            entry.extend(_kv_array(value_counts, False))
+            entry.extend(_kv_array(null_counts, False))
+            entry.extend(_kv_array(lower_bounds, True))
+            entry.extend(_kv_array(upper_bounds, True))
+            manifest_entries.append(bytes(entry))
+
+        manifest_path = meta_dir / f"manifest-{snapshot_id}.avro"
+        manifest_raw = _write_avro_ocf(
+            manifest_path,
+            _manifest_schema(partition_avro_fields),
+            manifest_entries,
+            metadata={
+                "schema": json.dumps(iceberg_schema),
+                "schema-id": str(iceberg_schema["schema-id"]),
+                "partition-spec": json.dumps(partition_fields_spec),
+                "partition-spec-id": "0",
+                "format-version": "2",
+                "content": "data",
+            },
+        )
+
+        part_summaries_payload = _avro_union(0)
+        if partition_col_index is not None and part_values:
+            ic_type, _ = type_map[field_ids[partition_col_index]]
+            non_null_parts = [v for v in part_values if v is not None]
+            summary = bytearray()
+            summary.extend(_avro_bool(any(v is None for v in part_values)))
+            summary.extend(_avro_union(1, _avro_bool(False)))
+            if non_null_parts:
+                low_part = _encode_bound(min(non_null_parts), ic_type)
+                high_part = _encode_bound(max(non_null_parts), ic_type)
+                summary.extend(_avro_union(1, _avro_bytes(low_part)))
+                summary.extend(_avro_union(1, _avro_bytes(high_part)))
+            else:
+                summary.extend(_avro_union(0))
+                summary.extend(_avro_union(0))
+            part_summaries_payload = _avro_union(1, _avro_array([bytes(summary)]))
+
+        ml_record = bytearray()
+        ml_record.extend(_avro_str(fmt_path(manifest_path)))
+        ml_record.extend(_zigzag(len(manifest_raw)))
+        ml_record.extend(_zigzag(0))  # partition_spec_id
+        ml_record.extend(_zigzag(0))  # content = DATA
+        ml_record.extend(_zigzag(sequence_number))
+        ml_record.extend(_zigzag(sequence_number))
+        ml_record.extend(_zigzag(snapshot_id))
+        ml_record.extend(_zigzag(len(batches)))
+        ml_record.extend(_zigzag(0))
+        ml_record.extend(_zigzag(0))
+        ml_record.extend(_zigzag(total_rows))
+        ml_record.extend(_zigzag(0))
+        ml_record.extend(_zigzag(0))
+        ml_record.extend(part_summaries_payload)
+        return bytes(ml_record), total_rows, data_files
+
+    def _load_metadata(self, namespace: str, name: str) -> tuple[Path, dict[str, Any]]:
+        with sqlite3.connect(self.db_path) as connection:
+            row = connection.execute(
+                """
+                SELECT metadata_location FROM iceberg_tables
+                WHERE catalog_name = ? AND table_namespace = ? AND table_name = ?
+                """,
+                (self.catalog_name, namespace, name),
+            ).fetchone()
+        assert row is not None, f"Table {namespace}.{name} not found in SQLite"
+        location = row[0]
+        path = Path(location.removeprefix("file://"))
+        return path, json.loads(path.read_text(encoding="utf-8"))
+
+    def _save_metadata(
+        self,
+        namespace: str,
+        name: str,
+        previous_path: Path,
+        metadata: dict[str, Any],
+        *,
+        bare_paths: bool = False,
+    ) -> Path:
+        meta_dir = previous_path.parent
+        version = len(metadata.get("metadata-log", [])) + 2
+        next_path = meta_dir / f"v{version}.metadata.json"
+        fmt_prev = str(previous_path) if bare_paths else f"file://{previous_path}"
+        fmt_next = str(next_path) if bare_paths else f"file://{next_path}"
+        metadata.setdefault("metadata-log", []).append({
+            "timestamp-ms": metadata["last-updated-ms"],
+            "metadata-file": fmt_prev,
+        })
+        next_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                UPDATE iceberg_tables
+                SET metadata_location = ?, previous_metadata_location = ?
+                WHERE catalog_name = ? AND table_namespace = ? AND table_name = ?
+                """,
+                (fmt_next, fmt_prev, self.catalog_name, namespace, name),
+            )
+        return next_path
+
+    def append_snapshot(
+        self,
+        namespace: str,
+        name: str,
+        batches: list[pa.Table],
+        *,
+        snapshot_id: int,
+        timestamp_ms: int,
+        branch: str = "main",
+        parent_snapshot_id: int | None = None,
+        replace: bool = False,
+        row_group_size: int | None = None,
+    ) -> dict[str, Any]:
+        """Commit a new snapshot (optionally evolving schema or targeting a branch)."""
+        previous_path, metadata = self._load_metadata(namespace, name)
+        table_dir = previous_path.parent.parent
+        data_dir = table_dir / "data"
+        meta_dir = table_dir / "metadata"
+        bare_paths = not str(metadata["location"]).startswith("file://")
+
+        def fmt_path(path: Path) -> str:
+            return str(path) if bare_paths else f"file://{path}"
+
+        current_schema = next(
+            s for s in metadata["schemas"]
+            if s["schema-id"] == metadata["current-schema-id"]
+        )
+        known_ids = {f["name"]: f["id"] for f in current_schema["fields"]}
+        arrow_schema = batches[0].schema
+        if [f["name"] for f in current_schema["fields"]] == list(arrow_schema.names):
+            schema_obj = current_schema
+        else:
+            next_col_id = metadata["last-column-id"]
+            new_fields = []
+            for field in arrow_schema:
+                field_id = known_ids.get(field.name)
+                if field_id is None:
+                    next_col_id += 1
+                    field_id = next_col_id
+                ic_type, _ = _iceberg_type(field.type)
+                new_fields.append({
+                    "id": field_id,
+                    "name": field.name,
+                    "required": not field.nullable,
+                    "type": ic_type,
+                })
+            next_schema_id = max(s["schema-id"] for s in metadata["schemas"]) + 1
+            schema_obj = {
+                "type": "struct",
+                "schema-id": next_schema_id,
+                "fields": new_fields,
+            }
+            metadata["schemas"].append(schema_obj)
+            metadata["last-column-id"] = next_col_id
+            if branch == "main":
+                metadata["current-schema-id"] = next_schema_id
+
+        seq = metadata["last-sequence-number"] + 1
+        metadata["last-sequence-number"] = seq
+        metadata["last-updated-ms"] = timestamp_ms
+        if parent_snapshot_id is None:
+            ref = metadata["refs"].get(branch)
+            parent_snapshot_id = (
+                ref["snapshot-id"] if ref else metadata["current-snapshot-id"]
+            )
+
+        partition_fields_spec = metadata["partition-specs"][0]["fields"]
+        ml_record, added_rows, data_files = self._write_manifest_files(
+            data_dir=data_dir,
+            meta_dir=meta_dir,
+            batches=batches,
+            iceberg_schema=schema_obj,
+            partition_fields_spec=partition_fields_spec,
+            snapshot_id=snapshot_id,
+            sequence_number=seq,
+            file_prefix=f"snap-{snapshot_id}",
+            row_group_size=row_group_size,
+            fmt_path=fmt_path,
+        )
+
+        if replace or parent_snapshot_id is None:
+            records = [ml_record]
+            total_rows = added_rows
+        else:
+            parent_key = (namespace, name, parent_snapshot_id)
+            parent_records = self._manifest_records[parent_key]
+            records = [*parent_records, ml_record]
+            parent_snap = next(
+                s for s in metadata["snapshots"]
+                if s["snapshot-id"] == parent_snapshot_id
+            )
+            total_rows = int(parent_snap["summary"]["total-records"]) + added_rows
+
+        manifest_list_path = meta_dir / f"snap-{snapshot_id}.avro"
+        _write_avro_ocf(
+            manifest_list_path,
+            _manifest_list_schema(),
+            records,
+            metadata={
+                "snapshot-id": str(snapshot_id),
+                "parent-snapshot-id": str(parent_snapshot_id or ""),
+                "sequence-number": str(seq),
+                "format-version": "2",
+            },
+        )
+        self._manifest_records[(namespace, name, snapshot_id)] = records
+
+        snap_entry: dict[str, Any] = {
+            "sequence-number": seq,
+            "snapshot-id": snapshot_id,
+            "timestamp-ms": timestamp_ms,
+            "summary": {
+                "operation": "append",
+                "added-data-files": str(len(batches)),
+                "added-records": str(added_rows),
+                "total-data-files": str(len(records)),
+                "total-records": str(total_rows),
+            },
+            "manifest-list": fmt_path(manifest_list_path),
+            "schema-id": schema_obj["schema-id"],
+        }
+        if parent_snapshot_id is not None:
+            snap_entry["parent-snapshot-id"] = parent_snapshot_id
+        metadata["snapshots"].append(snap_entry)
+        metadata["refs"][branch] = {"snapshot-id": snapshot_id, "type": "branch"}
+        if branch == "main":
+            metadata["current-snapshot-id"] = snapshot_id
+            metadata["snapshot-log"].append({
+                "timestamp-ms": timestamp_ms,
+                "snapshot-id": snapshot_id,
+            })
+
+        next_path = self._save_metadata(
+            namespace, name, previous_path, metadata, bare_paths=bare_paths
+        )
+        return {
+            "metadata_path": next_path,
+            "data_files": data_files,
+            "snapshot_id": snapshot_id,
+        }
+
+    def create_ref(
+        self,
+        namespace: str,
+        name: str,
+        ref_name: str,
+        snapshot_id: int,
+        *,
+        ref_type: str = "tag",
+    ) -> None:
+        """Create a tag or branch pointing to ``snapshot_id``."""
+        previous_path, metadata = self._load_metadata(namespace, name)
+        bare_paths = not str(metadata["location"]).startswith("file://")
+        metadata["refs"][ref_name] = {"snapshot-id": snapshot_id, "type": ref_type}
+        metadata["last-updated-ms"] = metadata["last-updated-ms"] + 1
+        self._save_metadata(
+            namespace, name, previous_path, metadata, bare_paths=bare_paths
+        )
