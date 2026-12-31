@@ -96,10 +96,16 @@ print(plans.column("plan_type").to_pylist())
 
 Neither call starts the model. Both read each input and tokenize up to
 1,024 documents per scan to estimate token counts and prefix sharing.
-The sample includes the first and last rows and one row from each
-intervening range. Each row represents its range. The sample can miss
-rare document lengths, shared prefixes, duplicates, or final tokens.
-The plan chosen for execution can differ because it uses all input documents.
+For plain text, the planner sorts row indices by byte length and text.
+It counts repeats across all batches and includes the 16 longest
+documents once each. It samples the remaining rows in groups of 16
+to keep documents with common prefixes together.
+
+Planning still reads every row. Sorting text takes time and the row
+indices and text references take memory proportional to input size.
+Treat the costs as rough estimates. The sample can miss unusual token
+lengths, shared prefixes, or final tokens. Execution uses all input
+documents and can choose a different plan.
 
 ## Run the query
 

@@ -53,8 +53,32 @@ pub(crate) enum PlanMode {
     Execute,
 }
 
+const SAMPLE_WINDOW: usize = 16;
+const _: () = assert!(SAMPLE_ROWS > SAMPLE_WINDOW && SAMPLE_ROWS.is_multiple_of(SAMPLE_WINDOW));
+
+struct Sample {
+    rows: TableRows,
+    weights: Vec<usize>,
+    first_texts: Option<Vec<bool>>,
+}
+
 impl TableRows {
-    fn sample(&self, mode: PlanMode) -> arrow::error::Result<Option<(Self, Vec<usize>)>> {
+    fn text_values(&self, column: &ScanColumn) -> Option<Vec<Option<&str>>> {
+        let name = source_column(column)?;
+        let mut texts = Vec::new();
+        for batch in &self.batches {
+            let values = batch.column_by_name(&name)?;
+            match values.data_type() {
+                DataType::Utf8 => texts.extend(values.as_string::<i32>().iter()),
+                DataType::LargeUtf8 => texts.extend(values.as_string::<i64>().iter()),
+                DataType::Utf8View => texts.extend(values.as_string_view().iter()),
+                _ => return None,
+            }
+        }
+        Some(texts)
+    }
+
+    fn sample(&self, mode: PlanMode, column: &ScanColumn) -> arrow::error::Result<Option<Sample>> {
         if mode == PlanMode::Execute {
             return Ok(None);
         }
@@ -66,45 +90,84 @@ impl TableRows {
         if num_rows <= SAMPLE_ROWS {
             return Ok(None);
         }
-        let hash = BuildHasherDefault::<DefaultHasher>::default();
-        let (positions, weights): (Vec<_>, Vec<_>) = (0..SAMPLE_ROWS)
-            .map(|index| {
-                let start = index * num_rows / SAMPLE_ROWS;
-                let end = (index + 1) * num_rows / SAMPLE_ROWS;
-                let position = match index {
-                    0 => 0,
-                    _ if end == num_rows => num_rows - 1,
-                    _ => start + hash.hash_one(index) as usize % (end - start),
-                };
-                (position, end - start)
-            })
-            .unzip();
-        let mut positions = positions.into_iter().peekable();
-        let mut start = 0;
-        let mut batches = Vec::new();
-        for batch in &self.batches {
-            let end = start + batch.num_rows();
-            let indices = arrow::array::UInt64Array::from_iter_values(
-                std::iter::from_fn(|| positions.next_if(|position| *position < end))
-                    .map(|position| (position - start) as u64),
+        let mut order: Vec<_> = (0..num_rows).collect();
+        let first_texts = self.text_values(column).map(|texts| {
+            order.sort_unstable_by_key(|&row| {
+                let text = texts[row];
+                (text.unwrap_or_default().len(), text)
+            });
+            let mut first = Vec::with_capacity(num_rows);
+            first.push(true);
+            first.extend(
+                order
+                    .windows(2)
+                    .map(|pair| texts[pair[0]] != texts[pair[1]]),
             );
-            if !indices.is_empty() {
-                batches.push(arrow::compute::take_record_batch(batch, &indices)?);
+            first
+        });
+        let body = num_rows - SAMPLE_WINDOW;
+        let hash = BuildHasherDefault::<DefaultHasher>::default();
+        let mut positions = Vec::with_capacity(SAMPLE_ROWS);
+        let mut weights = Vec::with_capacity(SAMPLE_ROWS);
+        let budget = SAMPLE_ROWS - SAMPLE_WINDOW;
+        for index in (0..budget).step_by(SAMPLE_WINDOW) {
+            let start = index * body / budget;
+            let width = (index + SAMPLE_WINDOW) * body / budget - start;
+            let offset = hash.hash_one(index) as usize % (width - SAMPLE_WINDOW + 1);
+            let first = start + offset;
+            positions.extend_from_slice(&order[first..first + SAMPLE_WINDOW]);
+            let phase = hash.hash_one(index + 1) as usize % SAMPLE_WINDOW;
+            let boundary = |row| (row * width + phase) / SAMPLE_WINDOW;
+            for row in 0..SAMPLE_WINDOW {
+                weights.push(boundary(row + 1) - boundary(row));
             }
-            start = end;
         }
-        Ok(Some((
-            Self {
-                batches,
-                stores: None,
-                schema: Arc::clone(&self.schema),
-            },
+        positions.extend_from_slice(&order[body..]);
+        weights.resize(SAMPLE_ROWS, 1);
+        Ok(Some(Sample {
+            rows: self.select_rows(positions)?,
             weights,
-        )))
+            first_texts,
+        }))
+    }
+
+    fn select_rows(&self, positions: Vec<usize>) -> arrow::error::Result<Self> {
+        let mut end = 0;
+        let ends: Vec<_> = self
+            .batches
+            .iter()
+            .map(|batch| {
+                end += batch.num_rows();
+                end
+            })
+            .collect();
+        let indices: Vec<_> = positions
+            .into_iter()
+            .map(|row| {
+                let batch = ends.partition_point(|&end| end <= row);
+                (batch, row - (ends[batch] - self.batches[batch].num_rows()))
+            })
+            .collect();
+        let batches: Vec<_> = self.batches.iter().collect();
+        let sample = arrow::compute::interleave_record_batch(&batches, &indices)?;
+        Ok(Self {
+            batches: vec![sample],
+            stores: None,
+            schema: Arc::clone(&self.schema),
+        })
     }
 }
 
-fn distinct_documents(first: &[usize], weights: Option<&[usize]>) -> Option<Vec<bool>> {
+fn distinct_documents(
+    first: &[usize],
+    weights: Option<&[usize]>,
+    texts: Option<Vec<bool>>,
+) -> Option<Vec<bool>> {
+    if let Some(texts) = texts
+        && texts.contains(&false)
+    {
+        return Some(texts);
+    }
     if first.iter().copied().eq(0..first.len()) {
         return None;
     }
@@ -113,16 +176,10 @@ fn distinct_documents(first: &[usize], weights: Option<&[usize]>) -> Option<Vec<
         .enumerate()
         .map(|(index, found)| index == *found)
         .collect();
-    let Some(weights) = weights else {
-        return Some(keys);
-    };
-    let mut unique = keys.clone();
-    for (index, found) in first.iter().enumerate() {
-        if index != *found {
-            unique[*found] = false;
-        }
+    match weights {
+        Some(weights) => Some(expand(&keys, &keys, weights)),
+        None => Some(keys),
     }
-    Some(expand(&keys, &unique, weights))
 }
 
 fn expand<T: Copy>(sample: &[T], additional: &[T], weights: &[usize]) -> Vec<T> {
@@ -255,8 +312,9 @@ impl Planner {
             let rows = tables
                 .get(&scan.provider)
                 .ok_or_else(|| CompileError::new(format!("no rows for table {}", scan.provider)))?;
-            let sample = rows.sample(mode).map_err(arrow_error)?;
-            let rows = sample.as_ref().map_or(rows, |(sample, _)| sample);
+            let mut sample = rows.sample(mode, &scan.column).map_err(arrow_error)?;
+            let first_texts = sample.as_mut().and_then(|sample| sample.first_texts.take());
+            let rows = sample.as_ref().map_or(rows, |sample| &sample.rows);
             let sizing = MediaSizing {
                 image: crate::images::ImageSizing::of_model(&settings.model),
                 audio: crate::media::AudioSizing::of_model(&settings.model),
@@ -297,8 +355,8 @@ impl Planner {
             } else {
                 PrefixIndex::new(&documents).tree(page_tokens)
             };
-            let weights = sample.as_ref().map(|(_, weights)| weights.as_slice());
-            if let Some(keys) = distinct_documents(&first, weights) {
+            let weights = sample.as_ref().map(|sample| sample.weights.as_slice());
+            if let Some(keys) = distinct_documents(&first, weights, first_texts) {
                 first_documents.insert(scan.alias.clone(), keys);
             }
             let lengths = store.lengths();

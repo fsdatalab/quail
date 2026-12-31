@@ -1,5 +1,6 @@
 """Rust runs a query's model regions on workers itself, with no Python engine."""
 
+import random
 import re
 import threading
 
@@ -74,12 +75,12 @@ def test_sql_explain_returns_the_rows_query_explain_prints_and_starts_no_worker(
             f"{kind}:\n{plan}" for kind, plan in zip(kinds, plans, strict=True)), text
 
 
-@pytest.mark.parametrize(("num_rows", "last_weight"), [(1024, 1), (1025, 2), (2049, 3)])
+@pytest.mark.parametrize("num_rows", [1024, 1025, 2049])
 def test_explain_samples_documents_but_the_executable_plan_keeps_every_row(
-        num_rows, last_weight):
+        num_rows):
     bodies = ["pad " * 50 + f"{index:04}" for index in range(num_rows)]
-    bodies[-2] = "short"
-    bodies[-1] = "pad " * 80
+    bodies[-17] = "pad " * 60
+    bodies[-16:] = ["pad " * 80 + f"{index:04}" for index in range(16)]
     table = pa.table({"id": range(num_rows),
                       "body": pa.chunked_array([bodies[:501], bodies[501:]])})
     with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
@@ -93,20 +94,20 @@ def test_explain_samples_documents_but_the_executable_plan_keeps_every_row(
         full = query.regions()[0].explain(verbose=True)
         assert f"num_documents={num_rows}" in full
         assert f"total_tokens={sum(lengths)}" in full
-        assert lengths[num_rows - 2] < lengths[0] < lengths[num_rows - 1]
-        total = ((num_rows - last_weight) * lengths[0]
-                 + last_weight * lengths[num_rows - 1])
-        if last_weight == 1:
-            total = sum(lengths)
+        assert lengths[0] < lengths[num_rows - 17] < lengths[num_rows - 1]
+        total = sum(lengths)
+        if num_rows > 1024:
+            total -= lengths[num_rows - 17] - lengths[0]
         for plan in (printed, rows.column("plan")[-1].as_py()):
             assert f"num_documents={num_rows}" in plan
             assert f"total_tokens={total}" in plan
             assert "share_prefixes=True" in plan
 
 
-def test_explain_samples_both_lengths_when_long_and_short_documents_alternate():
+@pytest.mark.parametrize("num_rows", [1536, 2047])
+def test_explain_samples_both_lengths_when_documents_alternate(num_rows):
     bodies = ["pad " * (50 if index % 2 else 5) + f"{index:04}"
-              for index in range(2047)]
+              for index in range(num_rows)]
     table = pa.table({"id": range(len(bodies)), "body": bodies})
     with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
         session.register("reviews", quail.DocumentProvider.from_table(
@@ -116,6 +117,103 @@ def test_explain_samples_both_lengths_when_long_and_short_documents_alternate():
         total = sum(query.token_inputs()["r"].lengths)
         tokens = re.search(r"total_tokens=(\d+)", estimate)
         assert tokens and int(tokens[1]) == pytest.approx(total, rel=0.1)
+
+
+def _filter_seconds(plan):
+    line = next(line for line in plan.splitlines() if "AiFilter: r" in line)
+    duration, unit = line.split()[-2:]
+    assert unit in {"s", "ms"}
+    return float(duration) / (1000 if unit == "ms" else 1)
+
+
+def test_explain_counts_each_long_text_once_across_batches():
+    bodies = ["pad " * 5 + f"{index:04}" for index in range(4096)]
+    for index in (1, 63, 2024, 4090):
+        bodies[index] = "pad " * 1000 + f"{index:04}"
+    table = pa.table({"id": range(len(bodies)),
+                      "body": pa.chunked_array([bodies[:11], bodies[11:]])})
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("reviews", quail.DocumentProvider.from_table(
+            table, id_col="id"))
+        query = session.sql(QUERIES[0])
+        estimate = query.explain(verbose=True)
+        total = sum(query.token_inputs()["r"].lengths)
+        assert f"total_tokens={total}" in estimate
+        full = query.regions()[0].explain(verbose=True)
+        assert _filter_seconds(estimate) == pytest.approx(
+            _filter_seconds(full), rel=0.1)
+
+
+@pytest.mark.parametrize("layout", ["alternating", "duplicates", "shuffled"])
+def test_explain_estimates_the_cost_of_prefixes_and_duplicates(layout):
+    bodies = []
+    for index in range(16384):
+        short = "pad " * 5 + f"{index:05}"
+        long = "pad " * 50 + f"{2 * index + 1:05}"
+        bodies.extend([long if layout == "duplicates" else short, long])
+    if layout == "shuffled":
+        random.Random(481).shuffle(bodies)
+    table = pa.table({"id": range(len(bodies)), "body": bodies})
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("reviews", quail.DocumentProvider.from_table(
+            table, id_col="id"))
+        query = session.sql(QUERIES[0])
+        estimate = query.explain(verbose=True)
+        full = query.regions()[0].explain(verbose=True)
+        assert _filter_seconds(estimate) == pytest.approx(
+            _filter_seconds(full), rel=0.1)
+
+
+@pytest.mark.parametrize(("rows", "copies"), [(4096, 10), (4096, 50), (8192, 50)])
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_explain_counts_repeated_documents(rows, copies, shuffled):
+    bodies = ["pad " * 50 + f"{index // copies:05}" for index in range(rows)]
+    if shuffled:
+        random.Random(481).shuffle(bodies)
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        table = pa.table({"id": range(len(bodies)), "body": bodies})
+        session.register("reviews", quail.DocumentProvider.from_table(
+            table, id_col="id"))
+        query = session.sql(QUERIES[0])
+        estimate = query.explain(verbose=True)
+        full = query.regions()[0].explain(verbose=True)
+        assert "deduplicate: r (by text)" in estimate
+        assert _filter_seconds(estimate) == pytest.approx(
+            _filter_seconds(full), rel=0.01)
+
+
+@pytest.mark.parametrize("distinct", [512, 513, 1025])
+def test_explain_counts_duplicates_when_the_texts_exceed_the_sample(distinct):
+    bodies = ["pad " * (25 + index % 10) + f"{index:05}"
+              for index in range(distinct)]
+    values = [bodies[row % distinct] for row in range(16384)]
+    random.Random(1).shuffle(values)
+    table = pa.table({"id": range(len(values)), "body": values})
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("reviews", quail.DocumentProvider.from_table(
+            table, id_col="id"))
+        query = session.sql(QUERIES[0])
+        estimate = query.explain(verbose=True)
+        full = query.regions()[0].explain(verbose=True)
+        assert "deduplicate: r (by text)" in estimate
+        assert _filter_seconds(estimate) == pytest.approx(
+            _filter_seconds(full), rel=0.1)
+
+
+def test_explain_recognizes_repeated_text_across_batches():
+    bodies = ["pad " * 50 + f"{index:05}" for index in range(65552)]
+    bodies[24576:40960] = ["pad " * 50 + "32768"] * 16384
+    table = pa.table({"id": range(len(bodies)),
+                      "body": pa.chunked_array([bodies[:32768], [], bodies[32768:]])})
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("reviews", quail.DocumentProvider.from_table(
+            table, id_col="id"))
+        query = session.sql(QUERIES[0])
+        estimate = query.explain(verbose=True)
+        full = query.regions()[0].explain(verbose=True)
+        assert "deduplicate: r (by text)" in estimate
+        assert _filter_seconds(estimate) == pytest.approx(
+            _filter_seconds(full), rel=0.1)
 
 
 def test_explain_charges_a_repeated_document_once_alongside_distinct_documents():
@@ -130,8 +228,8 @@ def test_explain_charges_a_repeated_document_once_alongside_distinct_documents()
         full = query.regions()[0].explain(verbose=True)
         assert "deduplicate: r (by text)" in estimate
         assert "num_documents=4096" in estimate
-        filtered = next(line for line in full.splitlines() if "AiFilter: r" in line)
-        assert filtered in estimate
+        assert _filter_seconds(estimate) == pytest.approx(
+            _filter_seconds(full), rel=0.01)
         result = _context(session).sql(QUERIES[0])
         assert sorted(result.column(0).to_pylist()) == [
             *range(2048), *range(2048, 4096, 2)]
