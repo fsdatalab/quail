@@ -41,6 +41,8 @@ dev = [
     "boto3==1.43.89",
     # a datafusion-python table, which Session.register reads through FFI
     "datafusion==56.0.0",
+    # creates local Iceberg v2 tables for CPU catalog tests
+    "pyiceberg[sql-sqlite]==0.12.0",
     "matplotlib==3.11.1",
     "pytest==9.1.1",
     # the quail-b benchmark; bench/ is its runner for Quail

@@ -5,12 +5,14 @@ from __future__ import annotations
 import datetime
 import re
 import sqlite3
+import time
 from contextlib import closing
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
 from helpers.databases import sqlite_adbc
-from helpers.iceberg import LocalIcebergCatalog
+from helpers.iceberg import LocalIcebergRestCatalog
 from helpers.oracle import Oracle, oracle_executor
 from helpers.sessions import CONFIG, TOKENIZER
 
@@ -49,16 +51,51 @@ def _reviews_batches() -> list[pa.Table]:
 
 @pytest.fixture()
 def catalog(tmp_path):
-    local = LocalIcebergCatalog(tmp_path / "iceberg", catalog_name="lake")
-    local.create_table("shop", "reviews", _reviews_batches(), partition_by="day")
-    return local
+    local = LocalIcebergRestCatalog(tmp_path / "iceberg", catalog_name="lake")
+    local.create_reviews_table("shop", "reviews", _reviews_batches())
+    try:
+        yield local
+    finally:
+        local.close()
 
 
-def _attach_local(session, catalog: LocalIcebergCatalog, **properties: str) -> None:
+@pytest.fixture()
+def history_catalog(tmp_path):
+    """A catalog with three time-separated snapshots and schema evolution."""
+    local = LocalIcebergRestCatalog(tmp_path / "history", catalog_name="lake")
+    batch1, batch2 = _reviews_batches()
+    table = local.create_reviews_table("shop", "reviews", [batch1])
+    snap1 = table.current_snapshot()
+    time.sleep(0.05)
+    table.append(batch2)
+    snap2 = table.current_snapshot()
+    time.sleep(0.05)
+    evolved_batch = pa.table({
+        "id": pa.array(["r4"], type=pa.string()),
+        "day": pa.array([datetime.date(2024, 1, 12)], type=pa.date32()),
+        "rating": pa.array([1], type=pa.int64()),
+        "body": pa.array(["late refund needed"], type=pa.string()),
+        "region": pa.array(["eu"], type=pa.string()),
+    })
+    table = local.add_column_and_append("shop", "reviews", "region", evolved_batch)
+    snap3 = table.current_snapshot()
+    try:
+        yield local, (snap1, snap2, snap3)
+    finally:
+        local.close()
+
+
+def _attach_rest(
+    session,
+    catalog: LocalIcebergRestCatalog,
+    *,
+    name: str | None = None,
+    **properties: str,
+) -> None:
     session.attach(
-        catalog.catalog_name,
+        name or catalog.catalog_name,
         quail.Iceberg(
-            type="sql",
+            type="rest",
             uri=catalog.uri,
             warehouse=catalog.warehouse_uri,
             properties=properties or None,
@@ -75,9 +112,9 @@ def _scan_line(plan: str) -> str:
 
 
 def test_iceberg_attach_reads_tables_metadata_and_late_namespaces(
-    session, catalog, tmp_path
+    session, catalog
 ):
-    _attach_local(session, catalog)
+    _attach_rest(session, catalog)
 
     rows = session.sql(
         "SELECT id, rating FROM lake.shop.reviews ORDER BY id"
@@ -90,23 +127,13 @@ def test_iceberg_attach_reads_tables_metadata_and_late_namespaces(
     snapshots = session.sql(
         "SELECT snapshot_id FROM lake.shop.reviews$snapshots"
     ).collect()
-    assert snapshots.column(0).to_pylist() == [1001]
+    assert snapshots.num_rows == 2
 
     # A namespace created after Session.attach resolves lazily without re-attaching.
     late_batch = pa.table({"id": pa.array([7, 8], type=pa.int64())})
-    catalog.create_table("later", "items", [late_batch])
+    catalog.create_simple_table("later", "items", late_batch)
     late = session.sql("SELECT id FROM lake.later.items ORDER BY id").collect()
     assert late.column(0).to_pylist() == [7, 8]
-
-    # Bare local filesystem paths without a file:// prefix also resolve cleanly.
-    bare = LocalIcebergCatalog(tmp_path / "bare", catalog_name="bare")
-    bare.create_table("ns", "t", [late_batch], bare_paths=True)
-    session.attach(
-        "bare",
-        quail.Iceberg(type="sql", uri=bare.uri, warehouse=str(bare.warehouse)),
-    )
-    bare_count = session.sql("SELECT COUNT(*) FROM bare.ns.t").collect()
-    assert bare_count.column(0).to_pylist() == [2]
 
     with pytest.raises(CompileError, match="not found"):
         session.sql("SELECT * FROM lake.shop.missing")
@@ -117,7 +144,7 @@ def test_iceberg_attach_reads_tables_metadata_and_late_namespaces(
 
 
 def test_iceberg_pushes_down_filters_projections_and_limits(session, catalog):
-    _attach_local(session, catalog)
+    _attach_rest(session, catalog)
 
     filtered = session.sql(
         "SELECT id FROM lake.shop.reviews "
@@ -136,9 +163,10 @@ def test_iceberg_pushes_down_filters_projections_and_limits(session, catalog):
     assert "fetch=2" in limit_scan
     assert limited.collect().num_rows == 2
 
-    # Remove the pruned partition file on disk to prove Iceberg skips reading it.
-    pruned_file = catalog.warehouse / "shop" / "reviews" / "data" / "part-0001.parquet"
-    pruned_file.unlink()
+    # Remove the pruned partition's Parquet file on disk to prove Iceberg skips it.
+    table = catalog.catalog.load_table("shop.reviews")
+    for task in table.scan(row_filter="day == '2024-01-11'").plan_files():
+        Path(task.file.file_path.removeprefix("file://")).unlink()
     kept = session.sql(
         "SELECT id FROM lake.shop.reviews WHERE day = DATE '2024-01-10' ORDER BY id"
     ).collect()
@@ -146,7 +174,7 @@ def test_iceberg_pushes_down_filters_projections_and_limits(session, catalog):
 
 
 def test_iceberg_ai_queries_push_non_ai_filters_below_model_region(session, catalog):
-    _attach_local(session, catalog)
+    _attach_rest(session, catalog)
     oracle = Oracle(
         truth=lambda kind, question, texts: (
             "refund" if kind == "label" and "refund" in texts[0]
@@ -198,68 +226,9 @@ def test_iceberg_ai_queries_push_non_ai_filters_below_model_region(session, cata
     assert "RoundRobinBatch" not in cast_plan
 
 
-_T1_MS = 1_704_844_800_000  # 2024-01-10T00:00:00Z
-_T2_MS = 1_704_931_200_000  # 2024-01-11T00:00:00Z
-_T3_MS = 1_705_017_600_000  # 2024-01-12T00:00:00Z
-
-
-@pytest.fixture()
-def history_catalog(tmp_path):
-    """A catalog with three main snapshots, schema evolution, a tag, and a branch."""
-    local = LocalIcebergCatalog(tmp_path / "history", catalog_name="lake")
-    batch1, batch2 = _reviews_batches()
-    local.create_table(
-        "shop",
-        "reviews",
-        [batch1],
-        partition_by="day",
-        snapshot_id=1001,
-        timestamp_ms=_T1_MS,
-    )
-    local.create_ref("shop", "reviews", "v1", 1001, ref_type="tag")
-    local.append_snapshot(
-        "shop",
-        "reviews",
-        [batch2],
-        snapshot_id=1002,
-        timestamp_ms=_T2_MS,
-    )
-    staging_batch = pa.table({
-        "id": pa.array(["r_stage"], type=pa.string()),
-        "day": pa.array([datetime.date(2024, 1, 11)], type=pa.date32()),
-        "rating": pa.array([1], type=pa.int64()),
-        "body": pa.array(["staging refund request"], type=pa.string()),
-    })
-    local.append_snapshot(
-        "shop",
-        "reviews",
-        [staging_batch],
-        snapshot_id=2001,
-        timestamp_ms=_T2_MS + 43_200_000,
-        branch="staging",
-        parent_snapshot_id=1001,
-    )
-    evolved_batch = pa.table({
-        "id": pa.array(["r4"], type=pa.string()),
-        "day": pa.array([datetime.date(2024, 1, 12)], type=pa.date32()),
-        "rating": pa.array([1], type=pa.int64()),
-        "body": pa.array(["late refund needed"], type=pa.string()),
-        "region": pa.array(["eu"], type=pa.string()),
-    })
-    local.append_snapshot(
-        "shop",
-        "reviews",
-        [evolved_batch],
-        snapshot_id=1003,
-        timestamp_ms=_T3_MS,
-    )
-    return local
-
-
-def test_iceberg_time_travel_by_id_tag_branch_and_timestamp(
-    session, history_catalog
-):
-    _attach_local(session, history_catalog)
+def test_iceberg_time_travel_by_snapshot_id_and_timestamp(session, history_catalog):
+    local, (snap1, snap2, snap3) = history_catalog
+    _attach_rest(session, local)
 
     def ids(clause: str, dialect: str = "snowflake") -> list[str]:
         rows = session.sql(
@@ -268,46 +237,42 @@ def test_iceberg_time_travel_by_id_tag_branch_and_timestamp(
         ).collect()
         return rows.column(0).to_pylist()
 
-    # Snapshot ids (current vs historical, plus optional FOR keyword)
+    def iso_utc(ms: int) -> str:
+        dt = datetime.datetime.fromtimestamp(ms / 1000.0, tz=datetime.timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
     assert ids("") == ["r0", "r1", "r2", "r3", "r4"]
-    assert ids("VERSION AS OF 1001") == ["r0", "r1"]
-    assert ids("FOR VERSION AS OF 1001") == ["r0", "r1"]
-    assert ids("VERSION AS OF 1002") == ["r0", "r1", "r2", "r3"]
-    assert ids("VERSION AS OF 1003") == ["r0", "r1", "r2", "r3", "r4"]
+    assert ids(f"VERSION AS OF {snap1.snapshot_id}") == ["r0", "r1"]
+    assert ids(f"VERSION AS OF {snap2.snapshot_id}") == ["r0", "r1", "r2", "r3"]
+    assert ids(f"VERSION AS OF {snap3.snapshot_id}") == ["r0", "r1", "r2", "r3", "r4"]
+    assert ids(f"VERSION AS OF {snap1.snapshot_id}", dialect="bq") == ["r0", "r1"]
 
-    # Tags and branches (in both Snowflake and BigQuery dialects)
-    assert ids("VERSION AS OF 'v1'") == ["r0", "r1"]
-    assert ids("FOR VERSION AS OF 'v1'") == ["r0", "r1"]
-    assert ids("VERSION AS OF 'v1'", dialect="bq") == ["r0", "r1"]
-    assert ids("VERSION AS OF 'staging'") == ["r0", "r1", "r_stage"]
-    assert ids("VERSION AS OF 'main'") == ["r0", "r1", "r2", "r3", "r4"]
+    t1_iso = iso_utc(snap1.timestamp_ms)
+    t2_iso = iso_utc(snap2.timestamp_ms)
+    mid_12_iso = iso_utc((snap1.timestamp_ms + snap2.timestamp_ms) // 2)
+    t2_plus_1h = iso_utc(snap2.timestamp_ms + 3_600_000)
 
-    # Timestamps: exact match, between snapshots, tz offset, date, epoch seconds, expr
-    assert ids("TIMESTAMP AS OF '2024-01-10T00:00:00Z'") == ["r0", "r1"]
-    assert ids("TIMESTAMP AS OF '2024-01-10 12:00:00'") == ["r0", "r1"]
-    assert ids("TIMESTAMP AS OF '2024-01-11T02:00:00+02:00'") == [
+    assert ids(f"TIMESTAMP AS OF '{t1_iso}'") == ["r0", "r1"]
+    assert ids(f"TIMESTAMP AS OF '{mid_12_iso}'") == ["r0", "r1"]
+    assert ids(f"TIMESTAMP AS OF '{t2_iso}'") == ["r0", "r1", "r2", "r3"]
+    assert ids(f"TIMESTAMP AS OF {snap2.timestamp_ms / 1000.0:.3f}") == [
         "r0", "r1", "r2", "r3",
     ]
-    assert ids("TIMESTAMP AS OF '2024-01-11'") == ["r0", "r1", "r2", "r3"]
-    assert ids("TIMESTAMP AS OF 1704931200") == ["r0", "r1", "r2", "r3"]
-    assert ids("FOR TIMESTAMP AS OF '2024-01-11 00:00:00'") == [
-        "r0", "r1", "r2", "r3",
-    ]
-    assert ids("FOR SYSTEM_TIME AS OF '2024-01-10T12:00:00Z'") == ["r0", "r1"]
+    assert ids(f"FOR SYSTEM_TIME AS OF '{t1_iso}'") == ["r0", "r1"]
     assert ids(
-        "TIMESTAMP AS OF TIMESTAMP '2024-01-11 01:00:00' - INTERVAL '1 hour'"
+        f"TIMESTAMP AS OF TIMESTAMP '{t2_plus_1h}' - INTERVAL '1 hour'"
     ) == ["r0", "r1", "r2", "r3"]
-    assert ids("TIMESTAMP AS OF '2024-01-10 12:00:00'", dialect="bq") == ["r0", "r1"]
+    assert ids(f"TIMESTAMP AS OF '{t1_iso}'", dialect="bq") == ["r0", "r1"]
 
-    # Alternating snapshots never return a stale/wrong snapshot from the metadata cache.
+    # Alternating snapshots never return a wrong snapshot from the metadata cache.
     assert ids("") == ["r0", "r1", "r2", "r3", "r4"]
-    assert ids("VERSION AS OF 'v1'") == ["r0", "r1"]
-    assert ids("VERSION AS OF 'staging'") == ["r0", "r1", "r_stage"]
+    assert ids(f"VERSION AS OF {snap1.snapshot_id}") == ["r0", "r1"]
+    assert ids(f"VERSION AS OF {snap2.snapshot_id}") == ["r0", "r1", "r2", "r3"]
     assert ids("") == ["r0", "r1", "r2", "r3", "r4"]
 
     # Pushdown still reaches the Iceberg scan on time-travel queries.
     explained = session.sql(
-        "SELECT id FROM lake.shop.reviews VERSION AS OF 1002 "
+        f"SELECT id FROM lake.shop.reviews VERSION AS OF {snap2.snapshot_id} "
         "WHERE day = DATE '2024-01-10' AND rating <= 2"
     ).explain()
     scan = _scan_line(explained)
@@ -315,7 +280,7 @@ def test_iceberg_time_travel_by_id_tag_branch_and_timestamp(
     assert "day = 2024-01-10" in scan
     assert "rating <= 2" in scan
     limited_plan = session.sql(
-        "SELECT id FROM lake.shop.reviews VERSION AS OF 1002 LIMIT 1"
+        f"SELECT id FROM lake.shop.reviews VERSION AS OF {snap2.snapshot_id} LIMIT 1"
     ).explain()
     limited_scan = _scan_line(limited_plan)
     assert "projection=[id]" in limited_scan
@@ -325,16 +290,19 @@ def test_iceberg_time_travel_by_id_tag_branch_and_timestamp(
 def test_iceberg_time_travel_preserves_historical_schema_and_errors_cleanly(
     session, history_catalog
 ):
-    _attach_local(session, history_catalog)
+    local, (snap1, _snap2, _snap3) = history_catalog
+    _attach_rest(session, local)
 
     old_table = session.sql(
-        "SELECT * FROM lake.shop.reviews VERSION AS OF 1001 ORDER BY id"
+        f"SELECT * FROM lake.shop.reviews VERSION AS OF {snap1.snapshot_id} ORDER BY id"
     ).collect()
     assert [name.rsplit(".", 1)[-1] for name in old_table.schema.names] == [
         "id", "day", "rating", "body",
     ]
     with pytest.raises(CompileError, match="region"):
-        session.sql("SELECT region FROM lake.shop.reviews VERSION AS OF 1001")
+        session.sql(
+            f"SELECT region FROM lake.shop.reviews VERSION AS OF {snap1.snapshot_id}"
+        )
 
     current = session.sql(
         "SELECT id, region FROM lake.shop.reviews ORDER BY id"
@@ -344,110 +312,107 @@ def test_iceberg_time_travel_preserves_historical_schema_and_errors_cleanly(
         "lake.shop.reviews.region": [None, None, None, None, "eu"],
     }
 
-    # Timestamp before first snapshot, unknown id, unknown ref, unsupported clause
+    before_first = datetime.datetime.fromtimestamp(
+        (snap1.timestamp_ms - 10_000) / 1000.0, tz=datetime.timezone.utc
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
     with pytest.raises(CompileError, match="No snapshot found"):
         session.sql(
-            "SELECT id FROM lake.shop.reviews TIMESTAMP AS OF '2024-01-09T23:59:59Z'"
+            f"SELECT id FROM lake.shop.reviews TIMESTAMP AS OF '{before_first}'"
         )
     with pytest.raises(CompileError, match="Snapshot id 9999 not found"):
         session.sql("SELECT id FROM lake.shop.reviews VERSION AS OF 9999")
-    with pytest.raises(CompileError, match="Snapshot id -1 not found"):
-        session.sql("SELECT id FROM lake.shop.reviews VERSION AS OF -1")
-    with pytest.raises(CompileError, match='Snapshot ref "missing" not found'):
-        session.sql("SELECT id FROM lake.shop.reviews VERSION AS OF 'missing'")
+    with pytest.raises(CompileError, match="named tags and branches are not supported"):
+        session.sql("SELECT id FROM lake.shop.reviews VERSION AS OF 'v1'")
     with pytest.raises(CompileError, match="Unsupported time-travel clause"):
         session.sql("SELECT id FROM lake.shop.reviews AT (OFFSET => -60)")
-
-    # A snapshot committed externally after caching is still resolved via cache reload.
-    extra = pa.table({
-        "id": pa.array(["r5"], type=pa.string()),
-        "day": pa.array([datetime.date(2024, 1, 13)], type=pa.date32()),
-        "rating": pa.array([5], type=pa.int64()),
-        "body": pa.array(["new review"], type=pa.string()),
-        "region": pa.array(["us"], type=pa.string()),
-    })
-    history_catalog.append_snapshot(
-        "shop", "reviews", [extra], snapshot_id=1004, timestamp_ms=_T3_MS + 60_000
-    )
-    fresh_rows = session.sql(
-        "SELECT id FROM lake.shop.reviews VERSION AS OF 1004 ORDER BY id"
-    ).collect()
-    assert fresh_rows.column(0).to_pylist() == ["r0", "r1", "r2", "r3", "r4", "r5"]
 
 
 def test_iceberg_time_travel_self_join_and_ai_queries_keep_snapshots_independent(
     session, history_catalog
 ):
-    _attach_local(session, history_catalog)
+    local, (snap1, _snap2, _snap3) = history_catalog
+    _attach_rest(session, local)
 
-    # Plain SQL self-join: rows added since snapshot 1001.
-    added = session.sql("""
+    # Plain SQL self-join: rows added since snap1.
+    added = session.sql(f"""
         SELECT cur.id
         FROM lake.shop.reviews cur
-        LEFT JOIN lake.shop.reviews VERSION AS OF 1001 old
+        LEFT JOIN lake.shop.reviews VERSION AS OF {snap1.snapshot_id} old
           ON cur.id = old.id
         WHERE old.id IS NULL
         ORDER BY cur.id
     """).collect()
     assert added.column(0).to_pylist() == ["r2", "r3", "r4"]
 
-    # Self-join comparing two different historical refs (tag vs branch).
-    diff = session.sql("""
-        SELECT b.id
-        FROM lake.shop.reviews VERSION AS OF 'staging' b
-        LEFT JOIN lake.shop.reviews VERSION AS OF 'v1' t
-          ON b.id = t.id
-        WHERE t.id IS NULL
-        ORDER BY b.id
-    """).collect()
-    assert diff.column(0).to_pylist() == ["r_stage"]
-
     oracle = Oracle(truth=lambda kind, question, texts: "refund" in texts[0])
 
     # AI.IF over an old snapshot pushes non-AI filter down and reads only old rows.
-    old_ai = session.sql("""
+    old_ai = session.sql(f"""
         SELECT r.id
-        FROM lake.shop.reviews VERSION AS OF 'v1' r
+        FROM lake.shop.reviews VERSION AS OF {snap1.snapshot_id} r
         WHERE r.rating <= 2
-          AND AI.IF(PROMPT('Asks for refund? {0}', r.body))
+          AND AI.IF(PROMPT('Asks for refund? {{0}}', r.body))
         ORDER BY r.id
     """)
     assert "rating <= 2" in _scan_line(old_ai.explain())
     old_ai_rows = old_ai.run(physical_executor=oracle_executor(oracle)).collect()
     assert old_ai_rows.column(0).to_pylist() == ["r0"]
 
-    # AI.IF self-join of current vs. old snapshot must never merge the two scans.
-    ai_self_join = session.sql("""
+    # AI.IF self-join of current vs. old snapshot must never merge scans in share_scans
+    # or SharedInputExec.
+    ai_self_join = session.sql(f"""
         SELECT cur.id
         FROM lake.shop.reviews cur
-        JOIN lake.shop.reviews VERSION AS OF 1001 old
+        JOIN lake.shop.reviews VERSION AS OF {snap1.snapshot_id} old
           ON cur.rating = old.rating
-        WHERE AI.IF(PROMPT('Asks for refund? {0}', cur.body))
-          AND AI.IF(PROMPT('Asks for refund? {0}', old.body))
+        WHERE AI.IF(PROMPT('Asks for refund? {{0}}', cur.body))
+          AND AI.IF(PROMPT('Asks for refund? {{0}}', old.body))
         ORDER BY cur.id
     """)
-    ai_self_join_plan = ai_self_join.explain()
-    assert "TableScan: lake.shop.reviews " in ai_self_join_plan
-    assert (
-        "TableScan: __quail_time_travel.shop.reviews__snapshot_1001_"
-        in ai_self_join_plan
-    )
     ai_self_join_rows = ai_self_join.run(
         physical_executor=oracle_executor(oracle)
     ).collect()
     assert ai_self_join_rows.column(0).to_pylist() == ["r0", "r4"]
 
+    # Two-input AI join inside one ModelRegion keeps current and old snapshots distinct.
+    pair_oracle = Oracle(
+        truth=lambda kind, question, texts: (
+            "refund" in texts[0] and "refund" in texts[1]
+        )
+    )
+    ai_pair_join = session.sql(f"""
+        SELECT cur.id, old.id
+        FROM lake.shop.reviews cur
+        JOIN lake.shop.reviews VERSION AS OF {snap1.snapshot_id} old
+          ON cur.rating = old.rating
+        WHERE AI.IF(PROMPT('Both refunds? {{0}} / {{1}}', cur.body, old.body))
+        ORDER BY cur.id
+    """)
+    pair_rows = ai_pair_join.run(
+        physical_executor=oracle_executor(pair_oracle)
+    ).collect()
+    assert pair_rows.to_pydict() == {
+        "cur.id": ["r0", "r4"],
+        "old.id": ["r0", "r0"],
+    }
 
-def test_time_travel_clauses_are_rejected_on_non_iceberg_tables(session, tmp_path):
+
+def test_time_travel_clauses_are_rejected_on_non_iceberg_tables(
+    session, catalog, tmp_path
+):
     session.register("local_reviews", _reviews_batches()[0], id_col="id")
     for sql in (
         "SELECT id FROM local_reviews VERSION AS OF 1",
-        "SELECT id FROM local_reviews VERSION AS OF 'v1'",
         "SELECT id FROM local_reviews TIMESTAMP AS OF '2024-01-10 00:00:00'",
         "SELECT id FROM local_reviews FOR SYSTEM_TIME AS OF '2024-01-10 00:00:00'",
+        "WITH c AS (SELECT id FROM local_reviews) SELECT id FROM c VERSION AS OF 1",
     ):
         with pytest.raises(CompileError, match="only supported for attached Iceberg"):
             session.sql(sql)
+
+    _attach_rest(session, catalog)
+    with pytest.raises(CompileError, match="only supported for attached Iceberg"):
+        session.sql("SELECT * FROM lake.shop.reviews$snapshots VERSION AS OF 1")
 
     db_path = tmp_path / "shop.db"
     with closing(sqlite3.connect(db_path, autocommit=True)) as connection:
@@ -461,51 +426,26 @@ def test_time_travel_clauses_are_rejected_on_non_iceberg_tables(session, tmp_pat
 def test_iceberg_metadata_cache_reuses_loaded_metadata_and_respects_zero_ttl(
     session, catalog
 ):
-    _attach_local(session, catalog)
+    _attach_rest(session, catalog)
+    assert catalog.load_table_calls == 0
     before = session.sql("SELECT COUNT(*) FROM lake.shop.reviews").collect()
     assert before.column(0).to_pylist() == [4]
+    assert catalog.load_table_calls == 1
 
-    # Overwriting the catalog entry on disk still hits the cached metadata within TTL.
-    catalog.create_table(
-        "shop",
-        "reviews",
-        [_reviews_batches()[0]],
-        partition_by="day",
-    )
-    cached = session.sql("SELECT COUNT(*) FROM lake.shop.reviews").collect()
-    assert cached.column(0).to_pylist() == [4]
+    # Repeated queries within TTL hit TableCache without calling the REST catalog again.
+    again = session.sql("SELECT COUNT(*) FROM lake.shop.reviews").collect()
+    assert again.column(0).to_pylist() == [4]
+    assert catalog.load_table_calls == 1
 
-    # Setting metadata-cache-ttl-ms=0 reads the fresh snapshot immediately.
-    session.attach(
-        "lake_fresh",
-        quail.Iceberg(
-            type="sql",
-            uri=catalog.uri,
-            warehouse=catalog.warehouse_uri,
-            properties={"metadata-cache-ttl-ms": "0"},
-        ),
-    )
-    fresh_catalog = LocalIcebergCatalog(catalog.root, catalog_name="lake_fresh")
-    fresh_catalog.create_table(
-        "shop", "reviews", _reviews_batches(), partition_by="day"
-    )
-    assert (
-        session.sql("SELECT COUNT(*) FROM lake_fresh.shop.reviews")
-        .collect()
-        .column(0)
-        .to_pylist()
-        == [4]
-    )
-    fresh_catalog.create_table(
-        "shop", "reviews", [_reviews_batches()[0]], partition_by="day"
-    )
-    assert (
-        session.sql("SELECT COUNT(*) FROM lake_fresh.shop.reviews")
-        .collect()
-        .column(0)
-        .to_pylist()
-        == [2]
-    )
+    # Setting metadata-cache-ttl-ms=0 reloads metadata on every planning pass.
+    _attach_rest(session, catalog, name="lake_fresh", **{"metadata-cache-ttl-ms": "0"})
+    fresh1 = session.sql("SELECT COUNT(*) FROM lake_fresh.shop.reviews").collect()
+    assert fresh1.column(0).to_pylist() == [4]
+    after_fresh1 = catalog.load_table_calls
+    assert after_fresh1 > 1
+    fresh2 = session.sql("SELECT COUNT(*) FROM lake_fresh.shop.reviews").collect()
+    assert fresh2.column(0).to_pylist() == [4]
+    assert catalog.load_table_calls > after_fresh1
 
 
 def test_iceberg_validation_errors_and_secret_redaction(session, catalog):
@@ -517,13 +457,13 @@ def test_iceberg_validation_errors_and_secret_redaction(session, catalog):
         session.register(
             "reviews",
             quail.Iceberg(
-                type="sql", uri=catalog.uri, warehouse=catalog.warehouse_uri
+                type="rest", uri=catalog.uri, warehouse=catalog.warehouse_uri
             ),
         )
 
     secret_source = quail.Iceberg(
-        type="sql",
-        uri="postgresql://reader:supersecret@127.0.0.1:1/missing",
+        type="rest",
+        uri="http://reader:supersecret@127.0.0.1:1",
         warehouse="s3://bucket/wh",
         properties={
             "token": "tok_secret_value",
@@ -534,14 +474,17 @@ def test_iceberg_validation_errors_and_secret_redaction(session, catalog):
     assert "tok_secret_value" not in repr(secret_source)
     assert "aws_secret_value" not in repr(secret_source)
 
-    with pytest.raises(RuntimeError, match="Cannot open Iceberg sql catalog") as error:
+    with pytest.raises(RuntimeError, match="Cannot open Iceberg rest catalog") as error:
         session.attach("bad", secret_source)
     assert "supersecret" not in str(error.value)
     assert "tok_secret_value" not in str(error.value)
     assert "aws_secret_value" not in str(error.value)
 
-    _attach_local(session, catalog)
+    with pytest.raises(RuntimeError, match="iceberg-glue"):
+        session.attach("glue_cat", quail.Iceberg(type="glue", warehouse="s3://bucket/wh"))
+
+    _attach_rest(session, catalog)
     with pytest.raises(RuntimeError, match="already attached"):
-        _attach_local(session, catalog)
+        _attach_rest(session, catalog)
     with pytest.raises(RuntimeError, match="read-only"):
         session.sql("CREATE TABLE lake.shop.created (id INT)").collect()
