@@ -96,6 +96,10 @@ class Engine:
         """The model's ``tokenizer.json``, which Rust plans regions with."""
         return self.session.tokenizer_file
 
+    def load_planner(self):
+        """Return the session's planner when Rust plans a model region."""
+        return self.session.planner
+
     @property
     def settings(self) -> str | None:
         """The configuration Rust plans regions for, as JSON.

@@ -21,54 +21,12 @@ using ADBC or ODBC drivers.
 
 ## Start with an Iceberg table
 
-The easiest way to start is to read a table that your warehouse stores
-in Apache Iceberg format. Snowflake, BigQuery, and Databricks can each
-store a table as Iceberg. Quail needs Python 3.12 and a
-[supported CUDA GPU](/docs/user-guide/models). Install Quail and
-PyIceberg:
-
-```bash
-uv pip install quail-engine "pyiceberg[pyarrow]"
-```
-
-The following program reads the `shop.reviews` table from an Iceberg
-catalog and keeps the reviews that ask for a refund:
-
-```python
-import quail
-from pyiceberg.catalog import load_catalog
-
-catalog = load_catalog("warehouse", type="rest", uri="https://your-catalog/")
-reviews = (
-    catalog.load_table("shop.reviews")
-    .scan(selected_fields=("id", "body"))
-    .to_arrow()
-)
-
-config = quail.EngineConfig(
-    model="qwen3.8-27b-fp8",
-    device="h100-sxm",
-)
-
-with quail.Session(config=config) as session:
-    session.register("reviews", reviews, id_col="id")
-    refunds = session.sql("""
-        SELECT r.id
-        FROM reviews r
-        WHERE AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
-    """).collect()
-
-print(f"Reviews that ask for a refund: {refunds.num_rows}")
-```
-
-`load_catalog` takes your catalog's settings, and
-[PyIceberg's configuration docs](https://py.iceberg.apache.org/configuration/)
-list the settings for each kind of catalog.
+You can [attach an Iceberg catalog](/docs/user-guide/databases#attach-an-iceberg-catalog)
+and query its tables in SQL.
 
 ## Start with Parquet, CSV, or JSON files
 
-Export the table from your warehouse to files, and register the files in
-place of the Iceberg table:
+You can register a Parquet file or directory with `session.register_parquet`.
 
 ```python
 session.register_parquet("reviews", "data/reviews/", id_col="id")

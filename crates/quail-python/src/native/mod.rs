@@ -6,6 +6,7 @@ mod workers;
 
 use std::io::Cursor;
 
+use crate::engine::NativePlanner;
 use crate::pyarrow::to_pyarrow;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::common::{DataFusionError, Result};
@@ -39,11 +40,16 @@ impl DataFusionContext {
     fn new() -> PyResult<Self> {
         let state = quail_datafusion::base_state().map_err(python_error)?;
         let context = datafusion::prelude::SessionContext::new_with_state(state);
-        quail::open_databases_with(&context, quail_database::open);
+        quail_database::configure(&context);
         Ok(Self {
             tasks: std::sync::Arc::new(context.clone()),
             context,
         })
+    }
+
+    fn attach(&self, py: Python<'_>, statement: &str) -> PyResult<()> {
+        py.detach(|| quail::attach_database(&self.context, statement))
+            .map_err(python_error)
     }
 
     #[pyo3(signature = (name, schema, scan, id_column=None, identity="", num_rows=None))]
@@ -332,7 +338,7 @@ impl NativeSession {
             if matches!(&plan, LogicalPlan::Explain(_)) {
                 return Ok((derived, whole));
             }
-            for region in self.session.regions(query, dialect.as_deref(), &[])? {
+            for region in crate::Session::regions_in(&plan)? {
                 let reads_region = region.reads_model_region()?;
                 derived.push(match derive::derive_region(&region, &turn, layout) {
                     Ok((operators, plan)) => {
@@ -962,7 +968,7 @@ fn first_documents<'py>(
 
 #[pyclass(name = "Tokenizer", module = "_quail_native", frozen)]
 struct Tokenizer {
-    inner: quail_planner::inputs::HfTokenizer,
+    inner: std::sync::Arc<quail_planner::inputs::HfTokenizer>,
     #[pyo3(get)]
     stop_ids: Vec<u32>,
 }
@@ -985,7 +991,10 @@ impl Tokenizer {
         }
         stop_ids.sort_unstable();
         stop_ids.dedup();
-        Ok(Self { inner, stop_ids })
+        Ok(Self {
+            inner: std::sync::Arc::new(inner),
+            stop_ids,
+        })
     }
 
     fn __call__(&self, text: &str) -> PyResult<Vec<u32>> {
@@ -1260,13 +1269,16 @@ fn read_operators(operators: &str) -> PyResult<quail_planner::operators::Operato
     serde_json::from_str(operators).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
-#[pyclass(name = "NativePlanner", module = "_quail_native")]
-struct NativePlanner {
-    planner: std::sync::Arc<crate::planning::Planner>,
-}
-
 #[pymethods]
 impl NativePlanner {
+    #[staticmethod]
+    fn from_tokenizer(tokenizer: &Tokenizer) -> Self {
+        let planner = crate::planning::Planner::with_tokenizer(tokenizer.inner.clone());
+        Self {
+            planner: std::sync::Arc::new(planner),
+        }
+    }
+
     #[new]
     fn new(tokenizer_file: &str) -> PyResult<Self> {
         Ok(Self {

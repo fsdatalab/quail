@@ -258,12 +258,11 @@ def _start_workers(session, source):
                 f"cannot run the model on this machine: {problem}. "
                 "Run your Session on a machine with a CUDA GPU "
                 "and the backend installed.")
-        workers = session.registry.backend(config.backend).workers(
-            session.model, session.device, config.gpus)
-    else:
-        workers = source.start_workers(config.gpus)["workers"]
     _ = session.planner
-    return workers
+    if source is not None:
+        return source.start_workers(config.gpus)["workers"]
+    return session.registry.backend(config.backend).workers(
+        session.model, session.device, config.gpus)
 
 
 def streams(query, physical_executor=None) -> bool:

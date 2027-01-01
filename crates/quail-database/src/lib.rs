@@ -1,3 +1,5 @@
+mod iceberg;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -46,12 +48,20 @@ use datafusion_table_providers_odbc::{
 };
 use futures::{StreamExt, TryStreamExt, lock::OwnedMutexGuard};
 
-pub fn open(
-    uri: String,
-    options: quail::Options,
-) -> Result<(Arc<dyn SchemaProvider>, Arc<dyn CatalogProvider>)> {
+pub fn configure(context: &datafusion::prelude::SessionContext) {
+    iceberg::configure_session(context);
+    quail::open_databases_with(context, open);
+}
+
+pub fn open(name: &str, uri: String, options: quail::Options) -> Result<quail::Attached> {
     let mut options: HashMap<String, String> = options.into_iter().collect();
     let driver = options.remove("type");
+    if let Some(kind) = driver
+        .as_deref()
+        .and_then(|value| value.strip_prefix("iceberg_"))
+    {
+        return iceberg::open(name, kind, uri, options);
+    }
     let database = if driver.as_deref() == Some("odbc") {
         if !options.is_empty() {
             return plan_err!("an ODBC database takes its options in the connection string");
@@ -68,7 +78,10 @@ pub fn open(
         database: Arc::clone(&database),
         name: None,
     };
-    Ok((Arc::new(tables), Arc::new(DatabaseCatalog(database))))
+    Ok(quail::Attached {
+        tables: Some(Arc::new(tables)),
+        schemas: Arc::new(DatabaseCatalog(database)),
+    })
 }
 
 type AdbcPool = ADBCPool<ManagedDatabase>;

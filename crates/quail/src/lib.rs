@@ -50,7 +50,7 @@ pub fn runtime() -> std::io::Result<Runtime> {
 pub use quail_datafusion as extension;
 pub use quail_planner as planner;
 
-pub use crate::attach::{OpenDatabase, Options, open_databases_with};
+pub use crate::attach::{Attached, OpenDatabase, Options, attach_database, open_databases_with};
 pub use crate::images::{ImageSizing, image_size};
 pub use crate::media::{AudioSizing, audio_tokens};
 
@@ -687,7 +687,10 @@ impl Session {
         dialect: Option<&str>,
         parameters: &[ScalarValue],
     ) -> Result<Vec<ModelRegion>> {
-        let plan = self.optimized_plan(query, dialect, parameters)?;
+        Self::regions_in(&self.optimized_plan(query, dialect, parameters)?)
+    }
+
+    pub fn regions_in(plan: &LogicalPlan) -> Result<Vec<ModelRegion>> {
         let mut regions = Vec::new();
         let mut shared = Vec::new();
         plan.apply_with_subqueries(|node| {
@@ -719,7 +722,10 @@ impl Session {
         dialect: Option<&str>,
         parameters: &[ScalarValue],
     ) -> Result<Vec<Vec<RegionInput>>> {
-        let regions = self.regions(query, dialect, parameters)?;
+        self.inputs_for_regions(&self.regions(query, dialect, parameters)?)
+    }
+
+    fn inputs_for_regions(&self, regions: &[ModelRegion]) -> Result<Vec<Vec<RegionInput>>> {
         self.runtime().block_on(async {
             let mut found = Vec::new();
             for region in regions {
@@ -782,7 +788,7 @@ impl Session {
         parameters: &[ScalarValue],
     ) -> Result<Vec<PlannedEntry>> {
         let regions = self.regions(query, dialect, parameters)?;
-        let computed = self.region_inputs(query, dialect, parameters)?;
+        let computed = self.inputs_for_regions(&regions)?;
         regions
             .iter()
             .zip(computed)
@@ -1063,9 +1069,25 @@ fn parsed(
         DataFusionError::NotImplemented(_) => {
             datafusion::common::plan_datafusion_err!("Quail runs one statement in a query")
         }
+        DataFusionError::SQL(sql_error, _) if has_quoted_version_as_of(query) => {
+            datafusion::common::plan_datafusion_err!(
+                "VERSION AS OF accepts an integer snapshot id; named tags and branches are not \
+                 supported yet ({sql_error})"
+            )
+        }
         error => error,
     })?;
     Ok((state, statement))
+}
+
+fn has_quoted_version_as_of(query: &str) -> bool {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    words.windows(4).any(|window| {
+        window[0].eq_ignore_ascii_case("version")
+            && window[1].eq_ignore_ascii_case("as")
+            && window[2].eq_ignore_ascii_case("of")
+            && window[3].starts_with('\'')
+    })
 }
 
 fn position(parameter: &str) -> Result<usize> {
@@ -1096,6 +1118,14 @@ fn num_parameters<'a>(names: impl Iterator<Item = &'a String>) -> Result<usize> 
     Ok(count)
 }
 
+tokio::task_local! {
+    static PLANNING_QUERY: ();
+}
+
+pub fn planning_query() -> bool {
+    PLANNING_QUERY.try_with(|_| ()).is_ok()
+}
+
 async fn frame(
     context: &SessionContext,
     replacing: &tokio::sync::RwLock<()>,
@@ -1106,7 +1136,14 @@ async fn frame(
     let (state, statement) = parsed(context.state(), query, dialect)?;
     let mut plan = {
         let _replacing = replacing.read().await;
-        state.statement_to_plan(statement).await?
+        let query = matches!(&statement, datafusion::sql::parser::Statement::Statement(sql)
+            if matches!(sql.as_ref(), datafusion::sql::sqlparser::ast::Statement::Query(_)));
+        let plan = state.statement_to_plan(statement);
+        if query {
+            PLANNING_QUERY.scope((), plan).await?
+        } else {
+            plan.await?
+        }
     };
     if !parameters.is_empty() {
         let wanted = num_parameters(plan.get_parameter_names()?.iter())?;

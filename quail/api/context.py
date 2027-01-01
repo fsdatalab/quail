@@ -153,7 +153,7 @@ class SessionContext:
         if workers is None:
             engine = Engine(session, physical_executor, order=order,
                             run_query=run_query)
-            self._native = NativeSession(engine, session.planner, session.datafusion)
+            self._native = NativeSession(engine, base=session.datafusion)
         else:
             description = engine_description(Engine(session, order=order))
             self._native = NativeSession.on_workers(

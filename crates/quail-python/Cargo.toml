@@ -11,6 +11,16 @@ name = "quail_python"
 # the cdylib is the _quail_native Python module; the rlib is the Rust API
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+iceberg-sql = ["quail-database/iceberg-sql"]
+iceberg-glue = ["quail-database/iceberg-glue"]
+iceberg-s3tables = ["quail-database/iceberg-s3tables"]
+iceberg-hms = ["quail-database/iceberg-hms"]
+iceberg-gcs = ["quail-database/iceberg-gcs"]
+iceberg-azure = ["quail-database/iceberg-azure"]
+iceberg-all = ["quail-database/iceberg-all"]
+
 [dependencies]
 async-trait = "0.1"
 futures = "0.3"

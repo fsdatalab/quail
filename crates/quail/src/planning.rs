@@ -86,7 +86,7 @@ struct Measured {
 }
 
 pub struct Planner {
-    tokenizer: HfTokenizer,
+    tokenizer: Arc<HfTokenizer>,
     id: usize,
     images: Mutex<crate::media::MediaIds>,
     audio: Mutex<crate::media::MediaIds>,
@@ -109,13 +109,18 @@ impl std::fmt::Debug for Planner {
 
 impl Planner {
     pub fn new(tokenizer_file: &Path) -> Result<Self, CompileError> {
+        let tokenizer = HfTokenizer::from_file(tokenizer_file).map_err(arrow_error)?;
+        Ok(Self::with_tokenizer(Arc::new(tokenizer)))
+    }
+
+    pub fn with_tokenizer(tokenizer: Arc<HfTokenizer>) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        Ok(Self {
-            tokenizer: HfTokenizer::from_file(tokenizer_file).map_err(arrow_error)?,
+        Self {
+            tokenizer,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             images: Mutex::new(crate::media::MediaIds::images()),
             audio: Mutex::new(crate::media::MediaIds::audio()),
-        })
+        }
     }
 
     pub fn tokenizer(&self) -> &HfTokenizer {

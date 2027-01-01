@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from functools import cached_property
+from threading import RLock
 
 import _quail_native
 
-from quail.api.compile import SQLDialect
+from quail.api.compile import SQLDialect, compile_message
 from quail.api.config import EngineConfig, resolve_model
 from quail.api.context import as_provider, register_provider
 from quail.api.query import QueryLike
@@ -17,6 +19,7 @@ from quail.catalog import (
     ODBC,
     ArrowDatasetProvider,
     Catalog,
+    Iceberg,
     attach_statement,
 )
 from quail.common.expressions import CompileError
@@ -88,6 +91,8 @@ class Session:
         self.catalog = Catalog()
         self._tokenizer_directory = tokenizer
         self._tokenizer = None
+        self._planner = None
+        self._tokenizer_lock = RLock()
         self._remote = None
         self.datafusion = None
         if endpoint is not None:
@@ -96,7 +101,6 @@ class Session:
             self._remote = RemoteConnection(endpoint)
         else:
             self.datafusion = _quail_native.DataFusionContext()
-            _ = self.tokenizer
 
     @property
     def endpoint(self) -> str | None:
@@ -137,9 +141,10 @@ class Session:
         A remote session uploads the table's rows to the server, where
         only the session's queries read them.
         """
-        if isinstance(table, ADBC | ODBC):
+        if isinstance(table, ADBC | ODBC | Iceberg):
             raise TypeError(
-                "register takes a table; attach a database with Session.attach")
+                "register takes a table; attach a database or catalog with "
+                "Session.attach")
         if hasattr(table, "__datafusion_table_provider__"):
             if self._remote is None:
                 self.datafusion.register_foreign(name, table)
@@ -158,20 +163,28 @@ class Session:
             del self.catalog.providers[name]
             raise
 
-    def attach(self, name: str, database: ADBC | ODBC) -> None:
-        """Attach a database, whose tables SQL then names under ``name``.
+    def attach(self, name: str, database: ADBC | ODBC | Iceberg) -> None:
+        """Attach a database or Iceberg catalog under ``name``.
 
-        Use ``shop.reviews`` for the default schema or ``shop.sales.reviews``
-        for the ``sales`` schema. Quail opens each table when a query names
-        it. In a remote session the server opens the database, with the
-        server's drivers, files, and network.
+        Use ``shop.reviews`` or ``shop.sales.reviews`` for a database, or
+        ``lake.namespace.table`` for an Iceberg catalog. Quail opens each
+        table when a query names it. In a remote session the server opens
+        the database or catalog, with the server's drivers, files, and
+        network.
 
         Args:
-            name: The database's name in SQL.
-            database: A ``quail.ADBC`` or ``quail.ODBC``.
+            name: The database or catalog name in SQL.
+            database: A ``quail.ADBC``, ``quail.ODBC``, or ``quail.Iceberg``.
         """
+        statement = attach_statement(name, database)
+        if self._remote is None:
+            try:
+                self.datafusion.attach(statement)
+            except RuntimeError as error:
+                raise RuntimeError(compile_message(error, statement)) from None
+            return
         try:
-            self.sql(attach_statement(name, database)).collect()
+            self.sql(statement).collect()
         except CompileError as error:
             raise RuntimeError(str(error)) from None
 
@@ -243,7 +256,7 @@ class Session:
                 "session has no saved query records")
         return self._remote.run(query_id)
 
-    @property
+    @cached_property
     def tokenizer_file(self) -> str:
         """Return the path of the model's ``tokenizer.json``."""
         from quail.specs.files import tokenizer_file_in
@@ -259,9 +272,11 @@ class Session:
         It tokenizes with the session's ``tokenizer.json`` and keeps the
         token stores of the tables its queries read whole.
         """
-        if getattr(self, "_planner", None) is None:
-            self._planner = _quail_native.NativePlanner(self.tokenizer_file)
-        return self._planner
+        with self._tokenizer_lock:
+            if self._planner is None:
+                self._planner = _quail_native.NativePlanner.from_tokenizer(
+                    self.tokenizer)
+            return self._planner
 
     @property
     def tokenizer(self):
@@ -272,10 +287,7 @@ class Session:
         returns a token id list's text as bytes; the planner uses it to
         find the word each label token starts.
         """
-        if self._tokenizer is None:
-            from quail.specs.files import tokenizer_file_in
-
-            directory = self._tokenizer_directory or resolve_model_path(
-                self.model.hf_name, self.model.revision, include_weights=False)
-            self._tokenizer = Tokenizer(tokenizer_file_in(directory))
-        return self._tokenizer
+        with self._tokenizer_lock:
+            if self._tokenizer is None:
+                self._tokenizer = Tokenizer(self.tokenizer_file)
+            return self._tokenizer

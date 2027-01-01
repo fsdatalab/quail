@@ -11,8 +11,13 @@ use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::Token;
 
 pub type Options = Vec<(String, String)>;
-pub type OpenDatabase =
-    fn(String, Options) -> Result<(Arc<dyn SchemaProvider>, Arc<dyn CatalogProvider>)>;
+
+pub struct Attached {
+    pub tables: Option<Arc<dyn SchemaProvider>>,
+    pub schemas: Arc<dyn CatalogProvider>,
+}
+
+pub type OpenDatabase = fn(&str, String, Options) -> Result<Attached>;
 
 struct Opener {
     open: OpenDatabase,
@@ -26,6 +31,14 @@ pub fn open_databases_with(context: &SessionContext, open: OpenDatabase) {
         open,
         attaching: Mutex::default(),
     }));
+}
+
+pub fn attach_database(context: &SessionContext, statement: &str) -> Result<()> {
+    let Some(attach) = Attach::parsed(statement)? else {
+        return plan_err!("Expected an ATTACH statement");
+    };
+    attach.run(context)?;
+    Ok(())
 }
 
 pub(crate) struct Attach {
@@ -108,9 +121,11 @@ impl Attach {
             .unwrap_or_else(PoisonError::into_inner);
         let name = self.name;
         if context.catalog(&name).is_none() && default.schema(&name).is_none() {
-            let (tables, schemas) = (opener.open)(self.uri, self.options)?;
-            default.register_schema(&name, tables)?;
-            context.register_catalog(name, schemas);
+            let attached = (opener.open)(&name, self.uri, self.options)?;
+            if let Some(tables) = attached.tables {
+                default.register_schema(&name, tables)?;
+            }
+            context.register_catalog(name, attached.schemas);
         } else if !self.if_not_exists {
             return plan_err!("The name {name} is already attached");
         }

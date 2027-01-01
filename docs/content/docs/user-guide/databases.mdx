@@ -1,6 +1,6 @@
 ---
 title: Attaching external databases
-description: Query tables in an existing database from Quail using ADBC or ODBC drivers.
+description: Query tables in a database or an Apache Iceberg catalog from Quail.
 ---
 
 You can query tables in an existing database directly from Quail using an
@@ -12,7 +12,7 @@ directly.
 ## Attach a database
 
 Attach a database with `session.attach(name, source)`, then query its tables
-under `name`. Queries read live rows on demand without copying data.
+under `name`.
 
 ```python
 import quail
@@ -96,11 +96,9 @@ shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
 
 ## Querying large tables
 
-Quail does not copy whole tables over the network. Quail reads only referenced
-columns, pushes down simple filters (integer comparisons, string `=`, and `IN`
-lists) and unfiltered `LIMIT` clauses where supported, and runs remaining
-operations and AI functions in Quail. Create a database view and query the view
-when you want heavier work like joins or aggregations to run in your database.
+Quail reads only the columns your query uses. Some drivers also support
+simple filters and unfiltered `LIMIT` clauses. You can use a database view
+to run joins or aggregations in your database.
 
 Call [`query.explain()`](/docs/user-guide/results#preview-the-plan) before
 running a query on a large table to check what Quail pushes down:
@@ -161,6 +159,35 @@ directory.
 All sessions on the server share attached databases. Once you've attached
 `shop`, you can [run queries in the background](/docs/user-guide/server#run-a-query-in-the-background)
 and retrieve the results from another session.
+
+## Attach an Iceberg catalog
+
+To attach an Apache Iceberg REST catalog, pass a `quail.Iceberg` object to
+`session.attach`.
+
+```python
+catalog = quail.Iceberg(uri="https://catalog.example.com")
+session.attach("lake", catalog)
+```
+
+If your catalog requires a token, pass `properties={"token": token}` to
+`quail.Iceberg`.
+
+You can then query tables using `catalog.namespace.table`.
+
+```python
+reviews = session.sql("SELECT * FROM lake.shop.reviews LIMIT 10").collect()
+```
+
+### Query an earlier snapshot
+
+Use `VERSION AS OF` with a snapshot ID or `TIMESTAMP AS OF` with a timestamp.
+You can find snapshot IDs in `lake.shop.reviews$snapshots`.
+
+```sql
+SELECT count(*) FROM lake.shop.reviews VERSION AS OF 1001;
+SELECT count(*) FROM lake.shop.reviews TIMESTAMP AS OF '2024-01-10T12:00:00Z';
+```
 
 ## Known issues/caveats with specific drivers
 

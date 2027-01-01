@@ -242,6 +242,14 @@ Run every check before you push:
     costs, error messages, and reports.
 - Give a bug fix one small regression case, as a query in the test
   file that covers the path. Add none where no query reaches the fix.
+- DataFusion compares scans without their providers. Include the snapshot in
+  the scan name and compare two same-schema snapshots in scalar subqueries.
+- A time cutoff must never round forward. Query one nanosecond before a
+  commit with literal and decimal seconds and check the previous snapshot.
+- Resolve catalog names before metadata suffixes. List and read a real
+  table whose name ends in `$snapshots` and check its rows.
+- A view keeps its logical plan across queries. Append rows with caching
+  disabled and check the live and pinned views separately.
 - Name a test as a sentence, such as
   `test_a_failed_boot_releases_the_gpu`.
 - Check what the user sees, such as the rows returned, not the order
