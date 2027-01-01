@@ -43,31 +43,34 @@ def plan_set_rows(engine, chunk, meta, stage=None):
     """
     import numpy as np
 
+    from quail.backends.quail.executor.chunk import _Rows
+
     passes = meta.get("passes", ())
     if not any(len(p) == 3 and len(p[2]) > 1 for p in passes):
         return None
-    state, asked, read = [], [], []
+    state, asked, read = _Rows(), _Rows(), _Rows()
     cu_state, cu_asked, cu_read, cu_own = [0], [0], [0], [0]
     for entry in passes:
         if len(entry) == 2:
             (first, state_end), questions = entry, ()
         else:
             first, state_end, questions = entry
-        state.append(np.arange(first, state_end))
-        cu_state.append(cu_state[-1] + state_end - first)
+        state_length = state_end - first
+        state.run(first, state_length)
+        cu_state.append(cu_state[-1] + state_length)
         if not questions:
             continue
         total = int(sum(questions))
-        asked.append(np.arange(state_end, state_end + total))
-        read.append(np.arange(first, state_end))
+        asked.run(state_end, total)
+        read.run(first, state_length)
         cu_asked.append(cu_asked[-1] + total)
-        cu_read.append(cu_read[-1] + state_end - first)
+        cu_read.append(cu_read[-1] + state_length)
         for length in questions:
             cu_own.append(cu_own[-1] + int(length))
     torch, device = engine.torch, chunk.input_ids.device
 
     def rows(name, parts):
-        arr = np.concatenate(parts).astype(np.int64)
+        arr = parts.joined()
         if stage is not None:
             return stage(name, arr, torch.int64)
         return torch.from_numpy(arr).to(device)

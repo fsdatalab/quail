@@ -35,6 +35,9 @@ class SetQuestion:
         ends: The plan's joins of each document's last token with the
             state tail, as (last token, tokens) pairs (JoinDocumentEnds);
             empty joins nothing.
+        negated: Whether a yes/no filter passes when the model answers false.
+        answer: Column name when an AI filter keeps every row and returns its
+            Boolean answer, or None when it drops rows that fail.
     """
 
     kind: str
@@ -45,6 +48,8 @@ class SetQuestion:
     spellings: tuple = ()
     slots: tuple = (0,)
     ends: tuple = ()
+    negated: bool = False
+    answer: str | None = None
 
 
 def node_question(node) -> SetQuestion:
@@ -54,7 +59,8 @@ def node_question(node) -> SetQuestion:
         cut, ids = node.state_tail_tokens, tuple(node.question_token_ids)
         alias, head = node.alias, tuple(node.document_head)
         question = SetQuestion("yes_no", head, ids[:cut], ids[cut:],
-                               tuple(node.question_header_token_ids))
+                               tuple(node.question_header_token_ids),
+                               negated=node.negated, answer=node.answer)
     else:
         head, tail = (tuple(part) for part in spec.prompt_token_parts)
         cut, alias = spec.state_tail_tokens, spec.aliases[0]
@@ -223,14 +229,17 @@ class PassGroup:
                 model_spec.set_size, state.chunk_tokens):
             kinds, places, code_width, reads = _layout(questions, members, yes, no,
                                                        targets)
-            yes_no = [(place[1], place[2], place[3]) for place in places
-                      if place[0] == "yes_no"]
+            yes_no = [(place[1], place[2], place[3], questions[member].negated)
+                      for member, place in zip(members, places)
+                      if place[0] == "yes_no" and questions[member].answer is None]
 
             def decide(_, row, yes_no=yes_no, width=self.width):
                 values = np.asarray(row[0]).reshape(-1)
-                return all(values[slot * width + np.asarray(y)].max()
-                           > values[slot * width + np.asarray(n)].max()
-                           for slot, y, n in yes_no)
+                return all(
+                    (values[slot * width + np.asarray(y)].max()
+                     > values[slot * width + np.asarray(n)].max()) != negated
+                    for slot, y, n, negated in yes_no
+                )
 
             self.passes.append((members, places, code_width, reads, shape))
             self.stages.append(Stage(

@@ -189,22 +189,15 @@ class FilterOperator(SingleNodeOperator):
                                     + self.canvas_tokens)
 
     def result(self, tokens, gpu_s, chunks, stats) -> NodeResult:
-        found = filter_result(
+        prior_rows = (
+            *self.prior_tables,
+            *(operator.results()[port.node_id].outputs[port.port]
+              for operator, port in self.priors),
+        )
+        return filter_result(
             self.node, self.answers, tokens, self.ids, gpu_s=gpu_s,
             chunks=chunks, borrowed_tokens=stats.get("borrowed_tokens", 0),
-            pack_s=stats.get("pack_s", 0.0))
-        if getattr(self.node, "answer", None) is None:
-            return found
-        alias = self.node.alias
-        local = np.fromiter(self.answers, dtype=np.int64, count=len(self.answers))
-        positions = np.asarray(self.ids, dtype=np.int64)[local]
-        order = np.argsort(positions, kind="stable")
-        values = np.fromiter((bool(row[0]) for row in self.answers.values()),
-                             dtype=bool, count=len(self.answers))[order]
-        rows = Rows({alias: arrow_ids(positions[order])}).with_column(
-            self.node.answer, pa.array(values, pa.bool_()))
-        rows = join_prior_rows(rows, alias, self.priors, self.prior_tables)
-        return NodeResult({**found.outputs, f"rows:{alias}": rows}, found.metrics)
+            pack_s=stats.get("pack_s", 0.0), priors=prior_rows)
 
 
 class ConditionGate(SingleNodeOperator):
@@ -436,7 +429,8 @@ def passed_rows(node, alias, document_ids) -> list:
 
 def filter_result(node, answers, tokens, document_ids,
                   gpu_s: float = 0.0, chunks: int = 0,
-                  borrowed_tokens: int = 0, pack_s: float = 0.0) -> NodeResult:
+                  borrowed_tokens: int = 0, pack_s: float = 0.0,
+                  priors=()) -> NodeResult:
     """Build a filter result using global document IDs and execution metrics.
 
     Args:
@@ -448,33 +442,52 @@ def filter_result(node, answers, tokens, document_ids,
         chunks: Number of timed forward passes.
         borrowed_tokens: Prefix tokens read from another document's KV.
         pack_s: Host seconds spent building forward chunks.
+        priors: Preceding Rows whose carried columns join onto an answered filter.
 
     Returns:
         A NodeResult containing surviving IDs, filter answers, and metrics.
         The filter answers are a filter_answer_table, one row per answer.
     """
-    local = np.fromiter(answers, dtype=np.int64, count=len(answers))
-    passed = np.fromiter((len(row) == 1 and all(row) for row in answers.values()),
-                         dtype=bool, count=len(answers))
     positions = np.asarray(document_ids, dtype=np.int64)
-    survivors = arrow_ids(np.sort(positions[local[passed]]))
-    lengths = np.fromiter((len(row) for row in answers.values()),
-                          dtype=np.int64, count=len(answers))
-    answered = np.repeat(positions[local], lengths)
-    values = (np.concatenate([np.asarray(row, dtype=bool)
-                              for row in answers.values()])
-              if len(answers) else np.zeros(0, dtype=bool))
+    if isinstance(answers, np.ndarray):
+        passed = np.asarray(answers, dtype=bool)
+        asked_positions = positions
+        answered = positions
+        values = passed
+        num_evaluated = len(passed)
+    else:
+        local = np.fromiter(answers, dtype=np.int64, count=len(answers))
+        passed = np.fromiter(
+            (len(row) == 1 and all(row) for row in answers.values()),
+            dtype=bool, count=len(answers))
+        asked_positions = positions[local]
+        lengths = np.fromiter((len(row) for row in answers.values()),
+                              dtype=np.int64, count=len(answers))
+        answered = np.repeat(asked_positions, lengths)
+        values = (np.concatenate([np.asarray(row, dtype=bool)
+                                  for row in answers.values()])
+                  if len(answers) else np.zeros(0, dtype=bool))
+        num_evaluated = len(answers)
+    if getattr(node, "answer", None) is None:
+        rows = Rows({node.alias: arrow_ids(np.sort(asked_positions[passed]))})
+    else:
+        order = np.argsort(asked_positions, kind="stable")
+        rows = Rows({node.alias: arrow_ids(asked_positions[order])}).with_column(
+            node.answer, pa.array(passed[order], pa.bool_()))
+        for prior in priors:
+            if isinstance(prior, Rows):
+                rows = rows.joined(prior, node.alias)
     return NodeResult(
         outputs={
-            f"rows:{node.alias}": Rows({node.alias: survivors}),
+            f"rows:{node.alias}": rows,
             f"filter_answers:{node.alias}": filter_answer_table(
                 node.alias, answered,
                 np.full(len(answered), node.written_position), values),
         },
         metrics=NodeMetrics(
             input_rows=len(document_ids),
-            output_rows=len(survivors),
-            evaluated_documents=len(answers),
+            output_rows=len(rows),
+            evaluated_documents=num_evaluated,
             fresh_tokens=tokens,
             gpu_s=gpu_s,
             chunks=chunks,

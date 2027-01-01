@@ -314,7 +314,8 @@ class DocumentPrefixes(Sequence):
     """Add common prefix tokens when a document is accessed."""
 
     def __init__(self, prefix, documents, indices):
-        self._prefix = prefix
+        self._prefix = (np.asarray(prefix, dtype=np.int64)
+                        if len(prefix) else ())
         self._documents = documents
         self._indices = indices
 
@@ -335,7 +336,7 @@ class ClosedDocuments(Sequence):
 
     def __init__(self, documents, close):
         self._documents = documents
-        self._close = tuple(close)
+        self._close = np.asarray(close, dtype=np.int64)
 
     def __len__(self):
         return len(self._documents)

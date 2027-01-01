@@ -162,13 +162,18 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
                         gpu_s=group.gpu_s if lead else 0.0,
                         chunks=group.chunks if lead else 0)
             if kind == "filter":
-                passed = values > 0
+                passed = (values > 0) != node.negated
+                priors = () if node.answer is None else [
+                    value for port, value in zip(
+                        node.inputs, _node_inputs(node, results, inputs).values())
+                    if port.value_type is ValueType.ROWS]
                 results[node.node_id] = filter_result(
-                    node, dict(enumerate([int(bit)] for bit in passed)),
-                    cost["tokens"], ids[asked], gpu_s=cost["gpu_s"],
-                    chunks=cost["chunks"])
-                kept = _settled(node, found, results, ids, asked[passed],
-                                context, report=report)
+                    node, passed, cost["tokens"], ids[asked],
+                    gpu_s=cost["gpu_s"], chunks=cost["chunks"], priors=priors)
+                kept = _settled(
+                    node, found, results, ids,
+                    asked if node.answer is not None else asked[passed],
+                    context, report=report)
                 continue
             suffix_tokens = group.suffix_tokens[members.index(node)]
             priors = [] if kind == "extract" else [
@@ -203,6 +208,8 @@ def set_steps(state, nodes, ids, prefixes, ask, *, texts=None, inputs=None,
         if kind == "condition":
             results[node.node_id] = FilterRuntime().execute(
                 node, _node_inputs(node, results, inputs), context)
+            if report:
+                report_outputs(node, results[node.node_id])
         elif kind == "join":
             if index and _kind(nodes[index - 1]) == "join":
                 continue
@@ -336,7 +343,7 @@ class SetChain:
         last = self.nodes[-1]
         ending = (self.groups.get(last.pass_group) if _kind(last) in PACKED
                   else None)
-        gated = len(nodes) > 1 and any(
+        gated = ending is not None and len(nodes) > 1 and any(
             is_preconditioned(node) for node in nodes
             if _kind(node) in PACKED and node.pass_group == last.pass_group)
         self.ending = (
@@ -346,8 +353,11 @@ class SetChain:
             and not gated
             else None
         )
-        first_filter = next((node for node in nodes if isinstance(node, AiFilter)),
-                            None)
+        first_filter = next(
+            (node for node in nodes
+             if isinstance(node, AiFilter) and node.answer is None),
+            None,
+        )
         self.stop_groups = (None if first_filter is None or self.ending is None
                             else filter_stop_groups(
                                 context.state, first_filter,

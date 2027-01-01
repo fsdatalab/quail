@@ -214,6 +214,64 @@ def test_set_attention_model_pass_groups_end_to_end():
     assert sum(m["gpu_s"] for m in result.report["node_metrics"].values()) > 0
 
 
+def test_set_attention_filters_classified_cte_and_projects_single_ai_if():
+    tables = {
+        "docs": pa.table({
+            "id": ["d0", "d1", "d2"],
+            "body": [
+                "git status && rg -n hello src",
+                "ls -la",
+                "rg -n world tests",
+            ],
+        }),
+    }
+    with _session("d1-2b-bf16", tables) as session:
+        filtered = session.sql("""
+            WITH c AS (
+                SELECT d.id,
+                       AI.CLASSIFY(d.body, ['none', 'constructive', 'skipped'])
+                           AS label
+                FROM docs d
+            )
+            SELECT c.id, c.label FROM c WHERE c.label <> 'none' ORDER BY c.id
+        """)
+        assert finish(
+            filtered,
+            Oracle(labels=["none", "constructive", "skipped"]),
+        ).collect().to_pylist() == [
+            {"c.id": "d1", "c.label": "constructive"},
+            {"c.id": "d2", "c.label": "skipped"},
+        ]
+
+        projected = session.sql("""
+            SELECT d.id, AI.IF(PROMPT('Does this use rg? {0}', d.body)) AS is_search
+            FROM docs d ORDER BY d.id
+        """)
+        assert finish(
+            projected,
+            Oracle(filters={"d": {"Does this use rg": [True, False, True]}}),
+        ).collect().to_pylist() == [
+            {"d.id": "d0", "is_search": True},
+            {"d.id": "d1", "is_search": False},
+            {"d.id": "d2", "is_search": True},
+        ]
+
+        cased = session.sql("""
+            SELECT d.id,
+                   CASE WHEN AI.IF(PROMPT('Does this use rg? {0}', d.body))
+                        THEN 'yes' ELSE 'no' END AS tag
+            FROM docs d ORDER BY d.id
+        """)
+        assert finish(
+            cased,
+            Oracle(filters={"d": {"Does this use rg": [True, False, True]}}),
+        ).collect().to_pylist() == [
+            {"d.id": "d0", "tag": "yes"},
+            {"d.id": "d1", "tag": "no"},
+            {"d.id": "d2", "tag": "yes"},
+        ]
+
+
 def test_a_vision_model_filters_and_maps_images():
     tables = {
         "pages": pa.table({

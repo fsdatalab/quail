@@ -253,8 +253,10 @@ Run every check before you push:
 
 # Experiments
 
-- Run every engine on Modal. Attach GPU cells to the app
-  `quail-milestone1` and the worker to `quail-engine`; create no app.
+- Run every development benchmark and experiment on Modal. Attach GPU
+  cells to the app `quail-milestone1` and the worker to `quail-engine`;
+  create no app during Quail development. Production deployments and
+  downstream applications should name a separate Modal app.
 - Run targeted GPU tests under `tests/gpu/` on every affected GPU target
   whenever a change edits `quail/backends/quail/executor/` or
   `quail/backends/quail/worker.py`:
