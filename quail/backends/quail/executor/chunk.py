@@ -1061,8 +1061,8 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
     if (unified is not None and decode is not None
             and decode.shared_rows is not None and len(decode.shared_rows)):
         rows = decode_row0 + decode.shared_rows
-        source = np.full(num_tokens, -1, dtype=np.int32)
-        source[rows] = np.arange(len(rows), dtype=np.int32)
+        counts = np.bincount(rows, minlength=num_tokens)
+        max_depth = int(counts.max())
         shared = dict(
             rows=stage("shared_rows", rows, torch.int64),
             cu_q=stage("shared_cu_q", decode.shared_cu, torch.int32),
@@ -1070,8 +1070,21 @@ def pack_chunk(torch, arena, groups, timing=None, pinned=True, *,
             table=stage("shared_table", decode.shared_table, torch.int32).view(
                 *decode.shared_table.shape),
             used=stage("shared_used", decode.shared_used, torch.int32),
-            max_used=int(decode.shared_used.max()),
-            source=stage("shared_source", source, torch.int32))
+            max_used=int(decode.shared_used.max()))
+        if max_depth <= 1:
+            source = np.full(num_tokens, -1, dtype=np.int32)
+            source[rows] = np.arange(len(rows), dtype=np.int32)
+            shared["source"] = stage("shared_source", source, torch.int32)
+            shared["src_offsets"] = None
+        else:
+            src_offsets = np.zeros(num_tokens + 1, dtype=np.int32)
+            np.cumsum(counts, out=src_offsets[1:])
+            src_indices = np.argsort(rows, kind="stable").astype(np.int32)
+            shared["source"] = None
+            shared["src_offsets"] = stage(
+                "shared_src_offsets", src_offsets, torch.int32)
+            shared["src_indices"] = stage(
+                "shared_src_indices", src_indices, torch.int32)
     meta = dict(
         layer=0, kv_src=kv_src, kv_dst=kv_dst, reads=reads,
         unified=unified, canvas=canvas_meta, gdn=gdn, shared=shared,

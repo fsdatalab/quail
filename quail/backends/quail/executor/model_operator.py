@@ -397,20 +397,46 @@ def stage_slices(operators) -> list:
     return slices
 
 
+def _attach_pass_work(found: dict, stats: dict) -> dict:
+    """Attach executor pass_work counters (including pass_sol_s) to the chain head.
+
+    MapOperator already emits pass_* metrics; non-map operators (filters, joins,
+    classifications, scores) otherwise drop stats["pass_work"], preventing
+    post-execution Hardware SoL reporting for fixed-output and LIMIT queries.
+    """
+    pass_work = stats.get("pass_work")
+    if not pass_work or not found:
+        return found
+    head_id, head_res = next(iter(found.items()))
+    ext = dict(head_res.metrics.extension)
+    changed = False
+    for name, value in pass_work.items():
+        key = f"pass_{name}"
+        if key not in ext:
+            ext[key] = round(value, 3) if isinstance(value, float) else value
+            changed = True
+    if not changed:
+        return found
+    updated = dict(found)
+    updated[head_id] = replace(head_res, metrics=replace(head_res.metrics, extension=ext))
+    return updated
+
+
 def close_operators(operators, every, spans, tokens, stats, closed=None) -> dict:
     """Read each operator's answers and build its nodes' results.
 
     The first operator with stages receives the document token costs,
-    the prefix-sharing counts, and the packing time. Later operators
-    receive their own frame and suffix token costs. GPU time is
-    apportioned by the rows each operator processed.
+    the prefix-sharing counts, the packing time, and the chain's pass_work
+    metrics (including pass_sol_s). Later operators receive their own frame
+    and suffix token costs. GPU time is apportioned by the rows each operator
+    processed.
 
     Args:
         operators: The chain's operators in execution order.
         every: Answer mappings for all stages.
         spans: Per-chunk row counts and timing events.
         tokens: Fresh token count of the whole run.
-        stats: Packing time and prefix-sharing counts.
+        stats: Packing time, prefix-sharing counts, and pass_work metrics.
         closed: Callable(results so far, an operator's results) -> the
             operator's results with the rows it was not asked about, or
             None to keep each result as its operator closed it. The
@@ -426,11 +452,14 @@ def close_operators(operators, every, spans, tokens, stats, closed=None) -> dict
     remainder = tokens - sum(own[index] or 0 for index in staged[1:])
     results = {}
     for index, (operator, (low, high)) in enumerate(zip(operators, slices)):
+        is_head = bool(staged and index == staged[0])
         found = operator.close(
-            remainder if staged and index == staged[0] else (own[index] or 0),
+            remainder if is_head else (own[index] or 0),
             stage_spans(spans, low, high),
-            stats if staged and index == staged[0] else {},
+            stats if is_head else {},
             low)
+        if is_head:
+            found = _attach_pass_work(found, stats)
         if closed is not None:
             found = closed(results, found)
             operator.keep_results(found)

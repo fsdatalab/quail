@@ -31,6 +31,7 @@ from quail.backends.quail.executor.operators.filter import ConditionGate, Filter
 from quail.backends.quail.executor.operators.map import MapOperator
 from quail.backends.quail.executor.stage_executor import StageExecutor
 from quail.backends.quail.executor.stages import Stage
+from quail.common.budgets import chunk_budget
 from quail.common.decode import DecodeCost
 from quail.common.tokens import prefix_tree
 from quail.execution.answer_stops import answer_stop
@@ -742,6 +743,99 @@ def test_headroom_admission_admits_a_document_whose_prompt_and_headroom_fit():
     assert np.allclose(admission.curves.buckets, recount.curves.buckets)
 
 
+def test_headroom_admission_reserves_pages_under_high_kv_read_decode_load():
+    device = DEVICES["h100-sxm"]
+    cost = DecodeCost.from_specs(QWEN3_4B_FP8, device)
+    page_tokens = device.page_tokens
+    num_documents = 260
+    num_maps = 3
+    num_slots = num_documents * num_maps
+    limits = [1024] * num_maps
+    decoder = MapDecoder(
+        events_torch(0), torch.eye(4), num_slots, limits, [3], page_tokens,
+        expected_tokens=[200] * num_maps,
+    )
+    decoder.answer_slots = {
+        m: np.arange(m * num_documents, (m + 1) * num_documents)
+        for m in range(num_maps)
+    }
+    for m in range(num_maps):
+        for d in range(251, num_documents):
+            slot = m * num_documents + d
+            length = 200 + 75 * (d - 251)
+            decoder.lengths[m][slot] = length
+            decoder.written[m][slot] = length
+
+    prefixes = [295] * num_slots
+    dependencies = {}
+    shared = [0] * num_slots
+    for d in range(num_documents):
+        for m in range(1, num_maps):
+            slot = m * num_documents + d
+            dependencies[slot] = (d, 0)
+            shared[slot] = 288
+    admission = HeadroomAdmission(
+        decoder, prefixes, 16, dependencies, shared,
+        lambda tokens: pages_for(tokens, page_tokens),
+        decode_cost=cost, chunk_tokens=chunk_budget(QWEN3_4B_FP8, device),
+    )
+    stages = np.full(num_slots, -1)
+    page = 1
+    for d in range(251):
+        for m in range(num_maps):
+            slot = m * num_documents + d
+            origin = 295 + 16
+            written = 150
+            num_pages = pages_for(origin + written, page_tokens)
+            decoder.start(slot, m, origin, list(range(page, page + num_pages)))
+            page += num_pages
+            decoder.written[m][slot] = written
+            decoder.fed[slot] = written
+            stages[slot] = 0
+    for d in range(251, num_documents):
+        for m in range(num_maps):
+            stages[m * num_documents + d] = -2
+
+    admission.refresh(stages, free_pages=4000)
+    assert admission.work.tokens == 753
+    assert admission.work.kv_read > 300_000
+    assert admission.held_risk[:, 0].min() > 0
+    assert admission.headroom_pages > 0
+    assert (admission.held_pages > 0).any()
+    assert admission.price is not None and admission.price > 0
+
+    # CUAD-22 / long-prompt regime keeps reserving headroom and pricing risk
+    num_cuad_documents = 25
+    cuad_decoder = MapDecoder(
+        events_torch(0), torch.eye(4), num_cuad_documents, [256], [3], page_tokens,
+        expected_tokens=[128],
+    )
+    cuad_decoder.answer_slots = {0: np.arange(num_cuad_documents)}
+    for d in range(20, num_cuad_documents):
+        cuad_decoder.lengths[0][d] = cuad_decoder.written[0][d] = 200
+    cuad_admission = HeadroomAdmission(
+        cuad_decoder, [8000] * num_cuad_documents, 16, {}, [0] * num_cuad_documents,
+        lambda tokens: pages_for(tokens, page_tokens),
+        decode_cost=cost, chunk_tokens=chunk_budget(QWEN3_4B_FP8, device),
+    )
+    cuad_stages = np.full(num_cuad_documents, -2)
+    page = 1
+    for d in range(20):
+        origin = 8016
+        num_pages = pages_for(origin + 32, page_tokens)
+        cuad_decoder.start(d, 0, origin, list(range(page, page + num_pages)))
+        page += num_pages
+        cuad_decoder.written[0][d] = 32
+        cuad_decoder.fed[d] = 32
+        cuad_stages[d] = 0
+    cuad_stages[19] = -1
+    cuad_decoder.map[19] = -1
+    cuad_admission.refresh(cuad_stages, free_pages=1000)
+    assert cuad_admission.held_risk[:, 0].min() > 0
+    assert cuad_admission.headroom_pages > 0
+    assert not cuad_admission.allows(19, 100, pages_for(8016, page_tokens))
+
+
 def test_headroom_goes_to_the_answers_whose_rebuild_risk_it_lowers_most():
     # headroom that pays off only after two pages is taken whole or not at all
     risk = np.array([[10.0, 10.0, 0.0], [5.0, 4.0, 4.0]])
@@ -940,3 +1034,481 @@ def test_a_replay_that_cannot_reserve_lets_resident_replays_go_on():
     finally:
         for handle in executor.writers.values():
             arena.release(handle)
+
+
+def _assert_tree_coverage(kv, rows, running, positions):
+    """Verify shared segments plus own suffix exactly partition [0, pos + 1)."""
+    page_tokens = kv.page_tokens
+    cu = rows.shared_cu.tolist()
+    shared_rows = rows.shared_rows.tolist()
+    shared_table = rows.shared_table.tolist()
+    shared_used = rows.shared_used.tolist()
+    per_row = [[] for _ in range(len(running))]
+    for seg in range(len(shared_used)):
+        members = shared_rows[cu[seg]:cu[seg + 1]]
+        assert len({int(running[r]) for r in members}) >= 2
+        tokens = shared_used[seg]
+        assert tokens > 0 and tokens % page_tokens == 0
+        seg_pages = shared_table[seg][:tokens // page_tokens]
+        for r in members:
+            per_row[r].append((seg_pages, tokens))
+    for r, (slot, position) in enumerate(zip(running.tolist(), positions.tolist())):
+        own_len = int(rows.own_lengths[r])
+        assert own_len >= 1
+        shared_toks = sum(tokens for _, tokens in per_row[r])
+        assert shared_toks + own_len == position + 1
+        ordered_shared = [
+            page for seg_pages, _ in reversed(per_row[r]) for page in seg_pages
+        ]
+        assert len(ordered_shared) == len(set(ordered_shared))
+        own_pages_needed = -(-own_len // page_tokens)
+        own_pages = rows.own_table[r, :own_pages_needed].tolist()
+        assert not set(ordered_shared).intersection(own_pages)
+        expected_pages = kv.pages[slot, :position // page_tokens + 1].tolist()
+        assert ordered_shared + own_pages == expected_pages
+
+
+def _assert_csr_matches_shared_rows(shared, num_tokens, decode_row0, decode_rows):
+    """Verify pack_chunk CSR offsets and indices match shared_rows exactly."""
+    rows = (decode_row0 + decode_rows.shared_rows).tolist()
+    expected = [[] for _ in range(num_tokens)]
+    for out_b_row, chunk_row in enumerate(rows):
+        expected[chunk_row].append(out_b_row)
+    max_depth = max(map(len, expected), default=0)
+    if max_depth <= 1:
+        assert shared["src_offsets"] is None
+        source = shared["source"].tolist()
+        for t, hits in enumerate(expected):
+            assert source[t] == (hits[0] if hits else -1)
+    else:
+        assert shared["source"] is None
+        offsets = shared["src_offsets"].tolist()
+        indices = shared["src_indices"].tolist()
+        assert len(offsets) == num_tokens + 1
+        for t, hits in enumerate(expected):
+            assert indices[offsets[t]:offsets[t + 1]] == hits
+
+
+def test_one_level_tree_keeps_exact_decode_groups_fallback(monkeypatch):
+    from contextlib import ExitStack
+
+    from quail.backends.quail.executor.chunk import decode_groups, pack_chunk
+    from quail.backends.quail.executor.groups import FullAttentionGroup
+
+    cpu_staging(monkeypatch)
+    page_tokens = 4
+    kv = FullAttentionGroup(num_slots=7, page_tokens=page_tokens)
+    kv.start(0, [10, 11, 12], parent=None, shared_tokens=0)
+    kv.start(1, [10, 11, 13], parent=0, shared_tokens=8)
+    kv.start(2, [10, 11, 14], parent=0, shared_tokens=8)
+    kv.start(3, [20, 21, 22, 23], parent=None, shared_tokens=0)
+    kv.start(4, [20, 21, 22, 24], parent=3, shared_tokens=12)
+    kv.start(5, [30, 31], parent=None, shared_tokens=0)
+    assert kv.has_multi_level is False
+
+    running = np.array([0, 1, 2, 3, 4, 5], dtype=np.int64)
+    positions = np.array([9, 10, 11, 13, 14, 6], dtype=np.int64)
+    rows = kv.rows(running, positions, share=True)
+    _assert_tree_coverage(kv, rows, running, positions)
+
+    groups, shared = decode_groups(running, kv.parent, kv.borrowed, kv.lead)
+    together = shared > 0
+    skip = np.where(together, shared // page_tokens, 0)
+    np.testing.assert_array_equal(
+        rows.own_lengths, positions + 1 - np.where(together, shared, 0))
+    member = np.flatnonzero(together)
+    order = member[np.argsort(groups[member], kind="stable")]
+    starts = np.flatnonzero(np.r_[True, np.diff(groups[order]) != 0])
+    np.testing.assert_array_equal(rows.shared_rows, order)
+    np.testing.assert_array_equal(
+        rows.shared_cu, np.r_[starts, len(order)].astype(np.int32))
+    np.testing.assert_array_equal(rows.shared_used, shared[order[starts]])
+    assert skip.tolist() == [2, 2, 2, 3, 3, 0]
+
+    arena = make_arena(Setup(path="unified", pages=64, page_tokens=page_tokens))
+    with ExitStack() as resources:
+        chunk = pack_chunk(
+            cpu_torch(), arena, [], attention_mode="unified",
+            resources=resources, decode=rows)
+    _assert_csr_matches_shared_rows(chunk.meta["shared"], chunk.tokens, 0, rows)
+
+
+def test_multilevel_tree_decode_covers_every_page_without_overlap_or_gaps(
+        monkeypatch):
+    from contextlib import ExitStack
+
+    from quail.backends.quail.executor.chunk import pack_chunk
+    from quail.backends.quail.executor.groups import FullAttentionGroup
+
+    cpu_staging(monkeypatch)
+    page_tokens = 4
+
+    # 2-level fan-out with different borrow lengths from the same parent
+    kv2 = FullAttentionGroup(num_slots=4, page_tokens=page_tokens)
+    kv2.start(0, [10, 11, 12, 13], parent=None, shared_tokens=0)
+    kv2.start(1, [10, 11, 12, 14], parent=0, shared_tokens=12)
+    kv2.start(2, [10, 11, 15, 16], parent=0, shared_tokens=8)
+    kv2.start(3, [10, 11, 15, 17], parent=2, shared_tokens=12)
+    assert kv2.has_multi_level is True
+    running2 = np.array([0, 1, 2, 3], dtype=np.int64)
+    positions2 = np.array([13, 14, 13, 15], dtype=np.int64)
+    rows2 = kv2.rows(running2, positions2, share=True)
+    _assert_tree_coverage(kv2, rows2, running2, positions2)
+    assert len(rows2.shared_used) == 3
+
+    # 3-level tree with singleton unshared slot and repeated copy-draft rows
+    kv3 = FullAttentionGroup(num_slots=6, page_tokens=page_tokens)
+    kv3.start(0, [1, 2, 3, 4], parent=None, shared_tokens=0)
+    kv3.start(1, [1, 2, 5, 6, 7], parent=0, shared_tokens=8)
+    kv3.start(2, [1, 2, 5, 6, 8], parent=1, shared_tokens=16)
+    kv3.start(3, [1, 2, 5, 9, 10], parent=1, shared_tokens=12)
+    kv3.start(4, [50, 51], parent=None, shared_tokens=0)
+    assert kv3.has_multi_level is True
+    running3 = np.array([2, 2, 2, 0, 1, 3, 4], dtype=np.int64)
+    positions3 = np.array([16, 17, 18, 12, 17, 16, 6], dtype=np.int64)
+    rows3 = kv3.rows(running3, positions3, share=True)
+    _assert_tree_coverage(kv3, rows3, running3, positions3)
+    assert rows3.own_lengths[-1] == 7
+
+    # 5-level AGENT-6 trajectory: s0 <- s1 <- s2 <- s3 <- s4 with 3 maps each
+    kv5 = FullAttentionGroup(num_slots=15, page_tokens=page_tokens)
+    next_page = 100
+    step_pages = []
+    for level in range(5):
+        base = step_pages[-1] if step_pages else []
+        added = list(range(next_page, next_page + 4))
+        next_page += 4
+        prefix = base + added
+        step_pages.append(prefix)
+        root_slot = level * 3
+        parent = None if level == 0 else (level - 1) * 3
+        parent_shared = 0 if level == 0 else len(base) * page_tokens
+        kv5.start(root_slot, prefix + [next_page], parent, parent_shared)
+        next_page += 1
+        for branch in (1, 2):
+            kv5.start(
+                root_slot + branch, prefix + [next_page],
+                root_slot, len(prefix) * page_tokens)
+            next_page += 1
+    assert kv5.has_multi_level is True
+    running5 = np.arange(15, dtype=np.int64)
+    positions5 = np.array(
+        [(level + 1) * 4 * page_tokens + branch
+         for level in range(5) for branch in range(3)],
+        dtype=np.int64)
+    rows5 = kv5.rows(running5, positions5, share=True)
+    _assert_tree_coverage(kv5, rows5, running5, positions5)
+    assert len(rows5.shared_used) == 5
+    assert int(rows5.shared_used.sum()) == 20 * page_tokens
+    assert sorted(np.diff(rows5.shared_cu).tolist()) == [3, 6, 9, 12, 15]
+
+    # Verify pack_chunk CSR with preceding prefill rows (decode_row0 > 0)
+    arena = make_arena(Setup(path="unified", pages=128, page_tokens=page_tokens))
+    with ExitStack() as resources:
+        got = arena.acquire(("prefill", 0), 8, tokens=8)
+        assert got is not None
+        resources.callback(arena.release, got[0])
+        spec = dict(key=("prefill", 0), prefix=[1, 2, 3, 4, 5, 6], f=6,
+                    suffixes=[[7, 8]])
+        chunk = pack_chunk(
+            cpu_torch(), arena, [spec], attention_mode="unified",
+            resources=resources, decode=rows5)
+    decode_row0 = chunk.meta["unified"]["decode_row0"]
+    assert decode_row0 == 8
+    _assert_csr_matches_shared_rows(
+        chunk.meta["shared"], chunk.tokens, decode_row0, rows5)
+    assert chunk.meta["shared"]["src_offsets"][:decode_row0 + 1].tolist() == [0] * 9
+
+    # Full end-to-end 5-level AGENT-6 trajectory through StageExecutor + HashModel
+    documents = []
+    prefix_tokens = []
+    for level in range(5):
+        prefix_tokens = prefix_tokens + [
+            100 * (level + 1) + k for k in range(4 * page_tokens)]
+        documents.append(list(prefix_tokens))
+    ids = list(range(len(documents)))
+    tails = [[500, 501], [600, 601], [650, 651]]
+    limits = [6, 7, 8]
+    setup = Setup(path="unified", pages=256, page_tokens=page_tokens, budget=400)
+    arena = make_arena(setup)
+    model = TokenModel(arena)
+    pipeline = fake_pipeline(forward_chunk=model.forward_chunk, canvas_ids=())
+    maps = MapOperator(None, [map_node(f"m{q}", tail, limit, "tree")
+                              for q, (tail, limit) in enumerate(zip(tails, limits))],
+                       ids, 0)
+    stages = gated_stages([maps])
+    prefixes, keys, tree, dependencies = maps.branch_inputs(
+        documents, [("d", i) for i in ids], prefix_tree(documents, page_tokens),
+        page_tokens, 0)
+    decoder = MapDecoder(events_torch(0), torch.eye(VOCABULARY), len(prefixes),
+                         limits, [STOP], page_tokens)
+    maps.decoder = decoder
+    StageExecutor(
+        events_torch(0), arena, pipeline, stages, prefixes, setup.budget,
+        anchor_keys=keys, prefix_tree=tree, dependencies=dependencies,
+        decoder=decoder, attention_mode="unified").run()
+    assert decoder.kv.has_multi_level is True
+    assert model.shared_reads > 0
+    reads = decoder.read_tokens
+    assert reads["alone"] + reads["own"] + reads["shared"] < reads["all"]
+    for q, (tail, limit) in enumerate(zip(tails, limits)):
+        got = [answer.tolist() for answer in decoder.answers(q, maps._slots(q, ids))]
+        assert got == [greedy(documents[d] + tail, limit) for d in ids]
+    assert not decoder.active
+    assert not arena.accounting.owned
+
+
+def test_multilevel_tree_decode_invalidates_cache_on_mutations():
+    from quail.backends.quail.executor.groups import FullAttentionGroup
+
+    page_tokens = 4
+    kv = FullAttentionGroup(num_slots=6, page_tokens=page_tokens)
+    kv.start(0, [10, 11, 12], parent=None, shared_tokens=0)
+    kv.start(1, [10, 11, 20, 21], parent=0, shared_tokens=8)
+    kv.start(2, [10, 11, 20, 22], parent=1, shared_tokens=12)
+    kv.start(3, [10, 11, 20, 23], parent=1, shared_tokens=12)
+    assert kv.has_multi_level is True
+
+    running = np.array([0, 1, 2, 3], dtype=np.int64)
+    positions = np.array([8, 12, 12, 12], dtype=np.int64)
+    first = kv.rows(running, positions, share=True)
+    _assert_tree_coverage(kv, first, running, positions)
+
+    # Cache hit across advancing positions and private page growth
+    kv.add_pages(np.array([0, 1, 2, 3], dtype=np.int64),
+                 np.array([40, 41, 42, 43], dtype=np.int32))
+    second = kv.rows(running, positions + 4, share=True)
+    assert second.shared_rows is first.shared_rows
+    _assert_tree_coverage(kv, second, running, positions + 4)
+
+    # Adding a new sibling bumps generation and invalidates cache
+    gen_before = kv.generation
+    kv.start(4, [10, 11, 30, 31], parent=0, shared_tokens=8)
+    assert kv.generation > gen_before
+    running_with_4 = np.array([0, 1, 2, 3, 4], dtype=np.int64)
+    positions_with_4 = np.array([12, 16, 16, 16, 12], dtype=np.int64)
+    third = kv.rows(running_with_4, positions_with_4, share=True)
+    _assert_tree_coverage(kv, third, running_with_4, positions_with_4)
+
+    # Detaching/pausing parent slot 1 invalidates cache without corrupting siblings
+    gen_before = kv.generation
+    kv.detach(1)
+    assert kv.generation > gen_before
+    survivors = np.array([0, 2, 3, 4], dtype=np.int64)
+    survivor_positions = np.array([12, 16, 16, 12], dtype=np.int64)
+    fourth = kv.rows(survivors, survivor_positions, share=True)
+    _assert_tree_coverage(kv, fourth, survivors, survivor_positions)
+    assert len(fourth.shared_used) == 2
+
+    # Even if detached slot 1 is still passed, it reads its own pages cleanly
+    with_detached = np.array([0, 1, 2, 3, 4], dtype=np.int64)
+    fifth = kv.rows(with_detached, positions_with_4, share=True)
+    _assert_tree_coverage(kv, fifth, with_detached, positions_with_4)
+    assert int(fifth.own_lengths[1]) == int(positions_with_4[1]) + 1
+
+    # Resuming slot 1 with brand-new pages via set_pages invalidates cache cleanly
+    gen_before = kv.generation
+    kv.set_pages(1, [70, 71, 72, 73, 74])
+    assert kv.generation > gen_before
+    sixth = kv.rows(with_detached, positions_with_4, share=True)
+    _assert_tree_coverage(kv, sixth, with_detached, positions_with_4)
+    assert int(sixth.own_lengths[1]) == int(positions_with_4[1]) + 1
+
+    # MapDecoder.pause invalidates cache and keeps remaining siblings valid
+    decoder = MapDecoder(events_torch(0), torch.eye(VOCABULARY), 4,
+                         [16], [STOP], page_tokens)
+    decoder.share = True
+    decoder.start(0, 0, 8, [10, 11, 12])
+    decoder.start(1, 0, 12, [10, 11, 20, 21], parent=0, shared_tokens=8)
+    decoder.start(2, 0, 12, [10, 11, 20, 22], parent=1, shared_tokens=12)
+    decoder.start(3, 0, 12, [10, 11, 20, 23], parent=1, shared_tokens=12)
+    before_pause = decoder.rows()
+    assert before_pause is not None
+    _assert_tree_coverage(
+        decoder.kv, before_pause, before_pause.slots, before_pause.positions)
+    gen_before = decoder.kv.generation
+    decoder.pause(1)
+    assert decoder.kv.generation > gen_before
+    after_pause = decoder.rows()
+    assert after_pause is not None and 1 not in after_pause.slots
+    _assert_tree_coverage(
+        decoder.kv, after_pause, after_pause.slots, after_pause.positions)
+
+
+def test_multilevel_lse_merge_matches_direct_full_sequence_attention():
+    torch.manual_seed(42)
+    heads, dim = 8, 128
+    scale = dim ** -0.5
+
+    def sdpa_with_lse(q_row, k_seq, v_seq):
+        logits = torch.einsum("hd,shd->hs", q_row.float(), k_seq.float()) * scale
+        lse = torch.logsumexp(logits, dim=-1)
+        probs = torch.softmax(logits, dim=-1)
+        out = torch.einsum("hs,shd->hd", probs, v_seq.float())
+        return out, lse
+
+    def merge_multi_reference(out_a, lse_a, out_b, lse_b, src_offsets, src_indices,
+                              *, quant=False, ue8m0=False):
+        n = out_a.shape[0]
+        merged = torch.empty((n, heads, dim), dtype=torch.float32)
+        for t in range(n):
+            acc = out_a[t].float().clone()
+            start = int(src_offsets[t])
+            end = int(src_offsets[t + 1])
+            if start < end:
+                lse = lse_a[t].float().clone()
+                for entry in range(start, end):
+                    source = int(src_indices[entry])
+                    b2 = out_b[source].float()
+                    lb = lse_b[source].float()
+                    top = torch.maximum(lse, lb)
+                    w_a = torch.exp(lse - top)
+                    w_b = torch.exp(lb - top)
+                    denom = w_a + w_b
+                    acc = (acc * w_a[:, None] + b2 * w_b[:, None]) / denom[:, None]
+                    lse = top + torch.log(denom)
+            merged[t] = acc
+        if not quant:
+            return merged.to(torch.bfloat16), None
+        amax = merged.abs().amax(dim=-1)
+        q_scale = torch.maximum(amax, torch.tensor(1e-10)) / 448.0
+        if ue8m0:
+            q_scale = torch.exp2(torch.ceil(torch.log2(q_scale)))
+        q = torch.clamp(merged / q_scale[:, :, None], -448.0, 448.0)
+        q_fp8 = q.to(torch.float8_e4m3fn)
+        return q_fp8, q_scale
+
+    # Shared segments representing a 5-level tree plus varied depths (0, 1, 2, 3, 5)
+    segment_lengths = [16, 20, 12, 24, 16]
+    segment_kv = [
+        (torch.randn(length, heads, dim, dtype=torch.bfloat16) * 2.5,
+         torch.randn(length, heads, dim, dtype=torch.bfloat16))
+        for length in segment_lengths
+    ]
+    row_segments = [
+        [],
+        [0],
+        [1, 0],
+        [2, 1, 0],
+        [4, 3, 2, 1, 0],
+        [4, 3, 2, 1, 0],
+    ]
+    own_lengths = [11, 1, 5, 7, 1, 9]
+    num_rows = len(row_segments)
+    q = torch.randn(num_rows, heads, dim, dtype=torch.bfloat16) * 2.0
+
+    out_a = torch.empty((num_rows, heads, dim), dtype=torch.float32)
+    lse_a = torch.empty((num_rows, heads), dtype=torch.float32)
+    out_b_list, lse_b_list = [], []
+    src_offsets = [0]
+    src_indices = []
+    direct_ref = torch.empty((num_rows, heads, dim), dtype=torch.float32)
+
+    for t, (segs, own_len) in enumerate(zip(row_segments, own_lengths)):
+        own_k = torch.randn(own_len, heads, dim, dtype=torch.bfloat16) * 2.5
+        own_v = torch.randn(own_len, heads, dim, dtype=torch.bfloat16)
+        oa, la = sdpa_with_lse(q[t], own_k, own_v)
+        out_a[t] = oa
+        lse_a[t] = la
+        all_k, all_v = [], []
+        for seg in segs:
+            sk, sv = segment_kv[seg]
+            ob, lb = sdpa_with_lse(q[t], sk, sv)
+            src_indices.append(len(out_b_list))
+            out_b_list.append(ob)
+            lse_b_list.append(lb)
+            all_k.append(sk)
+            all_v.append(sv)
+        src_offsets.append(len(src_indices))
+        all_k.append(own_k)
+        all_v.append(own_v)
+        full_out, _ = sdpa_with_lse(q[t], torch.cat(all_k, dim=0),
+                                    torch.cat(all_v, dim=0))
+        direct_ref[t] = full_out
+
+    out_b = torch.stack(out_b_list, dim=0)
+    lse_b = torch.stack(lse_b_list, dim=0)
+    offsets_t = torch.tensor(src_offsets, dtype=torch.int32)
+    indices_t = torch.tensor(src_indices, dtype=torch.int32)
+
+    # Exact FP32 parity before BF16 cast
+    for t in range(num_rows):
+        acc = out_a[t].clone()
+        start, end = int(offsets_t[t]), int(offsets_t[t + 1])
+        if start < end:
+            lse = lse_a[t].clone()
+            for entry in range(start, end):
+                source = int(indices_t[entry])
+                b2 = out_b[source]
+                lb = lse_b[source]
+                top = torch.maximum(lse, lb)
+                w_a = torch.exp(lse - top)
+                w_b = torch.exp(lb - top)
+                denom = w_a + w_b
+                acc = (acc * w_a[:, None] + b2 * w_b[:, None]) / denom[:, None]
+                lse = top + torch.log(denom)
+        torch.testing.assert_close(acc, direct_ref[t], rtol=1e-5, atol=1e-5)
+
+    # Exact FP32 merge -> BF16 output
+    bf16_out, scales = merge_multi_reference(
+        out_a, lse_a, out_b, lse_b, offsets_t, indices_t, quant=False)
+    assert scales is None
+    torch.testing.assert_close(bf16_out.float(), direct_ref, rtol=1e-2, atol=1e-2)
+
+    # BF16 partial outputs (as FlashAttention returns) stay tightly aligned
+    bf16_from_bf16, _ = merge_multi_reference(
+        out_a.to(torch.bfloat16), lse_a, out_b.to(torch.bfloat16), lse_b,
+        offsets_t, indices_t, quant=False)
+    torch.testing.assert_close(
+        bf16_from_bf16.float(), direct_ref, rtol=2e-2, atol=2e-2)
+
+    # FP8 E4M3 quantization parity with both standard and UE8M0 scales
+    for ue8m0 in (False, True):
+        q_fp8, q_scale = merge_multi_reference(
+            out_a.to(torch.bfloat16), lse_a, out_b.to(torch.bfloat16), lse_b,
+            offsets_t, indices_t, quant=True, ue8m0=ue8m0)
+        dequant = q_fp8.float() * q_scale[:, :, None]
+        torch.testing.assert_close(dequant, direct_ref, rtol=1.5e-1, atol=8e-2)
+
+    # Verify Engine.attention_shared dispatches 1-level vs multi-level cleanly
+    from quail.backends.quail.executor.attention import Engine
+
+    dispatched = []
+
+    def fake_fa(q_in, kp, vp, cu_q, cu_k, max_q, max_k, *, causal,
+                block_table, seqused_k):
+        return (torch.zeros_like(q_in),
+                torch.zeros(q_in.shape[1], q_in.shape[0], dtype=torch.float32))
+
+    fake_engine = SimpleNamespace(
+        write_kv=lambda k3, v3, meta: None,
+        arena=SimpleNamespace(paged_kv=lambda layer: (None, None)),
+        _fa=fake_fa,
+        merge_attn_quant=lambda *args, **kw: (
+            dispatched.append("single") or (args[0], None)),
+        merge_attn_multi_quant=lambda *args, **kw: (
+            dispatched.append("multi") or (args[0], None)),
+    )
+    unified_meta = dict(
+        cu_q=torch.tensor([0, 1, 2], dtype=torch.int32), max_q=1, max_used=4,
+        table=torch.zeros((2, 1), dtype=torch.int32),
+        used=torch.tensor([4, 4], dtype=torch.int32))
+    shared_base = dict(
+        rows=torch.tensor([0, 1], dtype=torch.int64),
+        cu_q=torch.tensor([0, 2], dtype=torch.int32),
+        max_q=2, table=torch.zeros((1, 1), dtype=torch.int32),
+        used=torch.tensor([4], dtype=torch.int32), max_used=4)
+    q_dummy = torch.zeros((2, heads, dim), dtype=torch.bfloat16)
+    Engine.attention_shared(
+        fake_engine, q_dummy, None, None,
+        dict(layer=0, unified=unified_meta,
+             shared=dict(shared_base, source=torch.tensor([0, 1]),
+                         src_offsets=None)))
+    Engine.attention_shared(
+        fake_engine, q_dummy, None, None,
+        dict(layer=0, unified=unified_meta,
+             shared=dict(shared_base, source=None,
+                         src_offsets=torch.tensor([0, 1, 2]),
+                         src_indices=torch.tensor([0, 1]))))
+    assert dispatched == ["single", "multi"]
+

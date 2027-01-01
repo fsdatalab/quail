@@ -935,6 +935,56 @@ class Engine:
                          tl.reshape(y, (D * GPB,)).to(q_ptr.dtype.element_ty))
 
         @triton.jit
+        def merge_attn_multi_quant(a_ptr, b_ptr, la_ptr, lb_ptr,
+                                   src_offsets_ptr, src_indices_ptr,
+                                   q_ptr, s_ptr,
+                                   stride_a_t, stride_a_h,
+                                   stride_b_t, stride_b_h,
+                                   stride_la_t, stride_la_h,
+                                   stride_lb_t, stride_lb_h,
+                                   stride_q_t, s_stride_g, s_stride_t,
+                                   D: tl.constexpr, GPB: tl.constexpr,
+                                   UE8M0: tl.constexpr, QUANT: tl.constexpr):
+            t = tl.program_id(0).to(tl.int64)
+            block = tl.program_id(1).to(tl.int64)
+            offs = tl.arange(0, D * GPB)
+            h0 = block * GPB
+            a = tl.load(a_ptr + t * stride_a_t + h0 * stride_a_h + offs)
+            acc = tl.reshape(a, (GPB, D)).to(tl.float32)
+            heads = h0 + tl.arange(0, GPB)
+            start = tl.load(src_offsets_ptr + t)
+            end = tl.load(src_offsets_ptr + t + 1)
+            if start < end:
+                lse = tl.load(la_ptr + t * stride_la_t
+                              + heads * stride_la_h).to(tl.float32)
+                for entry in range(start, end):
+                    source = tl.load(src_indices_ptr + entry).to(tl.int64)
+                    b = tl.load(b_ptr + source * stride_b_t
+                                + h0 * stride_b_h + offs)
+                    b2 = tl.reshape(b, (GPB, D)).to(tl.float32)
+                    lb = tl.load(lb_ptr + source * stride_lb_t
+                                 + heads * stride_lb_h).to(tl.float32)
+                    top = tl.maximum(lse, lb)
+                    w_a = tl.exp(lse - top)
+                    w_b = tl.exp(lb - top)
+                    denom = w_a + w_b
+                    acc = (acc * w_a[:, None] + b2 * w_b[:, None]) / denom[:, None]
+                    lse = top + tl.log(denom)
+            if QUANT:
+                amax = tl.max(tl.abs(acc), axis=1)
+                scale = tl.maximum(amax, 1e-10) / 448.0
+                if UE8M0:
+                    scale = tl.math.exp2(tl.ceil(tl.math.log2(scale)))
+                q = acc / scale[:, None]
+                q = tl.minimum(tl.maximum(q, -448.0), 448.0)
+                tl.store(q_ptr + t * stride_q_t + h0 * D + offs,
+                         tl.reshape(q, (D * GPB,)).to(q_ptr.dtype.element_ty))
+                tl.store(s_ptr + heads * s_stride_g + t * s_stride_t, scale)
+            else:
+                tl.store(q_ptr + t * stride_q_t + h0 * D + offs,
+                         tl.reshape(acc, (D * GPB,)).to(q_ptr.dtype.element_ty))
+
+        @triton.jit
         def gelu_mul_quant(gu_ptr, q_ptr, s_ptr, stride_gu, stride_q,
                            HALF: tl.constexpr, BLOCK: tl.constexpr,
                            match_vllm_rounding: tl.constexpr):
@@ -1065,7 +1115,8 @@ class Engine:
                          "scale_norm_quant": scale_add_rms_norm_quant,
                          "norm2": rms_norm2,
                          "kv_scatter": kv_row_scatter,
-                         "merge_quant": merge_attn_quant}
+                         "merge_quant": merge_attn_quant,
+                         "merge_multi_quant": merge_attn_multi_quant}
         return self._kernels
 
     def custom_silu_quant(self, gate_up):
@@ -1210,6 +1261,44 @@ class Engine:
                          else (scales.stride(1), scales.stride(0)))
         self._triton_kernels()["merge_quant"][(n, heads // gpb)](
             out_a, out_b, lse_a, lse_b, source, q,
+            q if scales is None else scales,
+            out_a.stride(0), out_a.stride(1),
+            out_b.stride(0), out_b.stride(1),
+            lse_a.stride(0), lse_a.stride(1),
+            lse_b.stride(0), lse_b.stride(1),
+            q.stride(0), *scale_strides,
+            D=dim, GPB=gpb, UE8M0=self.use_ue8m0, QUANT=self.is_fp8)
+        return q, scales
+
+    def merge_attn_multi_quant(self, out_a, lse_a, out_b, lse_b, src_offsets,
+                               src_indices, *, output=None):
+        """Merge fresh attention with zero or more shared segments per row.
+
+        src_offsets and src_indices form a CSR map from each packed row to
+        its rows in out_b. Accumulation stays in float32 across all segments,
+        then writes FP8 rows with scales or BF16 rows with None.
+        """
+        n, heads, dim = out_a.shape
+        gpb = 4
+        if heads % gpb:
+            raise ValueError(
+                f"the merge kernel takes heads in groups of {gpb}, not {heads}")
+        if output is not None:
+            q, scales = output
+        elif self.is_fp8:
+            q = self.torch.empty((n, heads * dim), dtype=self.fp8,
+                                 device=out_a.device)
+            scales = self._col_major_scales(n, heads * dim)
+        else:
+            q = self.torch.empty((n, heads * dim), dtype=self.torch.bfloat16,
+                                 device=out_a.device)
+            scales = None
+        if self.is_fp8:
+            assert dim == GROUP
+        scale_strides = ((0, 0) if scales is None
+                         else (scales.stride(1), scales.stride(0)))
+        self._triton_kernels()["merge_multi_quant"][(n, heads // gpb)](
+            out_a, out_b, lse_a, lse_b, src_offsets, src_indices, q,
             q if scales is None else scales,
             out_a.stride(0), out_a.stride(1),
             out_b.stride(0), out_b.stride(1),
@@ -1441,9 +1530,14 @@ class Engine:
             q3.index_select(0, shared["rows"]), kp, vp, shared["cu_q"], None,
             shared["max_q"], shared["max_used"], causal=False,
             block_table=shared["table"], seqused_k=shared["used"])
-        q_out, scales = self.merge_attn_quant(
-            out_a, lse_a.transpose(0, 1), out_b, lse_b.transpose(0, 1),
-            shared["source"], output=output)
+        if shared.get("src_offsets") is None:
+            q_out, scales = self.merge_attn_quant(
+                out_a, lse_a.transpose(0, 1), out_b, lse_b.transpose(0, 1),
+                shared["source"], output=output)
+        else:
+            q_out, scales = self.merge_attn_multi_quant(
+                out_a, lse_a.transpose(0, 1), out_b, lse_b.transpose(0, 1),
+                shared["src_offsets"], shared["src_indices"], output=output)
         meta["layer"] += 1
         return q_out, scales
 
