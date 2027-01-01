@@ -263,7 +263,7 @@ class Session:
         token stores of the tables its queries read whole.
         """
         if getattr(self, "_planner", None) is None:
-            self._planner = _quail_native.NativePlanner(self.tokenizer_file)
+            self._planner = _quail_native.NativePlanner.from_tokenizer(self.tokenizer)
         return self._planner
 
     @property

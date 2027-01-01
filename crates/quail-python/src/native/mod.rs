@@ -962,7 +962,7 @@ fn first_documents<'py>(
 
 #[pyclass(name = "Tokenizer", module = "_quail_native", frozen)]
 struct Tokenizer {
-    inner: quail_planner::inputs::HfTokenizer,
+    inner: std::sync::Arc<quail_planner::inputs::HfTokenizer>,
     #[pyo3(get)]
     stop_ids: Vec<u32>,
 }
@@ -985,7 +985,10 @@ impl Tokenizer {
         }
         stop_ids.sort_unstable();
         stop_ids.dedup();
-        Ok(Self { inner, stop_ids })
+        Ok(Self {
+            inner: std::sync::Arc::new(inner),
+            stop_ids,
+        })
     }
 
     fn __call__(&self, text: &str) -> PyResult<Vec<u32>> {
@@ -1267,6 +1270,14 @@ struct NativePlanner {
 
 #[pymethods]
 impl NativePlanner {
+    #[staticmethod]
+    fn from_tokenizer(tokenizer: &Tokenizer) -> Self {
+        let planner = crate::planning::Planner::with_tokenizer(tokenizer.inner.clone());
+        Self {
+            planner: std::sync::Arc::new(planner),
+        }
+    }
+
     #[new]
     fn new(tokenizer_file: &str) -> PyResult<Self> {
         Ok(Self {

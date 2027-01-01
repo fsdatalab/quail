@@ -52,6 +52,7 @@ def test_session_requires_model_and_device_and_loads_the_models_tokenizer(
     with quail.Session(CONFIG) as session:
         token_ids = session.tokenizer("hello world")
         text = session.tokenizer.decode(token_ids)
+        assert session.sql("SELECT 1").collect().column(0).to_pylist() == [1]
     assert sources == ["Qwen/Qwen3-4B-FP8@" + session.model.revision]
     assert token_ids and all(type(token_id) is int for token_id in token_ids)
     assert text == b"hello world"
