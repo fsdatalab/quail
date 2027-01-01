@@ -21,7 +21,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{Expr as SqlExpr, TableFactor, TableVersion, Value};
 use iceberg::inspect::MetadataTableType;
-use iceberg::io::{ADLS_SAS_TOKEN, GCS_TOKEN, S3_SESSION_TOKEN, StorageFactory};
+use iceberg::io::{ADLS_SAS_TOKEN, GCS_TOKEN, S3_SESSION_TOKEN};
 use iceberg::spec::TableMetadataRef;
 use iceberg::table::Table;
 use iceberg::util::snapshot::snapshot_id_as_of_time;
@@ -73,14 +73,8 @@ pub(crate) fn open(
         *warehouse = format!("file://{warehouse}");
     }
     let runtime = quail::runtime()?;
-    let handle = runtime.handle().clone();
-    let iceberg_runtime = iceberg::Runtime::new(&runtime);
-    let catalog_name = name.to_string();
-    let kind_owned = kind.to_string();
-    let catalog = block_on_handle(&handle, async move {
-        load_catalog(&kind_owned, catalog_name, options, iceberg_runtime).await
-    })
-    .map_err(|error| {
+    let load = load_catalog(kind, name, options, iceberg::Runtime::new(&runtime));
+    let catalog = block_on_handle(runtime.handle(), load).map_err(|error| {
         let message = crate::without(&error.to_string(), &secrets);
         exec_datafusion_err!("Cannot open Iceberg {kind} catalog: {message}")
     })?;
@@ -96,25 +90,29 @@ pub(crate) fn open(
     })
 }
 
-async fn load_catalog(
-    kind: &str,
-    name: String,
+async fn build<B: CatalogBuilder<C: 'static>>(
+    name: &str,
     options: HashMap<String, String>,
     runtime: iceberg::Runtime,
 ) -> Result<Arc<dyn Catalog>> {
-    let storage: Arc<dyn StorageFactory> = Arc::new(OpenDalResolvingStorageFactory::new());
-    let build = |error: iceberg::Error| exec_datafusion_err!("{error}");
+    let catalog = B::default()
+        .with_storage_factory(Arc::new(OpenDalResolvingStorageFactory::new()))
+        .with_runtime(runtime)
+        .load(name, options)
+        .await
+        .map_err(|error| exec_datafusion_err!("{error}"))?;
+    Ok(Arc::new(catalog))
+}
+
+async fn load_catalog(
+    kind: &str,
+    name: &str,
+    options: HashMap<String, String>,
+    runtime: iceberg::Runtime,
+) -> Result<Arc<dyn Catalog>> {
     match kind {
         #[cfg(feature = "iceberg-rest")]
-        "rest" => {
-            let catalog = iceberg_catalog_rest::RestCatalogBuilder::default()
-                .with_storage_factory(storage)
-                .with_runtime(runtime)
-                .load(name, options)
-                .await
-                .map_err(build)?;
-            Ok(Arc::new(catalog))
-        }
+        "rest" => build::<iceberg_catalog_rest::RestCatalogBuilder>(name, options, runtime).await,
         #[cfg(feature = "iceberg-sql")]
         "sql" => {
             let mut options = options;
@@ -125,44 +123,16 @@ async fn load_catalog(
                 );
             }
             sqlx::any::install_default_drivers();
-            let catalog = iceberg_catalog_sql::SqlCatalogBuilder::default()
-                .with_storage_factory(storage)
-                .with_runtime(runtime)
-                .load(name, options)
-                .await
-                .map_err(build)?;
-            Ok(Arc::new(catalog))
+            build::<iceberg_catalog_sql::SqlCatalogBuilder>(name, options, runtime).await
         }
         #[cfg(feature = "iceberg-glue")]
-        "glue" => {
-            let catalog = iceberg_catalog_glue::GlueCatalogBuilder::default()
-                .with_storage_factory(storage)
-                .with_runtime(runtime)
-                .load(name, options)
-                .await
-                .map_err(build)?;
-            Ok(Arc::new(catalog))
-        }
+        "glue" => build::<iceberg_catalog_glue::GlueCatalogBuilder>(name, options, runtime).await,
         #[cfg(feature = "iceberg-s3tables")]
         "s3tables" => {
-            let catalog = iceberg_catalog_s3tables::S3TablesCatalogBuilder::default()
-                .with_storage_factory(storage)
-                .with_runtime(runtime)
-                .load(name, options)
-                .await
-                .map_err(build)?;
-            Ok(Arc::new(catalog))
+            build::<iceberg_catalog_s3tables::S3TablesCatalogBuilder>(name, options, runtime).await
         }
         #[cfg(feature = "iceberg-hms")]
-        "hms" => {
-            let catalog = iceberg_catalog_hms::HmsCatalogBuilder::default()
-                .with_storage_factory(storage)
-                .with_runtime(runtime)
-                .load(name, options)
-                .await
-                .map_err(build)?;
-            Ok(Arc::new(catalog))
-        }
+        "hms" => build::<iceberg_catalog_hms::HmsCatalogBuilder>(name, options, runtime).await,
         other if matches!(other, "rest" | "sql" | "glue" | "s3tables" | "hms") => plan_err!(
             "Iceberg catalog type {other:?} is not enabled in this build; \
              rebuild with Cargo feature `iceberg-{other}`"
