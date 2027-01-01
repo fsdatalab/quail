@@ -33,6 +33,14 @@ pub fn open_databases_with(context: &SessionContext, open: OpenDatabase) {
     }));
 }
 
+pub fn attach_database(context: &SessionContext, statement: &str) -> Result<()> {
+    let Some(attach) = Attach::parsed(statement)? else {
+        return plan_err!("Expected an ATTACH statement");
+    };
+    attach.run(context)?;
+    Ok(())
+}
+
 pub(crate) struct Attach {
     uri: String,
     name: String,

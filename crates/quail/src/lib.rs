@@ -50,7 +50,7 @@ pub fn runtime() -> std::io::Result<Runtime> {
 pub use quail_datafusion as extension;
 pub use quail_planner as planner;
 
-pub use crate::attach::{Attached, OpenDatabase, Options, open_databases_with};
+pub use crate::attach::{Attached, OpenDatabase, Options, attach_database, open_databases_with};
 pub use crate::images::{ImageSizing, image_size};
 pub use crate::media::{AudioSizing, audio_tokens};
 
@@ -687,7 +687,10 @@ impl Session {
         dialect: Option<&str>,
         parameters: &[ScalarValue],
     ) -> Result<Vec<ModelRegion>> {
-        let plan = self.optimized_plan(query, dialect, parameters)?;
+        Self::regions_in(&self.optimized_plan(query, dialect, parameters)?)
+    }
+
+    pub fn regions_in(plan: &LogicalPlan) -> Result<Vec<ModelRegion>> {
         let mut regions = Vec::new();
         let mut shared = Vec::new();
         plan.apply_with_subqueries(|node| {
@@ -719,7 +722,10 @@ impl Session {
         dialect: Option<&str>,
         parameters: &[ScalarValue],
     ) -> Result<Vec<Vec<RegionInput>>> {
-        let regions = self.regions(query, dialect, parameters)?;
+        self.inputs_for_regions(&self.regions(query, dialect, parameters)?)
+    }
+
+    fn inputs_for_regions(&self, regions: &[ModelRegion]) -> Result<Vec<Vec<RegionInput>>> {
         self.runtime().block_on(async {
             let mut found = Vec::new();
             for region in regions {
@@ -782,7 +788,7 @@ impl Session {
         parameters: &[ScalarValue],
     ) -> Result<Vec<PlannedEntry>> {
         let regions = self.regions(query, dialect, parameters)?;
-        let computed = self.region_inputs(query, dialect, parameters)?;
+        let computed = self.inputs_for_regions(&regions)?;
         regions
             .iter()
             .zip(computed)

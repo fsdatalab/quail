@@ -47,6 +47,11 @@ impl DataFusionContext {
         })
     }
 
+    fn attach(&self, py: Python<'_>, statement: &str) -> PyResult<()> {
+        py.detach(|| quail::attach_database(&self.context, statement))
+            .map_err(python_error)
+    }
+
     #[pyo3(signature = (name, schema, scan, id_column=None, identity="", num_rows=None))]
     fn register(
         &self,
@@ -333,7 +338,7 @@ impl NativeSession {
             if matches!(&plan, LogicalPlan::Explain(_)) {
                 return Ok((derived, whole));
             }
-            for region in self.session.regions(query, dialect.as_deref(), &[])? {
+            for region in crate::Session::regions_in(&plan)? {
                 let reads_region = region.reads_model_region()?;
                 derived.push(match derive::derive_region(&region, &turn, layout) {
                     Ok((operators, plan)) => {

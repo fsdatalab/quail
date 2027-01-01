@@ -9,7 +9,7 @@ from threading import RLock
 
 import _quail_native
 
-from quail.api.compile import SQLDialect
+from quail.api.compile import SQLDialect, compile_message
 from quail.api.config import EngineConfig, resolve_model
 from quail.api.context import as_provider, register_provider
 from quail.api.query import QueryLike
@@ -176,8 +176,15 @@ class Session:
             name: The database or catalog name in SQL.
             database: A ``quail.ADBC``, ``quail.ODBC``, or ``quail.Iceberg``.
         """
+        statement = attach_statement(name, database)
+        if self._remote is None:
+            try:
+                self.datafusion.attach(statement)
+            except RuntimeError as error:
+                raise RuntimeError(compile_message(error, statement)) from None
+            return
         try:
-            self.sql(attach_statement(name, database)).collect()
+            self.sql(statement).collect()
         except CompileError as error:
             raise RuntimeError(str(error)) from None
 

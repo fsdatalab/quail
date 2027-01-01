@@ -438,14 +438,15 @@ def test_iceberg_metadata_cache_reuses_loaded_metadata_and_respects_zero_ttl(
     assert again.column(0).to_pylist() == [4]
     assert catalog.load_table_calls == 1
 
-    # Setting metadata-cache-ttl-ms=0 reloads metadata on every planning pass.
+    # With caching disabled, binding and execution each load the table once.
     _attach_rest(session, catalog, name="lake_fresh", **{"metadata-cache-ttl-ms": "0"})
-    query = session.sql("SELECT COUNT(*) FROM lake_fresh.shop.reviews")
     loads = catalog.load_table_calls
+    query = session.sql("SELECT COUNT(*) FROM lake_fresh.shop.reviews")
+    assert catalog.load_table_calls == loads + 1
     fresh1 = query.collect()
     assert fresh1.column(0).to_pylist() == [4]
     after_fresh1 = catalog.load_table_calls
-    assert after_fresh1 == loads + 1
+    assert after_fresh1 == loads + 2
     fresh2 = session.sql("SELECT COUNT(*) FROM lake_fresh.shop.reviews").collect()
     assert fresh2.column(0).to_pylist() == [4]
     assert catalog.load_table_calls > after_fresh1
