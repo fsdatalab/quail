@@ -12,7 +12,7 @@ import torch
 from safetensors.torch import load_file
 from tokenizers import Tokenizer
 
-from quail.backends.quail.executor.chunk import Chunk, _staged
+from quail.backends.quail.executor.chunk import Chunk, _Rows, _staged, joined_ids
 from quail.backends.quail.executor.gdn import plan_phases
 from quail.backends.quail.executor.models.set_attention import plan_set_rows
 from quail.backends.quail.executor.operators.set_extract import (
@@ -226,7 +226,8 @@ def packed(state, batch):
     """Pack complete documents for set attention and GDN without allocating KV pages."""
     arena, pipeline = state.loaded_model.arena, state.loaded_model.pipeline
     needs_slots = any(len(document.questions) > 1 for document in batch)
-    id_parts, position_parts, final_rows = [], [], []
+    id_parts, final_rows = [], []
+    positions = _Rows()
     row_spans, passes, gdn_groups, layout = [], [], [], []
     bounds = [0]
     cursor = 0
@@ -239,25 +240,23 @@ def packed(state, batch):
                     raise RuntimeError(
                         "Decider could not acquire a document checkpoint")
                 stack.callback(arena.release, got[0])
-            prefix = np.asarray(document.prefix, dtype=np.int64)
+            prefix = document.prefix
             prefix_length = len(prefix)
             row0 = cursor
             prefix_end = row0 + prefix_length
             id_parts.append(prefix)
-            position_parts.append(np.arange(prefix_length, dtype=np.int64))
+            positions.run(0, prefix_length)
             cursor = prefix_end
             begins, ends, question_lengths = [], [], []
             for question in document.questions:
-                q_ids = np.asarray(question, dtype=np.int64)
-                q_len = len(q_ids)
+                question_length = len(question)
                 begins.append(cursor)
-                id_parts.append(q_ids)
-                position_parts.append(np.arange(prefix_length, prefix_length + q_len,
-                                           dtype=np.int64))
-                cursor += q_len
+                id_parts.append(question)
+                positions.run(prefix_length, question_length)
+                cursor += question_length
                 ends.append(cursor)
                 final_rows.append(cursor - 1)
-                question_lengths.append(q_len)
+                question_lengths.append(question_length)
             bounds.append(cursor)
             row_spans.append((key, row0, prefix_end, cursor))
             passes.append((row0, prefix_end, tuple(question_lengths)))
@@ -285,8 +284,8 @@ def packed(state, batch):
             layer=0, gdn=gdn, cu_a=cu_a, passes=tuple(passes),
             max_a=int(np.diff(bounds).max()))
         chunk = Chunk(
-            input_ids=stage("input_ids", np.concatenate(id_parts), torch.int64),
-            positions=stage("positions", np.concatenate(position_parts), torch.int64),
+            input_ids=stage("input_ids", joined_ids(id_parts), torch.int64),
+            positions=stage("positions", positions.joined(), torch.int64),
             final_indices=stage("finals", np.asarray(final_rows, dtype=np.int64),
                                 torch.int64),
             meta=meta, attention_mode="unified", tokens=cursor,
@@ -319,7 +318,7 @@ def _record_spans(batch, spans, reads):
                     read.spans[target] = (start, end)
 
 
-def _launch_locate(state, batch, head):
+def _launch_locate(state, batch, head, available=None):
     """Run one Locate chunk and queue an asynchronous D2H copy of its spans."""
     use_cuda = torch.cuda.is_available()
     timed = bool(getattr(state, "gpu_timing", False)) and use_cuda
@@ -336,23 +335,28 @@ def _launch_locate(state, batch, head):
             predicted = head.predict_batch(hidden, labels, batch, chunk.row_spans)
         if timed:
             e1.record()
+        count = predicted.shape[0]
         if use_cuda and predicted.is_cuda:
-            host = torch.empty(predicted.shape, dtype=predicted.dtype,
-                               pin_memory=True)
-            host.copy_(predicted, non_blocking=True)
+            host = available.pop() if available else None
+            if (host is None or host.shape[0] < count
+                    or host.shape[1:] != predicted.shape[1:]
+                    or host.dtype != predicted.dtype):
+                host = torch.empty(predicted.shape, dtype=predicted.dtype,
+                                   pin_memory=True)
+            host[:count].copy_(predicted, non_blocking=True)
             done = torch.cuda.Event()
             done.record()
         else:
             host, done = predicted.cpu(), None
-    return batch, host, done, chunk.tokens, e0, e1
+    return batch, host, count, done, chunk.tokens, e0, e1
 
 
 def forward(state, batch, head, reads):
     """Run one Locate batch synchronously and populate reads."""
-    _, host, done, tokens, _, _ = _launch_locate(state, batch, head)
+    _, host, count, done, tokens, _, _ = _launch_locate(state, batch, head)
     if done is not None:
         done.synchronize()
-    _record_spans(batch, host.tolist(), reads)
+    _record_spans(batch, host[:count].tolist(), reads)
     return tokens
 
 
@@ -389,24 +393,28 @@ def execute_locate(state, nodes, inputs, context):
         members = list(group)
         ids, requested = extraction_inputs(
             members, inputs, context, pipeline_size=len(nodes), lead=nodes[0])
-        questions = [head.question(node.spec.question) for node in members]
+        questions = [np.asarray(head.question(node.spec.question), dtype=np.int64)
+                     for node in members]
         documents = _tokenized_documents(
             head, _deduplicated(requested), spec.turn_prefix, questions)
         reads = [SetReads([None] * len(ids), [None] * len(ids)) for _ in members]
+        available = []
         pending = None
 
         def settle(entry):
-            entry_batch, host, done, tokens, e0, e1 = entry
+            entry_batch, host, count, done, tokens, e0, e1 = entry
             if done is not None:
                 done.synchronize()
-            _record_spans(entry_batch, host.tolist(), reads)
+            _record_spans(entry_batch, host[:count].tolist(), reads)
+            if done is not None:
+                available.append(host)
             reads[0].tokens += tokens
             reads[0].chunks += 1
             if e0 is not None and e1 is not None:
                 reads[0].gpu_s += e0.elapsed_time(e1) / 1000.0
 
         for batch in batches(state, documents):
-            launched = _launch_locate(state, batch, head)
+            launched = _launch_locate(state, batch, head, available)
             if pending is not None:
                 settle(pending)
             pending = launched

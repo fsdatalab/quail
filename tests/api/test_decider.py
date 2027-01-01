@@ -9,7 +9,7 @@ from helpers.sessions import TOKENIZER, encoder
 
 from quail import EngineConfig, Session
 from quail.common import budgets
-from quail.physical import AiClassify, AiExtract, AiFilter, AiScore
+from quail.physical import AiClassify, AiExtract, AiFilter, AiScore, Filter
 from quail.physical.plan import Refusal
 from quail.specs import DEVICES, MODELS
 
@@ -246,3 +246,155 @@ def test_decider_locate_split_pass_groups_read_lead_inputs():
     for node in extracts:
         column = results[node.node_id].outputs["rows:t"].column(node.spec.name)
         assert column.to_pylist() == ["Alex", "Jord"]
+
+
+def test_decider_filters_a_classified_cte_column_in_a_set_chain():
+    torch = pytest.importorskip("torch")
+    from helpers.kv_checker import Setup, make_arena
+
+    from quail.backends.quail.executor.pipeline import SetChain
+    from quail.execution.rows import Rows
+    from quail.execution.runner import ExecutionContext
+
+    with Session(EngineConfig(model=FLASH, device="h100-sxm"),
+                 tokenizer=TOKENIZER) as session:
+        session.register(
+            "docs",
+            pa.table({"id": [1, 2, 3], "body": ["row 0", "row 1", "row 2"]}),
+            id_col="id",
+        )
+        planned = session.sql("""
+            WITH c AS (
+                SELECT d.id,
+                       AI.CLASSIFY(d.body, ['none', 'constructive', 'skipped'])
+                           AS label
+                FROM docs d
+            )
+            SELECT c.id, c.label FROM c WHERE c.label <> 'none'
+        """).plan()
+    nodes = [node for node in planned.nodes if isinstance(node, (AiClassify, Filter))]
+    assert [type(node) for node in nodes] == [AiClassify, Filter]
+
+    class _FakePipeline:
+        engine = SimpleNamespace(torch=torch)
+
+        def forward_chunk(self, chunk):
+            return torch.zeros((len(chunk.final_indices), 8), dtype=torch.float32)
+
+    class _FakeHead:
+        def logits(self, hidden, width):
+            scores = torch.zeros(len(hidden), width, dtype=torch.float32)
+            for row, choice in enumerate((0, 1, 2)):
+                scores[row, choice] = 5.0
+            return scores
+
+    loaded = SimpleNamespace(
+        arena=make_arena(Setup("unified", pages=1, state_slots=2)),
+        pipeline=_FakePipeline(),
+        decision_head=_FakeHead(),
+        model_spec=MODELS[FLASH],
+    )
+    state = SimpleNamespace(loaded_model=loaded, chunk_tokens=65536)
+    rows = Rows({"d": pa.array([0, 1, 2], type=pa.int32())})
+    inputs = {nodes[0].node_id: {nodes[0].inputs[0].name: rows}}
+    context = ExecutionContext({}, state={"documents": {"d": [[1, 2], [3, 4], [5, 6]]}})
+    results = SetChain(state, nodes, inputs, context).execute()
+    filtered = results[nodes[1].node_id].outputs["rows:d"]
+    assert filtered.ids["d"].to_pylist() == [1, 2]
+    assert filtered.column("label").to_pylist() == ["constructive", "skipped"]
+
+
+def test_decider_projects_a_single_ai_if_column_and_handles_negated_limit():
+    torch = pytest.importorskip("torch")
+    from helpers.kv_checker import Setup, make_arena
+
+    from quail.backends.quail.executor.pipeline import SetChain
+    from quail.execution.rows import Rows
+    from quail.execution.runner import ExecutionContext
+
+    commands = ["git status && rg -n hello src", "ls -la", "rg -n world tests"]
+    with Session(EngineConfig(model=FLASH, device="h100-sxm"),
+                 tokenizer=TOKENIZER) as session:
+        session.register(
+            "cmds",
+            pa.table({"id": [0, 1, 2], "cmd": commands}),
+            id_col="id",
+        )
+        direct_plan = session.sql("""
+            SELECT d.cmd, AI.IF(PROMPT('Does this use rg? {0}', d.cmd)) AS is_search
+            FROM cmds d
+        """).plan()
+        case_plan = session.sql("""
+            SELECT d.cmd,
+                   CASE WHEN AI.IF(PROMPT('Does this use rg? {0}', d.cmd))
+                        THEN 'yes' ELSE 'no' END AS is_search
+            FROM cmds d
+        """).plan()
+        negated_plan = session.sql("""
+            SELECT d.id FROM cmds d
+            WHERE NOT AI.IF(PROMPT('Does this use rg? {0}', d.cmd))
+            LIMIT 1
+        """).plan()
+
+    truth = [True, False, False]
+
+    def run_single(plan, *, filter_limit=None):
+        nodes = [node for node in plan.nodes if isinstance(node, AiFilter)]
+        assert len(nodes) == 1
+        evaluated = []
+
+        class _FakePipeline:
+            engine = SimpleNamespace(torch=torch)
+
+            def forward_chunk(self, chunk):
+                rows_in_chunk = [int(key[1]) for key, _ in chunk.layout]
+                evaluated.extend(rows_in_chunk)
+                return torch.tensor(
+                    [[float(row)] for row in rows_in_chunk], dtype=torch.float32)
+
+        class _FakeHead:
+            def logits(self, hidden, width):
+                scores = torch.zeros(len(hidden), width, dtype=torch.float32)
+                for index, row in enumerate(hidden[:, 0].tolist()):
+                    scores[index, 1 if truth[int(row)] else 0] = 3.0
+                return scores
+
+        loaded = SimpleNamespace(
+            arena=make_arena(Setup("unified", pages=1, state_slots=2)),
+            pipeline=_FakePipeline(),
+            decision_head=_FakeHead(),
+            model_spec=MODELS[FLASH],
+        )
+        state = SimpleNamespace(loaded_model=loaded, chunk_tokens=65536)
+        rows = Rows({"d": pa.array([0, 1, 2], type=pa.int32())})
+        inputs = {nodes[0].node_id: {nodes[0].inputs[0].name: rows}}
+        context_state = {"documents": {"d": [[1, 2], [3, 4], [5, 6]]}}
+        if filter_limit is not None:
+            context_state["filter_limit"] = filter_limit
+        context = ExecutionContext({}, state=context_state)
+        result = SetChain(state, nodes, inputs, context).execute()[nodes[0].node_id]
+        return nodes[0], result, evaluated
+
+    node, result, _ = run_single(direct_plan)
+    output_rows = result.outputs["rows:d"]
+    assert node.answer == "is_search"
+    assert output_rows.ids["d"].to_pylist() == [0, 1, 2]
+    assert output_rows.column("is_search").to_pylist() == [True, False, False]
+    assert result.metrics.output_rows == 3
+
+    node, result, _ = run_single(case_plan)
+    output_rows = result.outputs["rows:d"]
+    assert output_rows.ids["d"].to_pylist() == [0, 1, 2]
+    assert output_rows.column(node.answer).to_pylist() == [True, False, False]
+
+    node, result, evaluated = run_single(direct_plan, filter_limit=2)
+    output_rows = result.outputs["rows:d"]
+    assert evaluated == [0, 1]
+    assert output_rows.ids["d"].to_pylist() == [0, 1]
+    assert output_rows.column("is_search").to_pylist() == [True, False]
+
+    node, result, _ = run_single(negated_plan, filter_limit=1)
+    output_rows = result.outputs["rows:d"]
+    assert node.negated is True
+    assert output_rows.ids["d"].to_pylist() == [1]
+    assert result.outputs["filter_answers:d"].num_rows == 2
