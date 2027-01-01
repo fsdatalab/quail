@@ -1,6 +1,6 @@
 ---
 title: Attaching external databases
-description: Query tables in an existing database from Quail using ADBC or ODBC drivers.
+description: Query tables in a database or an Apache Iceberg catalog from Quail.
 ---
 
 You can query tables in an existing database directly from Quail using an
@@ -12,7 +12,7 @@ directly.
 ## Attach a database
 
 Attach a database with `session.attach(name, source)`, then query its tables
-under `name`. Queries read live rows on demand without copying data.
+under `name`.
 
 ```python
 import quail
@@ -96,11 +96,9 @@ shop = quail.ODBC("Driver=/path/to/driver.so;Database=shop.db")
 
 ## Querying large tables
 
-Quail does not copy whole tables over the network. Quail reads only referenced
-columns, pushes down simple filters (integer comparisons, string `=`, and `IN`
-lists) and unfiltered `LIMIT` clauses where supported, and runs remaining
-operations and AI functions in Quail. Create a database view and query the view
-when you want heavier work like joins or aggregations to run in your database.
+Quail reads only the columns your query uses. Some drivers also support
+simple filters and unfiltered `LIMIT` clauses. You can use a database view
+to run joins or aggregations in your database.
 
 Call [`query.explain()`](/docs/user-guide/results#preview-the-plan) before
 running a query on a large table to check what Quail pushes down:
@@ -164,105 +162,32 @@ and retrieve the results from another session.
 
 ## Attach an Iceberg catalog
 
-Attach an Apache Iceberg catalog with `session.attach(name, quail.Iceberg(...))`,
-then name tables as `name.namespace.table`. Quail opens tables through
-`iceberg-rust` and `iceberg-datafusion`, without copying whole tables into
-memory.
-
-Here's an example query that attaches an Iceberg REST catalog as `lake` and
-filters `lake.shop.reviews` before calling `AI.IF`:
+To attach an Apache Iceberg REST catalog, pass a `quail.Iceberg` object to
+`session.attach`.
 
 ```python
-import quail
-
-lake = quail.Iceberg(
-    type="rest",
-    uri="https://catalog.example.com",
-    warehouse="s3://bucket/warehouse",
-    properties={
-        "token": "...",
-        "s3.region": "us-east-1",
-    },
-)
-config = quail.EngineConfig(
-    model="qwen3.8-27b-fp8",
-    device="h100-sxm",
-)
-
-with quail.Session(config=config) as session:
-    session.attach("lake", lake)
-    refunds = session.sql("""
-        SELECT r.id
-        FROM lake.shop.reviews r
-        WHERE r.rating <= 2
-          AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body))
-    """).collect()
+catalog = quail.Iceberg(uri="https://catalog.example.com")
+session.attach("lake", catalog)
 ```
 
-- `type` selects the catalog implementation. Prebuilt wheels enable `rest`
-  with local filesystem, memory, and S3 storage. Build Quail from source with
-  Cargo features `iceberg-sql`, `iceberg-glue`, `iceberg-s3tables`,
-  `iceberg-hms`, `iceberg-gcs`, `iceberg-azure`, or `iceberg-all` to enable
-  other catalogs and object stores.
-- The SQL catalog driver can create catalog tables and migrate an existing
-  schema during attachment. Quail requires
-  `properties={"sql.allow-catalog-init": "true"}` for `type="sql"` before
-  it opens the database. Use the catalog name stored in the SQL database
-  as the first argument to `session.attach`. A different name selects a
-  different catalog in the same database.
-- `properties` forwards catalog, authentication, and object-storage settings to
-  `iceberg-rust` (`token`, `credential`, `s3.*`, `gcs.*`, `adls.*`). Standard
-  cloud environment variables apply when storage credentials are absent.
-- Quail pushes projections, limits, and non-AI filters into Iceberg scan
-  planning for manifest, file, row-group, and page pruning.
-- Quail caches loaded table metadata and parsed manifests for 30 seconds by
-  default. Set `properties={"metadata-cache-ttl-ms": "0"}` to disable the cache
-  or pass another duration in milliseconds. Quail skips the cache when the
-  catalog supplies temporary storage credentials.
-- Views follow the same cache settings. A view with a time-travel clause
-  keeps the snapshot selected when you create the view. Recreate a view
-  if the table schema it reads changes.
-- Metadata tables use the `$` suffix, such as `lake.shop.reviews$snapshots` and
-  `lake.shop.reviews$history`. A catalog table with the same name takes
-  precedence. Use `SHOW TABLES` to list catalog tables and
-  `DESCRIBE lake.shop.reviews` to inspect the columns.
-- Quail resolves one-level namespaces lazily, including namespaces created
-  after `session.attach`. All attached Iceberg tables are read-only.
+If your catalog requires a token, pass `properties={"token": token}` to
+`quail.Iceberg`.
 
-### Time travel
+You can then query tables using `catalog.namespace.table`.
 
-Query a historical snapshot of an attached Iceberg table with Spark-style time
-travel. Quail resolves each table reference independently, so one query can
-join the current snapshot against an earlier snapshot.
+```python
+reviews = session.sql("SELECT * FROM lake.shop.reviews LIMIT 10").collect()
+```
 
-- `VERSION AS OF <snapshot_id>` reads a snapshot by integer ID. Named tags and
-  branches are not supported yet while `sqlparser` parses only numeric literals
-  after `VERSION AS OF`.
-- `TIMESTAMP AS OF '<timestamp>'` (or `FOR SYSTEM_TIME AS OF '<timestamp>'`)
-  reads the latest main-history snapshot committed at or before the timestamp.
-  Constant timestamp expressions and numeric Unix epoch seconds also work.
+### Query an earlier snapshot
 
-Here's an example query that compares the current snapshot of
-`lake.shop.reviews` against snapshot `1001`:
+Use `VERSION AS OF` with a snapshot ID or `TIMESTAMP AS OF` with a timestamp.
+You can find snapshot IDs in `lake.shop.reviews$snapshots`.
 
 ```sql
-SELECT cur.id
-FROM lake.shop.reviews cur
-LEFT JOIN lake.shop.reviews VERSION AS OF 1001 old
-  ON cur.id = old.id
-WHERE old.id IS NULL
+SELECT count(*) FROM lake.shop.reviews VERSION AS OF 1001;
+SELECT count(*) FROM lake.shop.reviews TIMESTAMP AS OF '2024-01-10T12:00:00Z';
 ```
-
-Here's an example query that reads `lake.shop.reviews` as of a UTC timestamp:
-
-```sql
-SELECT id, body
-FROM lake.shop.reviews TIMESTAMP AS OF '2024-01-10T12:00:00Z'
-WHERE rating <= 2
-```
-
-Time-travel clauses apply only to attached Iceberg tables and fail with an
-error on other tables.
 
 ## Known issues/caveats with specific drivers
 

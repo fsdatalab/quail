@@ -32,9 +32,8 @@ session.register_parquet("reviews", "data/reviews/", id_col="id")
 `register_json` reads newline-delimited JSON, and `register_csv` reads CSV
 files whose first line names the columns.
 
-Use `session.attach` to
-[query an existing database or Apache Iceberg catalog](/docs/user-guide/databases)
-without copying data.
+Use `session.attach` to query a [database](/docs/user-guide/databases) or an
+[Iceberg catalog](/docs/user-guide/databases#attach-an-iceberg-catalog).
 
 `session.register` also takes a table from another library built on Apache
 DataFusion, such as a Delta Lake table, and a `quail.TableProvider`, a class
