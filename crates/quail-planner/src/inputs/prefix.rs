@@ -86,25 +86,41 @@ impl PrefixTree {
         lengths: &[i64],
         page_tokens: i64,
         weights: &[usize],
+        repeats: &[usize],
     ) -> (Vec<i64>, Vec<ReaderGroup>) {
+        let complete = |index: usize| (lengths[index] - 1).max(0) / page_tokens * page_tokens;
         let mut reusable = self.shared.clone();
         let mut owners = self.parent.clone();
         for (index, parent) in self.parent.iter().enumerate() {
             let Some(parent) = *parent else { continue };
-            let limit = (lengths[parent] - 1).max(0) / page_tokens * page_tokens;
-            let shared = self.shared[index].min(limit);
+            let shared = self.shared[index].min(complete(parent));
             if shared > reusable[parent] {
                 reusable[parent] = shared;
                 owners[parent] = Some(parent);
             }
         }
-        let extra = owners.iter().enumerate().filter_map(|(index, owner)| {
-            let count = weights[index];
-            let shared = reusable[index];
-            Some(((*owner)?, shared, lengths[index] - shared, count as i64 - 1))
-        });
-        let groups = self.groups(lengths, extra);
-        (reusable, groups)
+        let mut shared = Vec::with_capacity(weights.iter().chain(repeats).sum());
+        let mut extra = Vec::new();
+        for (index, &length) in lengths.iter().enumerate() {
+            let end = shared.len() + weights[index];
+            shared.push(self.shared[index]);
+            shared.resize(end, reusable[index]);
+            if let Some(owner) = owners[index] {
+                let pages = reusable[index];
+                extra.push((owner, pages, length - pages, weights[index] as i64 - 1));
+            }
+            let pages = complete(index);
+            shared.resize(end + repeats[index], pages);
+            if pages > 0 && repeats[index] > 0 {
+                let owner = if self.shared[index] == pages {
+                    self.parent[index].unwrap_or(index)
+                } else {
+                    index
+                };
+                extra.push((owner, pages, length - pages, repeats[index] as i64));
+            }
+        }
+        (shared, self.groups(lengths, extra.into_iter()))
     }
 
     fn groups(

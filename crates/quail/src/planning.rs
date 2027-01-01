@@ -54,20 +54,17 @@ pub(crate) enum PlanMode {
 }
 
 const SAMPLE_WINDOW: usize = 16;
-const _: () = assert!(SAMPLE_ROWS > SAMPLE_WINDOW && SAMPLE_ROWS.is_multiple_of(SAMPLE_WINDOW));
+const _: () = assert!(SAMPLE_ROWS > 2 * SAMPLE_WINDOW && SAMPLE_ROWS.is_multiple_of(SAMPLE_WINDOW));
 
 struct Sample {
-    rows: TableRows,
     weights: Vec<usize>,
-    first_texts: Option<Vec<bool>>,
+    repeats: Vec<usize>,
 }
 
-impl TableRows {
-    fn text_values(&self, column: &ScanColumn) -> Option<Vec<Option<&str>>> {
-        let name = source_column(column)?;
+impl Sample {
+    fn text_values(batches: &[ArrayRef]) -> Option<Vec<Option<&str>>> {
         let mut texts = Vec::new();
-        for batch in &self.batches {
-            let values = batch.column_by_name(&name)?;
+        for values in batches {
             match values.data_type() {
                 DataType::Utf8 => texts.extend(values.as_string::<i32>().iter()),
                 DataType::LargeUtf8 => texts.extend(values.as_string::<i64>().iter()),
@@ -78,38 +75,89 @@ impl TableRows {
         Some(texts)
     }
 
-    fn sample(&self, mode: PlanMode, column: &ScanColumn) -> arrow::error::Result<Option<Sample>> {
-        if mode == PlanMode::Execute {
-            return Ok(None);
+    fn group_texts(order: &mut Vec<usize>, texts: &[Option<&str>]) -> (Vec<usize>, usize) {
+        let text = |row: usize| texts[row].unwrap_or_default();
+        order.sort_unstable_by_key(|&row| (text(row).len(), text(row)));
+        if order.windows(2).all(|pair| text(pair[0]) != text(pair[1])) {
+            return (Vec::new(), SAMPLE_WINDOW);
         }
-        let num_rows = self
-            .batches
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum::<usize>();
-        if num_rows <= SAMPLE_ROWS {
-            return Ok(None);
+        let mut counts = Vec::new();
+        let mut frequent = Vec::new();
+        let mut index = 0;
+        while index < order.len() {
+            let row = order[index];
+            let start = index;
+            index += 1;
+            while index < order.len() && text(order[index]) == text(row) {
+                index += 1;
+            }
+            let count = index - start;
+            if count > order.len() / SAMPLE_WINDOW {
+                frequent.push((row, count));
+            } else {
+                order[counts.len()] = row;
+                counts.push(count);
+            }
         }
+        order.truncate(counts.len());
+        let reserved = (SAMPLE_WINDOW + frequent.len()).next_multiple_of(SAMPLE_WINDOW);
+        for (row, count) in frequent {
+            order.push(row);
+            counts.push(count);
+        }
+        (counts, reserved)
+    }
+
+    fn select(batches: &mut Vec<ArrayRef>, num_rows: usize) -> arrow::error::Result<Self> {
         let mut order: Vec<_> = (0..num_rows).collect();
-        let first_texts = self.text_values(column).map(|texts| {
-            order.sort_unstable_by_key(|&row| {
-                let text = texts[row];
-                (text.unwrap_or_default().len(), text)
-            });
-            let mut first = Vec::with_capacity(num_rows);
-            first.push(true);
-            first.extend(
-                order
-                    .windows(2)
-                    .map(|pair| texts[pair[0]] != texts[pair[1]]),
-            );
-            first
-        });
-        let body = num_rows - SAMPLE_WINDOW;
+        let (counts, reserved) = match Self::text_values(batches) {
+            Some(texts) => Self::group_texts(&mut order, &texts),
+            None => (Vec::new(), SAMPLE_WINDOW),
+        };
+        let (positions, weights) = Self::positions(order, reserved);
+        let mut start = 0;
+        let repeats = weights
+            .iter()
+            .map(|&weight| {
+                if counts.is_empty() {
+                    return 0;
+                }
+                let end = start + weight;
+                let rows = counts[start..end].iter().sum::<usize>();
+                start = end;
+                rows - weight
+            })
+            .collect();
+        let mut end = 0;
+        let ends: Vec<_> = batches
+            .iter()
+            .map(|batch| {
+                end += batch.len();
+                end
+            })
+            .collect();
+        let indices: Vec<_> = positions
+            .into_iter()
+            .map(|row| {
+                let batch = ends.partition_point(|&end| end <= row);
+                (batch, row - (ends[batch] - batches[batch].len()))
+            })
+            .collect();
+        let arrays: Vec<_> = batches.iter().map(|batch| batch.as_ref()).collect();
+        *batches = vec![arrow::compute::interleave(&arrays, &indices)?];
+        Ok(Self { weights, repeats })
+    }
+
+    fn positions(order: Vec<usize>, reserved: usize) -> (Vec<usize>, Vec<usize>) {
+        let num_rows = order.len();
+        if num_rows <= SAMPLE_ROWS {
+            return (order, vec![1; num_rows]);
+        }
+        let body = num_rows - reserved;
         let hash = BuildHasherDefault::<DefaultHasher>::default();
         let mut positions = Vec::with_capacity(SAMPLE_ROWS);
         let mut weights = Vec::with_capacity(SAMPLE_ROWS);
-        let budget = SAMPLE_ROWS - SAMPLE_WINDOW;
+        let budget = SAMPLE_ROWS - reserved;
         for index in (0..budget).step_by(SAMPLE_WINDOW) {
             let start = index * body / budget;
             let width = (index + SAMPLE_WINDOW) * body / budget - start;
@@ -124,72 +172,22 @@ impl TableRows {
         }
         positions.extend_from_slice(&order[body..]);
         weights.resize(SAMPLE_ROWS, 1);
-        Ok(Some(Sample {
-            rows: self.select_rows(positions)?,
-            weights,
-            first_texts,
-        }))
+        (positions, weights)
     }
 
-    fn select_rows(&self, positions: Vec<usize>) -> arrow::error::Result<Self> {
-        let mut end = 0;
-        let ends: Vec<_> = self
-            .batches
-            .iter()
-            .map(|batch| {
-                end += batch.num_rows();
-                end
-            })
-            .collect();
-        let indices: Vec<_> = positions
-            .into_iter()
-            .map(|row| {
-                let batch = ends.partition_point(|&end| end <= row);
-                (batch, row - (ends[batch] - self.batches[batch].num_rows()))
-            })
-            .collect();
-        let batches: Vec<_> = self.batches.iter().collect();
-        let sample = arrow::compute::interleave_record_batch(&batches, &indices)?;
-        Ok(Self {
-            batches: vec![sample],
-            stores: None,
-            schema: Arc::clone(&self.schema),
-        })
+    fn has_repeats(&self) -> bool {
+        self.repeats.iter().any(|&count| count > 0)
     }
-}
 
-fn distinct_documents(
-    first: &[usize],
-    weights: Option<&[usize]>,
-    texts: Option<Vec<bool>>,
-) -> Option<Vec<bool>> {
-    if let Some(texts) = texts
-        && texts.contains(&false)
-    {
-        return Some(texts);
+    fn expand<T: Copy>(&self, sample: &[T], repeat: impl Fn(T) -> T) -> Vec<T> {
+        let mut values = Vec::with_capacity(self.weights.iter().chain(&self.repeats).sum());
+        for (index, &value) in sample.iter().enumerate() {
+            let end = values.len() + self.weights[index];
+            values.resize(end, value);
+            values.resize(end + self.repeats[index], repeat(value));
+        }
+        values
     }
-    if first.iter().copied().eq(0..first.len()) {
-        return None;
-    }
-    let keys: Vec<bool> = first
-        .iter()
-        .enumerate()
-        .map(|(index, found)| index == *found)
-        .collect();
-    match weights {
-        Some(weights) => Some(expand(&keys, &keys, weights)),
-        None => Some(keys),
-    }
-}
-
-fn expand<T: Copy>(sample: &[T], additional: &[T], weights: &[usize]) -> Vec<T> {
-    let mut values = Vec::with_capacity(weights.iter().sum());
-    for (index, value) in sample.iter().enumerate() {
-        let end = values.len() + weights[index];
-        values.push(*value);
-        values.resize(end, additional[index]);
-    }
-    values
 }
 
 pub const DOCUMENT_EXPRESSION: &str = "a document must be a column or a struct field";
@@ -236,11 +234,6 @@ pub struct Planner {
     id: usize,
     images: Mutex<crate::media::MediaIds>,
     audio: Mutex<crate::media::MediaIds>,
-}
-
-struct MediaSizing {
-    image: Option<crate::images::ImageSizing>,
-    audio: Option<crate::media::AudioSizing>,
 }
 
 fn arrow_error(error: impl std::fmt::Display) -> CompileError {
@@ -312,21 +305,12 @@ impl Planner {
             let rows = tables
                 .get(&scan.provider)
                 .ok_or_else(|| CompileError::new(format!("no rows for table {}", scan.provider)))?;
-            let mut sample = rows.sample(mode, &scan.column).map_err(arrow_error)?;
-            let first_texts = sample.as_mut().and_then(|sample| sample.first_texts.take());
-            let rows = sample.as_ref().map_or(rows, |sample| &sample.rows);
-            let sizing = MediaSizing {
-                image: crate::images::ImageSizing::of_model(&settings.model),
-                audio: crate::media::AudioSizing::of_model(&settings.model),
-            };
-            let cap_pixels = settings.model["image_cap_pixels"].as_u64().unwrap_or(0);
-            let store = self.token_store(
+            let (store, sample) = self.token_store(
                 scan,
                 rows,
                 extracted.contains(&scan.alias),
-                &sizing,
-                cap_pixels,
-                settings.model["prompt_layout"] == "decider",
+                &settings.model,
+                mode,
             )?;
             if mode == PlanMode::Execute {
                 let mut names = scan.columns.clone();
@@ -345,7 +329,8 @@ impl Planner {
             let documents = store.documents();
             let first =
                 quail_planner::inputs::first_documents(&documents, &[]).map_err(arrow_error)?;
-            let tree = if settings.model["attention_mask"] == "document_isolated" {
+            let isolated = settings.model["attention_mask"] == "document_isolated";
+            let tree = if isolated {
                 let count = store.lengths().len();
                 PrefixTree {
                     order: (0..count).collect(),
@@ -355,18 +340,29 @@ impl Planner {
             } else {
                 PrefixIndex::new(&documents).tree(page_tokens)
             };
-            let weights = sample.as_ref().map(|sample| sample.weights.as_slice());
-            if let Some(keys) = distinct_documents(&first, weights, first_texts) {
+            let lengths = store.lengths();
+            if first.iter().copied().ne(0..first.len())
+                || sample.as_ref().is_some_and(Sample::has_repeats)
+            {
+                let keys: Vec<_> = first
+                    .iter()
+                    .enumerate()
+                    .map(|(index, found)| index == *found)
+                    .collect();
+                let keys = match &sample {
+                    Some(sample) => sample.expand(&keys, |_| false),
+                    None => keys,
+                };
                 first_documents.insert(scan.alias.clone(), keys);
             }
-            let lengths = store.lengths();
-            let (lengths, shared, groups) = if let Some(weights) = weights {
-                let (reusable, groups) = tree.estimate_readers(lengths, page_tokens, weights);
-                (
-                    expand(lengths, lengths, weights),
-                    expand(&tree.shared, &reusable, weights),
-                    groups,
-                )
+            let (lengths, shared, groups) = if let Some(sample) = sample {
+                let expanded = sample.expand(lengths, std::convert::identity);
+                let (shared, groups) = if isolated {
+                    (vec![0; expanded.len()], Vec::new())
+                } else {
+                    tree.estimate_readers(lengths, page_tokens, &sample.weights, &sample.repeats)
+                };
+                (expanded, shared, groups)
             } else {
                 let groups = tree.reader_groups(lengths);
                 (lengths.to_vec(), tree.shared, groups)
@@ -515,12 +511,22 @@ impl Planner {
         scan: &Scan,
         rows: &TableRows,
         with_offsets: bool,
-        sizing: &MediaSizing,
-        cap_pixels: u64,
-        decider: bool,
-    ) -> Result<Arc<TokenStore>, CompileError> {
+        model: &serde_json::Value,
+        mode: PlanMode,
+    ) -> Result<(Arc<TokenStore>, Option<Sample>), CompileError> {
+        let decider = model["prompt_layout"] == "decider";
+        let cap_pixels = model["image_cap_pixels"].as_u64().unwrap_or(0);
+        let sample_rows = (mode == PlanMode::Explain)
+            .then(|| {
+                rows.batches
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum::<usize>()
+            })
+            .filter(|&count| count > SAMPLE_ROWS);
+        let stores = rows.stores.as_ref().filter(|_| sample_rows.is_none());
         let column = format!("{decider}:{cap_pixels}:{:?}", scan.column);
-        if let Some(stores) = &rows.stores {
+        if let Some(stores) = stores {
             let stores = stores.lock().expect("the stores lock");
             let found = stores.get(&(self.id, column.clone(), true)).or_else(|| {
                 (!with_offsets)
@@ -528,7 +534,7 @@ impl Planner {
                     .flatten()
             });
             if let Some(store) = found {
-                return Ok(Arc::clone(store));
+                return Ok((Arc::clone(store), None));
             }
         }
         let mut writer = if with_offsets {
@@ -540,20 +546,23 @@ impl Planner {
             ScanColumn::Expression(expression) => Some(PhysicalValue::new(expression)?),
             ScanColumn::Unnamed(_) => None,
         };
-        let batches: Vec<ArrayRef> = rows
+        let mut batches: Vec<ArrayRef> = rows
             .batches
             .iter()
             .map(|batch| document_values(&scan.column, built.as_ref(), batch))
             .collect::<Result<_, _>>()?;
-        let media_kind = crate::media::classify_media_column(
-            &batches,
-            sizing.audio.is_some(),
-            sizing.image.is_some(),
-        );
+        let audio = crate::media::AudioSizing::of_model(model);
+        let image = crate::images::ImageSizing::of_model(model);
+        let media_kind =
+            crate::media::classify_media_column(&batches, audio.is_some(), image.is_some());
+        let sample = sample_rows
+            .map(|count| Sample::select(&mut batches, count))
+            .transpose()
+            .map_err(arrow_error)?;
         for values in batches {
             match media_kind {
                 Some(crate::media::MediaKind::Audio) => {
-                    let Some(audio_sizing) = sizing.audio.as_ref() else {
+                    let Some(audio_sizing) = audio.as_ref() else {
                         return Err(CompileError::new(
                             "the model reads no audio; an audio document needs a model that loads \
                              its audio tower, such as gemma-4-12b-fp8 or qwen3-omni-30b-a3b-fp8",
@@ -574,7 +583,7 @@ impl Planner {
                     writer.write(tokens).map_err(arrow_error)?;
                 }
                 Some(crate::media::MediaKind::Image) => {
-                    let Some(image_sizing) = sizing.image else {
+                    let Some(image_sizing) = image else {
                         return Err(CompileError::new(
                             "the model reads no images; an image document needs a model \
                              that loads its vision tower, such as qwen3.5-4b-fp8",
@@ -616,13 +625,13 @@ impl Planner {
             }
         }
         let store = Arc::new(writer.finish());
-        if let Some(stores) = &rows.stores {
+        if let Some(stores) = stores {
             stores
                 .lock()
                 .expect("the stores lock")
                 .insert((self.id, column, with_offsets), Arc::clone(&store));
         }
-        Ok(store)
+        Ok((store, sample))
     }
 }
 

@@ -77,8 +77,8 @@ fn a_sample_counts_the_prefix_owner_once_and_other_rows_as_readers() {
         Some(vec![Some(1), Some(2), Some(3), Some(4), Some(6), Some(7)]),
     ])];
     let tree = PrefixIndex::new(&Documents::new(&batches)).tree(2);
-    let (reusable, groups) = tree.estimate_readers(&[2, 5, 6], 2, &[3, 2, 4]);
-    assert_eq!(reusable, [0, 4, 4]);
+    let (shared, groups) = tree.estimate_readers(&[2, 5, 6], 2, &[3, 2, 4], &[0, 1, 0]);
+    assert_eq!(shared, [0, 0, 0, 2, 4, 4, 4, 4, 4, 4]);
     assert_eq!(
         groups,
         [
@@ -89,8 +89,8 @@ fn a_sample_counts_the_prefix_owner_once_and_other_rows_as_readers() {
             },
             ReaderGroup {
                 shared: 4,
-                count: 5,
-                rows: 9
+                count: 6,
+                rows: 10
             },
         ]
     );

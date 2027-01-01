@@ -3,6 +3,7 @@
 import random
 import re
 import threading
+from contextlib import contextmanager
 
 import _quail_native
 import pyarrow as pa
@@ -75,17 +76,23 @@ def test_sql_explain_returns_the_rows_query_explain_prints_and_starts_no_worker(
             f"{kind}:\n{plan}" for kind, plan in zip(kinds, plans, strict=True)), text
 
 
+@contextmanager
+def _reviews(bodies):
+    table = pa.table({"id": range(len(bodies)), "body": bodies})
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("reviews", quail.DocumentProvider.from_table(
+            table, id_col="id"))
+        yield session
+
+
 @pytest.mark.parametrize("num_rows", [1024, 1025, 2049])
 def test_explain_samples_documents_but_the_executable_plan_keeps_every_row(
         num_rows):
     bodies = ["pad " * 50 + f"{index:04}" for index in range(num_rows)]
     bodies[-17] = "pad " * 60
     bodies[-16:] = ["pad " * 80 + f"{index:04}" for index in range(16)]
-    table = pa.table({"id": range(num_rows),
-                      "body": pa.chunked_array([bodies[:501], bodies[501:]])})
-    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
-        session.register("reviews", quail.DocumentProvider.from_table(
-            table, id_col="id"))
+    chunks = pa.chunked_array([bodies[:501], bodies[501:]])
+    with _reviews(chunks) as session:
         query = session.sql(QUERIES[0])
         printed = query.explain(verbose=True)
         rows = session.sql(f"EXPLAIN VERBOSE {QUERIES[0]}").collect()
@@ -108,10 +115,7 @@ def test_explain_samples_documents_but_the_executable_plan_keeps_every_row(
 def test_explain_samples_both_lengths_when_documents_alternate(num_rows):
     bodies = ["pad " * (50 if index % 2 else 5) + f"{index:04}"
               for index in range(num_rows)]
-    table = pa.table({"id": range(len(bodies)), "body": bodies})
-    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
-        session.register("reviews", quail.DocumentProvider.from_table(
-            table, id_col="id"))
+    with _reviews(bodies) as session:
         query = session.sql(QUERIES[0])
         estimate = query.explain(verbose=True)
         total = sum(query.token_inputs()["r"].lengths)
@@ -126,15 +130,31 @@ def _filter_seconds(plan):
     return float(duration) / (1000 if unit == "ms" else 1)
 
 
+def _check_repeated_texts(bodies, *, tolerance, sql=QUERIES[0]):
+    with _reviews(bodies) as session:
+        query = session.sql(sql)
+        estimate = query.explain(verbose=True)
+        full = query.regions()[0].explain(verbose=True)
+        assert "deduplicate: r (by text)" in estimate
+        assert f"num_documents={len(bodies)}" in estimate
+        assert _filter_seconds(estimate) == pytest.approx(
+            _filter_seconds(full), rel=tolerance)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_explain_charges_each_distinct_prefix_once(nested):
+    bodies = [f"{index:05}" + " pad" * 80 for index in range(2048)] * 2
+    body = pa.array([{"text": text} for text in bodies] if nested else bodies)
+    sql = QUERIES[0].replace("r.body", "r.body.text") if nested else QUERIES[0]
+    _check_repeated_texts(body, tolerance=0.01, sql=sql)
+
+
 def test_explain_counts_each_long_text_once_across_batches():
     bodies = ["pad " * 5 + f"{index:04}" for index in range(4096)]
     for index in (1, 63, 2024, 4090):
         bodies[index] = "pad " * 1000 + f"{index:04}"
-    table = pa.table({"id": range(len(bodies)),
-                      "body": pa.chunked_array([bodies[:11], bodies[11:]])})
-    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
-        session.register("reviews", quail.DocumentProvider.from_table(
-            table, id_col="id"))
+    chunks = pa.chunked_array([bodies[:11], bodies[11:]])
+    with _reviews(chunks) as session:
         query = session.sql(QUERIES[0])
         estimate = query.explain(verbose=True)
         total = sum(query.token_inputs()["r"].lengths)
@@ -153,10 +173,7 @@ def test_explain_estimates_the_cost_of_prefixes_and_duplicates(layout):
         bodies.extend([long if layout == "duplicates" else short, long])
     if layout == "shuffled":
         random.Random(481).shuffle(bodies)
-    table = pa.table({"id": range(len(bodies)), "body": bodies})
-    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
-        session.register("reviews", quail.DocumentProvider.from_table(
-            table, id_col="id"))
+    with _reviews(bodies) as session:
         query = session.sql(QUERIES[0])
         estimate = query.explain(verbose=True)
         full = query.regions()[0].explain(verbose=True)
@@ -170,16 +187,7 @@ def test_explain_counts_repeated_documents(rows, copies, shuffled):
     bodies = ["pad " * 50 + f"{index // copies:05}" for index in range(rows)]
     if shuffled:
         random.Random(481).shuffle(bodies)
-    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
-        table = pa.table({"id": range(len(bodies)), "body": bodies})
-        session.register("reviews", quail.DocumentProvider.from_table(
-            table, id_col="id"))
-        query = session.sql(QUERIES[0])
-        estimate = query.explain(verbose=True)
-        full = query.regions()[0].explain(verbose=True)
-        assert "deduplicate: r (by text)" in estimate
-        assert _filter_seconds(estimate) == pytest.approx(
-            _filter_seconds(full), rel=0.01)
+    _check_repeated_texts(bodies, tolerance=0.01)
 
 
 @pytest.mark.parametrize("distinct", [512, 513, 1025])
@@ -188,41 +196,20 @@ def test_explain_counts_duplicates_when_the_texts_exceed_the_sample(distinct):
               for index in range(distinct)]
     values = [bodies[row % distinct] for row in range(16384)]
     random.Random(1).shuffle(values)
-    table = pa.table({"id": range(len(values)), "body": values})
-    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
-        session.register("reviews", quail.DocumentProvider.from_table(
-            table, id_col="id"))
-        query = session.sql(QUERIES[0])
-        estimate = query.explain(verbose=True)
-        full = query.regions()[0].explain(verbose=True)
-        assert "deduplicate: r (by text)" in estimate
-        assert _filter_seconds(estimate) == pytest.approx(
-            _filter_seconds(full), rel=0.1)
+    _check_repeated_texts(values, tolerance=0.1)
 
 
 def test_explain_recognizes_repeated_text_across_batches():
     bodies = ["pad " * 50 + f"{index:05}" for index in range(65552)]
     bodies[24576:40960] = ["pad " * 50 + "32768"] * 16384
-    table = pa.table({"id": range(len(bodies)),
-                      "body": pa.chunked_array([bodies[:32768], [], bodies[32768:]])})
-    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
-        session.register("reviews", quail.DocumentProvider.from_table(
-            table, id_col="id"))
-        query = session.sql(QUERIES[0])
-        estimate = query.explain(verbose=True)
-        full = query.regions()[0].explain(verbose=True)
-        assert "deduplicate: r (by text)" in estimate
-        assert _filter_seconds(estimate) == pytest.approx(
-            _filter_seconds(full), rel=0.1)
+    chunks = pa.chunked_array([bodies[:32768], [], bodies[32768:]])
+    _check_repeated_texts(chunks, tolerance=0.1)
 
 
 def test_explain_charges_a_repeated_document_once_alongside_distinct_documents():
     bodies = ["pad " * 50] * 2048
     bodies.extend("other " * 50 + f"{index:04}" for index in range(2048))
-    table = pa.table({"id": range(4096), "body": bodies})
-    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
-        session.register("reviews", quail.DocumentProvider.from_table(
-            table, id_col="id"))
+    with _reviews(bodies) as session:
         query = session.sql(QUERIES[0])
         estimate = query.explain(verbose=True)
         full = query.regions()[0].explain(verbose=True)
