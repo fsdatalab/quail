@@ -30,7 +30,7 @@ def sess(tmp_path):
     s.close()
 
 
-def test_session_requires_model_and_device_and_loads_the_models_tokenizer(
+def test_session_requires_model_and_device_and_loads_the_tokenizer_on_demand(
         monkeypatch):
     from helpers.sessions import TOKENIZER
 
@@ -50,10 +50,17 @@ def test_session_requires_model_and_device_and_loads_the_models_tokenizer(
 
     monkeypatch.setattr("quail.api.session.resolve_model_path", resolve)
     with quail.Session(CONFIG) as session:
+        session.register("reviews", pa.table({"id": ["r0"], "review": ["good"]}),
+                         id_col="id")
+        rows = session.sql("SELECT id FROM reviews").collect()
+        assert rows.column(0).to_pylist() == ["r0"]
+        query = session.sql(FILTER_SQL)
+        assert not sources
+        assert "model_region_1" in query.explain()
+        assert sources == ["Qwen/Qwen3-4B-FP8@" + session.model.revision]
         token_ids = session.tokenizer("hello world")
         text = session.tokenizer.decode(token_ids)
-        assert session.sql("SELECT 1").collect().column(0).to_pylist() == [1]
-    assert sources == ["Qwen/Qwen3-4B-FP8@" + session.model.revision]
+    assert len(sources) == 1
     assert token_ids and all(type(token_id) is int for token_id in token_ids)
     assert text == b"hello world"
 

@@ -56,13 +56,19 @@ impl std::fmt::Debug for Runs {
     }
 }
 
+type LoadPlanner = Box<dyn Fn() -> Result<Arc<Planner>> + Send + Sync>;
+
+fn ready_planner(planner: Arc<Planner>) -> LoadPlanner {
+    Box::new(move || Ok(Arc::clone(&planner)))
+}
+
 pub struct Executor {
     runs: Runs,
     pub(crate) rules: Vec<String>,
     pub(crate) prompting: (Turn, String),
     caller: Mutex<Option<(ThreadId, UnboundedSender<RegionCall>)>>,
     execution: Mutex<()>,
-    pub(crate) planning: Option<(Arc<Planner>, Settings)>,
+    planning: Option<(LoadPlanner, Settings)>,
     regions: Mutex<Vec<RegionRan>>,
     observer: Mutex<Option<(Observer, bool)>>,
     interrupter: Option<crate::workers::Interrupter>,
@@ -151,7 +157,7 @@ impl Executor {
             prompting: (turn, layout),
             caller: Mutex::new(None),
             execution: Mutex::new(()),
-            planning: Some((planner, settings)),
+            planning: Some((ready_planner(planner), settings)),
             regions: Mutex::new(Vec::new()),
             observer: Mutex::new(None),
         })
@@ -172,10 +178,19 @@ impl Executor {
             prompting,
             caller: Mutex::new(None),
             execution: Mutex::new(()),
-            planning,
+            planning: planning.map(|(planner, settings)| (ready_planner(planner), settings)),
             regions: Mutex::new(Vec::new()),
             observer: Mutex::new(None),
         }
+    }
+
+    pub fn with_lazy_planner(
+        mut self,
+        settings: Settings,
+        load: impl Fn() -> Result<Arc<Planner>> + Send + Sync + 'static,
+    ) -> Self {
+        self.planning = Some((Box::new(load), settings));
+        self
     }
 }
 
@@ -572,7 +587,7 @@ impl Executor {
         derived: &(Operators, LogicalPlan),
         fetch: Option<usize>,
     ) -> Result<Option<PlannedRegion>> {
-        let Some((planner, settings)) = &self.planning else {
+        let Some((load_planner, settings)) = &self.planning else {
             return Ok(None);
         };
         let mut operators = derived.0.clone();
@@ -591,6 +606,7 @@ impl Executor {
         if !asks_model {
             return Ok(None);
         }
+        let planner = load_planner()?;
         let started = std::time::Instant::now();
         let compile = |error: quail_planner::error::CompileError| quail_datafusion::external(error);
         let (outcome, scans) = planner

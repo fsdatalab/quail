@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from functools import cached_property
+from threading import RLock
 
 import _quail_native
 
@@ -89,6 +91,8 @@ class Session:
         self.catalog = Catalog()
         self._tokenizer_directory = tokenizer
         self._tokenizer = None
+        self._planner = None
+        self._tokenizer_lock = RLock()
         self._remote = None
         self.datafusion = None
         if endpoint is not None:
@@ -97,7 +101,6 @@ class Session:
             self._remote = RemoteConnection(endpoint)
         else:
             self.datafusion = _quail_native.DataFusionContext()
-            _ = self.tokenizer
 
     @property
     def endpoint(self) -> str | None:
@@ -246,7 +249,7 @@ class Session:
                 "session has no saved query records")
         return self._remote.run(query_id)
 
-    @property
+    @cached_property
     def tokenizer_file(self) -> str:
         """Return the path of the model's ``tokenizer.json``."""
         from quail.specs.files import tokenizer_file_in
@@ -262,9 +265,11 @@ class Session:
         It tokenizes with the session's ``tokenizer.json`` and keeps the
         token stores of the tables its queries read whole.
         """
-        if getattr(self, "_planner", None) is None:
-            self._planner = _quail_native.NativePlanner.from_tokenizer(self.tokenizer)
-        return self._planner
+        with self._tokenizer_lock:
+            if self._planner is None:
+                self._planner = _quail_native.NativePlanner.from_tokenizer(
+                    self.tokenizer)
+            return self._planner
 
     @property
     def tokenizer(self):
@@ -275,10 +280,7 @@ class Session:
         returns a token id list's text as bytes; the planner uses it to
         find the word each label token starts.
         """
-        if self._tokenizer is None:
-            from quail.specs.files import tokenizer_file_in
-
-            directory = self._tokenizer_directory or resolve_model_path(
-                self.model.hf_name, self.model.revision, include_weights=False)
-            self._tokenizer = Tokenizer(tokenizer_file_in(directory))
-        return self._tokenizer
+        with self._tokenizer_lock:
+            if self._tokenizer is None:
+                self._tokenizer = Tokenizer(self.tokenizer_file)
+            return self._tokenizer

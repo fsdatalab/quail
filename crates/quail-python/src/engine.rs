@@ -35,6 +35,22 @@ use crate::python_failure;
 #[derive(Debug)]
 struct PythonEngine(Py<PyAny>);
 
+#[pyclass(name = "NativePlanner", module = "_quail_native")]
+pub(crate) struct NativePlanner {
+    pub(crate) planner: Arc<Planner>,
+}
+
+impl NativePlanner {
+    fn load(callable: &Py<PyAny>) -> Result<Arc<Planner>> {
+        Python::attach(|py| {
+            let planner = callable.call0(py)?;
+            let planner = planner.extract::<PyRef<'_, Self>>(py)?;
+            Ok(Arc::clone(&planner.planner))
+        })
+        .map_err(python_failure)
+    }
+}
+
 impl RegionEngine for PythonEngine {
     fn run(&self, region: EngineRegion<'_>) -> Result<Vec<RecordBatch>> {
         let EngineRegion {
@@ -162,29 +178,38 @@ pub fn executor_with_engine(engine: Py<PyAny>) -> Result<Executor> {
 }
 
 pub fn executor_with_planner(engine: Py<PyAny>, planner: Option<Arc<Planner>>) -> Result<Executor> {
-    let (prompting, rules, settings) = Python::attach(|py| {
+    let (prompting, rules, settings, load) = Python::attach(|py| {
         let bound = engine.bind(py);
         let turn: (String, String) = bound.getattr("turn")?.extract()?;
         let layout: String = bound.getattr("layout")?.extract()?;
         let rules: Option<Vec<String>> = bound.getattr("rules")?.extract()?;
         let settings = optional_string_attribute(bound, "settings")?;
-        Ok::<_, PyErr>(((turn, layout), rules, settings))
+        let load = if planner.is_none() && settings.is_some() {
+            bound.getattr_opt("load_planner")?.map(Bound::unbind)
+        } else {
+            None
+        };
+        Ok::<_, PyErr>(((turn, layout), rules, settings, load))
     })
     .map_err(python_failure)?;
-    let planning = match (planner, settings) {
-        (Some(planner), Some(settings)) => Some((
-            planner,
-            serde_json::from_str::<Settings>(&settings)
-                .map_err(|error| DataFusionError::External(Box::new(error)))?,
-        )),
-        _ => None,
+    let engine = Arc::new(PythonEngine(engine));
+    let parse = |text: &str| {
+        serde_json::from_str::<Settings>(text)
+            .map_err(|error| DataFusionError::External(Box::new(error)))
     };
-    Ok(Executor::with_engine(
-        Arc::new(PythonEngine(engine)),
-        prompting,
-        rules,
-        planning,
-    ))
+    match (settings, planner, load) {
+        (Some(settings), Some(planner), _) => Ok(Executor::with_engine(
+            engine,
+            prompting,
+            rules,
+            Some((planner, parse(&settings)?)),
+        )),
+        (Some(settings), None, Some(load)) => {
+            let executor = Executor::with_engine(engine, prompting, rules, None);
+            Ok(executor.with_lazy_planner(parse(&settings)?, move || NativePlanner::load(&load)))
+        }
+        _ => Ok(Executor::with_engine(engine, prompting, rules, None)),
+    }
 }
 
 pub fn scans_to_pyarrow<'py>(

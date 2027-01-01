@@ -6,6 +6,7 @@ mod workers;
 
 use std::io::Cursor;
 
+use crate::engine::NativePlanner;
 use crate::pyarrow::to_pyarrow;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::common::{DataFusionError, Result};
@@ -1261,11 +1262,6 @@ fn limited_operators(operators: &str, fetch: i64) -> PyResult<String> {
 
 fn read_operators(operators: &str) -> PyResult<quail_planner::operators::Operators> {
     serde_json::from_str(operators).map_err(|error| PyValueError::new_err(error.to_string()))
-}
-
-#[pyclass(name = "NativePlanner", module = "_quail_native")]
-struct NativePlanner {
-    planner: std::sync::Arc<crate::planning::Planner>,
 }
 
 #[pymethods]
