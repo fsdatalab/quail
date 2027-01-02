@@ -70,6 +70,33 @@ fn readers_of_one_prefix_group_under_one_parent() {
 }
 
 #[test]
+fn a_sample_counts_the_prefix_owner_once_and_other_rows_as_readers() {
+    let batches = [LargeListArray::from_iter_primitive::<Int32Type, _, _>([
+        Some(vec![Some(1), Some(2)]),
+        Some(vec![Some(1), Some(2), Some(3), Some(4), Some(5)]),
+        Some(vec![Some(1), Some(2), Some(3), Some(4), Some(6), Some(7)]),
+    ])];
+    let tree = PrefixIndex::new(&Documents::new(&batches)).tree(2);
+    let (shared, groups) = tree.estimate_readers(&[2, 5, 6], 2, &[3, 2, 4], &[0, 1, 0]);
+    assert_eq!(shared, [0, 0, 0, 2, 4, 4, 4, 4, 4, 4]);
+    assert_eq!(
+        groups,
+        [
+            ReaderGroup {
+                shared: 2,
+                count: 1,
+                rows: 3
+            },
+            ReaderGroup {
+                shared: 4,
+                count: 6,
+                rows: 10
+            },
+        ]
+    );
+}
+
+#[test]
 fn last_tokens_are_the_distinct_ends_of_documents_with_tokens() {
     let batches = [tokens()];
     assert_eq!(last_tokens(&Documents::new(&batches)), vec![2, 5, 8, 9]);

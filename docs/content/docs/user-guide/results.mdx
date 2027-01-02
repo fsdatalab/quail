@@ -94,8 +94,18 @@ print(plans.column("plan_type").to_pylist())
 ['logical_plan', 'physical_plan', 'model_region_1']
 ```
 
-Neither call starts the model. Both read the input rows of each model
-region to count tokens.
+Neither call starts the model. Both read every row and tokenize up to
+1,024 documents per scan to estimate token counts and prefix sharing.
+For larger text inputs, the planner counts repeats across all batches
+and samples distinct texts. It includes the 16 longest texts and any
+text in more than one row out of 16. It samples the rest in groups of
+16 after sorting by byte length and text.
+
+For example, if 10,000 rows contain 500 distinct texts, the planner
+tokenizes 500 texts and uses their counts to estimate the cost for
+10,000 rows. Sorting uses memory proportional to the row count.
+The sample can miss unusual token lengths or shared prefixes.
+Execution plans from the full input and can choose a different plan.
 
 ## Run the query
 

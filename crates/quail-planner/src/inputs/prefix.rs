@@ -78,12 +78,71 @@ pub struct ReaderGroup {
 
 impl PrefixTree {
     pub fn reader_groups(&self, lengths: &[i64]) -> Vec<ReaderGroup> {
+        self.groups(lengths, std::iter::empty())
+    }
+
+    pub fn estimate_readers(
+        &self,
+        lengths: &[i64],
+        page_tokens: i64,
+        weights: &[usize],
+        repeats: &[usize],
+    ) -> (Vec<i64>, Vec<ReaderGroup>) {
+        let complete = |index: usize| (lengths[index] - 1).max(0) / page_tokens * page_tokens;
+        let mut reusable = self.shared.clone();
+        let mut owners = self.parent.clone();
+        for (index, parent) in self.parent.iter().enumerate() {
+            let Some(parent) = *parent else { continue };
+            let shared = self.shared[index].min(complete(parent));
+            if shared > reusable[parent] {
+                reusable[parent] = shared;
+                owners[parent] = Some(parent);
+            }
+        }
+        let mut shared = Vec::with_capacity(weights.iter().chain(repeats).sum());
+        let mut extra = Vec::new();
+        for (index, &length) in lengths.iter().enumerate() {
+            let end = shared.len() + weights[index];
+            shared.push(self.shared[index]);
+            shared.resize(end, reusable[index]);
+            if let Some(owner) = owners[index] {
+                let pages = reusable[index];
+                extra.push((owner, pages, length - pages, weights[index] as i64 - 1));
+            }
+            let pages = complete(index);
+            shared.resize(end + repeats[index], pages);
+            if pages > 0 && repeats[index] > 0 {
+                let owner = if self.shared[index] == pages {
+                    self.parent[index].unwrap_or(index)
+                } else {
+                    index
+                };
+                extra.push((owner, pages, length - pages, repeats[index] as i64));
+            }
+        }
+        (shared, self.groups(lengths, extra.into_iter()))
+    }
+
+    fn groups(
+        &self,
+        lengths: &[i64],
+        extra: impl Iterator<Item = (usize, i64, i64, i64)>,
+    ) -> Vec<ReaderGroup> {
         let mut positions: HashMap<(usize, i64), usize> = HashMap::new();
         let mut groups: Vec<ReaderGroup> = Vec::new();
-        for (index, parent) in self.parent.iter().enumerate() {
-            let Some(parent) = parent else { continue };
-            let shared = self.shared[index];
-            let position = *positions.entry((*parent, shared)).or_insert_with(|| {
+        let readers = self
+            .parent
+            .iter()
+            .enumerate()
+            .filter_map(|(index, parent)| {
+                let shared = self.shared[index];
+                Some(((*parent)?, shared, lengths[index] - shared, 1))
+            });
+        for (parent, shared, suffix, count) in readers.chain(extra) {
+            if count == 0 {
+                continue;
+            }
+            let position = *positions.entry((parent, shared)).or_insert_with(|| {
                 groups.push(ReaderGroup {
                     shared,
                     count: 0,
@@ -91,8 +150,8 @@ impl PrefixTree {
                 });
                 groups.len() - 1
             });
-            groups[position].count += 1;
-            groups[position].rows += lengths[index] - shared;
+            groups[position].count += count;
+            groups[position].rows += count * suffix;
         }
         groups
     }
