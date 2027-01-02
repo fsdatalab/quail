@@ -719,7 +719,10 @@ impl Session {
         dialect: Option<&str>,
         parameters: &[ScalarValue],
     ) -> Result<Vec<Vec<RegionInput>>> {
-        let regions = self.regions(query, dialect, parameters)?;
+        self.inputs_for_regions(&self.regions(query, dialect, parameters)?)
+    }
+
+    fn inputs_for_regions(&self, regions: &[ModelRegion]) -> Result<Vec<Vec<RegionInput>>> {
         self.runtime().block_on(async {
             let mut found = Vec::new();
             for region in regions {
@@ -792,7 +795,7 @@ impl Session {
         mode: planning::PlanMode,
     ) -> Result<Vec<PlannedEntry>> {
         let regions = self.regions(query, dialect, parameters)?;
-        let computed = self.region_inputs(query, dialect, parameters)?;
+        let computed = self.inputs_for_regions(&regions)?;
         regions
             .iter()
             .zip(computed)

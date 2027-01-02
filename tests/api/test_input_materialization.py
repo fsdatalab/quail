@@ -105,6 +105,27 @@ def test_generated_expression_names_preserve_registered_user_columns():
                                   for text in REVIEWS.column("body").to_pylist()]
 
 
+@pytest.mark.parametrize(("expression", "condition", "columns", "count"), [
+    ("r.body", "", ("body",), 4096),
+    ("lower(r.body)", "", ("id", "body"), 4096),
+    ("r.body", " AND r.id % 2 = 0", ("id", "body"), 2048),
+    ("r.body.text", " AND r.id % 2 = 0", ("id", "body"), 2048),
+])
+def test_explain_reads_only_the_columns_needed_for_a_text_sample(
+        expression, condition, columns, count):
+    bodies = [f"Review {i}" for i in range(4096)]
+    if expression == "r.body.text":
+        bodies = [{"text": text} for text in bodies]
+    table = pa.table({"id": range(4096), "body": bodies})
+    provider = CountingProvider(quail.DocumentProvider.from_table(table, id_col="id"))
+    with quail.Session(CONFIG, tokenizer=TOKENIZER) as session:
+        session.register("reviews", provider)
+        query = session.sql(document_query(expression) + condition)
+        assert f"num_documents={count}" in query.explain(verbose=True)
+        assert provider.requests == [columns]
+        assert len(query.token_inputs()["r"].lengths) == count
+
+
 def test_named_tables_materialize_only_required_columns_once():
     for self_join in (False, True):
         with input_context() as (_, context, _, provider):

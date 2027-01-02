@@ -514,31 +514,33 @@ impl PlanPricer {
             return Ok(Work::default());
         }
         let mut work = Work::default();
-        for (index, (length, shared)) in lengths.iter().zip(shared).enumerate() {
-            if keys.is_some_and(|keys| !keys[index]) {
-                continue;
+        let mut documents = lengths
+            .iter()
+            .zip(shared)
+            .enumerate()
+            .filter(|(index, _)| keys.is_none_or(|keys| keys[*index]))
+            .map(|(_, (&length, &shared))| (length, shared))
+            .peekable();
+        while let Some((length, shared)) = documents.next() {
+            let mut count = 1usize;
+            while documents.next_if_eq(&(length, shared)).is_some() {
+                count += 1;
             }
             let prefix = attributes.preamble_tokens + length;
-            let borrowed = if *shared != 0 {
-                shared + attributes.preamble_tokens
-            } else {
-                0
-            };
-            let question = attributes.question_tokens;
-            let step = if *shared != 0 {
+            let step = if shared != 0 {
                 ask(
-                    &Quantity::Scalar(borrowed as f64),
-                    &Quantity::Scalar((prefix + question - borrowed) as f64),
+                    &Quantity::Scalar((shared + attributes.preamble_tokens) as f64),
+                    &Quantity::Scalar((length + attributes.question_tokens - shared) as f64),
                     window,
                 )
             } else {
-                scan(
-                    &Quantity::Scalar(prefix as f64),
-                    &Quantity::Scalar(question as f64),
-                    window,
-                )
+                scan(&Quantity::Scalar(prefix as f64), &question, window)
             };
-            work = &work + &step;
+            if count == 1 {
+                work = &work + &step;
+            } else {
+                work = &work + &(&step * count as f64);
+            }
         }
         Ok(&work * (attributes.expected_rows / lengths.len() as f64))
     }

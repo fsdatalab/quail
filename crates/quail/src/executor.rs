@@ -613,13 +613,24 @@ impl Executor {
         mode: PlanMode,
     ) -> Result<(String, Option<PlannedRegion>)> {
         let derived = self.request(region)?;
+        let documents_only = mode == PlanMode::Explain
+            && derived.0.joins.is_empty()
+            && derived.0.key_joins.is_empty();
         let sorted = inputs
             .iter()
             .zip(&region.inputs)
-            .map(|((name, batches), input)| Ok((name.clone(), in_source_order(input, batches)?)))
+            .map(|((name, batches), input)| {
+                let batches =
+                    if documents_only && crate::planning::samples_text(&derived.0, name, batches) {
+                        batches.clone()
+                    } else {
+                        in_source_order(input, batches)?
+                    };
+                Ok((name.clone(), batches))
+            })
             .collect::<Result<Vec<InputRows>>>()?;
         let planned = if self.planning.is_some() {
-            let tables = planning_tables(region, &sorted, &derived.0)?;
+            let tables = planning_tables(region, &sorted, &derived.0, documents_only)?;
             self.plan_here(&tables, &derived, None, mode)?
         } else {
             None
@@ -669,7 +680,7 @@ impl Executor {
                     Ok((name.clone(), in_source_order(input, batches)?))
                 })
                 .collect::<Result<Vec<InputRows>>>()?;
-            let mut tables = planning_tables(region, &sorted, &derived.0)?;
+            let mut tables = planning_tables(region, &sorted, &derived.0, false)?;
             held = input_hint(region, &derived.0, fetch, hint, &mut sorted, &mut tables)?;
             (
                 self.plan_here(&tables, &derived, fetch, PlanMode::Execute)?,
@@ -1245,9 +1256,10 @@ fn planning_tables(
     region: &ModelRegion,
     inputs: &[InputRows],
     operators: &Operators,
+    documents_only: bool,
 ) -> Result<HashMap<String, TableRows>> {
-    let required = crate::planning::required_columns(operators);
-    let columns = RegionColumns::of(region);
+    let required = crate::planning::required_columns(operators, documents_only);
+    let columns = (!documents_only).then(|| RegionColumns::of(region));
     let mut tables = HashMap::new();
     for (name, provider) in identified_scans(region)? {
         let table = provider
@@ -1257,15 +1269,19 @@ fn planning_tables(
             continue;
         };
         let names = required.get(&name).map_or(&[][..], Vec::as_slice);
-        let positions: Vec<usize> = (columns.0.iter())
-            .filter_map(|column| match column {
-                quail_datafusion::RegionColumn::Source(source, index) if *source == name => {
-                    Some(*index)
-                }
-                _ => None,
-            })
-            .collect();
-        let (schema, batches) = scanned.rows_with_keys(names, &positions)?;
+        let positions = columns.as_ref().map(|columns| {
+            columns
+                .0
+                .iter()
+                .filter_map(|column| match column {
+                    quail_datafusion::RegionColumn::Source(source, index) if *source == name => {
+                        Some(*index)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        let (schema, batches) = scanned.planning_rows(names, positions.as_deref())?;
         tables.insert(
             name,
             TableRows {
@@ -1398,10 +1414,10 @@ impl ScannedTable {
             })
     }
 
-    fn rows_with_keys(
+    fn planning_rows(
         &self,
         names: &[String],
-        positions: &[usize],
+        positions: Option<&[usize]>,
     ) -> Result<crate::shared::Table> {
         let keys = (self.constraints.iter()).flat_map(|constraint| match constraint {
             Constraint::PrimaryKey(keys) => keys.as_slice(),
@@ -1411,7 +1427,9 @@ impl ScannedTable {
             .iter()
             .map(|name| self.schema.index_of(name))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        indices.extend(positions.iter().chain(keys));
+        if let Some(positions) = positions {
+            indices.extend(positions.iter().chain(keys));
+        }
         indices.sort_unstable();
         indices.dedup();
         let schema = Arc::new(self.schema.project(&indices)?);

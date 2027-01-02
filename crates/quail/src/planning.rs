@@ -20,6 +20,7 @@ use quail_planner::operators::{Scan, ScanColumn};
 use quail_planner::physical::ValueExpression;
 use quail_planner::plan::optimize::Selected;
 use quail_planner::plan::placements::{Alternative, placements};
+use rayon::prelude::ParallelSliceMut;
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Settings {
@@ -62,33 +63,40 @@ struct Sample {
 }
 
 impl Sample {
-    fn text_values(batches: &[ArrayRef]) -> Option<Vec<Option<&str>>> {
-        let mut texts = Vec::new();
+    fn text_values<'a>(batches: &'a [ArrayRef], num_rows: usize) -> Option<Vec<(usize, &'a str)>> {
+        if !batches.first()?.data_type().is_string() {
+            return None;
+        }
+        let mut texts = Vec::with_capacity(num_rows);
+        let mut push =
+            |value: Option<&'a str>| texts.push((texts.len(), value.unwrap_or_default()));
         for values in batches {
             match values.data_type() {
-                DataType::Utf8 => texts.extend(values.as_string::<i32>().iter()),
-                DataType::LargeUtf8 => texts.extend(values.as_string::<i64>().iter()),
-                DataType::Utf8View => texts.extend(values.as_string_view().iter()),
+                DataType::Utf8 => values.as_string::<i32>().iter().for_each(&mut push),
+                DataType::LargeUtf8 => values.as_string::<i64>().iter().for_each(&mut push),
+                DataType::Utf8View => values.as_string_view().iter().for_each(&mut push),
                 _ => return None,
             }
         }
         Some(texts)
     }
 
-    fn group_texts(order: &mut Vec<usize>, texts: &[Option<&str>]) -> (Vec<usize>, usize) {
-        let text = |row: usize| texts[row].unwrap_or_default();
-        order.sort_unstable_by_key(|&row| (text(row).len(), text(row)));
-        if order.windows(2).all(|pair| text(pair[0]) != text(pair[1])) {
-            return (Vec::new(), SAMPLE_WINDOW);
+    fn group_texts(order: &mut Vec<(usize, &str)>) -> (Vec<usize>, usize) {
+        if order.len() <= 16_384 {
+            order.sort_unstable_by_key(|&(_, text)| (text.len(), text));
+        } else {
+            order.par_sort_unstable_by_key(|&(_, text)| (text.len(), text));
         }
-        let mut counts = Vec::new();
+        let Some(mut index) = order.windows(2).position(|pair| pair[0].1 == pair[1].1) else {
+            return (Vec::new(), SAMPLE_WINDOW);
+        };
+        let mut counts = vec![1; index];
         let mut frequent = Vec::new();
-        let mut index = 0;
         while index < order.len() {
             let row = order[index];
             let start = index;
             index += 1;
-            while index < order.len() && text(order[index]) == text(row) {
+            while index < order.len() && order[index].1 == row.1 {
                 index += 1;
             }
             let count = index - start;
@@ -109,12 +117,13 @@ impl Sample {
     }
 
     fn select(batches: &mut Vec<ArrayRef>, num_rows: usize) -> arrow::error::Result<Self> {
-        let mut order: Vec<_> = (0..num_rows).collect();
-        let (counts, reserved) = match Self::text_values(batches) {
-            Some(texts) => Self::group_texts(&mut order, &texts),
+        let mut texts = Self::text_values(batches, num_rows);
+        let (counts, reserved) = match &mut texts {
+            Some(order) => Self::group_texts(order),
             None => (Vec::new(), SAMPLE_WINDOW),
         };
-        let (positions, weights) = Self::positions(order, reserved);
+        let distinct = texts.as_ref().map_or(num_rows, Vec::len);
+        let (positions, weights) = Self::positions(distinct, reserved);
         let mut start = 0;
         let repeats = weights
             .iter()
@@ -138,7 +147,8 @@ impl Sample {
             .collect();
         let indices: Vec<_> = positions
             .into_iter()
-            .map(|row| {
+            .map(|position| {
+                let row = texts.as_ref().map_or(position, |texts| texts[position].0);
                 let batch = ends.partition_point(|&end| end <= row);
                 (batch, row - (ends[batch] - batches[batch].len()))
             })
@@ -148,10 +158,9 @@ impl Sample {
         Ok(Self { weights, repeats })
     }
 
-    fn positions(order: Vec<usize>, reserved: usize) -> (Vec<usize>, Vec<usize>) {
-        let num_rows = order.len();
+    fn positions(num_rows: usize, reserved: usize) -> (Vec<usize>, Vec<usize>) {
         if num_rows <= SAMPLE_ROWS {
-            return (order, vec![1; num_rows]);
+            return ((0..num_rows).collect(), vec![1; num_rows]);
         }
         let body = num_rows - reserved;
         let hash = BuildHasherDefault::<DefaultHasher>::default();
@@ -163,14 +172,14 @@ impl Sample {
             let width = (index + SAMPLE_WINDOW) * body / budget - start;
             let offset = hash.hash_one(index) as usize % (width - SAMPLE_WINDOW + 1);
             let first = start + offset;
-            positions.extend_from_slice(&order[first..first + SAMPLE_WINDOW]);
+            positions.extend(first..first + SAMPLE_WINDOW);
             let phase = hash.hash_one(index + 1) as usize % SAMPLE_WINDOW;
             let boundary = |row| (row * width + phase) / SAMPLE_WINDOW;
             for row in 0..SAMPLE_WINDOW {
                 weights.push(boundary(row + 1) - boundary(row));
             }
         }
-        positions.extend_from_slice(&order[body..]);
+        positions.extend(body..num_rows);
         weights.resize(SAMPLE_ROWS, 1);
         (positions, weights)
     }
@@ -542,10 +551,7 @@ impl Planner {
         } else {
             TokenStoreWriter::new()
         };
-        let built = match &scan.column {
-            ScanColumn::Expression(expression) => Some(PhysicalValue::new(expression)?),
-            ScanColumn::Unnamed(_) => None,
-        };
+        let built = document_expression(&scan.column)?;
         let mut batches: Vec<ArrayRef> = rows
             .batches
             .iter()
@@ -664,21 +670,11 @@ fn with_null_documents(
     column: &ScanColumn,
     rows: &TableRows,
 ) -> Result<crate::shared::Table, CompileError> {
-    let built = match column {
-        ScanColumn::Expression(expression) => Some(PhysicalValue::new(expression)?),
-        ScanColumn::Unnamed(_) => None,
-    };
+    let built = document_expression(column)?;
     let mut masks: Vec<ArrayRef> = Vec::new();
     let mut found = false;
     for batch in &rows.batches {
-        let values = match (column, &built) {
-            (_, Some(built)) => built.evaluate(batch, false)?,
-            (ScanColumn::Unnamed(name), None) => batch
-                .column_by_name(name)
-                .cloned()
-                .ok_or_else(|| CompileError::new(format!("no column {name}")))?,
-            (ScanColumn::Expression(_), None) => unreachable!("an expression is built"),
-        };
+        let values = document_values(column, built.as_ref(), batch)?;
         found |= values.logical_null_count() > 0;
         masks.push(Arc::new(
             arrow::compute::is_null(&values).map_err(arrow_error)?,
@@ -707,19 +703,48 @@ fn with_null_documents(
     Ok((schema, batches))
 }
 
-pub(crate) fn required_columns(operators: &Operators) -> HashMap<String, Vec<String>> {
-    let alternatives = placements(operators);
-    let scans = scans_of(
-        alternatives
-            .iter()
-            .map(|alternative| &alternative.operators),
-    );
+pub(crate) fn samples_text(operators: &Operators, name: &str, batches: &[RecordBatch]) -> bool {
+    let Some(first) = batches.first() else {
+        return false;
+    };
+    let mut scans = operators
+        .scans
+        .iter()
+        .filter(|scan| scan.provider == name)
+        .peekable();
+    scans.peek().is_some()
+        && batches.iter().map(RecordBatch::num_rows).sum::<usize>() > SAMPLE_ROWS
+        && scans.all(|scan| {
+            document_expression(&scan.column)
+                .and_then(|built| document_values(&scan.column, built.as_ref(), first))
+                .is_ok_and(|column| column.data_type().is_string())
+        })
+}
+
+pub(crate) fn required_columns(
+    operators: &Operators,
+    documents_only: bool,
+) -> HashMap<String, Vec<String>> {
+    let scans = if documents_only {
+        &operators.scans
+    } else {
+        &scans_of(
+            placements(operators)
+                .iter()
+                .map(|alternative| &alternative.operators),
+        )
+    };
     let mut required: HashMap<String, Vec<String>> = HashMap::new();
     for scan in scans {
-        let names = required.entry(scan.provider).or_default();
-        for name in scan.columns.into_iter().chain(source_column(&scan.column)) {
-            if !names.contains(&name) {
-                names.push(name);
+        let names = required.entry(scan.provider.clone()).or_default();
+        let columns = if documents_only {
+            &[][..]
+        } else {
+            scan.columns.as_slice()
+        };
+        for name in columns.iter().chain(source_column(&scan.column).iter()) {
+            if !names.contains(name) {
+                names.push(name.clone());
             }
         }
     }
@@ -743,6 +768,13 @@ fn scans_of<'a>(alternatives: impl Iterator<Item = &'a Operators>) -> Vec<Scan> 
         }
     }
     found
+}
+
+fn document_expression(column: &ScanColumn) -> Result<Option<PhysicalValue>, CompileError> {
+    match column {
+        ScanColumn::Expression(expression) => PhysicalValue::new(expression).map(Some),
+        ScanColumn::Unnamed(_) => Ok(None),
+    }
 }
 
 fn document_values(
