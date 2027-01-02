@@ -142,9 +142,7 @@ are below:
   `tl.int64`, keep row strides specialized for 128-bit vector loads, and
   verify every Programmatic Dependent Launch (PDL) consumer executes
   `gdc_wait()` before reading any producer output.
-- **Profile, budget, and verify:** Measure with `nsys` or
-  `torch.profiler` before optimizing and re-profile after; match Python
-  worst-case HBM math against `crates/quail-planner/src/budgets.rs`
+- **Budget and verify:** Match Python worst-case HBM math against `crates/quail-planner/src/budgets.rs`
   under `POOL_FRACTION`; warm up every compiled variant; run GPU parity
   tests at HEAD when editing shared executor modules.
 
@@ -269,15 +267,6 @@ Run every check before you push:
 
       uv run modal run experiments/run_gpu_tests.py \
         --keyword "<filter>" --device h100-sxm 2>&1 | tee "$run_log"
-
-- Profile executor optimizations and check graph-versus-eager parity on
-  Modal with `experiments/cells/profile_query.py::profile` (`plain`,
-  `cprofile`, `sample`, `trace`, `timeline`, `verify`, `eager`; set
-  `QUAIL_BEFORE_SOURCE` for alternating-order before/after runs on the
-  same GPU):
-
-      uv run modal run --detach experiments/cells/profile_query.py::profile \
-        --queries "<queries>" --modes plain,timeline,trace,verify 2>&1 | tee "$run_log"
 
 - Check a change with 18 queries at scale factor 0.1, Quail alone:
   `IMDB-1`, `IMDB-2`, `IMDB-4`, `IMDB-11`, `IMDB-15`, `IMDB-24`,

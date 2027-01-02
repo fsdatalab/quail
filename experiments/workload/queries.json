@@ -1,0 +1,469 @@
+{
+ "tables": {
+  "reviews": {
+   "connector": "parquet",
+   "num_rows": 1200,
+   "file_rows": 300,
+   "groups": [
+    {
+     "rows": [
+      {
+       "stars": 1,
+       "body": "The kettle arrived broken and leaks water everywhere. I want a full refund of my money right now."
+      },
+      {
+       "stars": 5,
+       "body": "I love this blender. It makes perfect smoothies every morning and I recommend it to everyone."
+      },
+      {
+       "stars": 3,
+       "body": "The lamp works perfectly, but it arrived three weeks late. Please refund my payment in full."
+      },
+      {
+       "stars": 4,
+       "body": "The headphones sound wonderful and the battery lasts all week. I am very happy with them."
+      },
+      {
+       "stars": 2,
+       "body": "This toaster broke after one use and will not turn on. I demand a refund immediately."
+      },
+      {
+       "stars": 5,
+       "body": "Excellent backpack. The stitching is strong and the pockets hold all my books. Great purchase."
+      },
+      {
+       "stars": 3,
+       "body": "The chair is acceptable. It does the job, though the color is a little dull."
+      },
+      {
+       "stars": 2,
+       "body": "The jacket is well made, but the courier delivered it a month late. I am asking for a full refund."
+      },
+      {
+       "stars": 4,
+       "body": "My new desk is sturdy and was easy to assemble. I enjoy working at it."
+      }
+     ]
+    },
+    {
+     "rows": [
+      {
+       "store": "north"
+      },
+      {
+       "store": "south"
+      },
+      {
+       "store": "east"
+      },
+      {
+       "store": "west"
+      }
+     ],
+     "every": 2
+    }
+   ],
+   "text": {
+    "body": {
+     "label": "Review",
+     "filler": [
+      "I placed the order on a Tuesday evening from my laptop at home.",
+      "The parcel came in a plain brown cardboard box with a paper slip inside.",
+      "My neighbor has a similar one in a slightly darker shade of gray.",
+      "I keep it on the second shelf of the cabinet next to the kitchen window.",
+      "The manual was printed in four languages and folded into a small booklet.",
+      "I first saw the brand at a trade fair in the spring two years ago.",
+      "The box also held a spare set of screws and a folded cloth.",
+      "We live in a third floor apartment near the old railway station."
+     ],
+     "num_filler": 7
+    }
+   }
+  },
+  "posts": {
+   "connector": "parquet",
+   "num_rows": 1000,
+   "file_rows": 250,
+   "groups": [
+    {
+     "rows": [
+      {
+       "body": "Our city council voted tonight to raise property taxes and cut the police budget before the election."
+      },
+      {
+       "body": "The striker scored twice in the second half and his team won the football championship final."
+      },
+      {
+       "body": "The new smartphone has a faster processor, a sharper screen, and improved camera software."
+      },
+      {
+       "body": "Senators debated the immigration bill for hours before the president signed the law."
+      },
+      {
+       "body": "She won the tennis tournament in straight sets after a brilliant serve in the final game."
+      },
+      {
+       "body": "Engineers released an open source database with faster queries and a new programming interface."
+      },
+      {
+       "body": "The prime minister resigned after parliament rejected her government's budget in a vote."
+      }
+     ]
+    },
+    {
+     "rows": [
+      {
+       "year": 2023
+      },
+      {
+       "year": 2024
+      },
+      {
+       "year": 2025
+      },
+      {
+       "year": 2025
+      },
+      {
+       "year": 2026
+      }
+     ]
+    }
+   ],
+   "text": {
+    "body": {
+     "label": "Article",
+     "filler": [
+      "The report was published early on Thursday morning.",
+      "Readers shared the story widely over the following weekend.",
+      "A longer version will appear in the Sunday print edition.",
+      "The author has covered the region for more than a decade.",
+      "Photographs accompanying the piece were taken the day before.",
+      "An editor checked the names and dates before publication."
+     ],
+     "num_filler": 8
+    }
+   }
+  },
+  "customers": {
+   "connector": "adbc",
+   "num_rows": 50,
+   "groups": [
+    {
+     "rows": [
+      {
+       "tier": "gold"
+      },
+      {
+       "tier": "silver"
+      },
+      {
+       "tier": "bronze"
+      },
+      {
+       "tier": "bronze"
+      },
+      {
+       "tier": "silver"
+      }
+     ]
+    },
+    {
+     "rows": [
+      {
+       "active": 1
+      },
+      {
+       "active": 1
+      },
+      {
+       "active": 1
+      },
+      {
+       "active": 1
+      },
+      {
+       "active": 0
+      },
+      {
+       "active": 1
+      },
+      {
+       "active": 1
+      }
+     ]
+    }
+   ]
+  },
+  "tickets": {
+   "connector": "adbc",
+   "num_rows": 800,
+   "mod": {
+    "customer_id": 50
+   },
+   "groups": [
+    {
+     "rows": [
+      {
+       "body": "You charged my credit card twice for the same invoice. The billing amount on my statement is wrong."
+      },
+      {
+       "body": "I forgot my password and cannot log in to my account. The password reset email never arrives."
+      },
+      {
+       "body": "My package has not been delivered. The shipping carrier says the parcel is lost in transit."
+      },
+      {
+       "body": "There is an unknown fee on my monthly invoice and I was overcharged for my subscription."
+      },
+      {
+       "body": "My account is locked after too many login attempts and I cannot sign in with my password."
+      },
+      {
+       "body": "The delivery of my order is two weeks late and the tracking page shows no shipping updates."
+      },
+      {
+       "body": "Please send a corrected invoice. The tax charged on my last bill is incorrect."
+      }
+     ]
+    },
+    {
+     "rows": [
+      {
+       "priority": 1
+      },
+      {
+       "priority": 2
+      },
+      {
+       "priority": 3
+      },
+      {
+       "priority": 2
+      },
+      {
+       "priority": 3
+      },
+      {
+       "priority": 1
+      },
+      {
+       "priority": 3
+      },
+      {
+       "priority": 2
+      },
+      {
+       "priority": 3
+      },
+      {
+       "priority": 1
+      },
+      {
+       "priority": 2
+      }
+     ]
+    }
+   ],
+   "text": {
+    "body": {
+     "label": "Ticket",
+     "filler": [
+      "I am writing from my office computer during my lunch break.",
+      "Our team has twelve people spread across two floors of the main building.",
+      "You can reach me by email on weekdays between nine and five.",
+      "I opened my account with your company about three years ago.",
+      "My colleague forwarded me the link to your help center yesterday.",
+      "We usually hold our weekly planning meeting on Monday mornings.",
+      "I have attached a screenshot from the desktop version for reference.",
+      "Please copy my assistant on any reply to this message."
+     ],
+     "num_filler": 6
+    }
+   }
+  },
+  "teams": {
+   "connector": "adbc",
+   "num_rows": 4,
+   "groups": [
+    {
+     "rows": [
+      {
+       "name": "billing",
+       "duty": "The billing team handles invoices, charges, fees, and payments."
+      },
+      {
+       "name": "accounts",
+       "duty": "The accounts team handles passwords, login problems, and locked accounts."
+      },
+      {
+       "name": "shipping",
+       "duty": "The shipping team handles deliveries, parcels, and lost packages."
+      },
+      {
+       "name": "legal",
+       "duty": "The legal team handles lawsuits, court cases, and trademark disputes."
+      }
+     ]
+    }
+   ]
+  },
+  "contracts": {
+   "connector": "iceberg",
+   "num_rows": 360,
+   "file_rows": 90,
+   "groups": [
+    {
+     "rows": [
+      {
+       "body": "This supply agreement is governed by the laws of Germany. The supplier will deliver steel pipes each month."
+      },
+      {
+       "body": "This license agreement is governed by the laws of Japan. The licensee may use the mapping software internally."
+      },
+      {
+       "body": "This service agreement is governed by the laws of Brazil. The provider will maintain the office network."
+      },
+      {
+       "body": "This lease agreement is governed by the laws of Germany. The tenant will occupy the second warehouse."
+      },
+      {
+       "body": "This consulting agreement is governed by the laws of Japan. The consultant will advise on hiring plans."
+      }
+     ]
+    },
+    {
+     "rows": [
+      {
+       "value": 5000
+      },
+      {
+       "value": 20000
+      },
+      {
+       "value": 45000
+      },
+      {
+       "value": 80000
+      },
+      {
+       "value": 12000
+      },
+      {
+       "value": 60000
+      },
+      {
+       "value": 30000
+      }
+     ]
+    }
+   ],
+   "text": {
+    "body": {
+     "label": "Contract",
+     "filler": [
+      "Both parties met at the regional office to review the schedule for the coming year.",
+      "The agenda covered staffing, warehouse capacity, and the quarterly reporting calendar.",
+      "Notes from the meeting were circulated to all attendees the following morning.",
+      "Each side confirmed that the usual notice procedures remain in place.",
+      "The next review will take place after the end of the fiscal quarter.",
+      "Copies of the signed pages are stored in the shared records folder.",
+      "The operations group will prepare an updated contact list before the next call.",
+      "Travel arrangements for the site visit were left to the local coordinator."
+     ],
+     "num_filler": 10
+    }
+   }
+  },
+  "calls": {
+   "connector": "iceberg",
+   "num_rows": 300,
+   "file_rows": 100,
+   "groups": [
+    {
+     "rows": [
+      {
+       "body": "Customer: Your price is far too expensive for us. We cannot afford this cost and need a lower price."
+      },
+      {
+       "body": "Customer: Everything looks great. We have no objections and are ready to sign today."
+      },
+      {
+       "body": "Customer: The timing is wrong. We are too busy this quarter and can only start next year."
+      },
+      {
+       "body": "Customer: We are worried about security. Our data must be encrypted and protected from hackers."
+      },
+      {
+       "body": "Customer: We love the demo and have no concerns at all. Send the paperwork and we will buy."
+      },
+      {
+       "body": "Customer: The cost is way over our budget. The price per seat is much too high."
+      }
+     ]
+    },
+    {
+     "rows": [
+      {
+       "stage": "negotiation"
+      },
+      {
+       "stage": "negotiation"
+      },
+      {
+       "stage": "closed"
+      },
+      {
+       "stage": "negotiation"
+      },
+      {
+       "stage": "negotiation"
+      }
+     ]
+    }
+   ],
+   "text": {
+    "body": {
+     "label": "Call",
+     "filler": [
+      "Both parties met at the regional office to review the schedule for the coming year.",
+      "The agenda covered staffing, warehouse capacity, and the quarterly reporting calendar.",
+      "Notes from the meeting were circulated to all attendees the following morning.",
+      "Each side confirmed that the usual notice procedures remain in place.",
+      "The next review will take place after the end of the fiscal quarter.",
+      "Copies of the signed pages are stored in the shared records folder.",
+      "The operations group will prepare an updated contact list before the next call.",
+      "Travel arrangements for the site visit were left to the local coordinator."
+     ],
+     "num_filler": 6
+    }
+   }
+  }
+ },
+ "queries": {
+  "refund_requests": {
+   "connector": "parquet",
+   "sql": "SELECT r.store, COUNT(*) AS num_refunds, SUM(r.stars) AS total_stars\nFROM reviews r\nWHERE r.stars <= 3\n  AND AI.IF(PROMPT('Does the reviewer ask for a refund? {0}', r.body), {'selectivity': 0.8})\n  AND AI.IF(PROMPT('Did the product itself break or fail to work? {0}', r.body), {'selectivity': 0.5})\nGROUP BY r.store\nORDER BY r.store"
+  },
+  "article_topics": {
+   "connector": "parquet",
+   "sql": "SELECT AI.CLASSIFY(p.body, ['politics', 'sports', 'technology']) AS topic, COUNT(*) AS num_articles\nFROM posts p\nWHERE p.year >= 2024\n  AND NOT AI.IF(PROMPT('Is the article about sports? {0}', p.body), {'selectivity': 0.3})\nGROUP BY topic\nHAVING COUNT(*) >= 20\nORDER BY topic"
+  },
+  "billing_by_tier": {
+   "connector": "adbc",
+   "sql": "SELECT c.tier, COUNT(*) AS num_tickets, MAX(t.priority) AS top_priority\nFROM shop.tickets t\nJOIN shop.customers c ON t.customer_id = c.id\nWHERE c.active = 1\n  AND AI.SCORE(PROMPT('Is the ticket about a billing or payment problem? {0}', t.body), {'selectivity': 0.4}) > 0.5\nGROUP BY c.tier\nORDER BY c.tier"
+  },
+  "ticket_routing": {
+   "connector": "adbc",
+   "sql": "SELECT m.name, COUNT(*) AS num_tickets\nFROM shop.tickets t\nJOIN shop.teams m\n  ON AI.IF(PROMPT('Should this support team handle the ticket? {0} {1}', t.body, m.duty), {'selectivity': 0.25})\nWHERE t.priority = 3 AND t.id < 660\nGROUP BY m.name\nORDER BY m.name"
+  },
+  "governing_law": {
+   "connector": "iceberg",
+   "sql": "WITH found AS (\n  SELECT c.value,\n         AI.EXTRACT(c.body, {'country': 'Which country''s laws govern the agreement?'})['country'] AS country\n  FROM lake.ops.contracts c\n  WHERE c.value >= 20000)\nSELECT CASE WHEN f.country ILIKE '%germany%' THEN 'Germany'\n            WHEN f.country ILIKE '%japan%' THEN 'Japan'\n            WHEN f.country ILIKE '%brazil%' THEN 'Brazil'\n            ELSE 'other' END AS law,\n       COUNT(*) AS num_contracts, SUM(f.value) AS total_value\nFROM found f\nGROUP BY law\nORDER BY law"
+  },
+  "call_objections": {
+   "connector": "iceberg",
+   "sql": "WITH answers AS (\n  SELECT AI.MAP(c.body, 'What is the main objection of the customer? Answer with one of price, timing, security, or none, then a colon and one sentence explaining it.', 48) AS answer\n  FROM lake.ops.calls c\n  WHERE c.stage = 'negotiation')\nSELECT CASE WHEN a.answer ILIKE 'price%' THEN 'price'\n            WHEN a.answer ILIKE 'timing%' THEN 'timing'\n            WHEN a.answer ILIKE 'security%' THEN 'security'\n            WHEN a.answer ILIKE 'none%' THEN 'none'\n            ELSE 'other' END AS objection,\n       COUNT(*) AS num_calls\nFROM answers a\nGROUP BY objection\nORDER BY objection"
+  }
+ }
+}

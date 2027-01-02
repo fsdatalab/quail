@@ -103,9 +103,6 @@ ALLOWED_PYTHON: dict[str, str] = {
     "tests/bench/test_plan_snapshots.py": (
         "Saved plan snapshot regression check across QUAIL-B queries"
     ),
-    "tests/bench/test_profile_flamegraph.py": (
-        "Nested interval and GPU overlap elapsed-time accounting math"
-    ),
     "tests/bench/test_quailb.py": (
         "QUAIL-B query compilation and planning check across all queries"
     ),
