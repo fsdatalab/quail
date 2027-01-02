@@ -181,27 +181,17 @@ reviews = session.sql("SELECT * FROM lake.shop.reviews LIMIT 10").collect()
 
 ### Use AWS Glue or Amazon S3 Tables
 
-Quail reads files in Amazon S3 by default. To use AWS Glue or Amazon S3
-Tables as your catalog, [install the Rust build tools](/docs/contributing#set-up-quail-from-source)
-and run the following command from the Quail repository root in your Python 3.12
-environment.
-
-```bash
-uv pip install . --reinstall-package quail-engine \
-  -Cbuild-args="--features iceberg-glue,iceberg-s3tables"
-```
-
-If you only need one catalog, pass just its feature name. Configure your AWS
-credentials and region where Quail runs. For remote sessions, install Quail
-and configure AWS on the server.
+Quail includes the drivers for AWS Glue and Amazon S3 Tables. Configure
+your AWS credentials and region locally or, for remote sessions, on
+Quail Server.
 
 ```python
-session.attach("glue", quail.Iceberg(type="glue", warehouse="s3://my-bucket/warehouse"))
+glue = quail.Iceberg(type="glue", warehouse="s3://my-bucket/warehouse")
+session.attach("glue", glue)
 
 arn = "arn:aws:s3tables:us-east-1:123456789012:bucket/my-table-bucket"
-session.attach("analytics", quail.Iceberg(
-    type="s3tables", properties={"table_bucket_arn": arn}
-))
+tables = quail.Iceberg(type="s3tables", properties={"table_bucket_arn": arn})
+session.attach("analytics", tables)
 ```
 
 ### Query an earlier snapshot

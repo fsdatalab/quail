@@ -563,8 +563,10 @@ def test_iceberg_validation_errors_and_secret_redaction(session, catalog):
     assert "tok_secret_value" not in str(error.value)
     assert "aws_secret_value" not in str(error.value)
 
-    with pytest.raises(RuntimeError, match="iceberg-glue|warehouse is required"):
+    with pytest.raises(RuntimeError, match="warehouse is required"):
         session.attach("glue_cat", quail.Iceberg(type="glue"))
+    with pytest.raises(RuntimeError, match="table_bucket_arn"):
+        session.attach("tables_cat", quail.Iceberg(type="s3tables"))
 
     _attach_rest(session, catalog)
     with pytest.raises(RuntimeError, match="already attached"):

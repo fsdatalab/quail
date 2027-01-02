@@ -12,7 +12,7 @@ name = "quail_python"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["iceberg-glue", "iceberg-s3tables"]
 iceberg-sql = ["quail-database/iceberg-sql"]
 iceberg-glue = ["quail-database/iceberg-glue"]
 iceberg-s3tables = ["quail-database/iceberg-s3tables"]
