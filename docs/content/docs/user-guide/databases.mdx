@@ -179,6 +179,21 @@ You can then query tables using `catalog.namespace.table`.
 reviews = session.sql("SELECT * FROM lake.shop.reviews LIMIT 10").collect()
 ```
 
+### Use AWS Glue or Amazon S3 Tables
+
+Quail includes the drivers for AWS Glue and Amazon S3 Tables. Configure
+your AWS credentials and region locally or, for remote sessions, on
+Quail Server.
+
+```python
+glue = quail.Iceberg(type="glue", warehouse="s3://my-bucket/warehouse")
+session.attach("glue", glue)
+
+arn = "arn:aws:s3tables:us-east-1:123456789012:bucket/my-table-bucket"
+tables = quail.Iceberg(type="s3tables", properties={"table_bucket_arn": arn})
+session.attach("analytics", tables)
+```
+
 ### Query an earlier snapshot
 
 Use `VERSION AS OF` with a snapshot ID or `TIMESTAMP AS OF` with a timestamp.
