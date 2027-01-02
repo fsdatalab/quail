@@ -28,6 +28,9 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+-*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   # _quail_native is built for Python's stable ABI (abi3), so one wheel
   # per platform serves every supported Python version
@@ -82,6 +85,7 @@ jobs:
       name: pypi
       url: https://pypi.org/p/quail-engine
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
